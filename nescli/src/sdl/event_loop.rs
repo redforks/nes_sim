@@ -199,15 +199,18 @@ fn state_hotkey_arms_action(source: &InputSource, repeat: bool) -> bool {
 /// Caller-owned inputs for one [`run_event_loop`] call: the event pump
 /// (`None` for non-window playback), the input source, pacing knobs, the
 /// playback fast-forward state (`Some` for playback; idle ranges may still
-/// be empty when `--auto-fast-forward` is off), and the save-file path
+/// be empty when `--auto-fast-forward` is off), the save-file path
 /// (`Some` for interactive runs, where F5 saves and F7 loads there;
-/// `None` for movie playback, where F5/F7 are ignored).
+/// `None` for movie playback, where F5/F7 are ignored), and the OS shutdown
+/// flag (`Some` for non-SDL video, where SIGINT/SIGTERM is the only exit;
+/// `None` for SDL video, which exits through window/keys).
 pub struct LoopInputs<'a> {
     pub event_pump: Option<&'a mut EventPump>,
     pub source: &'a mut InputSource,
     pub opts: &'a LoopOptions,
     pub fast_forward: Option<&'a FastForwardState>,
     pub state_path: Option<&'a std::path::Path>,
+    pub shutdown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// Drive `machine` until an exit event, `Stop`/`Halt`, the `trim_after` limit
@@ -226,9 +229,10 @@ pub fn run_event_loop<P>(
         opts,
         fast_forward,
         state_path,
+        shutdown,
     } = &mut inputs;
-    let (event_pump, source, opts, fast_forward, state_path) =
-        (event_pump, source, opts, fast_forward, state_path);
+    let (event_pump, source, opts, fast_forward, state_path, shutdown) =
+        (event_pump, source, opts, fast_forward, state_path, shutdown);
     let target_frame_duration = Duration::new(0, 1_000_000_000u32 / 60);
     let mut extra_frames_remaining = opts.extra_frames;
     let mut save_requested = false;
@@ -239,6 +243,15 @@ pub fn run_event_loop<P>(
 
     'running: loop {
         let frame_start = Instant::now();
+        // OS shutdown (non-SDL video only): the handler only sets the
+        // flag, so breaking here lets RAII cleanup (terminal restore,
+        // ffmpeg finalize) run on the loop thread.
+        if shutdown
+            .as_deref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            break 'running;
+        }
         // Event handling: input authority depends on the mode. Interactive
         // keeps today's keys; playback only honors the OS Quit event.
         if let Some(pump) = event_pump.as_deref_mut() {
