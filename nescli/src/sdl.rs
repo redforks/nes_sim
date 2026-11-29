@@ -3,10 +3,9 @@ pub mod event_loop;
 pub mod presentation;
 pub mod presenter;
 pub mod render;
-pub mod terminal;
 
+pub use crate::terminal::TerminalVideo;
 pub use drivers::{WindowSpec, create_sdl_drivers, interactive_window, playback_window};
-pub use terminal::TerminalVideo;
 
 /// CLI video sink. Single source for `--video-out`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
