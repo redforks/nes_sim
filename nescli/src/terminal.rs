@@ -131,7 +131,7 @@ fn png_bytes(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
     buf
 }
 
-fn kitty_present(frame: &[u8], w: usize, h: usize, out: &mut impl Write) {
+pub fn kitty_present(frame: &[u8], w: usize, h: usize, out: &mut impl Write) {
     let png = png_bytes(frame, w, h);
     let b64 = base64_encode(&png);
     // Kitty chunked transfer: 4096-byte payloads, m=1 while more follows.
@@ -186,7 +186,7 @@ fn palette_100(idx: usize) -> (u8, u8, u8) {
 
 /// Encode a baked 1x RGBA frame as one DECSIXEL sequence. Alpha is ignored
 /// (frames are opaque; overlay blends to 255 already).
-pub(crate) fn sixel_encode(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
+pub fn sixel_encode(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
     debug_assert_eq!(frame.len(), w * h * 4);
     let mut out = Vec::with_capacity(64 * 1024);
     out.extend_from_slice(b"\x1bPq\"1;1");

@@ -8,13 +8,13 @@
 //! `FramePresenter` (ADR 0016: no per-frame texture creation) are retained
 //! verbatim from the playback `RecordRender` this type was renamed from.
 
-use super::presentation::{OverlayIcon, OverlayPlacement};
+use super::presentation::{OverlayIcon, OverlayPlacement, record_dims, upscale_into};
 #[cfg(feature = "sdl")]
 use super::presenter::{FramePresenter, present_frame};
 use crate::terminal::{TerminalPresenter, TerminalVideo};
 use image::{imageops, load_from_memory};
 use nes_core::movie::GamepadInput;
-use nes_core::nes::ppu::{TOTAL_PIXELS, VISIBLE_HEIGHT, VISIBLE_WIDTH};
+use nes_core::nes::ppu::VISIBLE_WIDTH;
 use std::{rc::Rc, sync::mpsc};
 
 pub(crate) struct GamepadOverlay {
@@ -196,35 +196,6 @@ pub(crate) fn project_overlay_icons(
         icons.extend(p1.project(OVERLAY_LAYOUT_RIGHT));
     }
     icons
-}
-
-/// Frame dims at zoom N: 256*N x 240*N.
-pub(crate) fn record_dims(zoom: u8) -> (usize, usize) {
-    (
-        VISIBLE_WIDTH as usize * zoom as usize,
-        VISIBLE_HEIGHT as usize * zoom as usize,
-    )
-}
-
-/// Expand 1x frame into Nx scratch, each pixel to NxN block.
-pub(crate) fn upscale_into(src: &[u8], dst: &mut [u8], zoom: u8) {
-    debug_assert_eq!(src.len(), TOTAL_PIXELS as usize * 4);
-    let (rw, rh) = record_dims(zoom);
-    debug_assert_eq!(dst.len(), rw * rh * 4);
-    let src_stride = VISIBLE_WIDTH as usize * 4;
-    let dst_stride = rw * 4;
-    let z = zoom as usize;
-    for y in 0..VISIBLE_HEIGHT as usize {
-        for x in 0..VISIBLE_WIDTH as usize {
-            let pixel = &src[y * src_stride + x * 4..][..4];
-            for dy in 0..z {
-                let row = (y * z + dy) * dst_stride;
-                for dx in 0..z {
-                    dst[row + (x * z + dx) * 4..][..4].copy_from_slice(pixel);
-                }
-            }
-        }
-    }
 }
 
 /// Composite overlay icons into an Nx recording frame (RGBA bytes), straight-alpha blended by the host.
