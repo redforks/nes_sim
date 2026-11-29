@@ -322,7 +322,7 @@ _Avoid_: trigger timeout, debounce
 
 ## Language — Framebuffer Rendering
 
-Core domain for PPU pixel output and host-side presentation. The PPU owns its buffers; there is no `Render`/`ImageRender` trait layer and no zoom-factor generic.
+Core domain for PPU pixel output and host-side presentation. The PPU owns its buffers; there is no `Render`/`ImageRender` trait layer and no PPU zoom-factor generic. Host-side scaling is Window Zoom.
 
 **Framebuffer**:
 Owned RGBA pixel store `Box<[Pixel; 256 * 240]>` on the PPU, row-major at 256 by 240 output pixels, one `Pixel` (`#[repr(transparent)]` RGBA `[u8; 4]`) per pixel. Written once per frame by the VBL-set-dot flush in raster order; served zero-copy via `frame_bytes()` (byte view) and `frame_pixels()` (typed pixels).
@@ -340,9 +340,13 @@ _Avoid_: end-of-run drain after per-frame stepping, per-sample `push_sample`/`fl
 Soft reset (front-panel RESET) preserves the visible screen: the PPU keeps running mid-frame and the owned framebuffer is untouched. Hard reset (power cycle) returns the framebuffer to its power-up contents, opaque black `[0, 0, 0, 255]`, while the host color theme is preserved.
 _Avoid_: blank-vs-preserved as accident, theme reset on power cycle
 
+**Window Zoom**:
+Host-side integer scale N (`--zoom`, 1-8, default 2): the SDL window, the `--output` recording, and the sixel/kitty terminal frames are all `256*N x 240*N`. The PPU stays 1x; SDL scales the 1x frame with one nearest copy while recording/terminal upscale host-side. Overlay icons stay 16px logical (SDL keeps 64px textures; baked paths use `16*N`px).
+_Avoid_: PPU Zoom, zoom-factor generic
+
 **Presentation Plan**:
-The pure, SDL-free description of what one frame puts on screen: `FramePresentation { bytes, width, height, dst, overlays }`, built by `plan(frame_bytes, overlays, dst_size)` in `nescli::sdl::presentation`. It carries the logical 1x frame's RGBA bytes and dimensions, the destination rect (the whole window), and the overlay placements scaled from logical 1x 256x240 coordinates into destination pixels; consumed by the SDL adapter `FramePresenter`. Playback passes the 1x frame bytes, so SDL scales the logical picture to the window with one nearest copy; the `--output` recording path instead upscales the frame host-side into its own 1024x960 scratch frame.
-_Avoid_: render plan, draw plan, frame plan, zoom-factor generic
+The pure, SDL-free description of what one frame puts on screen: `FramePresentation { bytes, width, height, dst, overlays }`, built by `plan(frame_bytes, overlays, dst_size)` in `nescli::sdl::presentation`. It carries the logical 1x frame's RGBA bytes and dimensions, the destination rect (the whole window), and the overlay placements scaled from logical 1x 256x240 coordinates into destination pixels; consumed by the SDL adapter `FramePresenter`. Playback passes the 1x frame bytes, so SDL scales the logical picture to the window with one nearest copy; the `--output` recording path instead upscales the frame host-side into its own Nx scratch frame (`256*N x 240*N`).
+_Avoid_: render plan, draw plan, frame plan, PPU zoom-factor generic
 
 **Reused Frame Texture**:
 The single sdl2 streaming texture owned by `FramePresenter`, created on first present and reused for every frame (recreated only when the frame dimensions change). Upload is one `Texture::update`; drawing is one scaled `Canvas::copy` to the plan's destination rect. Expressible without `unsafe` because sdl2's `unsafe_textures` feature makes a `Texture` owned by the `Canvas` and free of a borrow.

@@ -5,7 +5,7 @@ pub mod presenter;
 pub mod render;
 pub mod terminal;
 
-pub use drivers::{INTERACTIVE_WINDOW, PLAYBACK_WINDOW, WindowSpec, create_sdl_drivers};
+pub use drivers::{WindowSpec, create_sdl_drivers, interactive_window, playback_window};
 pub use terminal::TerminalVideo;
 
 /// CLI video sink. Single source for `--video-out`.

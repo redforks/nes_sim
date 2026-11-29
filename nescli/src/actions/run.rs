@@ -1,8 +1,8 @@
 use crate::actions::{load_palette, read_ines_file};
 use crate::sdl::{
-    AudioOut, FastForwardState, INTERACTIVE_WINDOW, InputSource, LoopInputs, LoopOptions,
-    NesAudioDriver, NesRender, PLAYBACK_WINDOW, VideoOut, WindowSpec, create_sdl_drivers,
-    run_event_loop, sdl2::Sdl,
+    AudioOut, FastForwardState, InputSource, LoopInputs, LoopOptions, NesAudioDriver, NesRender,
+    VideoOut, WindowSpec, create_sdl_drivers, interactive_window, playback_window, run_event_loop,
+    sdl2::Sdl,
 };
 use anyhow::{Context as _, Result};
 use nes_core::{
@@ -13,6 +13,18 @@ use nes_core::{
     nes_machine::NesMachine,
 };
 use std::{cell::Cell, fs, io::Write, path::PathBuf, rc::Rc, sync::mpsc, thread};
+
+/// Parse `--zoom N` (1-8). Clap rejects out-of-range pre-window.
+fn parse_zoom(s: &str) -> Result<u8, String> {
+    let n: u8 = s
+        .parse()
+        .map_err(|_| format!("zoom must be 1-8, got `{s}`"))?;
+    if (1..=8).contains(&n) {
+        Ok(n)
+    } else {
+        Err(format!("zoom must be 1-8, got `{s}`"))
+    }
+}
 
 #[derive(clap::Args)]
 pub struct RunAction {
@@ -53,6 +65,10 @@ pub struct RunAction {
     /// Audio sink: sdl queue or none (recording keeps its track).
     #[arg(long, value_enum, default_value_t = AudioOut::Sdl)]
     audio_out: AudioOut,
+    /// Window/frame zoom factor: SDL window is `256*N x 240*N`, recording
+    /// and terminal frames follow the same size. PPU stays 1x host-side.
+    #[arg(long, default_value_t = 2, value_parser = parse_zoom)]
+    zoom: u8,
     /// Start the interactive run from a saved state file. The file loads
     /// before the loop through the same code as F7; a missing or corrupt
     /// file fails before the window opens. Never changes the F5/F7 target
@@ -174,6 +190,7 @@ fn init_sdl_drivers(
     audio_tx: Option<mpsc::Sender<Vec<u8>>>,
     ff_skip: Rc<Cell<bool>>,
     trim_frames: u32,
+    zoom: u8,
 ) -> Result<(NesRender, NesAudioDriver)> {
     let no_window = !matches!(video_out, VideoOut::Sdl);
     let (canvas, audio_driver) = match sdl_context {
@@ -192,7 +209,7 @@ fn init_sdl_drivers(
         ),
     };
 
-    let mut render = NesRender::new(canvas, video_tx, trim_frames);
+    let mut render = NesRender::new(canvas, video_tx, trim_frames, zoom);
     if let Some(term) = video_out.terminal() {
         render.set_terminal(term);
     }
@@ -243,15 +260,17 @@ impl RunAction {
         }
         // Interactive mode never records, so the unified driver setup gets
         // no channels, a dummy never-set skip flag and zero trim frames.
+        let window = interactive_window(self.zoom);
         let (render, audio_driver) = init_sdl_drivers(
             sdl_context.as_ref(),
-            &INTERACTIVE_WINDOW,
+            &window,
             self.video_out,
             self.audio_out,
             None,
             None,
             Rc::new(Cell::new(false)),
             0,
+            self.zoom,
         )?;
 
         // SDL render/audio live beside the machine and consume the owned
@@ -344,6 +363,9 @@ impl RunAction {
                 .status()
                 .context("failed to create audio pipe (is mkfifo available?)")?;
 
+            let rec_w = 256usize * self.zoom as usize;
+            let rec_h = 240usize * self.zoom as usize;
+            let rec_size = format!("{rec_w}x{rec_h}");
             let ffmpeg = std::process::Command::new("ffmpeg")
                 .args([
                     "-y",
@@ -352,7 +374,7 @@ impl RunAction {
                     "-pix_fmt",
                     "rgba",
                     "-s",
-                    "1024x960",
+                    &rec_size,
                     "-r",
                     "60",
                     "-i",
@@ -432,15 +454,17 @@ impl RunAction {
         } else {
             None
         };
+        let window = playback_window(self.zoom);
         let (render, audio_driver) = init_sdl_drivers(
             sdl_context.as_ref(),
-            &PLAYBACK_WINDOW,
+            &window,
             self.video_out,
             self.audio_out,
             video_tx,
             audio_tx,
             ff_skip.clone(),
             self.trim_frames,
+            self.zoom,
         )?;
 
         // Build the machine before SDL opens so `--load-state` failures
@@ -821,6 +845,19 @@ mod tests {
             assert!(matches!(cli.run.video_out, VideoOut::Kitty));
             let cli = TestCli::try_parse_from(["test", "game.nes", "--video-out", "none"]).unwrap();
             assert!(matches!(cli.run.video_out, VideoOut::None));
+        }
+
+        #[test]
+        fn zoom_defaults_to_2_and_parses_1_through_8() {
+            let cli = TestCli::try_parse_from(["test", "game.nes"]).unwrap();
+            assert_eq!(cli.run.zoom, 2);
+            for n in 1u8..=8 {
+                let cli = TestCli::try_parse_from(["test", "game.nes", "--zoom", &n.to_string()])
+                    .unwrap();
+                assert_eq!(cli.run.zoom, n);
+            }
+            assert!(TestCli::try_parse_from(["test", "game.nes", "--zoom", "0"]).is_err());
+            assert!(TestCli::try_parse_from(["test", "game.nes", "--zoom", "9"]).is_err());
         }
 
         #[test]

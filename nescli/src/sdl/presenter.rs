@@ -150,7 +150,7 @@ mod tests {
     use super::FramePresenter;
     use crate::sdl::presentation::{OverlayIcon, OverlayPlacement, plan};
     use crate::sdl::render::{
-        RECORD_HEIGHT, RECORD_WIDTH, composite_overlay_icons, load_overlay_icons, upscale_into,
+        composite_overlay_icons, load_overlay_icons, record_dims, upscale_into,
     };
     use nes_core::nes::ppu::{TOTAL_PIXELS, VISIBLE_WIDTH};
     use std::rc::Rc;
@@ -173,7 +173,8 @@ mod tests {
             eprintln!("skip: SDL video subsystem unavailable");
             return;
         };
-        let dst_size = (RECORD_WIDTH as u32, RECORD_HEIGHT as u32);
+        let (rw, rh) = record_dims(4);
+        let dst_size = (rw as u32, rh as u32);
         let Ok(window) = video
             .window("overlay-blend-test", dst_size.0, dst_size.1)
             .hidden()
@@ -230,14 +231,14 @@ mod tests {
             .expect("software renderer read-back");
 
         // Legacy path: the same 4x upscale plus the host integer blend.
-        let mut expected = vec![0u8; RECORD_WIDTH * RECORD_HEIGHT * 4];
-        upscale_into(&frame, &mut expected);
-        composite_overlay_icons(&mut expected, &placements, &icons);
-        let mut plain = vec![0u8; RECORD_WIDTH * RECORD_HEIGHT * 4];
-        upscale_into(&frame, &mut plain);
+        let mut expected = vec![0u8; rw * rh * 4];
+        upscale_into(&frame, &mut expected, 4);
+        composite_overlay_icons(&mut expected, &placements, &icons, 4);
+        let mut plain = vec![0u8; rw * rh * 4];
+        upscale_into(&frame, &mut plain, 4);
         assert_ne!(plain, expected, "the icon composite must change the frame");
 
-        let scale = (RECORD_WIDTH / VISIBLE_WIDTH as usize) as u32;
+        let scale = (rw / VISIBLE_WIDTH as usize) as u32;
         let inside = |px: u32, py: u32| {
             placements.iter().any(|p| {
                 let x0 = p.dst.0 as u32 * scale;
@@ -250,9 +251,9 @@ mod tests {
 
         let mut max_inside = 0u8;
         let mut max_outside = 0u8;
-        for y in 0..RECORD_HEIGHT as u32 {
-            for x in 0..RECORD_WIDTH as u32 {
-                let i = ((y * RECORD_WIDTH as u32 + x) * 4) as usize;
+        for y in 0..rh as u32 {
+            for x in 0..rw as u32 {
+                let i = ((y * rw as u32 + x) * 4) as usize;
                 for c in 0..4 {
                     let delta = sdl_pixels[i + c].abs_diff(expected[i + c]);
                     if inside(x, y) {
