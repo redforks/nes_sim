@@ -350,14 +350,14 @@ _Avoid_: per-frame texture, texture per frame
 
 ## Language — Profiling & Performance
 
-Core domain for measuring and optimizing emulation throughput. Headless != no-render; Self >3% defines a Hot Path.
+Core domain for measuring and optimizing emulation throughput. No-window != no-render; Self >3% defines a Hot Path.
 
 **Profiling Profile**:
 Cargo build profile `[profile.profiling]` inheriting `release` with full debug symbols (`debug=2`, `strip=false`, `lto=false`). Frame pointers forced via `RUSTFLAGS="-C force-frame-pointers=yes"` so `perf record -g` yields complete stacks. Never shipped; only for `perf.data`/`flamegraph`.
 _Avoid_: release with debug, bench profile
 
 **Headless Execution**:
-Movie playback with no host window (`run --movie --headless`), still rendering through `NesRender` with no canvas. Playback renders a logical 1x frame since spec #38, so `set_pixel` and the frame upload stay below the 1% Self cut-off (the spec measured `set_pixel` ~2.3% while the display path replicated every pixel 4x4). Distinct from a future `NullRender` zero-render mode.
+Movie playback with no host window (`run --movie --video-out none`), still rendering through `NesRender` with no canvas. Playback renders a logical 1x frame since spec #38, so `set_pixel` and the frame upload stay below the 1% Self cut-off (the spec measured `set_pixel` ~2.3% while the display path replicated every pixel 4x4). Distinct from a future `NullRender` zero-render mode.
 _Avoid_: no-render, offscreen
 
 **No-throttle**:
@@ -365,7 +365,7 @@ Disabling the 60Hz sleep in `RunAction` movie playback (`run --movie --no-thrott
 _Avoid_: unlimited fps, uncapped
 
 **Frame Budget**:
-Wall-clock budget per emulated frame at 60fps: `16.6ms` (`target_frame_duration = 1_000_000_000/60` ns). Headless+no-throttle measures headroom against this budget.
+Wall-clock budget per emulated frame at 60fps: `16.6ms` (`target_frame_duration = 1_000_000_000/60` ns). `--video-out none`+`--no-throttle` measures headroom against this budget.
 _Avoid_: frame limit, fps target
 
 **Busy-Frame Fixture**:

@@ -96,14 +96,11 @@ impl InputSource {
 /// [`LoopOptions::interactive`] (windowed, always throttled, no countdown);
 /// playback fills every field from its action flags.
 pub struct LoopOptions {
-    pub headless: bool,
     pub no_throttle: bool,
     pub has_output: bool,
     pub auto_fast_forward: bool,
     pub trim_after: u32,
     pub extra_frames: u32,
-    /// Terminal video (sixel/kitty) still paces at 60 FPS like a window.
-    pub terminal_video: bool,
 }
 
 impl LoopOptions {
@@ -111,13 +108,11 @@ impl LoopOptions {
     /// never counts down.
     pub fn interactive() -> Self {
         Self {
-            headless: false,
             no_throttle: false,
             has_output: false,
             auto_fast_forward: false,
             trim_after: 0,
             extra_frames: 0,
-            terminal_video: false,
         }
     }
 }
@@ -130,11 +125,11 @@ pub struct FastForwardState {
 }
 
 /// One pacing decision for both modes: interactive always sleeps the
-/// remaining frame budget; playback only when shown (windowed or terminal),
-/// throttled and not recording.
+/// remaining frame budget; playback sleeps when throttled and not recording.
+/// The video sink never changes pacing: `--video-out none` still throttles
+/// at 60 FPS unless `--no-throttle` or `--output` is given.
 pub fn should_throttle(source: &InputSource, opts: &LoopOptions) -> bool {
-    matches!(source, InputSource::Interactive)
-        || ((!opts.headless || opts.terminal_video) && !opts.no_throttle && !opts.has_output)
+    matches!(source, InputSource::Interactive) || (!opts.no_throttle && !opts.has_output)
 }
 
 fn set_controller_from_gamepad<P>(machine: &mut NesMachine<P>, input: &GamepadInput, port_b: bool)
@@ -202,7 +197,7 @@ fn state_hotkey_arms_action(source: &InputSource, repeat: bool) -> bool {
 }
 
 /// Caller-owned inputs for one [`run_event_loop`] call: the event pump
-/// (`None` for headless playback), the input source, pacing knobs, the
+/// (`None` for non-window playback), the input source, pacing knobs, the
 /// playback fast-forward state (`Some` for playback; idle ranges may still
 /// be empty when `--auto-fast-forward` is off), and the save-file path
 /// (`Some` for interactive runs, where F5 saves and F7 loads there;
@@ -458,15 +453,13 @@ mod tests {
         }
     }
 
-    fn movie_opts(headless: bool, no_throttle: bool, has_output: bool) -> LoopOptions {
+    fn movie_opts(no_throttle: bool, has_output: bool) -> LoopOptions {
         LoopOptions {
-            headless,
             no_throttle,
             has_output,
             auto_fast_forward: false,
             trim_after: 0,
             extra_frames: 0,
-            terminal_video: false,
         }
     }
 
@@ -484,26 +477,23 @@ mod tests {
     #[test]
     fn interactive_always_throttles_regardless_of_flags() {
         let source = InputSource::Interactive;
-        for headless in [false, true] {
-            for no_throttle in [false, true] {
-                for has_output in [false, true] {
-                    assert!(
-                        should_throttle(&source, &movie_opts(headless, no_throttle, has_output)),
-                        "interactive must throttle (headless={headless} no_throttle={no_throttle} has_output={has_output})",
-                    );
-                }
+        for no_throttle in [false, true] {
+            for has_output in [false, true] {
+                assert!(
+                    should_throttle(&source, &movie_opts(no_throttle, has_output)),
+                    "interactive must throttle (no_throttle={no_throttle} has_output={has_output})",
+                );
             }
         }
     }
 
     #[test]
-    fn movie_throttles_only_when_windowed_throttled_and_not_recording() {
+    fn movie_throttles_only_when_throttled_and_not_recording() {
         let source = movie_source();
-        assert!(should_throttle(&source, &movie_opts(false, false, false)));
-        assert!(!should_throttle(&source, &movie_opts(true, false, false)));
-        assert!(!should_throttle(&source, &movie_opts(false, true, false)));
-        assert!(!should_throttle(&source, &movie_opts(false, false, true)));
-        assert!(!should_throttle(&source, &movie_opts(true, true, true)));
+        assert!(should_throttle(&source, &movie_opts(false, false)));
+        assert!(!should_throttle(&source, &movie_opts(true, false)));
+        assert!(!should_throttle(&source, &movie_opts(false, true)));
+        assert!(!should_throttle(&source, &movie_opts(true, true)));
     }
 
     fn entry(command: Command, port0: GamepadInput) -> InputLog {
