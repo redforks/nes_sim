@@ -165,12 +165,85 @@ pub fn kitty_present(frame: &[u8], w: usize, h: usize, out: &mut impl Write) {
 
 // --- sixel (216-color web palette, banded RLE) -----------------------------
 
+/// Bucket LUT for `v * 5 / 255`: the division in quantize is the hottest ALU
+/// in the encoder, so it is folded to a 256-byte table at compile time.
+const LUT6: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = (i * 5 / 255) as u8;
+        i += 1;
+    }
+    t
+};
+
 /// Map one RGB pixel to the 6x6x6 web palette index 0..216.
+#[inline]
 fn rgb_to_216(r: u8, g: u8, b: u8) -> usize {
-    let r6 = r as usize * 5 / 255;
-    let g6 = g as usize * 5 / 255;
-    let b6 = b as usize * 5 / 255;
-    r6 * 36 + g6 * 6 + b6
+    LUT6[r as usize] as usize * 36 + LUT6[g as usize] as usize * 6 + LUT6[b as usize] as usize
+}
+
+/// Pre-rendered `#<c>` color selectors (1-4 bytes each): skips one decimal
+/// conversion per color per band on every frame.
+struct SelTable {
+    bytes: [u8; 216 * 4],
+    start: [u16; 216],
+    len: [u8; 216],
+}
+
+const SEL: SelTable = {
+    let mut t = SelTable {
+        bytes: [0u8; 216 * 4],
+        start: [0u16; 216],
+        len: [0u8; 216],
+    };
+    let mut c = 0usize;
+    let mut off = 0usize;
+    while c < 216 {
+        t.start[c] = off as u16;
+        t.bytes[off] = b'#';
+        off += 1;
+        if c >= 100 {
+            t.bytes[off] = (c / 100) as u8 + b'0';
+            off += 1;
+        }
+        if c >= 10 {
+            t.bytes[off] = ((c / 10) % 10) as u8 + b'0';
+            off += 1;
+        }
+        t.bytes[off] = (c % 10) as u8 + b'0';
+        off += 1;
+        t.len[c] = (off - t.start[c] as usize) as u8;
+        c += 1;
+    }
+    t
+};
+
+#[inline]
+fn color_sel(c: usize) -> &'static [u8] {
+    let s = SEL.start[c] as usize;
+    &SEL.bytes[s..s + SEL.len[c] as usize]
+}
+
+/// Palette header bytes (`#c;2;r;g;b` for all 216 entries). Constant across
+/// frames, so it is rendered once per process instead of per call.
+fn palette_bytes() -> &'static [u8] {
+    static CACHE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut v = Vec::with_capacity(216 * 12);
+        for c in 0..216 {
+            let (r, g, b) = palette_100(c);
+            v.push(b'#');
+            push_decimal(&mut v, c);
+            v.extend_from_slice(b";2;");
+            push_decimal(&mut v, r as usize);
+            v.push(b';');
+            push_decimal(&mut v, g as usize);
+            v.push(b';');
+            push_decimal(&mut v, b as usize);
+        }
+        v
+    })
 }
 
 fn palette_100(idx: usize) -> (u8, u8, u8) {
@@ -204,6 +277,49 @@ fn push_decimal(out: &mut Vec<u8>, n: usize) {
 }
 
 #[inline]
+fn push_decimal_at(buf: &mut [u8], mut pos: usize, n: usize) -> usize {
+    if n == 0 {
+        buf[pos] = b'0';
+        return pos + 1;
+    }
+    let mut tmp = [0u8; 20];
+    let mut len = 0;
+    let mut v = n;
+    while v > 0 {
+        tmp[len] = (v % 10) as u8 + b'0';
+        len += 1;
+        v /= 10;
+    }
+    for i in (0..len).rev() {
+        buf[pos] = tmp[i];
+        pos += 1;
+    }
+    pos
+}
+
+/// [`flush_sixel_run`] into an absolute position of a scratch region.
+/// Same bytes (`!n` + char for runs > 3, raw chars otherwise).
+#[inline]
+fn flush_run_at(rgn: &mut [u8], mut pos: usize, v: u8, n: usize) -> usize {
+    if n == 0 {
+        return pos;
+    }
+    let ch = v + 63;
+    if n > 3 {
+        rgn[pos] = b'!';
+        pos = push_decimal_at(rgn, pos + 1, n);
+        rgn[pos] = ch;
+        pos + 1
+    } else {
+        for _ in 0..n {
+            rgn[pos] = ch;
+            pos += 1;
+        }
+        pos
+    }
+}
+
+#[inline]
 fn flush_sixel_run(out: &mut Vec<u8>, v: u8, n: usize) {
     if n == 0 {
         return;
@@ -224,99 +340,242 @@ fn flush_sixel_run(out: &mut Vec<u8>, v: u8, n: usize) {
 /// (frames are opaque; overlay blends to 255 already).
 pub fn sixel_encode(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
     debug_assert_eq!(frame.len(), w * h * 4);
-    let mut out = Vec::with_capacity((64 * 1024).max(w * h / 8 + 2048));
+    // Noisy output runs ~0.4-2.6 bytes/px (plus a fixed ~2.6KB palette),
+    // worst at small z where RLE runs are short; under-reserving
+    // reallocates (and memcpys) mid-frame. Virtual over-reserve only
+    // faults written pages, so size for the worst case once.
+    let mut out = Vec::with_capacity((256 * 1024).max(w * h / 2 + 4096));
     out.extend_from_slice(b"\x1bPq\"1;1");
-    // Palette: #0..#215 as RGB 0..100.
-    for c in 0..216 {
-        let (r, g, b) = palette_100(c);
-        out.push(b'#');
-        push_decimal(&mut out, c);
-        out.extend_from_slice(b";2;");
-        push_decimal(&mut out, r as usize);
-        out.push(b';');
-        push_decimal(&mut out, g as usize);
-        out.push(b';');
-        push_decimal(&mut out, b as usize);
-    }
-    // Pixel index map, one byte per pixel.
-    let mut idx = vec![0u8; w * h];
-    for (i, px) in frame.as_chunks::<4>().0.iter().enumerate() {
-        idx[i] = rgb_to_216(px[0], px[1], px[2]) as u8;
-        // NB: 216 > u8? No: 216 fits in u8 (max 215). Cast safe.
-    }
-    // Bands of 6 rows.
+    // Palette: #0..#215 as RGB 0..100 (cached, constant across frames).
+    out.extend_from_slice(palette_bytes());
+    // Band scratch (6*w, reused across calls); the mask/RLE scratch is
+    // grown lazily inside on the first non-flat band so solid frames pay
+    // for neither (flat bands emit one run straight to `out`).
+    BAND_SCRATCH.with(|band_cell| {
+        MASK_SCRATCH.with(|mask_cell| {
+            let mut band_buf = band_cell.borrow_mut();
+            let mut mask_buf = mask_cell.borrow_mut();
+            if band_buf.len() < w * 6 {
+                band_buf.resize(w * 6, 0);
+            }
+            encode_bands(frame, w, h, &mut band_buf, &mut mask_buf, &mut out);
+        })
+    });
+    out.extend_from_slice(b"\x1b\\");
+    out
+}
+
+// Band/mask scratch reused across calls (thread-local so `present` stays
+// `&mut`-only). Grown (zeroed) on first use per size, then free: this keeps
+// per-call allocator traffic at zero, which sub-50us solid frames can
+// otherwise feel as jitter. Callers fully overwrite the used prefix before
+// reading it, so growth is the only zeroing cost and it amortizes to zero.
+thread_local! {
+    static BAND_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static MASK_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Band loop of [`sixel_encode`]: quantize, mask, RLE-emit. `band_buf` must
+/// hold `6*w` bytes; `mask_buf` grows lazily on the first non-flat band of
+/// the transpose path (flat frames never touch it). Only the used prefix
+/// of either is read.
+fn encode_bands(
+    frame: &[u8],
+    w: usize,
+    h: usize,
+    band_buf: &mut [u8],
+    mask_buf: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) {
+    // Bands of 6 rows. Pixels are quantized band-at-a-time into a small
+    // buffer (6*w bytes, L1-resident) instead of one full-frame map.
+    // Two RLE strategies, picked per call: while the transposed mask
+    // buffer (64*w bytes) fits comfortably in L1 the classic
+    // build-transpose-then-scalar-RLE wins (register-resident run state);
+    // past that the transpose pass thrashes, so per-color RLE runs stream
+    // straight into per-color regions, skipping the buffer entirely.
+    // Crossover at w = 512 (64*w = 32KB, the comfortable L1 share).
+    let use_stream = w > 512;
+    let stride = 2 * w + 16;
+    let mut rgn: Vec<u8> = Vec::new();
     let bands = h.div_ceil(6);
     for band in 0..bands {
         let y0 = band * 6;
-        // Colors used in this band, first-seen order (cap keeps escapes sane).
-        let mut seen = [false; 216];
+        let rows = (y0 + 6).min(h) - y0;
+        // Quantize just this band's rows (LUT, no division). Kept as its
+        // own pass: folding order discovery in here puts a dependent load
+        // on the per-pixel critical path and costs ~3ns/px (measured).
+        for dy in 0..rows {
+            let y = y0 + dy;
+            let src_row = &frame[y * w * 4..(y + 1) * w * 4];
+            let (pxs, _) = src_row.as_chunks::<4>();
+            let dst_row = &mut band_buf[dy * w..(dy + 1) * w];
+            for (d, px) in dst_row.iter_mut().zip(pxs.iter()) {
+                // NB: 216 fits in u8 (max 215). Cast safe.
+                *d = rgb_to_216(px[0], px[1], px[2]) as u8;
+            }
+        }
+        // Colors used in this band, first-seen row-major order (cap keeps
+        // escapes sane). `slot_of` doubles as the seen set: 0xFF = unseen.
+        let mut slot_of = [0xFFu8; 216];
         let mut order_buf = [0usize; 64];
         let mut order_len = 0usize;
-        for y in y0..(y0 + 6).min(h) {
-            for x in 0..w {
-                let c = idx[y * w + x] as usize;
-                if !seen[c] {
-                    seen[c] = true;
-                    order_buf[order_len] = c;
-                    order_len += 1;
-                    if order_len == 64 {
-                        break;
-                    }
+        for &pc in band_buf[..rows * w].iter() {
+            let pc = pc as usize;
+            if slot_of[pc] == 0xFF {
+                slot_of[pc] = order_len as u8;
+                order_buf[order_len] = pc;
+                order_len += 1;
+                if order_len == 64 {
+                    break;
                 }
-            }
-            if order_len == 64 {
-                break;
             }
         }
         let order = &order_buf[..order_len];
-        // Fallback: everything maps into the capped set since rgb_to_216 only
-        // yields 0..216 and the cap only truncates exotic gradients; pixels
-        // whose color missed the cap reuse color 0 for this band.
-        for (ci, &c) in order.iter().enumerate() {
-            out.push(b'#');
-            push_decimal(&mut out, c);
-            // 256 column masks for this color.
-            let mut run_val: u8 = 0;
-            let mut run_len: usize = 0;
-            for x in 0..w {
-                let mut mask: u8 = 0;
-                for dy in 0..6 {
-                    let y = y0 + dy;
-                    if y >= h {
-                        break;
-                    }
-                    // seen == order set: every seen color was pushed until the
-                    // 64 cap, then discovery stops, so !seen <=> missed cap.
-                    let mut pc = idx[y * w + x] as usize;
-                    if !seen[pc] {
-                        pc = 0;
-                    }
-                    if pc == c {
-                        mask |= 1 << dy;
-                    }
-                }
-                if run_len == 0 {
-                    run_val = mask;
-                    run_len = 1;
-                } else if mask == run_val && run_len < 1000 {
-                    run_len += 1;
-                } else {
-                    flush_sixel_run(&mut out, run_val, run_len);
-                    run_val = mask;
-                    run_len = 1;
+        // Fallback: colors that missed the 64 cap reuse color 0 for this
+        // band (matches the old `if !seen[pc] { pc = 0; }`); when color 0
+        // itself is absent they contribute no bits (0xFF = none).
+        let zero_slot = if order_len > 0 && slot_of[0] != 0xFF {
+            slot_of[0]
+        } else {
+            0xFF
+        };
+        if order_len == 64 {
+            for s in slot_of.iter_mut() {
+                if *s == 0xFF {
+                    *s = zero_slot;
                 }
             }
-            flush_sixel_run(&mut out, run_val, run_len);
-            if ci + 1 < order.len() {
-                out.push(b'$'); // carriage return, same band next color
+        }
+        // Flat bands (solid frames) need no mask buffer: one run of all-1s.
+        if order_len == 1 {
+            out.extend_from_slice(color_sel(order[0]));
+            // Same 1000-cap run splitting as the generic RLE loop below.
+            let v = ((1u16 << rows) - 1) as u8;
+            let mut rem = w;
+            while rem > 0 {
+                let n = rem.min(1000);
+                flush_sixel_run(out, v, n);
+                rem -= n;
+            }
+            if band + 1 < bands {
+                out.push(b'-'); // next band
+            }
+            continue;
+        }
+        if !use_stream {
+            // L1-resident transpose path: single pass over x builds each
+            // band's column masks for ALL colors (old code re-scanned the
+            // band once per color, i.e. up to 64x the loads), landing
+            // transposed ([color][x]) for sequential scalar-RLE below.
+            // Grown lazily: flat frames never pay for it.
+            if mask_buf.len() < 64 * w {
+                mask_buf.resize(64 * w, 0);
+            }
+            // Full bands (all 216 slots bound, color 0 among them) skip
+            // the unseen test: every lookup yields a real slot, so the
+            // OR-accumulation goes branchless. Noisy bands take this path;
+            // the fallback below covers the rest with identical bytes.
+            if order_len == 64 && zero_slot != 0xFF {
+                for x in 0..w {
+                    let mut m = [0u8; 64];
+                    for dy in 0..rows {
+                        m[slot_of[band_buf[dy * w + x] as usize] as usize] |= 1 << dy;
+                    }
+                    for ci in 0..order_len {
+                        mask_buf[ci * w + x] = m[ci];
+                    }
+                }
+            } else {
+                for x in 0..w {
+                    let mut m = [0u8; 64];
+                    for dy in 0..rows {
+                        let s = slot_of[band_buf[dy * w + x] as usize];
+                        if s != 0xFF {
+                            m[s as usize] |= 1 << dy;
+                        }
+                    }
+                    for ci in 0..order_len {
+                        mask_buf[ci * w + x] = m[ci];
+                    }
+                }
+            }
+            for (ci, &c) in order.iter().enumerate() {
+                out.extend_from_slice(color_sel(c));
+                // Sequential read of this color's prebuilt column masks;
+                // run state stays scalar (register-resident). This path
+                // only runs for w <= 512, so runs can't reach the 1000
+                // split and the cap check folds away; x = 0 seeds the run
+                // (order non-empty implies w >= 1), leaving one branch
+                // per column in the loop.
+                let col = &mask_buf[ci * w..ci * w + w];
+                let mut run_val = col[0];
+                let mut run_len = 1usize;
+                for &mask in col[1..].iter() {
+                    if mask == run_val {
+                        run_len += 1;
+                    } else {
+                        flush_sixel_run(out, run_val, run_len);
+                        run_val = mask;
+                        run_len = 1;
+                    }
+                }
+                flush_sixel_run(out, run_val, run_len);
+                if ci + 1 < order.len() {
+                    out.push(b'$'); // carriage return, same band next color
+                }
+            }
+        } else {
+            // Streaming path (large w): one pass over x updates per-color
+            // run state and completed runs append straight to that color's
+            // region; the emit below just concatenates the regions. Same
+            // run splitting (1000 cap) and encodings as the loop above.
+            if rgn.is_empty() {
+                rgn.resize(64 * stride, 0);
+            }
+            let rgn = rgn.as_mut_slice();
+            let mut run_val = [0u8; 64];
+            let mut run_len = [0usize; 64];
+            let mut lens = [0usize; 64];
+            for x in 0..w {
+                let mut m = [0u8; 64];
+                for dy in 0..rows {
+                    let s = slot_of[band_buf[dy * w + x] as usize];
+                    if s != 0xFF {
+                        m[s as usize] |= 1 << dy;
+                    }
+                }
+                for ci in 0..order_len {
+                    let mask = m[ci];
+                    if run_len[ci] == 0 {
+                        run_val[ci] = mask;
+                        run_len[ci] = 1;
+                    } else if mask == run_val[ci] && run_len[ci] < 1000 {
+                        run_len[ci] += 1;
+                    } else {
+                        let base = ci * stride;
+                        lens[ci] =
+                            flush_run_at(rgn, base + lens[ci], run_val[ci], run_len[ci]) - base;
+                        run_val[ci] = mask;
+                        run_len[ci] = 1;
+                    }
+                }
+            }
+            for (ci, &c) in order.iter().enumerate() {
+                let base = ci * stride;
+                lens[ci] = flush_run_at(rgn, base + lens[ci], run_val[ci], run_len[ci]) - base;
+                out.extend_from_slice(color_sel(c));
+                // The region holds exactly this color's runs, in order.
+                out.extend_from_slice(&rgn[base..base + lens[ci]]);
+                if ci + 1 < order.len() {
+                    out.push(b'$'); // carriage return, same band next color
+                }
             }
         }
         if band + 1 < bands {
             out.push(b'-'); // next band
         }
     }
-    out.extend_from_slice(b"\x1b\\");
-    out
 }
 
 #[cfg(test)]
