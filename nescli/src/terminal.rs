@@ -184,16 +184,59 @@ fn palette_100(idx: usize) -> (u8, u8, u8) {
     )
 }
 
+#[inline]
+fn push_decimal(out: &mut Vec<u8>, n: usize) {
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut len = 0;
+    let mut v = n;
+    while v > 0 {
+        buf[len] = (v % 10) as u8 + b'0';
+        len += 1;
+        v /= 10;
+    }
+    for i in (0..len).rev() {
+        out.push(buf[i]);
+    }
+}
+
+#[inline]
+fn flush_sixel_run(out: &mut Vec<u8>, v: u8, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let ch = v + 63;
+    if n > 3 {
+        out.push(b'!');
+        push_decimal(out, n);
+        out.push(ch);
+    } else {
+        for _ in 0..n {
+            out.push(ch);
+        }
+    }
+}
+
 /// Encode a baked 1x RGBA frame as one DECSIXEL sequence. Alpha is ignored
 /// (frames are opaque; overlay blends to 255 already).
 pub fn sixel_encode(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
     debug_assert_eq!(frame.len(), w * h * 4);
-    let mut out = Vec::with_capacity(64 * 1024);
+    let mut out = Vec::with_capacity((64 * 1024).max(w * h / 8 + 2048));
     out.extend_from_slice(b"\x1bPq\"1;1");
     // Palette: #0..#215 as RGB 0..100.
     for c in 0..216 {
         let (r, g, b) = palette_100(c);
-        out.extend_from_slice(format!("#{c};2;{r};{g};{b}").as_bytes());
+        out.push(b'#');
+        push_decimal(&mut out, c);
+        out.extend_from_slice(b";2;");
+        push_decimal(&mut out, r as usize);
+        out.push(b';');
+        push_decimal(&mut out, g as usize);
+        out.push(b';');
+        push_decimal(&mut out, b as usize);
     }
     // Pixel index map, one byte per pixel.
     let mut idx = vec![0u8; w * h];
@@ -207,43 +250,34 @@ pub fn sixel_encode(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
         let y0 = band * 6;
         // Colors used in this band, first-seen order (cap keeps escapes sane).
         let mut seen = [false; 216];
-        let mut order: Vec<usize> = Vec::new();
+        let mut order_buf = [0usize; 64];
+        let mut order_len = 0usize;
         for y in y0..(y0 + 6).min(h) {
             for x in 0..w {
                 let c = idx[y * w + x] as usize;
                 if !seen[c] {
                     seen[c] = true;
-                    order.push(c);
-                    if order.len() == 64 {
+                    order_buf[order_len] = c;
+                    order_len += 1;
+                    if order_len == 64 {
                         break;
                     }
                 }
             }
-            if order.len() == 64 {
+            if order_len == 64 {
                 break;
             }
         }
+        let order = &order_buf[..order_len];
         // Fallback: everything maps into the capped set since rgb_to_216 only
         // yields 0..216 and the cap only truncates exotic gradients; pixels
         // whose color missed the cap reuse color 0 for this band.
         for (ci, &c) in order.iter().enumerate() {
-            out.extend_from_slice(format!("#{c}").as_bytes());
+            out.push(b'#');
+            push_decimal(&mut out, c);
             // 256 column masks for this color.
             let mut run_val: u8 = 0;
             let mut run_len: usize = 0;
-            let flush = |out: &mut Vec<u8>, v: u8, n: usize| {
-                if n == 0 {
-                    return;
-                }
-                let ch = (v + 63) as char;
-                if n > 3 {
-                    out.extend_from_slice(format!("!{n}{ch}").as_bytes());
-                } else {
-                    for _ in 0..n {
-                        out.push(ch as u8);
-                    }
-                }
-            };
             for x in 0..w {
                 let mut mask: u8 = 0;
                 for dy in 0..6 {
@@ -251,8 +285,10 @@ pub fn sixel_encode(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
                     if y >= h {
                         break;
                     }
+                    // seen == order set: every seen color was pushed until the
+                    // 64 cap, then discovery stops, so !seen <=> missed cap.
                     let mut pc = idx[y * w + x] as usize;
-                    if !seen[pc] || !order.contains(&pc) {
+                    if !seen[pc] {
                         pc = 0;
                     }
                     if pc == c {
@@ -265,12 +301,12 @@ pub fn sixel_encode(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
                 } else if mask == run_val && run_len < 1000 {
                     run_len += 1;
                 } else {
-                    flush(&mut out, run_val, run_len);
+                    flush_sixel_run(&mut out, run_val, run_len);
                     run_val = mask;
                     run_len = 1;
                 }
             }
-            flush(&mut out, run_val, run_len);
+            flush_sixel_run(&mut out, run_val, run_len);
             if ci + 1 < order.len() {
                 out.push(b'$'); // carriage return, same band next color
             }
