@@ -6,6 +6,8 @@ edition = "2024"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
+default = ["sdl"]
+sdl = ["dep:sdl2"]
 hotpath = ["hotpath/hotpath", "nes_core/hotpath"]
 # Sampling-based CPU profiling (samply): per-function CPU sample attribution.
 # Needs samply + hotpath-samply in PATH and kernel perf permissions; see
@@ -23,7 +25,7 @@ env_logger.workspace =true
 log.workspace =true
 image = { workspace = true, features = ["png"] }
 nes_core = { workspace = true }
-sdl2 = { version = "0.38", features = ["unsafe_textures"] }
+sdl2 = { version = "0.38", features = ["unsafe_textures"], optional = true }
 spin_sleep.workspace = true
 ctrlc.workspace = true
 hotpath = "0.30"

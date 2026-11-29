@@ -1,11 +1,66 @@
+#[cfg(feature = "sdl")]
 pub mod drivers;
 pub mod event_loop;
 pub mod presentation;
+#[cfg(feature = "sdl")]
 pub mod presenter;
 pub mod render;
 
 pub use crate::terminal::TerminalVideo;
-pub use drivers::{WindowSpec, create_sdl_drivers, interactive_window, playback_window};
+#[cfg(feature = "sdl")]
+pub use drivers::create_sdl_drivers;
+
+/// Window title and size for one SDL consumer.
+/// Size follows `--zoom N`: `256*N x 240*N`.
+/// SDL-free so headless (`--no-default-features`) builds keep window specs.
+#[cfg_attr(not(feature = "sdl"), allow(dead_code))]
+pub struct WindowSpec {
+    pub title: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Build a window for `--zoom N` (1-8): `256*N x 240*N`.
+pub fn window_for_zoom(title: &'static str, zoom: u8) -> WindowSpec {
+    let z = zoom as u32;
+    WindowSpec {
+        title,
+        width: 256 * z,
+        height: 240 * z,
+    }
+}
+
+/// Interactive `run` window title (size follows `--zoom`).
+pub const INTERACTIVE_TITLE: &str =
+    "NES Simulator - Arrows move, Z/X A/B, Space Select, Enter Start";
+/// Movie playback window title (size follows `--zoom`).
+pub const PLAYBACK_TITLE: &str = "NES Simulator - Movie Playback";
+
+/// Interactive window at `--zoom N`.
+pub fn interactive_window(zoom: u8) -> WindowSpec {
+    window_for_zoom(INTERACTIVE_TITLE, zoom)
+}
+
+/// Movie playback window at `--zoom N`.
+pub fn playback_window(zoom: u8) -> WindowSpec {
+    window_for_zoom(PLAYBACK_TITLE, zoom)
+}
+
+/// SDL canvas handle: real canvas with `sdl`, unit without.
+#[cfg(feature = "sdl")]
+pub(crate) type SdlCanvas = sdl2::render::Canvas<sdl2::video::Window>;
+#[cfg(not(feature = "sdl"))]
+pub(crate) type SdlCanvas = ();
+/// SDL context handle: real `Sdl` with `sdl`, unit without.
+#[cfg(feature = "sdl")]
+pub(crate) type SdlContext = sdl2::Sdl;
+#[cfg(not(feature = "sdl"))]
+pub(crate) type SdlContext = ();
+/// SDL audio queue handle: real queue with `sdl`, unit without.
+#[cfg(feature = "sdl")]
+pub(crate) type AudioQueueHandle = sdl2::audio::AudioQueue<f32>;
+#[cfg(not(feature = "sdl"))]
+pub(crate) type AudioQueueHandle = ();
 
 /// CLI video sink. Single source for `--video-out`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,19 +102,25 @@ pub(crate) use event_loop::{
 pub(crate) use render::NesRender;
 
 use nes_core::audio_chunk::ChunkedAudioPush;
+#[cfg(feature = "sdl")]
 use nes_core::nes::controller::Button;
-use sdl2::audio::AudioQueue;
+#[cfg(feature = "sdl")]
 use sdl2::keyboard::Keycode;
 use std::{cell::Cell, rc::Rc, sync::mpsc};
 
 /// Re-export sdl2 so downstream crates can use its types without a direct dependency.
+#[cfg(feature = "sdl")]
 pub use sdl2;
 
+#[cfg_attr(not(feature = "sdl"), allow(dead_code))]
 pub const AUDIO_SAMPLE_RATE: i32 = nes_core::nes::apu::Apu::SAMPLE_RATE as i32;
 /// Re-exported so queue sizing (`drivers.rs`) and thresholds name one cadence.
+#[cfg_attr(not(feature = "sdl"), allow(unused_imports))]
 pub use nes_core::audio_chunk::AUDIO_CHUNK_SAMPLES;
+#[cfg_attr(not(feature = "sdl"), allow(dead_code))]
 const AUDIO_MAX_QUEUED_BYTES: u32 = (AUDIO_SAMPLE_RATE as u32) * 4 / 2;
 
+#[cfg(feature = "sdl")]
 pub fn map_keycode_to_button(keycode: Keycode) -> Option<Button> {
     match keycode {
         Keycode::Z | Keycode::M => Some(Button::A),
@@ -82,8 +143,11 @@ pub fn map_keycode_to_button(keycode: Keycode) -> Option<Button> {
 /// Interactive mode passes `audio_tx = None`, movie mode passes its channel.
 /// The fast-forward skip flag is shared with `FastForwardState` via `Rc`
 /// because `NesMachine` exposes `render_mut()` but no `audio_mut()`.
+#[cfg_attr(not(feature = "sdl"), allow(dead_code))]
 pub struct NesAudioDriver {
-    queue: Option<AudioQueue<f32>>,
+    #[cfg_attr(not(feature = "sdl"), allow(dead_code))]
+    queue: Option<AudioQueueHandle>,
+    #[cfg_attr(not(feature = "sdl"), allow(dead_code))]
     chunker: ChunkedAudioPush,
     audio_tx: Option<mpsc::Sender<Vec<u8>>>,
     sample_buf: Vec<f32>,
@@ -93,7 +157,7 @@ pub struct NesAudioDriver {
 
 impl NesAudioDriver {
     pub fn new(
-        queue: Option<AudioQueue<f32>>,
+        queue: Option<AudioQueueHandle>,
         audio_tx: Option<mpsc::Sender<Vec<u8>>>,
         ff_skip: Rc<Cell<bool>>,
         trim_frames: u32,
@@ -112,7 +176,8 @@ impl NesAudioDriver {
 /// Queue one chunk unless the SDL queue is over the pressure threshold
 /// (the old `try_flush` clear-on-full, applied at the shared chunk
 /// boundary instead of a hand-rolled loop).
-fn emit_chunk(queue: &AudioQueue<f32>, chunk: &[f32]) {
+#[cfg(feature = "sdl")]
+fn emit_chunk(queue: &AudioQueueHandle, chunk: &[f32]) {
     if queue.size() >= AUDIO_MAX_QUEUED_BYTES {
         return;
     }
@@ -123,6 +188,7 @@ fn emit_chunk(queue: &AudioQueue<f32>, chunk: &[f32]) {
 
 impl NesAudioDriver {
     pub fn push_samples(&mut self, samples: &[f32]) {
+        #[cfg(feature = "sdl")]
         if self.queue.is_some() {
             // Borrow once: queue outlives the closure call.
             let queue = self.queue.as_ref().expect("checked above");
@@ -134,6 +200,7 @@ impl NesAudioDriver {
     }
 
     pub fn flush_frame(&mut self) {
+        #[cfg(feature = "sdl")]
         if self.queue.is_some() {
             let queue = self.queue.as_ref().expect("checked above");
             self.chunker.flush(|chunk| emit_chunk(queue, chunk));

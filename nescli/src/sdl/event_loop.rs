@@ -15,7 +15,10 @@
 //! `trim_after` early exit and the auto-fast-forward idle handling (which
 //! also covers past-the-end frames).
 
-use super::{NesAudioDriver, map_keycode_to_button, render::NesRender};
+#[cfg(feature = "sdl")]
+use super::map_keycode_to_button;
+use super::{NesAudioDriver, render::NesRender};
+#[cfg_attr(not(feature = "sdl"), allow(unused_imports))]
 use crate::save_state::{load_machine_from_path, save_machine_to_path};
 use nes_core::{
     Plugin,
@@ -23,7 +26,12 @@ use nes_core::{
     nes::NesMcu,
     nes_machine::NesMachine,
 };
+#[cfg(feature = "sdl")]
 use sdl2::{EventPump, event::Event, keyboard::Keycode};
+#[cfg(not(feature = "sdl"))]
+// Headless stub: `LoopInputs.event_pump` stays `None`, event block cfg'd out.
+#[cfg(not(feature = "sdl"))]
+pub type EventPump = ();
 use std::{
     cell::Cell,
     rc::Rc,
@@ -192,6 +200,7 @@ where
 /// repeat, so movie playback stays deterministic. (The loop already routes
 /// every key but OS Quit away from the match arms in movie mode; this is
 /// the second gate at the decision itself.)
+#[cfg_attr(not(feature = "sdl"), allow(dead_code))]
 fn state_hotkey_arms_action(source: &InputSource, repeat: bool) -> bool {
     !repeat && !source.is_movie()
 }
@@ -233,6 +242,8 @@ pub fn run_event_loop<P>(
     } = &mut inputs;
     let (event_pump, source, opts, fast_forward, state_path, shutdown) =
         (event_pump, source, opts, fast_forward, state_path, shutdown);
+    #[cfg(not(feature = "sdl"))]
+    let _ = &event_pump;
     let target_frame_duration = Duration::new(0, 1_000_000_000u32 / 60);
     let mut extra_frames_remaining = opts.extra_frames;
     let mut save_requested = false;
@@ -254,6 +265,7 @@ pub fn run_event_loop<P>(
         }
         // Event handling: input authority depends on the mode. Interactive
         // keeps today's keys; playback only honors the OS Quit event.
+        #[cfg(feature = "sdl")]
         if let Some(pump) = event_pump.as_deref_mut() {
             for event in pump.poll_iter() {
                 if source.is_movie() {

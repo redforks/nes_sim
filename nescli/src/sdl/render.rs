@@ -9,12 +9,12 @@
 //! verbatim from the playback `RecordRender` this type was renamed from.
 
 use super::presentation::{OverlayIcon, OverlayPlacement};
+#[cfg(feature = "sdl")]
 use super::presenter::{FramePresenter, present_frame};
 use crate::terminal::{TerminalPresenter, TerminalVideo};
 use image::{imageops, load_from_memory};
 use nes_core::movie::GamepadInput;
 use nes_core::nes::ppu::{TOTAL_PIXELS, VISIBLE_HEIGHT, VISIBLE_WIDTH};
-use sdl2::{render::Canvas, video::Window};
 use std::{rc::Rc, sync::mpsc};
 
 pub(crate) struct GamepadOverlay {
@@ -299,7 +299,9 @@ pub(crate) struct NesRender {
     /// Reused across frames; sent frames cloned for encoder thread. Terminal
     /// reuses the same scratch and presents it directly (no downsample).
     record_scratch: Vec<u8>,
-    canvas: Option<Canvas<Window>>,
+    #[cfg_attr(not(feature = "sdl"), allow(dead_code))]
+    canvas: Option<super::SdlCanvas>,
+    #[cfg(feature = "sdl")]
     presenter: FramePresenter,
     terminal: Option<TerminalPresenter>,
     video_tx: Option<mpsc::Sender<Vec<u8>>>,
@@ -327,21 +329,27 @@ impl NesRender {
     /// `enabled = false` skips overlay projection/compositing, so an
     /// interactive consumer presents exactly what `SdlRender` presented.
     pub(crate) fn new(
-        canvas: Option<Canvas<Window>>,
+        canvas: Option<super::SdlCanvas>,
         video_tx: Option<mpsc::Sender<Vec<u8>>>,
         trim_frames: u32,
         zoom: u8,
     ) -> Self {
         // SDL keeps 64px textures; recording/terminal composite uses 16*N px.
+        #[cfg(feature = "sdl")]
         let icons: Rc<[OverlayIcon]> = Rc::from(load_overlay_icons());
         let baked_icons: Rc<[OverlayIcon]> = Rc::from(load_overlay_icons_scaled(zoom));
-        let mut presenter = FramePresenter::new();
-        presenter.set_overlay_icons(icons.clone());
+        #[cfg(feature = "sdl")]
+        let presenter = {
+            let mut presenter = FramePresenter::new();
+            presenter.set_overlay_icons(icons.clone());
+            presenter
+        };
         let (rw, rh) = record_dims(zoom);
         Self {
             zoom,
             record_scratch: vec![0u8; rw * rh * 4],
             canvas,
+            #[cfg(feature = "sdl")]
             presenter,
             terminal: None,
             video_tx,
@@ -394,6 +402,7 @@ impl NesRender {
             Vec::new()
         };
 
+        #[cfg(feature = "sdl")]
         if let Some(ref mut canvas) = self.canvas {
             present_frame(canvas, &mut self.presenter, frame_bytes, &overlays);
         }
