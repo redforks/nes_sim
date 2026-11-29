@@ -30,8 +30,6 @@ pub struct RunAction {
     #[arg(long, default_value_t = 600, requires = "movie")]
     extra_frames: u32,
     #[arg(long, requires = "movie")]
-    headless: bool,
-    #[arg(long, requires = "movie")]
     auto_fast_forward: bool,
     #[arg(long, default_value_t = 60, requires = "movie")]
     idle_frames: u32,
@@ -49,7 +47,7 @@ pub struct RunAction {
     /// instead of refusing them.
     #[arg(long, requires = "movie")]
     play_from_power_on: bool,
-    /// Video sink: sdl window, sixel escapes, or kitty graphics on stdout.
+    /// Video sink: sdl window, sixel/kitty escapes on stdout, or none.
     #[arg(long, value_enum, default_value_t = VideoOut::Sdl)]
     video_out: VideoOut,
     /// Audio sink: sdl queue or none (recording keeps its track).
@@ -163,14 +161,13 @@ fn compute_fast_forward_ranges(
 }
 
 /// Build the unified SDL drivers for either mode: interactive passes the
-/// interactive window, `headless = false`, no channels and `trim_frames = 0`;
+/// interactive window, no channels and `trim_frames = 0`;
 /// movie playback passes its own window/flags/channels. With no recording
 /// senders and the overlay disabled, `NesRender` presents exactly what the old
 /// interactive renderer presented.
 fn init_sdl_drivers(
     sdl_context: Option<&Sdl>,
     window: &WindowSpec,
-    headless: bool,
     video_out: VideoOut,
     audio_out: AudioOut,
     video_tx: Option<mpsc::Sender<Vec<u8>>>,
@@ -178,7 +175,7 @@ fn init_sdl_drivers(
     ff_skip: Rc<Cell<bool>>,
     trim_frames: u32,
 ) -> Result<(NesRender, NesAudioDriver)> {
-    let no_window = headless || video_out.is_terminal();
+    let no_window = !matches!(video_out, VideoOut::Sdl);
     let (canvas, audio_driver) = match sdl_context {
         Some(ctx) => create_sdl_drivers(
             ctx,
@@ -231,7 +228,7 @@ impl RunAction {
                 anyhow::bail!("{message}");
             }
         }
-        // Initialize SDL2 (skipped when terminal video meets null audio).
+        // Initialize SDL2 (skipped when non-SDL video meets null audio).
         let needs_sdl =
             matches!(self.video_out, VideoOut::Sdl) || matches!(self.audio_out, AudioOut::Sdl);
         let sdl_context = if needs_sdl {
@@ -239,9 +236,9 @@ impl RunAction {
         } else {
             None
         };
-        if self.video_out.is_terminal() {
+        if !matches!(self.video_out, VideoOut::Sdl) {
             eprintln!(
-                "Warning: terminal video has no keyboard input; running unattended, Ctrl-C stops"
+                "Warning: non-SDL video has no keyboard input; running unattended, Ctrl-C stops"
             );
         }
         // Interactive mode never records, so the unified driver setup gets
@@ -249,7 +246,6 @@ impl RunAction {
         let (render, audio_driver) = init_sdl_drivers(
             sdl_context.as_ref(),
             &INTERACTIVE_WINDOW,
-            false,
             self.video_out,
             self.audio_out,
             None,
@@ -262,7 +258,7 @@ impl RunAction {
         // framebuffer/audio buffers each frame.
         let (mut render, mut audio_driver) = (render, audio_driver);
 
-        // Terminal video has no SDL window, so no event pump.
+        // Non-SDL video has no SDL window, so no event pump.
         let mut event_pump_holder;
         let event_pump_opt = if matches!(self.video_out, VideoOut::Sdl) {
             let Some(ref ctx) = sdl_context else {
@@ -277,10 +273,9 @@ impl RunAction {
         // One loop body serves both modes: with no movie, the recording and
         // overlay slots of `NesRender` stay inactive and the interactive
         // input source keeps today's keys, window, throttle and exit path.
-        // Terminal video has no game input; the loop still throttles at 60 FPS.
+        // Non-SDL video has no game input; the loop still throttles at 60 FPS.
         let mut source = InputSource::Interactive;
-        let mut opts = LoopOptions::interactive();
-        opts.terminal_video = self.video_out.is_terminal();
+        let opts = LoopOptions::interactive();
         let state_path = crate::save_state::state_path_for_rom(&self.nes_file);
         run_event_loop(
             &mut machine,
@@ -430,8 +425,8 @@ impl RunAction {
 
         let ff_skip = Rc::new(Cell::new(false));
 
-        let needs_sdl = (matches!(self.video_out, VideoOut::Sdl) && !self.headless)
-            || matches!(self.audio_out, AudioOut::Sdl);
+        let needs_sdl =
+            matches!(self.video_out, VideoOut::Sdl) || matches!(self.audio_out, AudioOut::Sdl);
         let sdl_context = if needs_sdl {
             Some(crate::sdl::sdl2::init().map_err(|e| anyhow::anyhow!(e))?)
         } else {
@@ -440,7 +435,6 @@ impl RunAction {
         let (render, audio_driver) = init_sdl_drivers(
             sdl_context.as_ref(),
             &PLAYBACK_WINDOW,
-            self.headless,
             self.video_out,
             self.audio_out,
             video_tx,
@@ -481,7 +475,7 @@ impl RunAction {
         render.set_dual_player(dual_player);
         render.set_overlay_enabled(self.gamepad_overlay);
 
-        let mut event_pump = if !self.headless && matches!(self.video_out, VideoOut::Sdl) {
+        let mut event_pump = if matches!(self.video_out, VideoOut::Sdl) {
             let Some(ref ctx) = sdl_context else {
                 anyhow::bail!("SDL video needs an SDL context");
             };
@@ -505,13 +499,11 @@ impl RunAction {
             index: start_index,
         };
         let opts = LoopOptions {
-            headless: self.headless,
             no_throttle: self.no_throttle,
             has_output: self.output.is_some(),
             auto_fast_forward: self.auto_fast_forward,
             trim_after: self.trim_after,
             extra_frames: self.extra_frames,
-            terminal_video: self.video_out.is_terminal(),
         };
         let fast_forward = FastForwardState {
             ranges: fast_forward_ranges,
@@ -567,7 +559,7 @@ mod tests {
     #[test]
     fn bk2_inputs_fixture_feeds_the_shared_fast_forward_seam() {
         // Flag parity (#103) is structural: BK2 parses to the same InputLog
-        // type, so headless/overlay/fast-forward/trimming all run unchanged.
+        // type, so overlay/fast-forward/trimming all run unchanged.
         let data = include_bytes!("../../../testdata/bk2/bk2-inputs-5f.bk2");
         let movie = nes_core::bk2::parse(data).expect("inputs BK2 must parse");
         let ranges = compute_fast_forward_ranges(&movie.input_logs, 60);
@@ -827,6 +819,8 @@ mod tests {
             let cli =
                 TestCli::try_parse_from(["test", "game.nes", "--video-out", "kitty"]).unwrap();
             assert!(matches!(cli.run.video_out, VideoOut::Kitty));
+            let cli = TestCli::try_parse_from(["test", "game.nes", "--video-out", "none"]).unwrap();
+            assert!(matches!(cli.run.video_out, VideoOut::None));
         }
 
         #[test]

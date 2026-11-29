@@ -18,6 +18,8 @@ pub enum VideoOut {
     Sixel,
     /// Kitty graphics protocol on stdout.
     Kitty,
+    /// No video output. Still renders frames host-side; nothing is shown.
+    None,
 }
 
 /// CLI audio sink. Single source for `--audio-out`.
@@ -31,15 +33,12 @@ pub enum AudioOut {
 }
 
 impl VideoOut {
-    pub fn is_terminal(self) -> bool {
-        !matches!(self, VideoOut::Sdl)
-    }
-
     pub fn terminal(self) -> Option<TerminalVideo> {
         match self {
             VideoOut::Sdl => None,
             VideoOut::Sixel => Some(TerminalVideo::Sixel),
             VideoOut::Kitty => Some(TerminalVideo::Kitty),
+            VideoOut::None => None,
         }
     }
 }

@@ -2,9 +2,9 @@
 //!
 //! Merges the SDL halves of the interactive `run` driver setup
 //! (windowed/interactive-only) and the pre-merge movie-playback driver setup
-//! (windowed/headless x movie) into a single factory. Both callers share one `AudioSpecDesired`
+//! (windowed/windowless x movie) into a single factory. Both callers share one `AudioSpecDesired`
 //! construction and one window/canvas branch; only the [`WindowSpec`] (title
-//! and size) and the `headless` flag differ.
+//! and size) and the `no_window` flag differ.
 //!
 //! Recording is handled by the unified types themselves (`NesRender`'s video
 //! transmitter and `NesAudioDriver`'s audio transmitter, each with its
@@ -37,17 +37,17 @@ pub const PLAYBACK_WINDOW: WindowSpec = WindowSpec {
     height: 960,
 };
 
-/// Open the shared SDL audio queue and, unless `headless`, the window canvas.
+/// Open the shared SDL audio queue and, unless `no_window`, the window canvas.
 ///
-/// Returns the canvas (`None` when headless) plus the unified audio driver.
-/// Titles, sizes and the headless-`None` canvas behavior are preserved verbatim
+/// Returns the canvas (`None` when windowless) plus the unified audio driver.
+/// Titles, sizes and the windowless-`None` canvas behavior are preserved verbatim
 /// from the two merged constructors. Pass `audio_tx = None` and
 /// `trim_frames = 0` for interactive mode; movie playback passes its channel
 /// and trim count. The `ff_skip` flag is shared with `FastForwardState`.
 pub fn create_sdl_drivers(
     sdl_context: &Sdl,
     window: &WindowSpec,
-    headless: bool,
+    no_window: bool,
     want_audio: bool,
     audio_tx: Option<mpsc::Sender<Vec<u8>>>,
     ff_skip: Rc<Cell<bool>>,
@@ -70,7 +70,7 @@ pub fn create_sdl_drivers(
     };
     let audio_driver = NesAudioDriver::new(audio_queue, audio_tx, ff_skip, trim_frames);
 
-    let canvas = if !headless {
+    let canvas = if !no_window {
         let video_subsystem = sdl_context.video().map_err(|e| anyhow::anyhow!(e))?;
         let window = video_subsystem
             .window(window.title, window.width, window.height)
