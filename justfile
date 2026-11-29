@@ -5,6 +5,22 @@ import "just/rom-tests.just"
 build_nes_cpu_test:
     cargo build -p nes_cpu_test --release
 
+# Cross-compile nescli for Raspberry Pi 3B (ARMv8 Cortex-A53, 64-bit glibc Linux).
+# Requires 64-bit Pi OS, aarch64 linker, aarch64 SDL2 libs.
+build-nescli-pi3 features="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    TARGET=aarch64-unknown-linux-gnu
+    BIN="/tmp/nes-sim-target/${TARGET}/release-lto/nescli"
+    if ! rustup target list --installed | grep -q "$TARGET"; then echo ">> Adding target $TARGET..."; rustup target add "$TARGET"; fi
+    if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then echo "error: aarch64-linux-gnu-gcc not found (Debian: apt install gcc-aarch64-linux-gnu | Arch: pacman -S aarch64-linux-gnu-gcc)" >&2; exit 1; fi
+    EXTRA=""; test -z "{{ features }}" || EXTRA="--features {{ features }}";
+    if [ -n "$EXTRA" ] && [ ! -e /usr/aarch64-linux-gnu/lib/libSDL2.so ] && [ ! -e /usr/aarch64-linux-gnu/lib/libSDL2-2.0.so ] && ! aarch64-linux-gnu-pkg-config --exists sdl2 2>/dev/null; then echo "error: aarch64 SDL2 dev libs not found (Debian: apt install libsdl2-dev:arm64 | Arch: build aarch64 sysroot with SDL2)" >&2; exit 1; fi
+    echo ">> Building nescli for $TARGET (release-lto, cortex-a53, headless default; features='{{ features }}')..."
+    RUSTFLAGS="-C target-cpu=cortex-a53" cargo build -p nescli --no-default-features $EXTRA --profile release-lto --target "$TARGET"
+    file "$BIN"
+    ls -lh "$BIN"
+
 unit-test:
     cargo test --lib --workspace
 

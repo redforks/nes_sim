@@ -11,44 +11,10 @@
 //! fast-forward flag and trim policy). The unified render type lives in
 //! `super::render` (#122); the unified audio type lives in `super`.
 
-use super::{AUDIO_CHUNK_SAMPLES, AUDIO_SAMPLE_RATE, NesAudioDriver};
+use super::{AUDIO_CHUNK_SAMPLES, AUDIO_SAMPLE_RATE, NesAudioDriver, WindowSpec};
 use anyhow::Result;
 use sdl2::{Sdl, audio::AudioSpecDesired, render::Canvas, video::Window};
 use std::{cell::Cell, rc::Rc, sync::mpsc};
-
-/// Window title and size for one SDL consumer.
-/// Size follows `--zoom N`: `256*N x 240*N`.
-pub struct WindowSpec {
-    pub title: &'static str,
-    pub width: u32,
-    pub height: u32,
-}
-
-/// Build a window for `--zoom N` (1-8): `256*N x 240*N`.
-pub fn window_for_zoom(title: &'static str, zoom: u8) -> WindowSpec {
-    let z = zoom as u32;
-    WindowSpec {
-        title,
-        width: 256 * z,
-        height: 240 * z,
-    }
-}
-
-/// Interactive `run` window title (size follows `--zoom`).
-pub const INTERACTIVE_TITLE: &str =
-    "NES Simulator - Arrows move, Z/X A/B, Space Select, Enter Start";
-/// Movie playback window title (size follows `--zoom`).
-pub const PLAYBACK_TITLE: &str = "NES Simulator - Movie Playback";
-
-/// Interactive window at `--zoom N`.
-pub fn interactive_window(zoom: u8) -> WindowSpec {
-    window_for_zoom(INTERACTIVE_TITLE, zoom)
-}
-
-/// Movie playback window at `--zoom N`.
-pub fn playback_window(zoom: u8) -> WindowSpec {
-    window_for_zoom(PLAYBACK_TITLE, zoom)
-}
 
 /// Open the shared SDL audio queue and, unless `no_window`, the window canvas.
 ///
@@ -105,7 +71,7 @@ pub fn create_sdl_drivers(
 
 #[cfg(test)]
 mod tests {
-    use super::{INTERACTIVE_TITLE, PLAYBACK_TITLE, interactive_window, playback_window};
+    use super::super::{INTERACTIVE_TITLE, PLAYBACK_TITLE, interactive_window, playback_window};
 
     #[test]
     fn interactive_window_spec_preserves_run_title_and_size() {

@@ -36,6 +36,7 @@ pub struct OverlayIcon {
 
 /// Everything one frame puts on screen, ready for the SDL adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(feature = "sdl"), allow(dead_code))]
 pub struct FramePresentation<'a> {
     /// Raw RGBA bytes of the frame (`width * height * 4`).
     pub bytes: &'a [u8],
@@ -55,6 +56,7 @@ pub struct FramePresentation<'a> {
 /// no pixel replication happens here. Overlay placements are given in logical
 /// 1x 256x240 coordinates and are scaled by the destination size, independent
 /// of the frame's Zoom Factor `N`.
+#[cfg_attr(not(feature = "sdl"), allow(dead_code))]
 pub fn plan<'a>(
     frame_bytes: &'a [u8],
     overlays: &'a [OverlayPlacement],

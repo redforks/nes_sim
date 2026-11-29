@@ -1,8 +1,11 @@
 use crate::actions::{load_palette, read_ines_file};
+#[cfg(not(feature = "sdl"))]
+use crate::sdl::SdlContext;
+#[cfg(feature = "sdl")]
+use crate::sdl::create_sdl_drivers;
 use crate::sdl::{
     AudioOut, FastForwardState, InputSource, LoopInputs, LoopOptions, NesAudioDriver, NesRender,
-    VideoOut, WindowSpec, create_sdl_drivers, interactive_window, playback_window, run_event_loop,
-    sdl2::Sdl,
+    VideoOut, WindowSpec, interactive_window, playback_window, run_event_loop,
 };
 use anyhow::{Context as _, Result};
 use nes_core::{
@@ -181,8 +184,9 @@ fn compute_fast_forward_ranges(
 /// movie playback passes its own window/flags/channels. With no recording
 /// senders and the overlay disabled, `NesRender` presents exactly what the old
 /// interactive renderer presented.
+#[cfg(feature = "sdl")]
 fn init_sdl_drivers(
-    sdl_context: Option<&Sdl>,
+    sdl_context: Option<&crate::sdl::SdlContext>,
     window: &WindowSpec,
     video_out: VideoOut,
     audio_out: AudioOut,
@@ -217,6 +221,32 @@ fn init_sdl_drivers(
     Ok((render, audio_driver))
 }
 
+#[cfg(not(feature = "sdl"))]
+fn init_sdl_drivers(
+    sdl_context: Option<&SdlContext>,
+    window: &WindowSpec,
+    video_out: VideoOut,
+    audio_out: AudioOut,
+    video_tx: Option<mpsc::Sender<Vec<u8>>>,
+    audio_tx: Option<mpsc::Sender<Vec<u8>>>,
+    ff_skip: Rc<Cell<bool>>,
+    trim_frames: u32,
+    zoom: u8,
+) -> Result<(NesRender, NesAudioDriver)> {
+    let _ = (sdl_context, window);
+    if matches!(video_out, VideoOut::Sdl) || matches!(audio_out, AudioOut::Sdl) {
+        anyhow::bail!(
+            "built without sdl feature; use --video-out none/sixel/kitty and --audio-out none, or rebuild with --features sdl"
+        );
+    }
+    let audio_driver = NesAudioDriver::new(None, audio_tx, ff_skip, trim_frames);
+    let mut render = NesRender::new(None, video_tx, trim_frames, zoom);
+    if let Some(term) = video_out.terminal() {
+        render.set_terminal(term);
+    }
+    Ok((render, audio_driver))
+}
+
 impl RunAction {
     pub fn run(&self) -> Result<()> {
         let f = read_ines_file(&self.nes_file)?;
@@ -246,13 +276,24 @@ impl RunAction {
             }
         }
         // Initialize SDL2 (skipped when non-SDL video meets null audio).
-        let needs_sdl =
-            matches!(self.video_out, VideoOut::Sdl) || matches!(self.audio_out, AudioOut::Sdl);
-        let sdl_context = if needs_sdl {
-            Some(crate::sdl::sdl2::init().map_err(|e| anyhow::anyhow!(e))?)
-        } else {
-            None
+        #[cfg(feature = "sdl")]
+        let sdl_context = {
+            let needs_sdl =
+                matches!(self.video_out, VideoOut::Sdl) || matches!(self.audio_out, AudioOut::Sdl);
+            if needs_sdl {
+                Some(crate::sdl::sdl2::init().map_err(|e| anyhow::anyhow!(e))?)
+            } else {
+                None
+            }
         };
+        #[cfg(not(feature = "sdl"))]
+        let sdl_context: Option<SdlContext> = None;
+        #[cfg(not(feature = "sdl"))]
+        if matches!(self.video_out, VideoOut::Sdl) || matches!(self.audio_out, AudioOut::Sdl) {
+            anyhow::bail!(
+                "built without sdl feature; use --video-out none/sixel/kitty and --audio-out none, or rebuild with --features sdl"
+            );
+        }
         if !matches!(self.video_out, VideoOut::Sdl) {
             eprintln!(
                 "Warning: non-SDL video has no keyboard input; running unattended, Ctrl-C stops"
@@ -281,9 +322,14 @@ impl RunAction {
         // are the only exit: install the shutdown flag so SIGINT/SIGTERM
         // breaks the loop with terminal/ffmpeg cleanup. SDL keeps its
         // window/key exit path unchanged.
+        #[cfg(feature = "sdl")]
         let mut event_pump_holder;
+        #[cfg(feature = "sdl")]
         let is_sdl = matches!(self.video_out, VideoOut::Sdl);
+        #[cfg(not(feature = "sdl"))]
+        let is_sdl = false;
         let shutdown_flag = (!is_sdl).then(crate::shutdown::install_shutdown_flag);
+        #[cfg(feature = "sdl")]
         let event_pump_opt = if is_sdl {
             let Some(ref ctx) = sdl_context else {
                 anyhow::bail!("SDL video needs an SDL context");
@@ -293,6 +339,8 @@ impl RunAction {
         } else {
             None
         };
+        #[cfg(not(feature = "sdl"))]
+        let event_pump_opt: Option<&mut crate::sdl::event_loop::EventPump> = None;
 
         // One loop body serves both modes: with no movie, the recording and
         // overlay slots of `NesRender` stay inactive and the interactive
@@ -462,13 +510,24 @@ impl RunAction {
 
         let ff_skip = Rc::new(Cell::new(false));
 
-        let needs_sdl =
-            matches!(self.video_out, VideoOut::Sdl) || matches!(self.audio_out, AudioOut::Sdl);
-        let sdl_context = if needs_sdl {
-            Some(crate::sdl::sdl2::init().map_err(|e| anyhow::anyhow!(e))?)
-        } else {
-            None
+        #[cfg(feature = "sdl")]
+        let sdl_context = {
+            let needs_sdl =
+                matches!(self.video_out, VideoOut::Sdl) || matches!(self.audio_out, AudioOut::Sdl);
+            if needs_sdl {
+                Some(crate::sdl::sdl2::init().map_err(|e| anyhow::anyhow!(e))?)
+            } else {
+                None
+            }
         };
+        #[cfg(not(feature = "sdl"))]
+        let sdl_context: Option<SdlContext> = None;
+        #[cfg(not(feature = "sdl"))]
+        if matches!(self.video_out, VideoOut::Sdl) || matches!(self.audio_out, AudioOut::Sdl) {
+            anyhow::bail!(
+                "built without sdl feature; use --video-out none/sixel/kitty and --audio-out none, or rebuild with --features sdl"
+            );
+        }
         let window = playback_window(self.zoom);
         let (render, audio_driver) = init_sdl_drivers(
             sdl_context.as_ref(),
@@ -514,10 +573,14 @@ impl RunAction {
         render.set_dual_player(dual_player);
         render.set_overlay_enabled(self.gamepad_overlay);
 
+        #[cfg(feature = "sdl")]
         let is_sdl = matches!(self.video_out, VideoOut::Sdl);
+        #[cfg(not(feature = "sdl"))]
+        let is_sdl = false;
         // SDL keeps its window/Quit exit; non-SDL installs the SIGINT/SIGTERM
         // flag so the loop breaks into normal ffmpeg/driver cleanup.
         let shutdown_flag = (!is_sdl).then(crate::shutdown::install_shutdown_flag);
+        #[cfg(feature = "sdl")]
         let mut event_pump = if is_sdl {
             let Some(ref ctx) = sdl_context else {
                 anyhow::bail!("SDL video needs an SDL context");
@@ -526,6 +589,8 @@ impl RunAction {
         } else {
             None
         };
+        #[cfg(not(feature = "sdl"))]
+        let mut event_pump: Option<crate::sdl::event_loop::EventPump> = None;
         let fast_forward_ranges = if self.auto_fast_forward {
             compute_fast_forward_ranges(&input_logs, self.idle_frames as usize)
         } else {
