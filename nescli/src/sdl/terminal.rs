@@ -8,7 +8,9 @@
 
 use std::io::Write;
 
+#[allow(dead_code)]
 pub const FRAME_W: usize = 256;
+#[allow(dead_code)]
 pub const FRAME_H: usize = 240;
 
 /// Terminal video selector. `Sdl` lives in the SDL path; this enum covers the
@@ -50,30 +52,34 @@ impl Drop for TerminalGuard {
 
 pub struct TerminalPresenter {
     mode: TerminalVideo,
+    width: usize,
+    height: usize,
     // Owns the alternate-screen guard for the life of the run.
     _guard: TerminalGuard,
 }
 
 impl TerminalPresenter {
-    pub fn new(mode: TerminalVideo) -> Self {
+    pub fn new(mode: TerminalVideo, width: usize, height: usize) -> Self {
         Self {
             mode,
+            width,
+            height,
             _guard: TerminalGuard::enter(),
         }
     }
 
-    /// Encode one baked 1x frame and write it to stdout with cursor-home.
-    pub fn present(&mut self, frame_1x: &[u8]) {
-        debug_assert_eq!(frame_1x.len(), FRAME_W * FRAME_H * 4);
+    /// Encode one baked Nx frame and write it to stdout with cursor-home.
+    pub fn present(&mut self, frame: &[u8]) {
+        debug_assert_eq!(frame.len(), self.width * self.height * 4);
         let mut out = std::io::stdout();
         let _ = out.write_all(b"\x1b[H");
         match self.mode {
             TerminalVideo::Sixel => {
-                let bytes = sixel_encode(frame_1x);
+                let bytes = sixel_encode(frame, self.width, self.height);
                 let _ = out.write_all(&bytes);
             }
             TerminalVideo::Kitty => {
-                kitty_present(frame_1x, &mut out);
+                kitty_present(frame, self.width, self.height, &mut out);
             }
         }
         let _ = out.flush();
@@ -107,27 +113,26 @@ pub(crate) fn base64_encode(input: &[u8]) -> Vec<u8> {
     out
 }
 
-fn png_bytes_1x(frame_1x: &[u8]) -> Vec<u8> {
+fn png_bytes(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
     use image::{ImageBuffer, Rgba, codecs::png::PngEncoder};
     use std::io::Cursor;
-    let img: ImageBuffer<Rgba<u8>, _> =
-        ImageBuffer::from_raw(FRAME_W as u32, FRAME_H as u32, frame_1x.to_vec())
-            .expect("1x frame has exactly 256x240 RGBA bytes");
+    let img: ImageBuffer<Rgba<u8>, _> = ImageBuffer::from_raw(w as u32, h as u32, frame.to_vec())
+        .expect("frame has exactly w*h RGBA bytes");
     let mut buf = Vec::new();
     let enc = PngEncoder::new(Cursor::new(&mut buf));
     use image::ImageEncoder as _;
     enc.write_image(
         img.as_raw(),
-        FRAME_W as u32,
-        FRAME_H as u32,
+        w as u32,
+        h as u32,
         image::ExtendedColorType::Rgba8,
     )
     .expect("PNG encode of in-memory frame");
     buf
 }
 
-fn kitty_present(frame_1x: &[u8], out: &mut impl Write) {
-    let png = png_bytes_1x(frame_1x);
+fn kitty_present(frame: &[u8], w: usize, h: usize, out: &mut impl Write) {
+    let png = png_bytes(frame, w, h);
     let b64 = base64_encode(&png);
     // Kitty chunked transfer: 4096-byte payloads, m=1 while more follows.
     // Stable image id + placement id so each 60 FPS frame replaces the
@@ -142,8 +147,8 @@ fn kitty_present(frame_1x: &[u8], out: &mut impl Write) {
             let _ = out.write_all(
                 format!(
                     "\x1b_Ga=T,f=100,i=1,p=1,q=2,s={},v={},m={};",
-                    FRAME_W,
-                    FRAME_H,
+                    w,
+                    h,
                     if last { 0 } else { 1 }
                 )
                 .as_bytes(),
@@ -181,8 +186,8 @@ fn palette_100(idx: usize) -> (u8, u8, u8) {
 
 /// Encode a baked 1x RGBA frame as one DECSIXEL sequence. Alpha is ignored
 /// (frames are opaque; overlay blends to 255 already).
-pub(crate) fn sixel_encode(frame: &[u8]) -> Vec<u8> {
-    debug_assert_eq!(frame.len(), FRAME_W * FRAME_H * 4);
+pub(crate) fn sixel_encode(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
+    debug_assert_eq!(frame.len(), w * h * 4);
     let mut out = Vec::with_capacity(64 * 1024);
     out.extend_from_slice(b"\x1bPq\"1;1");
     // Palette: #0..#215 as RGB 0..100.
@@ -191,21 +196,21 @@ pub(crate) fn sixel_encode(frame: &[u8]) -> Vec<u8> {
         out.extend_from_slice(format!("#{c};2;{r};{g};{b}").as_bytes());
     }
     // Pixel index map, one byte per pixel.
-    let mut idx = vec![0u8; FRAME_W * FRAME_H];
+    let mut idx = vec![0u8; w * h];
     for (i, px) in frame.as_chunks::<4>().0.iter().enumerate() {
         idx[i] = rgb_to_216(px[0], px[1], px[2]) as u8;
         // NB: 216 > u8? No: 216 fits in u8 (max 215). Cast safe.
     }
     // Bands of 6 rows.
-    let bands = FRAME_H.div_ceil(6);
+    let bands = h.div_ceil(6);
     for band in 0..bands {
         let y0 = band * 6;
         // Colors used in this band, first-seen order (cap keeps escapes sane).
         let mut seen = [false; 216];
         let mut order: Vec<usize> = Vec::new();
-        for y in y0..(y0 + 6).min(FRAME_H) {
-            for x in 0..FRAME_W {
-                let c = idx[y * FRAME_W + x] as usize;
+        for y in y0..(y0 + 6).min(h) {
+            for x in 0..w {
+                let c = idx[y * w + x] as usize;
                 if !seen[c] {
                     seen[c] = true;
                     order.push(c);
@@ -239,14 +244,14 @@ pub(crate) fn sixel_encode(frame: &[u8]) -> Vec<u8> {
                     }
                 }
             };
-            for x in 0..FRAME_W {
+            for x in 0..w {
                 let mut mask: u8 = 0;
                 for dy in 0..6 {
                     let y = y0 + dy;
-                    if y >= FRAME_H {
+                    if y >= h {
                         break;
                     }
-                    let mut pc = idx[y * FRAME_W + x] as usize;
+                    let mut pc = idx[y * w + x] as usize;
                     if !seen[pc] || !order.contains(&pc) {
                         pc = 0;
                     }
@@ -305,7 +310,7 @@ mod tests {
     #[test]
     fn sixel_sequence_framing_and_palette() {
         let f = solid_frame(255, 0, 0);
-        let s = sixel_encode(&f);
+        let s = sixel_encode(&f, FRAME_W, FRAME_H);
         assert!(s.starts_with(b"\x1bPq"), "missing sixel introducer");
         assert!(s.ends_with(b"\x1b\\"), "missing sixel terminator");
         assert!(s.windows(10).any(|w| w == b"#0;2;0;0;0"), "palette missing");
@@ -322,7 +327,7 @@ mod tests {
     #[test]
     fn kitty_png_bytes_are_a_png() {
         let f = solid_frame(1, 2, 3);
-        let png = png_bytes_1x(&f);
+        let png = png_bytes(&f, FRAME_W, FRAME_H);
         assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
     }
 
@@ -348,7 +353,7 @@ mod tests {
     fn kitty_first_chunk_replaces_one_placement_quietly() {
         let f = solid_frame(1, 2, 3);
         let mut out = Vec::new();
-        kitty_present(&f, &mut out);
+        kitty_present(&f, FRAME_W, FRAME_H, &mut out);
         let chunks = kitty_chunks(&out);
         assert!(!chunks.is_empty(), "no kitty sequence emitted");
         let first = &chunks[0].0;
@@ -378,7 +383,7 @@ mod tests {
             px[3] = 255;
         }
         let mut out = Vec::new();
-        kitty_present(&f, &mut out);
+        kitty_present(&f, FRAME_W, FRAME_H, &mut out);
         let chunks = kitty_chunks(&out);
         assert!(
             chunks.len() > 1,

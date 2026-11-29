@@ -10,7 +10,7 @@
 
 use super::presentation::{OverlayIcon, OverlayPlacement};
 use super::presenter::{FramePresenter, present_frame};
-use super::terminal::{FRAME_H as TERM_H, FRAME_W as TERM_W, TerminalPresenter, TerminalVideo};
+use super::terminal::{TerminalPresenter, TerminalVideo};
 use image::{imageops, load_from_memory};
 use nes_core::movie::GamepadInput;
 use nes_core::nes::ppu::{TOTAL_PIXELS, VISIBLE_HEIGHT, VISIBLE_WIDTH};
@@ -198,44 +198,45 @@ pub(crate) fn project_overlay_icons(
     icons
 }
 
-/// Recording frame size in pixels: the playback window, an exact 4x upscale
-/// of the logical 1x frame.
-pub(crate) const RECORD_WIDTH: usize = 1024;
-pub(crate) const RECORD_HEIGHT: usize = 960;
+/// Frame dims at zoom N: 256*N x 240*N.
+pub(crate) fn record_dims(zoom: u8) -> (usize, usize) {
+    (
+        VISIBLE_WIDTH as usize * zoom as usize,
+        VISIBLE_HEIGHT as usize * zoom as usize,
+    )
+}
 
-/// Expand a logical 1x playback frame into the 1024x960 RGBA recording
-/// scratch frame, replicating each logical pixel into a 4x4 block. This is
-/// exactly the replication `ImageRender::set_pixel` performs, so a
-/// recording built from the 1x frame is byte-identical to one built from a
-/// 4x frame.
-pub(crate) fn upscale_into(src: &[u8], dst: &mut [u8]) {
+/// Expand 1x frame into Nx scratch, each pixel to NxN block.
+pub(crate) fn upscale_into(src: &[u8], dst: &mut [u8], zoom: u8) {
     debug_assert_eq!(src.len(), TOTAL_PIXELS as usize * 4);
-    debug_assert_eq!(dst.len(), RECORD_WIDTH * RECORD_HEIGHT * 4);
+    let (rw, rh) = record_dims(zoom);
+    debug_assert_eq!(dst.len(), rw * rh * 4);
     let src_stride = VISIBLE_WIDTH as usize * 4;
-    let dst_stride = RECORD_WIDTH * 4;
+    let dst_stride = rw * 4;
+    let z = zoom as usize;
     for y in 0..VISIBLE_HEIGHT as usize {
         for x in 0..VISIBLE_WIDTH as usize {
             let pixel = &src[y * src_stride + x * 4..][..4];
-            for dy in 0..4 {
-                let row = (y * 4 + dy) * dst_stride;
-                for dx in 0..4 {
-                    dst[row + (x * 4 + dx) * 4..][..4].copy_from_slice(pixel);
+            for dy in 0..z {
+                let row = (y * z + dy) * dst_stride;
+                for dx in 0..z {
+                    dst[row + (x * z + dx) * 4..][..4].copy_from_slice(pixel);
                 }
             }
         }
     }
 }
 
-/// Composite overlay icons into a recording frame (RGBA bytes). The recording
-/// artefact keeps today's shape: the 4x 1024x960 frame with the overlay baked
-/// in, straight-alpha blended by the host.
+/// Composite overlay icons into an Nx recording frame (RGBA bytes), straight-alpha blended by the host.
 pub(crate) fn composite_overlay_icons(
     bytes: &mut [u8],
     placements: &[OverlayPlacement],
     icons: &[OverlayIcon],
+    zoom: u8,
 ) {
-    let stride = RECORD_WIDTH as i64;
-    let height = RECORD_HEIGHT as i64;
+    let (rw, rh) = record_dims(zoom);
+    let stride = rw as i64;
+    let height = rh as i64;
     let scale = stride / VISIBLE_WIDTH as i64;
     for placement in placements {
         let Some(icon) = icons.get(placement.icon) else {
@@ -291,18 +292,19 @@ fn blit_icon(
 }
 
 pub(crate) struct NesRender {
-    /// 1024x960 recording frame: raw RGBA pixels in the format fed to ffmpeg
-    /// (`RECORD_WIDTH * RECORD_HEIGHT * 4` bytes). The allocation is reused
-    /// across frames; each frame actually sent is cloned into a fresh buffer
-    /// for the encoder thread. Terminal video reuses the same scratch for its
-    /// overlay bake, then downsamples to a cached 1x buffer.
+    /// Zoom factor N (1-8): recording/terminal frames are `256*N x 240*N`.
+    /// PPU stays 1x; SDL scales the 1x frame with one nearest copy.
+    zoom: u8,
+    /// Nx recording frame: raw RGBA pixels fed to ffmpeg (`rw*rh*4` bytes).
+    /// Reused across frames; sent frames cloned for encoder thread. Terminal
+    /// reuses the same scratch and presents it directly (no downsample).
     record_scratch: Vec<u8>,
     canvas: Option<Canvas<Window>>,
     presenter: FramePresenter,
     terminal: Option<TerminalPresenter>,
-    term_scratch_1x: Vec<u8>,
     video_tx: Option<mpsc::Sender<Vec<u8>>>,
-    icons: Rc<[OverlayIcon]>,
+    /// Scaled icons (16*N px) for recording/terminal composite. SDL keeps 64px.
+    baked_icons: Rc<[OverlayIcon]>,
     dual_player: bool,
     enabled: bool,
     p1: GamepadOverlay,
@@ -328,20 +330,22 @@ impl NesRender {
         canvas: Option<Canvas<Window>>,
         video_tx: Option<mpsc::Sender<Vec<u8>>>,
         trim_frames: u32,
+        zoom: u8,
     ) -> Self {
-        // One shared icon table: the presenter draws its texture sources
-        // while the recording composite reads the same pixels.
+        // SDL keeps 64px textures; recording/terminal composite uses 16*N px.
         let icons: Rc<[OverlayIcon]> = Rc::from(load_overlay_icons());
+        let baked_icons: Rc<[OverlayIcon]> = Rc::from(load_overlay_icons_scaled(zoom));
         let mut presenter = FramePresenter::new();
         presenter.set_overlay_icons(icons.clone());
+        let (rw, rh) = record_dims(zoom);
         Self {
-            record_scratch: vec![0u8; RECORD_WIDTH * RECORD_HEIGHT * 4],
+            zoom,
+            record_scratch: vec![0u8; rw * rh * 4],
             canvas,
             presenter,
             terminal: None,
-            term_scratch_1x: vec![0u8; TERM_W * TERM_H * 4],
             video_tx,
-            icons,
+            baked_icons,
             dual_player: false,
             enabled: false,
             p1: GamepadOverlay::new(),
@@ -369,7 +373,8 @@ impl NesRender {
     }
 
     pub(crate) fn set_terminal(&mut self, mode: TerminalVideo) {
-        self.terminal = Some(TerminalPresenter::new(mode));
+        let (rw, rh) = record_dims(self.zoom);
+        self.terminal = Some(TerminalPresenter::new(mode, rw, rh));
     }
 }
 
@@ -394,15 +399,19 @@ impl NesRender {
         }
 
         if self.terminal.is_some() {
-            // Bake once into the reused 4x scratch (same upscale + overlay
-            // as recording), then nearest-downsample to a cached 1x frame.
-            upscale_into(frame_bytes, &mut self.record_scratch);
+            // Bake once into the reused Nx scratch (same upscale + overlay
+            // as recording) and present it directly; no downsample.
+            upscale_into(frame_bytes, &mut self.record_scratch, self.zoom);
             if self.enabled {
-                composite_overlay_icons(&mut self.record_scratch, &overlays, &self.icons);
+                composite_overlay_icons(
+                    &mut self.record_scratch,
+                    &overlays,
+                    &self.baked_icons,
+                    self.zoom,
+                );
             }
-            downsample_4x_to_1x(&self.record_scratch, &mut self.term_scratch_1x);
             if let Some(ref mut term) = self.terminal {
-                term.present(&self.term_scratch_1x);
+                term.present(&self.record_scratch);
             }
         }
 
@@ -411,34 +420,17 @@ impl NesRender {
         {
             // Reuse the terminal bake when it already ran this frame.
             if self.terminal.is_none() {
-                upscale_into(frame_bytes, &mut self.record_scratch);
+                upscale_into(frame_bytes, &mut self.record_scratch, self.zoom);
                 if self.enabled {
-                    composite_overlay_icons(&mut self.record_scratch, &overlays, &self.icons);
+                    composite_overlay_icons(
+                        &mut self.record_scratch,
+                        &overlays,
+                        &self.baked_icons,
+                        self.zoom,
+                    );
                 }
             }
             let _ = tx.send(self.record_scratch.clone());
-        }
-    }
-}
-
-/// Nearest-downsample the reused 4x scratch to a cached 1x frame for the
-/// terminal sinks. The 4x upscale replicates each logical pixel into a 4x4
-/// block, so the top-left sample of each block is the exact source pixel
-/// (overlay included). Pure and unit-testable.
-pub(crate) fn downsample_4x_to_1x(src_4x: &[u8], dst_1x: &mut [u8]) {
-    use nes_core::nes::ppu::{VISIBLE_HEIGHT, VISIBLE_WIDTH};
-    debug_assert_eq!(src_4x.len(), RECORD_WIDTH * RECORD_HEIGHT * 4);
-    debug_assert_eq!(
-        dst_1x.len(),
-        VISIBLE_WIDTH as usize * VISIBLE_HEIGHT as usize * 4
-    );
-    let src_stride = RECORD_WIDTH * 4;
-    let dst_stride = VISIBLE_WIDTH as usize * 4;
-    for y in 0..VISIBLE_HEIGHT as usize {
-        for x in 0..VISIBLE_WIDTH as usize {
-            let s0 = y * 4 * src_stride + x * 4 * 4;
-            let d0 = y * dst_stride + x * 4;
-            dst_1x[d0..d0 + 4].copy_from_slice(&src_4x[s0..s0 + 4]);
         }
     }
 }
@@ -470,6 +462,39 @@ pub(crate) fn load_overlay_icons() -> Vec<OverlayIcon> {
         .collect()
 }
 
+/// Nearest-neighbor resize of a 64px icon to `16*N` px for baked paths.
+/// At N=4 returns a clone (64px); other zooms sample the source grid.
+fn scale_icon_nearest(src: &OverlayIcon, zoom: u8) -> OverlayIcon {
+    let dst_size = 16u32 * zoom as u32;
+    if src.width == dst_size && src.height == dst_size {
+        return src.clone();
+    }
+    let mut bytes = vec![0u8; (dst_size * dst_size * 4) as usize];
+    for y in 0..dst_size {
+        let sy = (y * src.height / dst_size) as usize;
+        for x in 0..dst_size {
+            let sx = (x * src.width / dst_size) as usize;
+            let s0 = (sy as u32 * src.width + sx as u32) as usize * 4;
+            let d0 = (y * dst_size + x) as usize * 4;
+            bytes[d0..d0 + 4].copy_from_slice(&src.bytes[s0..s0 + 4]);
+        }
+    }
+    OverlayIcon {
+        bytes,
+        width: dst_size,
+        height: dst_size,
+    }
+}
+
+/// Overlay icons scaled to `16*N` px for recording/terminal composite.
+/// SDL keeps the original 64px textures and scales via the GPU copy.
+pub(crate) fn load_overlay_icons_scaled(zoom: u8) -> Vec<OverlayIcon> {
+    load_overlay_icons()
+        .iter()
+        .map(|icon| scale_icon_nearest(icon, zoom))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,7 +505,7 @@ mod tests {
     #[test]
     fn inactive_render_finish_is_a_noop() {
         let frame = blank_frame();
-        let mut render = NesRender::new(None, None, 0);
+        let mut render = NesRender::new(None, None, 0, 4);
         render.present_frame_bytes(&frame);
     }
 
@@ -489,14 +514,15 @@ mod tests {
     #[test]
     fn active_sender_receives_the_plain_upscale() {
         let (tx, rx) = mpsc::channel();
-        let mut render = NesRender::new(None, Some(tx), 0);
+        let mut render = NesRender::new(None, Some(tx), 0, 4);
         let mut frame = blank_frame();
         frame[0..4].copy_from_slice(&[10, 20, 30, 255]);
         render.present_frame_bytes(&frame);
         let sent = rx.try_recv().expect("active sender must receive one frame");
-        assert_eq!(sent.len(), RECORD_WIDTH * RECORD_HEIGHT * 4);
-        let mut expected = vec![0u8; RECORD_WIDTH * RECORD_HEIGHT * 4];
-        upscale_into(&frame, &mut expected);
+        let (rw, rh) = record_dims(4);
+        assert_eq!(sent.len(), rw * rh * 4);
+        let mut expected = vec![0u8; rw * rh * 4];
+        upscale_into(&frame, &mut expected, 4);
         assert_eq!(sent, expected);
     }
 
@@ -505,7 +531,7 @@ mod tests {
     #[test]
     fn trim_frames_skip_the_first_frames() {
         let (tx, rx) = mpsc::channel();
-        let mut render = NesRender::new(None, Some(tx), 2);
+        let mut render = NesRender::new(None, Some(tx), 2, 4);
         let frame = blank_frame();
         render.present_frame_bytes(&frame);
         render.present_frame_bytes(&frame);

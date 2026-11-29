@@ -17,25 +17,38 @@ use sdl2::{Sdl, audio::AudioSpecDesired, render::Canvas, video::Window};
 use std::{cell::Cell, rc::Rc, sync::mpsc};
 
 /// Window title and size for one SDL consumer.
+/// Size follows `--zoom N`: `256*N x 240*N`.
 pub struct WindowSpec {
     pub title: &'static str,
     pub width: u32,
     pub height: u32,
 }
 
-/// Interactive `run` window: 2x scale for visibility (256x240 -> 512x480).
-pub const INTERACTIVE_WINDOW: WindowSpec = WindowSpec {
-    title: "NES Simulator - Arrows move, Z/X A/B, Space Select, Enter Start",
-    width: 512,
-    height: 480,
-};
+/// Build a window for `--zoom N` (1-8): `256*N x 240*N`.
+pub fn window_for_zoom(title: &'static str, zoom: u8) -> WindowSpec {
+    let z = zoom as u32;
+    WindowSpec {
+        title,
+        width: 256 * z,
+        height: 240 * z,
+    }
+}
 
-/// Movie playback window: 4x scale matching the recording frame (1024x960).
-pub const PLAYBACK_WINDOW: WindowSpec = WindowSpec {
-    title: "NES Simulator - Movie Playback",
-    width: 1024,
-    height: 960,
-};
+/// Interactive `run` window title (size follows `--zoom`).
+pub const INTERACTIVE_TITLE: &str =
+    "NES Simulator - Arrows move, Z/X A/B, Space Select, Enter Start";
+/// Movie playback window title (size follows `--zoom`).
+pub const PLAYBACK_TITLE: &str = "NES Simulator - Movie Playback";
+
+/// Interactive window at `--zoom N`.
+pub fn interactive_window(zoom: u8) -> WindowSpec {
+    window_for_zoom(INTERACTIVE_TITLE, zoom)
+}
+
+/// Movie playback window at `--zoom N`.
+pub fn playback_window(zoom: u8) -> WindowSpec {
+    window_for_zoom(PLAYBACK_TITLE, zoom)
+}
 
 /// Open the shared SDL audio queue and, unless `no_window`, the window canvas.
 ///
@@ -92,22 +105,38 @@ pub fn create_sdl_drivers(
 
 #[cfg(test)]
 mod tests {
-    use super::{INTERACTIVE_WINDOW, PLAYBACK_WINDOW};
+    use super::{INTERACTIVE_TITLE, PLAYBACK_TITLE, interactive_window, playback_window};
 
     #[test]
     fn interactive_window_spec_preserves_run_title_and_size() {
+        let w = interactive_window(2);
         assert_eq!(
-            INTERACTIVE_WINDOW.title,
+            w.title,
             "NES Simulator - Arrows move, Z/X A/B, Space Select, Enter Start"
         );
-        assert_eq!(INTERACTIVE_WINDOW.width, 512);
-        assert_eq!(INTERACTIVE_WINDOW.height, 480);
+        assert_eq!(w.title, INTERACTIVE_TITLE);
+        assert_eq!(w.width, 512);
+        assert_eq!(w.height, 480);
     }
 
     #[test]
     fn playback_window_spec_preserves_movie_title_and_size() {
-        assert_eq!(PLAYBACK_WINDOW.title, "NES Simulator - Movie Playback");
-        assert_eq!(PLAYBACK_WINDOW.width, 1024);
-        assert_eq!(PLAYBACK_WINDOW.height, 960);
+        let w = playback_window(4);
+        assert_eq!(w.title, "NES Simulator - Movie Playback");
+        assert_eq!(w.title, PLAYBACK_TITLE);
+        assert_eq!(w.width, 1024);
+        assert_eq!(w.height, 960);
+    }
+
+    #[test]
+    fn zoom_windows_scale_linearly() {
+        let w1 = interactive_window(1);
+        assert_eq!((w1.width, w1.height), (256, 240));
+        let w2 = interactive_window(2);
+        assert_eq!((w2.width, w2.height), (512, 480));
+        assert_eq!(w2.title, INTERACTIVE_TITLE);
+        let w8 = playback_window(8);
+        assert_eq!((w8.width, w8.height), (2048, 1920));
+        assert_eq!(w8.title, PLAYBACK_TITLE);
     }
 }
