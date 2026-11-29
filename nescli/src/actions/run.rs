@@ -277,9 +277,14 @@ impl RunAction {
         // framebuffer/audio buffers each frame.
         let (mut render, mut audio_driver) = (render, audio_driver);
 
-        // Non-SDL video has no SDL window, so no event pump.
+        // Non-SDL video has no SDL window, so no event pump. OS signals
+        // are the only exit: install the shutdown flag so SIGINT/SIGTERM
+        // breaks the loop with terminal/ffmpeg cleanup. SDL keeps its
+        // window/key exit path unchanged.
         let mut event_pump_holder;
-        let event_pump_opt = if matches!(self.video_out, VideoOut::Sdl) {
+        let is_sdl = matches!(self.video_out, VideoOut::Sdl);
+        let shutdown_flag = (!is_sdl).then(crate::shutdown::install_shutdown_flag);
+        let event_pump_opt = if is_sdl {
             let Some(ref ctx) = sdl_context else {
                 anyhow::bail!("SDL video needs an SDL context");
             };
@@ -306,8 +311,18 @@ impl RunAction {
                 opts: &opts,
                 fast_forward: None,
                 state_path: Some(&state_path),
+                shutdown: shutdown_flag.clone(),
             },
         );
+        // Graceful shutdown exits 0 after RAII cleanup (TerminalGuard
+        // restores the screen); drop the terminal owner first so the
+        // message lands on the restored screen, not the alt buffer.
+        let was_shutdown = shutdown_flag.is_some_and(|flag| crate::shutdown::is_shutdown(&flag));
+        drop(render);
+        drop(audio_driver);
+        if was_shutdown {
+            eprintln!("interrupted");
+        }
 
         Ok(())
     }
@@ -499,7 +514,11 @@ impl RunAction {
         render.set_dual_player(dual_player);
         render.set_overlay_enabled(self.gamepad_overlay);
 
-        let mut event_pump = if matches!(self.video_out, VideoOut::Sdl) {
+        let is_sdl = matches!(self.video_out, VideoOut::Sdl);
+        // SDL keeps its window/Quit exit; non-SDL installs the SIGINT/SIGTERM
+        // flag so the loop breaks into normal ffmpeg/driver cleanup.
+        let shutdown_flag = (!is_sdl).then(crate::shutdown::install_shutdown_flag);
+        let mut event_pump = if is_sdl {
             let Some(ref ctx) = sdl_context else {
                 anyhow::bail!("SDL video needs an SDL context");
             };
@@ -543,16 +562,23 @@ impl RunAction {
                 opts: &opts,
                 fast_forward: Some(&fast_forward),
                 state_path: None,
+                shutdown: shutdown_flag.clone(),
             },
         );
+        let was_shutdown = shutdown_flag.is_some_and(|flag| crate::shutdown::is_shutdown(&flag));
 
         // Drop drivers first to close channel senders (owned by
         // render/audio, not the machine), which lets pipe-writing
         // threads exit and close FIFOs so ffmpeg sees EOF and finishes.
+        // The shutdown break above lands here too, so a signal finalizes
+        // the partial recording instead of abandoning it.
         drop(render);
         drop(audio_driver);
         drop(machine);
         drop(cleanup);
+        if was_shutdown {
+            eprintln!("interrupted");
+        }
         Ok(())
     }
 }

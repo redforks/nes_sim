@@ -5,6 +5,7 @@ mod actions;
 mod recording_send;
 mod save_state;
 mod sdl;
+mod shutdown;
 mod terminal;
 
 /// NES emulator cli tools
