@@ -222,6 +222,16 @@ fn init_sdl_drivers(
 }
 
 #[cfg(not(feature = "sdl"))]
+fn ensure_headless(video_out: VideoOut, audio_out: AudioOut) -> Result<()> {
+    if matches!(video_out, VideoOut::Sdl) || matches!(audio_out, AudioOut::Sdl) {
+        anyhow::bail!(
+            "built without sdl feature (video_out={video_out:?}, audio_out={audio_out:?}); pass --video-out none/sixel/kitty plus --audio-out none, or rebuild with --features sdl"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "sdl"))]
 fn init_sdl_drivers(
     sdl_context: Option<&SdlContext>,
     window: &WindowSpec,
@@ -234,11 +244,7 @@ fn init_sdl_drivers(
     zoom: u8,
 ) -> Result<(NesRender, NesAudioDriver)> {
     let _ = (sdl_context, window);
-    if matches!(video_out, VideoOut::Sdl) || matches!(audio_out, AudioOut::Sdl) {
-        anyhow::bail!(
-            "built without sdl feature; use --video-out none/sixel/kitty and --audio-out none, or rebuild with --features sdl"
-        );
-    }
+    ensure_headless(video_out, audio_out)?;
     let audio_driver = NesAudioDriver::new(None, audio_tx, ff_skip, trim_frames);
     let mut render = NesRender::new(None, video_tx, trim_frames, zoom);
     if let Some(term) = video_out.terminal() {
@@ -289,11 +295,7 @@ impl RunAction {
         #[cfg(not(feature = "sdl"))]
         let sdl_context: Option<SdlContext> = None;
         #[cfg(not(feature = "sdl"))]
-        if matches!(self.video_out, VideoOut::Sdl) || matches!(self.audio_out, AudioOut::Sdl) {
-            anyhow::bail!(
-                "built without sdl feature; use --video-out none/sixel/kitty and --audio-out none, or rebuild with --features sdl"
-            );
-        }
+        ensure_headless(self.video_out, self.audio_out)?;
         if !matches!(self.video_out, VideoOut::Sdl) {
             eprintln!(
                 "Warning: non-SDL video has no keyboard input; running unattended, Ctrl-C stops"
@@ -523,11 +525,7 @@ impl RunAction {
         #[cfg(not(feature = "sdl"))]
         let sdl_context: Option<SdlContext> = None;
         #[cfg(not(feature = "sdl"))]
-        if matches!(self.video_out, VideoOut::Sdl) || matches!(self.audio_out, AudioOut::Sdl) {
-            anyhow::bail!(
-                "built without sdl feature; use --video-out none/sixel/kitty and --audio-out none, or rebuild with --features sdl"
-            );
-        }
+        ensure_headless(self.video_out, self.audio_out)?;
         let window = playback_window(self.zoom);
         let (render, audio_driver) = init_sdl_drivers(
             sdl_context.as_ref(),
