@@ -10,7 +10,7 @@
 
 use super::presentation::{OverlayIcon, OverlayPlacement};
 use super::presenter::{FramePresenter, present_frame};
-use super::terminal::{TerminalPresenter, TerminalVideo};
+use crate::terminal::{TerminalPresenter, TerminalVideo};
 use image::{imageops, load_from_memory};
 use nes_core::movie::GamepadInput;
 use nes_core::nes::ppu::{TOTAL_PIXELS, VISIBLE_HEIGHT, VISIBLE_WIDTH};
