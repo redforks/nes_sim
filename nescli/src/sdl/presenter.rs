@@ -148,10 +148,10 @@ pub fn present_frame(
 #[cfg(test)]
 mod tests {
     use super::FramePresenter;
-    use crate::sdl::presentation::{OverlayIcon, OverlayPlacement, plan};
-    use crate::sdl::render::{
-        composite_overlay_icons, load_overlay_icons, record_dims, upscale_into,
+    use crate::sdl::presentation::{
+        OverlayIcon, OverlayPlacement, plan, record_dims, upscale_into,
     };
+    use crate::sdl::render::{composite_overlay_icons, load_overlay_icons};
     use nes_core::nes::ppu::{TOTAL_PIXELS, VISIBLE_WIDTH};
     use std::rc::Rc;
 

@@ -96,9 +96,13 @@ impl VideoOut {
         }
     }
 }
+/// Needed by the binary (`crate::sdl::NesRender` et al.); unused in the lib
+/// surface, which only exposes encoders/upscale to benches.
+#[allow(unused_imports)]
 pub(crate) use event_loop::{
     FastForwardState, InputSource, LoopInputs, LoopOptions, run_event_loop,
 };
+#[allow(unused_imports)]
 pub(crate) use render::NesRender;
 
 use nes_core::audio_chunk::ChunkedAudioPush;

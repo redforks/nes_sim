@@ -8,7 +8,7 @@
 //! (`FramePresenter`) owns the reused frame texture and performs the upload and
 //! the scaled copy.
 
-use nes_core::nes::ppu::{VISIBLE_HEIGHT, VISIBLE_WIDTH};
+use nes_core::nes::ppu::{TOTAL_PIXELS, VISIBLE_HEIGHT, VISIBLE_WIDTH};
 
 /// A destination rectangle `(x, y, width, height)` in destination pixels.
 pub type DstRect = (i32, i32, u32, u32);
@@ -82,6 +82,39 @@ pub fn plan<'a>(
         height: VISIBLE_HEIGHT as u32,
         dst: (0, 0, dst_size.0, dst_size.1),
         overlays: scaled_overlays,
+    }
+}
+
+/// Frame dims at zoom N: 256*N x 240*N.
+///
+/// Host-side upscale target (`Window Zoom`): the PPU stays 1x, SDL scales
+/// the 1x frame with one nearest copy while recording/terminal upscale
+/// host-side into this Nx scratch frame.
+pub fn record_dims(zoom: u8) -> (usize, usize) {
+    (
+        VISIBLE_WIDTH as usize * zoom as usize,
+        VISIBLE_HEIGHT as usize * zoom as usize,
+    )
+}
+
+/// Expand 1x frame into Nx scratch, each pixel to NxN block.
+pub fn upscale_into(src: &[u8], dst: &mut [u8], zoom: u8) {
+    debug_assert_eq!(src.len(), TOTAL_PIXELS as usize * 4);
+    let (rw, rh) = record_dims(zoom);
+    debug_assert_eq!(dst.len(), rw * rh * 4);
+    let src_stride = VISIBLE_WIDTH as usize * 4;
+    let dst_stride = rw * 4;
+    let z = zoom as usize;
+    for y in 0..VISIBLE_HEIGHT as usize {
+        for x in 0..VISIBLE_WIDTH as usize {
+            let pixel = &src[y * src_stride + x * 4..][..4];
+            for dy in 0..z {
+                let row = (y * z + dy) * dst_stride;
+                for dx in 0..z {
+                    dst[row + (x * z + dx) * 4..][..4].copy_from_slice(pixel);
+                }
+            }
+        }
     }
 }
 

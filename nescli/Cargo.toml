@@ -29,3 +29,10 @@ sdl2 = { version = "0.38", features = ["unsafe_textures"], optional = true }
 spin_sleep.workspace = true
 ctrlc.workspace = true
 hotpath = "0.30"
+
+[[bench]]
+name = "present"
+harness = false
+
+[dev-dependencies]
+criterion = { workspace = true }
