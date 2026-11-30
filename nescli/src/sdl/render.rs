@@ -3,7 +3,9 @@
 //! `NesRender` is the single `Render` implementation serving both the
 //! interactive `run` loop and movie playback: the recording (`video_tx`) and
 //! overlay (`enabled`) slots are simply inactive in interactive mode, so the
-//! display path presents exactly what the old `SdlRender` presented. The 1x
+//! display path presents exactly what the old `SdlRender` presented. The overlay
+//! is record-only: it composites into the `--output` recording scratch, never
+//! into the SDL/terminal screens. The 1x
 //! display buffer, the reused 4x recording scratch frame and the reused
 //! `FramePresenter` (ADR 0016: no per-frame texture creation) are retained
 //! verbatim from the playback `RecordRender` this type was renamed from.
@@ -297,8 +299,9 @@ impl NesRender {
     /// recording scratch frame, and a reused `FramePresenter` sharing one
     /// overlay icon table. Recording/overlay slots stay inactive until
     /// configured: `video_tx = None` skips the upscale/send and
-    /// `enabled = false` skips overlay projection/compositing, so an
-    /// interactive consumer presents exactly what `SdlRender` presented.
+    /// `enabled = false` skips overlay projection/compositing. The overlay
+    /// is record-only: SDL/terminal screens stay clean, only the `--output`
+    /// recording sender gets the composited icons.
     pub(crate) fn new(
         canvas: Option<super::SdlCanvas>,
         video_tx: Option<mpsc::Sender<Vec<u8>>>,
@@ -365,8 +368,8 @@ impl NesRender {
         let send_video = self.send_policy.should_send(self.ff_skip);
 
         // Advance the hold counters and derive the icon placements once per
-        // frame. The window draws them as textures; recording composites them
-        // into its own 4x scratch frame so the display frame stays clean.
+        // frame. Record-only: SDL/terminal screens stay clean, only the
+        // `--output` recording composites the icons.
         let overlays = if self.enabled {
             project_overlay_icons(&mut self.p1, &mut self.p2, self.dual_player)
         } else {
@@ -375,26 +378,20 @@ impl NesRender {
 
         #[cfg(feature = "sdl")]
         if let Some(ref mut canvas) = self.canvas {
-            present_frame(canvas, &mut self.presenter, frame_bytes, &overlays);
+            present_frame(canvas, &mut self.presenter, frame_bytes, &[]);
         }
 
+        let mut baked_clean = false;
         if self.terminal.is_some() {
-            if self.zoom == 1 && !self.enabled {
+            if self.zoom == 1 {
                 if let Some(ref mut term) = self.terminal {
                     term.present(frame_bytes);
                 }
             } else {
-                // Bake once into the reused Nx scratch (same upscale + overlay
-                // as recording) and present it directly; no downsample.
+                // Clean Nx upscale only, no overlay. Recording adds its own
+                // overlay later.
                 upscale_into(frame_bytes, &mut self.record_scratch, self.zoom);
-                if self.enabled {
-                    composite_overlay_icons(
-                        &mut self.record_scratch,
-                        &overlays,
-                        &self.baked_icons,
-                        self.zoom,
-                    );
-                }
+                baked_clean = true;
                 if let Some(ref mut term) = self.terminal {
                     term.present(&self.record_scratch);
                 }
@@ -404,17 +401,16 @@ impl NesRender {
         if let Some(ref tx) = self.video_tx
             && send_video
         {
-            // Reuse the terminal bake when it already ran this frame.
-            if self.terminal.is_none() {
+            if !baked_clean {
                 upscale_into(frame_bytes, &mut self.record_scratch, self.zoom);
-                if self.enabled {
-                    composite_overlay_icons(
-                        &mut self.record_scratch,
-                        &overlays,
-                        &self.baked_icons,
-                        self.zoom,
-                    );
-                }
+            }
+            if self.enabled {
+                composite_overlay_icons(
+                    &mut self.record_scratch,
+                    &overlays,
+                    &self.baked_icons,
+                    self.zoom,
+                );
             }
             let _ = tx.send(self.record_scratch.clone());
         }
@@ -509,6 +505,32 @@ mod tests {
         assert_eq!(sent.len(), rw * rh * 4);
         let mut expected = vec![0u8; rw * rh * 4];
         upscale_into(&frame, &mut expected, 4);
+        assert_eq!(sent, expected);
+    }
+
+    /// Overlay is record-only: enabled overlay composites into the sent
+    /// recording frame.
+    #[test]
+    fn enabled_overlay_composites_into_recording() {
+        let (tx, rx) = mpsc::channel();
+        let mut render = NesRender::new(None, Some(tx), 0, 4);
+        render.set_overlay_enabled(true);
+        render.set_input(&pad(PAD_A), &pad(0));
+        let frame = blank_frame();
+        render.present_frame_bytes(&frame);
+        let sent = rx.try_recv().expect("overlay frame must send");
+        let (rw, rh) = record_dims(4);
+        let mut plain = vec![0u8; rw * rh * 4];
+        upscale_into(&frame, &mut plain, 4);
+        assert_ne!(sent, plain, "overlay must mark the recording");
+        let mut p1 = GamepadOverlay::new();
+        let mut p2 = GamepadOverlay::new();
+        p1.set_input(&pad(PAD_A));
+        p2.set_input(&pad(0));
+        let overlays = project_overlay_icons(&mut p1, &mut p2, false);
+        assert!(!overlays.is_empty(), "A press must project icons");
+        let mut expected = plain;
+        composite_overlay_icons(&mut expected, &overlays, &render.baked_icons, 4);
         assert_eq!(sent, expected);
     }
 

@@ -48,6 +48,8 @@ pub struct RunAction {
     auto_fast_forward: bool,
     #[arg(long, default_value_t = 60, requires = "movie")]
     idle_frames: u32,
+    /// Draw gamepad input icons into the `--output` recording only; the
+    /// SDL/terminal game screen stays clean.
     #[arg(long, requires = "movie")]
     gamepad_overlay: bool,
     #[arg(long, default_value_t = 18, requires = "movie")]
