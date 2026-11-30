@@ -21,11 +21,18 @@
 //! (a lane's index selects the quarter from its high bits and shuffles
 //! within it); on aarch64 the same 64 bytes feed one `tbl` per channel.
 //!
+//! Tier 2 (x86_64 only): a 64-lane AVX512VBMI `vpermb` gather over the
+//! same channel planes, behind `avx512bw` + `avx512vbmi` runtime
+//! dispatch into a `#[target_feature(enable = "avx512bw,avx512vbmi")]`
+//! function. One `vpermb` per channel resolves 64 pixels; checked
+//! before SSSE3 in `convert`.
+//!
 //! Deliberately not done:
 //! - Portable SIMD (`core::simd`): nightly-only on this stable
 //!   toolchain (research note section 2).
-//! - AVX2 gather (Tier 2): optional, needs measured justification;
-//!   deferred to perf validation (#66).
+//! - AVX2 gather: superseded by the AVX512VBMI Tier 2 above; no
+//!   separate AVX2 path (see perf validation #66 for the wash ruling
+//!   on the narrower gathers).
 //! - wasm32 SIMD128: enablement is compile-time only with no runtime
 //!   detection, and the default `nes_web` build does not enable
 //!   `+simd128`; a SIMD128 module would trap on engines without SIMD
@@ -96,13 +103,20 @@ fn convert_scalar(indices: &[u8], lut: &FinalColorLut, out: &mut [Pixel]) {
     }
 }
 
-/// Dispatching convert: SSSE3 shuffle gather on x86_64 when the CPU
-/// supports it (detected once per call, no per-pixel branching), NEON
-/// `tbl` gather on aarch64 (always available, compile-time dispatch),
-/// scalar gather otherwise (including all wasm32 builds).
+/// Dispatching convert: AVX512VBMI 64-lane gather on x86_64 when the
+/// CPU supports `avx512bw` + `avx512vbmi` (checked first, widest wins),
+/// then SSSE3 shuffle gather, then NEON `tbl` gather on aarch64 (always
+/// available, compile-time dispatch), scalar gather otherwise
+/// (including all wasm32 builds).
 pub(super) fn convert(indices: &[u8], lut: &FinalColorLut, out: &mut [Pixel]) {
     #[cfg(target_arch = "x86_64")]
     {
+        if std::is_x86_feature_detected!("avx512bw") && std::is_x86_feature_detected!("avx512vbmi")
+        {
+            // SAFETY: guarded by the runtime AVX512BW + VBMI check above.
+            unsafe { convert_avx512vbmi(indices, lut, out) };
+            return;
+        }
         if std::is_x86_feature_detected!("ssse3") {
             // SAFETY: guarded by the runtime SSSE3 check above.
             unsafe { convert_ssse3(indices, lut, out) };
@@ -118,6 +132,58 @@ pub(super) fn convert(indices: &[u8], lut: &FinalColorLut, out: &mut [Pixel]) {
     }
     #[cfg(not(target_arch = "aarch64"))]
     convert_scalar(indices, lut, out);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw,avx512vbmi")]
+unsafe fn convert_avx512vbmi(indices: &[u8], lut: &FinalColorLut, out: &mut [Pixel]) {
+    unsafe {
+        use std::arch::x86_64::*;
+        // SAFETY: planes are 64 in-bounds bytes each; chunk/dst pointers
+        // below are exactly 64 bytes / 64 words in-bounds. `lut` is
+        // immutably borrowed for the whole call.
+        let mask = _mm512_set1_epi8(0x3F);
+        let tables: [__m512i; 3] = std::array::from_fn(|channel| {
+            _mm512_loadu_si512(lut.planes[channel].as_ptr() as *const __m512i)
+        });
+        let alpha = _mm512_set1_epi8(-1);
+        // The unpacks below are lane-local (128-bit lanes), so unpacking
+        // linear r/g/b would scatter 4-pixel groups across the four
+        // outputs. Pre-permuting the index groups by P cancels the
+        // scatter: with P = [0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15]
+        // the four unpacked vectors land linear (pixels 0-15, 16-31,
+        // 32-47, 48-63) and store directly with no per-block scalar loop.
+        let order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        let (chunks, rem) = indices.as_chunks::<64>();
+        let (out_chunks, rem_out) = out.as_chunks_mut::<64>();
+        for (chunk, dst) in chunks.iter().zip(out_chunks.iter_mut()) {
+            // SAFETY: chunk is exactly 64 bytes / dst exactly 64 words;
+            // the load/store pointers below are in-bounds for both.
+            let idx = _mm512_permutexvar_epi32(
+                order,
+                _mm512_and_si512(_mm512_loadu_si512(chunk.as_ptr() as *const __m512i), mask),
+            );
+            // Indices are pre-masked to 0..63, always in range for one
+            // 64-byte `vpermb` table per channel.
+            let r = _mm512_permutexvar_epi8(idx, tables[0]);
+            let g = _mm512_permutexvar_epi8(idx, tables[1]);
+            let b = _mm512_permutexvar_epi8(idx, tables[2]);
+            let rg_lo = _mm512_unpacklo_epi8(r, g);
+            let rg_hi = _mm512_unpackhi_epi8(r, g);
+            let ba_lo = _mm512_unpacklo_epi8(b, alpha);
+            let ba_hi = _mm512_unpackhi_epi8(b, alpha);
+            let rgba0 = _mm512_unpacklo_epi16(rg_lo, ba_lo);
+            let rgba1 = _mm512_unpackhi_epi16(rg_lo, ba_lo);
+            let rgba2 = _mm512_unpacklo_epi16(rg_hi, ba_hi);
+            let rgba3 = _mm512_unpackhi_epi16(rg_hi, ba_hi);
+            let base = dst.as_mut_ptr() as *mut __m512i;
+            _mm512_storeu_si512(base, rgba0);
+            _mm512_storeu_si512(base.add(1), rgba1);
+            _mm512_storeu_si512(base.add(2), rgba2);
+            _mm512_storeu_si512(base.add(3), rgba3);
+        }
+        convert_scalar(rem, lut, rem_out);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -314,6 +380,51 @@ mod tests {
             for word in &simd {
                 assert_eq!(word.0[3], 0xFF);
             }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512vbmi_convert_matches_scalar() {
+        if !std::is_x86_feature_detected!("avx512bw")
+            || !std::is_x86_feature_detected!("avx512vbmi")
+        {
+            return;
+        }
+        let theme = theme();
+        let indices: Vec<u8> = (0..=255u8).collect();
+        for config in configs() {
+            let lut = build_final_color_lut(&theme, config);
+            let mut scalar = vec![Pixel::default(); indices.len()];
+            let mut simd = vec![Pixel::default(); indices.len()];
+            convert_scalar(&indices, &lut, &mut scalar);
+            // SAFETY: guarded by the runtime check above.
+            unsafe { convert_avx512vbmi(&indices, &lut, &mut simd) };
+            assert_eq!(simd, scalar, "config {config:?}");
+            for word in &simd {
+                assert_eq!(word.0[3], 0xFF);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512vbmi_convert_matches_scalar_for_odd_lengths() {
+        if !std::is_x86_feature_detected!("avx512bw")
+            || !std::is_x86_feature_detected!("avx512vbmi")
+        {
+            return;
+        }
+        let theme = theme();
+        let lut = build_final_color_lut(&theme, configs()[3]);
+        let indices: Vec<u8> = (0..1000u32).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+        for len in [0usize, 1, 63, 64, 65, 127, 128, 129, 255, 256, 1000] {
+            let mut scalar = vec![Pixel::default(); len];
+            let mut simd = vec![Pixel::default(); len];
+            convert_scalar(&indices[..len], &lut, &mut scalar);
+            // SAFETY: guarded by the runtime check above.
+            unsafe { convert_avx512vbmi(&indices[..len], &lut, &mut simd) };
+            assert_eq!(simd, scalar, "len {len}");
         }
     }
 
