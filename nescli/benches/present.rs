@@ -10,11 +10,10 @@
 //! the Nx baked frame (`Window Zoom`: 1x 256x240, 2x 512x480, 4x 1024x960)
 //! that `NesRender` hands to the terminal presenter.
 //!
-//! `sixel_encode` allocates its output per call, so that alloc is part of
-//! the timed section. `kitty_present` writes into a caller sink, so the
-//! bench hands it a fresh `Vec` per sample via `iter_batched` (sink alloc
-//! excluded) to time the encoder, not the allocator. `upscale_into` writes
-//! into a reused Nx scratch frame, matching production.
+//! Both encoders write into a caller sink, so each bench hands it a fresh
+//! `Vec` per sample via `iter_batched` (sink alloc excluded) to time the
+//! encoder, not the allocator. `upscale_into` writes into a reused Nx
+//! scratch frame, matching production.
 
 use nescli::presentation;
 use nescli::terminal;
@@ -91,11 +90,19 @@ fn bench_sixel(criterion: &mut Criterion) {
                 BenchmarkId::new(name, format!("z{zoom}")),
                 &zoom,
                 |bench, _| {
-                    bench.iter(|| {
-                        let out =
-                            terminal::sixel_encode(black_box(&baked), black_box(w), black_box(h));
-                        black_box(out);
-                    });
+                    bench.iter_batched(
+                        Vec::new,
+                        |mut sink| {
+                            let _ = terminal::sixel_encode(
+                                black_box(&baked),
+                                black_box(w),
+                                black_box(h),
+                                &mut sink,
+                            );
+                            black_box(sink);
+                        },
+                        BatchSize::SmallInput,
+                    );
                 },
             );
         }
