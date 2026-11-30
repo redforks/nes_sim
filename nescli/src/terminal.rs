@@ -3,8 +3,8 @@
 //! Sixel is raw palette + RLE escapes, kitty is a PNG (via `image`)
 //! plus `base64` crate SIMD writer (needs x86-64-v3 for AVX2).
 //! Pixels come from stdout only; all status lines stay on stderr (`eprintln!`).
-//! The 1x 256x240 RGBA frame passed in already has the gamepad overlay baked
-//! by `NesRender` (downsampled from the reused 4x recording scratch).
+//! `NesRender` feeds terminal screens the clean frame (no gamepad overlay);
+//! the overlay composites only into the `--output` recording scratch.
 
 use std::io::Write;
 
