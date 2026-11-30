@@ -98,6 +98,7 @@ pub fn record_dims(zoom: u8) -> (usize, usize) {
 }
 
 /// Expand 1x frame into Nx scratch, each pixel to NxN block.
+#[inline]
 pub fn upscale_into(src: &[u8], dst: &mut [u8], zoom: u8) {
     debug_assert_eq!(src.len(), TOTAL_PIXELS as usize * 4);
     let (rw, rh) = record_dims(zoom);
@@ -105,15 +106,100 @@ pub fn upscale_into(src: &[u8], dst: &mut [u8], zoom: u8) {
     let src_stride = VISIBLE_WIDTH as usize * 4;
     let dst_stride = rw * 4;
     let z = zoom as usize;
-    for y in 0..VISIBLE_HEIGHT as usize {
-        for x in 0..VISIBLE_WIDTH as usize {
-            let pixel = &src[y * src_stride + x * 4..][..4];
-            for dy in 0..z {
-                let row = (y * z + dy) * dst_stride;
-                for dx in 0..z {
-                    dst[row + (x * z + dx) * 4..][..4].copy_from_slice(pixel);
+    if z == 1 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    // Fast paths: widen each 4-byte pixel to one 8-byte (z=2) or one
+    // 16-byte (z=4) unaligned store via raw pointers, so the horizontal
+    // pass issues no bounds checks and (for z=4) half the stores of a
+    // dual-u64 loop. Pointers advance incrementally (no per-pixel
+    // multiply) and 4 (z=2) / 2 (z=4) pixels are handled per iteration
+    // to cut loop-branch overhead; 256 is divisible by 4 so the
+    // remainder loop folds away. Vertical replication then uses bulk
+    // `copy_nonoverlapping` row copies (doubling for z=4: 2 copies
+    // instead of 3).
+    if z == 2 || z == 4 {
+        // SAFETY: debug_asserts above guarantee `src`/`dst` lengths;
+        // all offsets below stay inside those lengths, source and
+        // destination rows never overlap, and all accesses use
+        // `read_unaligned`/`write_unaligned` so no alignment is assumed.
+        unsafe {
+            let mut srow = src.as_ptr();
+            let mut drow = dst.as_mut_ptr();
+            const W: usize = VISIBLE_WIDTH as usize;
+            const H: usize = VISIBLE_HEIGHT as usize;
+            debug_assert_eq!(W % 4, 0);
+            if z == 2 {
+                let dstep = 2 * dst_stride;
+                for _ in 0..H {
+                    let mut s = srow;
+                    let mut d = drow;
+                    for _ in 0..W / 4 {
+                        let p0 = (s as *const u32).read_unaligned();
+                        (d as *mut u64).write_unaligned((p0 as u64) | ((p0 as u64) << 32));
+                        let p1 = (s.add(4) as *const u32).read_unaligned();
+                        (d.add(8) as *mut u64).write_unaligned((p1 as u64) | ((p1 as u64) << 32));
+                        let p2 = (s.add(8) as *const u32).read_unaligned();
+                        (d.add(16) as *mut u64).write_unaligned((p2 as u64) | ((p2 as u64) << 32));
+                        let p3 = (s.add(12) as *const u32).read_unaligned();
+                        (d.add(24) as *mut u64).write_unaligned((p3 as u64) | ((p3 as u64) << 32));
+                        s = s.add(16);
+                        d = d.add(32);
+                    }
+                    for _ in 0..W % 4 {
+                        let px = (s as *const u32).read_unaligned();
+                        (d as *mut u64).write_unaligned((px as u64) | ((px as u64) << 32));
+                        s = s.add(4);
+                        d = d.add(8);
+                    }
+                    std::ptr::copy_nonoverlapping(drow, drow.add(dst_stride), dst_stride);
+                    srow = srow.add(src_stride);
+                    drow = drow.add(dstep);
+                }
+            } else {
+                let dstep = 4 * dst_stride;
+                for _ in 0..H {
+                    let mut s = srow;
+                    let mut d = drow;
+                    for _ in 0..W / 2 {
+                        let p0 = (s as *const u32).read_unaligned() as u128;
+                        (d as *mut u128).write_unaligned(p0 | (p0 << 32) | (p0 << 64) | (p0 << 96));
+                        let p1 = (s.add(4) as *const u32).read_unaligned() as u128;
+                        (d.add(16) as *mut u128)
+                            .write_unaligned(p1 | (p1 << 32) | (p1 << 64) | (p1 << 96));
+                        s = s.add(8);
+                        d = d.add(32);
+                    }
+                    for _ in 0..W % 2 {
+                        let px = (s as *const u32).read_unaligned() as u128;
+                        (d as *mut u128).write_unaligned(px | (px << 32) | (px << 64) | (px << 96));
+                        s = s.add(4);
+                        d = d.add(16);
+                    }
+                    std::ptr::copy_nonoverlapping(drow, drow.add(dst_stride), dst_stride);
+                    std::ptr::copy_nonoverlapping(drow, drow.add(2 * dst_stride), 2 * dst_stride);
+                    srow = srow.add(src_stride);
+                    drow = drow.add(dstep);
                 }
             }
+        }
+        return;
+    }
+    for y in 0..VISIBLE_HEIGHT as usize {
+        let src_row = y * src_stride;
+        let dst_row0 = y * z * dst_stride;
+        // Expand horizontally once into the first destination row ...
+        for x in 0..VISIBLE_WIDTH as usize {
+            let pixel = &src[src_row + x * 4..][..4];
+            let base = dst_row0 + x * z * 4;
+            for dx in 0..z {
+                dst[base + dx * 4..][..4].copy_from_slice(pixel);
+            }
+        }
+        // ... then replicate that row vertically with bulk copies.
+        for dy in 1..z {
+            dst.copy_within(dst_row0..dst_row0 + dst_stride, dst_row0 + dy * dst_stride);
         }
     }
 }
