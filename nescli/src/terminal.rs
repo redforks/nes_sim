@@ -71,7 +71,7 @@ impl TerminalPresenter {
     /// Encode one baked Nx frame and write it to stdout with cursor-home.
     pub fn present(&mut self, frame: &[u8]) {
         debug_assert_eq!(frame.len(), self.width * self.height * 4);
-        let mut out = std::io::stdout();
+        let mut out = std::io::stdout().lock();
         let _ = out.write_all(b"\x1b[H");
         match self.mode {
             TerminalVideo::Sixel => {
