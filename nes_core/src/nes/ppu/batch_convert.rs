@@ -129,6 +129,17 @@ unsafe fn convert_ssse3(indices: &[u8], lut: &FinalColorLut, out: &mut [Pixel]) 
         let mask_low = _mm_set1_epi8(0x0F);
         let mask_high = _mm_set1_epi8(0x03);
         let zero = _mm_setzero_si128();
+        // SAFETY: each plane is 64 in-bounds bytes; tables outlive the loop,
+        // `lut` is immutably borrowed for the whole call.
+        let tables: [[__m128i; 4]; 3] = std::array::from_fn(|channel| {
+            let base = lut.planes[channel].as_ptr() as *const __m128i;
+            [
+                _mm_loadu_si128(base),
+                _mm_loadu_si128(base.add(1)),
+                _mm_loadu_si128(base.add(2)),
+                _mm_loadu_si128(base.add(3)),
+            ]
+        });
         let (chunks, rem) = indices.as_chunks::<16>();
         let (out_chunks, rem_out) = out.as_chunks_mut::<16>();
         for (chunk, dst) in chunks.iter().zip(out_chunks.iter_mut()) {
@@ -145,21 +156,12 @@ unsafe fn convert_ssse3(indices: &[u8], lut: &FinalColorLut, out: &mut [Pixel]) 
             let eq2 = _mm_cmpeq_epi8(high, _mm_set1_epi8(2));
             let mut rgb = [[0u8; 16]; 3];
             for channel in 0..3 {
-                let plane = &lut.planes[channel];
                 // 4 x 16-byte tables; quarter selected by high bits.
-                let t0 = _mm_shuffle_epi8(_mm_loadu_si128(plane.as_ptr() as *const __m128i), low);
-                let t1 = _mm_shuffle_epi8(
-                    _mm_loadu_si128(plane.as_ptr().add(16) as *const __m128i),
-                    low,
-                );
-                let t2 = _mm_shuffle_epi8(
-                    _mm_loadu_si128(plane.as_ptr().add(32) as *const __m128i),
-                    low,
-                );
-                let t3 = _mm_shuffle_epi8(
-                    _mm_loadu_si128(plane.as_ptr().add(48) as *const __m128i),
-                    low,
-                );
+                let t = &tables[channel];
+                let t0 = _mm_shuffle_epi8(t[0], low);
+                let t1 = _mm_shuffle_epi8(t[1], low);
+                let t2 = _mm_shuffle_epi8(t[2], low);
+                let t3 = _mm_shuffle_epi8(t[3], low);
                 let v = _mm_blendv_epi8(t3, t2, eq2);
                 let v = _mm_blendv_epi8(v, t1, eq1);
                 let v = _mm_blendv_epi8(v, t0, eq0);
