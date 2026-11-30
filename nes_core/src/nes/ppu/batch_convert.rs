@@ -11,13 +11,15 @@
 //! plain palette lookups instead, skipping the grayscale mask and the
 //! tint pass.
 //!
-//! Tier 1 (x86_64 only): an SSSE3 `_mm_shuffle_epi8` 16-lane byte-table
-//! gather over the LUT's channel planes, behind
+//! Tier 1 (x86_64 + aarch64): a 16-lane byte-table gather over the
+//! LUT's channel planes. x86_64 uses SSSE3 `_mm_shuffle_epi8` behind
 //! `is_x86_feature_detected!("ssse3")` runtime dispatch into a
-//! `#[target_feature(enable = "ssse3")]` function, with the Tier-0
-//! scalar gather as fallback. The LUT is 4 x 16-byte tables per
-//! channel; a lane's index selects the quarter from its high bits and
-//! shuffles within it.
+//! `#[target_feature(enable = "ssse3")]` function; aarch64 uses NEON
+//! `vqtbl4q_u8` (single 64-byte table lookup per channel, no runtime
+//! check: NEON is mandatory on aarch64) with the Tier-0 scalar gather
+//! as fallback. The LUT is 4 x 16-byte tables per channel on x86_64
+//! (a lane's index selects the quarter from its high bits and shuffles
+//! within it); on aarch64 the same 64 bytes feed one `tbl` per channel.
 //!
 //! Deliberately not done:
 //! - Portable SIMD (`core::simd`): nightly-only on this stable
@@ -47,9 +49,9 @@ use super::registers::PpuMask;
 #[derive(Debug)]
 pub(super) struct FinalColorLut {
     pub words: [Pixel; 64],
-    // Only consumed by the x86_64 SSSE3 gather; on other targets
-    // (incl. wasm32) the scalar gather uses `words` alone.
-    #[cfg(target_arch = "x86_64")]
+    // Only consumed by the SIMD gathers (x86_64 SSSE3, aarch64 NEON);
+    // on other targets (incl. wasm32) the scalar gather uses `words` alone.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     planes: [[u8; 64]; 3],
 }
 
@@ -60,8 +62,8 @@ pub(super) struct FinalColorLut {
 /// palette lookup.
 ///
 /// The resolved pixels are materialized once into a `[Pixel; 64]` array;
-/// on x86_64 the per-channel shuffle planes are then derived from that
-/// array.
+/// on x86_64/aarch64 the per-channel SIMD planes are then derived from
+/// that array.
 pub(super) fn build_final_color_lut(theme: &ColorTheme, config: PpuMask) -> FinalColorLut {
     let words = if config.has_color_effects() {
         std::array::from_fn(|idx| {
@@ -71,13 +73,13 @@ pub(super) fn build_final_color_lut(theme: &ColorTheme, config: PpuMask) -> Fina
         *theme.0
     };
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let planes =
             std::array::from_fn(|channel| std::array::from_fn(|idx| words[idx].0[channel]));
         FinalColorLut { words, planes }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         FinalColorLut { words }
     }
@@ -95,7 +97,8 @@ fn convert_scalar(indices: &[u8], lut: &FinalColorLut, out: &mut [Pixel]) {
 }
 
 /// Dispatching convert: SSSE3 shuffle gather on x86_64 when the CPU
-/// supports it (detected once per call, no per-pixel branching),
+/// supports it (detected once per call, no per-pixel branching), NEON
+/// `tbl` gather on aarch64 (always available, compile-time dispatch),
 /// scalar gather otherwise (including all wasm32 builds).
 pub(super) fn convert(indices: &[u8], lut: &FinalColorLut, out: &mut [Pixel]) {
     #[cfg(target_arch = "x86_64")]
@@ -106,6 +109,14 @@ pub(super) fn convert(indices: &[u8], lut: &FinalColorLut, out: &mut [Pixel]) {
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: in-bounds load/store pointers (see function body);
+        // NEON is mandatory on aarch64, no runtime check needed.
+        unsafe { convert_neon(indices, lut, out) };
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     convert_scalar(indices, lut, out);
 }
 
@@ -157,6 +168,37 @@ unsafe fn convert_ssse3(indices: &[u8], lut: &FinalColorLut, out: &mut [Pixel]) 
             for i in 0..16 {
                 dst[i] = Pixel::new(rgb[0][i], rgb[1][i], rgb[2][i]);
             }
+        }
+        convert_scalar(rem, lut, rem_out);
+    }
+}
+
+/// NEON `tbl` gather for aarch64: `out[i] = lut[indices[i] & 0x3F]`.
+/// Each channel plane (64 bytes) loads once per call as a 4-register
+/// table; one `vqtbl4q_u8` per channel resolves 16 pixels, then a
+/// single `vst4q_u8` writes 16 RGBA words interleaved (alpha lane is
+/// constant `0xFF`). Tail handled by `convert_scalar`.
+#[cfg(target_arch = "aarch64")]
+unsafe fn convert_neon(indices: &[u8], lut: &FinalColorLut, out: &mut [Pixel]) {
+    unsafe {
+        use std::arch::aarch64::*;
+        // SAFETY: plane pointers are 64 in-bounds bytes each; chunk/dst
+        // pointers below are exactly 16 bytes / 16 words in-bounds.
+        let tables = [
+            vld1q_u8_x4(lut.planes[0].as_ptr()),
+            vld1q_u8_x4(lut.planes[1].as_ptr()),
+            vld1q_u8_x4(lut.planes[2].as_ptr()),
+        ];
+        let mask = vdupq_n_u8(0x3F);
+        let alpha = vdupq_n_u8(0xFF);
+        let (chunks, rem) = indices.as_chunks::<16>();
+        let (out_chunks, rem_out) = out.as_chunks_mut::<16>();
+        for (chunk, dst) in chunks.iter().zip(out_chunks.iter_mut()) {
+            let idx = vandq_u8(vld1q_u8(chunk.as_ptr()), mask);
+            let r = vqtbl4q_u8(tables[0], idx);
+            let g = vqtbl4q_u8(tables[1], idx);
+            let b = vqtbl4q_u8(tables[2], idx);
+            vst4q_u8(dst.as_mut_ptr() as *mut u8, uint8x16x4_t(r, g, b, alpha));
         }
         convert_scalar(rem, lut, rem_out);
     }
@@ -267,6 +309,26 @@ mod tests {
             unsafe { convert_ssse3(&indices, &lut, &mut simd) };
             assert_eq!(simd, scalar, "config {config:?}");
             // Alpha is always opaque.
+            for word in &simd {
+                assert_eq!(word.0[3], 0xFF);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_convert_matches_scalar() {
+        // NEON is mandatory on aarch64, no runtime check needed.
+        let theme = theme();
+        let indices: Vec<u8> = (0..=255u8).collect();
+        for config in configs() {
+            let lut = build_final_color_lut(&theme, config);
+            let mut scalar = vec![Pixel::default(); indices.len()];
+            let mut simd = vec![Pixel::default(); indices.len()];
+            convert_scalar(&indices, &lut, &mut scalar);
+            // SAFETY: in-bounds pointers, NEON always available here.
+            unsafe { convert_neon(&indices, &lut, &mut simd) };
+            assert_eq!(simd, scalar, "config {config:?}");
             for word in &simd {
                 assert_eq!(word.0[3], 0xFF);
             }
