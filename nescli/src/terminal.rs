@@ -297,6 +297,94 @@ fn push_decimal_at(buf: &mut [u8], mut pos: usize, n: usize) -> usize {
     pos
 }
 
+/// Transpose one chunk (`cw` columns at band offset `x0`) into `mask_buf`
+/// at fixed row stride `mstride`: column masks for ALL used colors,
+/// landing `[color][chunk-x]` for sequential RLE below.
+///
+/// `mask_buf` must hold `order_len * mstride` bytes, `band_buf` must hold
+/// `rows * w` bytes, and every `band_buf` value is `< 216` (quantizer
+/// range). Full bands (`order_len == 64` with color 0 present) skip the
+/// unseen test so the OR-accumulation goes branchless; the fallback covers
+/// the rest with identical bytes.
+#[inline(always)]
+fn transpose_chunk(
+    band_buf: &[u8],
+    rows: usize,
+    w: usize,
+    x0: usize,
+    cw: usize,
+    mstride: usize,
+    slot_of: &[u8; 216],
+    order_len: usize,
+    zero_slot: u8,
+    mask_buf: &mut [u8],
+) {
+    // SAFETY: `x0 + x < w` and `dy < rows` by construction, so
+    // `dy * w + x0 + x < rows * w <= band_buf.len()`; `pc < 216 <=
+    // slot_of.len()` (quantizer range); `s < order_len <= 64 <= m.len()`;
+    // `ci * mstride + x < order_len * mstride <= mask_buf.len()` (grown by
+    // the caller). Unchecked drops the per-pixel/per-store checks the
+    // compiler cannot elide.
+    if order_len == 64 && zero_slot != 0xFF {
+        for x in 0..cw {
+            let mut m = [0u8; 64];
+            unsafe {
+                for dy in 0..rows {
+                    let pc = *band_buf.get_unchecked(dy * w + x0 + x);
+                    let s = *slot_of.get_unchecked(pc as usize);
+                    *m.get_unchecked_mut(s as usize) |= 1 << dy;
+                }
+                for ci in 0..order_len {
+                    *mask_buf.get_unchecked_mut(ci * mstride + x) = *m.get_unchecked(ci);
+                }
+            }
+        }
+    } else {
+        for x in 0..cw {
+            let mut m = [0u8; 64];
+            unsafe {
+                for dy in 0..rows {
+                    let s =
+                        *slot_of.get_unchecked(*band_buf.get_unchecked(dy * w + x0 + x) as usize);
+                    if s != 0xFF {
+                        *m.get_unchecked_mut(s as usize) |= 1 << dy;
+                    }
+                }
+                for ci in 0..order_len {
+                    *mask_buf.get_unchecked_mut(ci * mstride + x) = *m.get_unchecked(ci);
+                }
+            }
+        }
+    }
+}
+
+/// Append one chunk column's runs to the staging region at `pos`, chaining
+/// the trailing run across chunks: `(cv, cl)` is the previous chunk's
+/// withheld run (`cl == 0` = none). Returns `(new_pos, out_v, out_l)`, the
+/// next withheld run. Splits at multiples of 1000 exactly like
+/// [`flush_sixel_run`], so chunked output is byte-identical to whole-band.
+#[inline]
+fn rle_chunk(rgn: &mut [u8], mut pos: usize, col: &[u8], cv: u8, cl: usize) -> (usize, u8, usize) {
+    debug_assert!(!col.is_empty());
+    let (mut run_val, mut run_len, i) = if cl > 0 { (cv, cl, 0) } else { (col[0], 1, 1) };
+    for &mask in col[i..].iter() {
+        if run_len > 0 && mask == run_val {
+            run_len += 1;
+            if run_len == 1000 {
+                pos = flush_run_at(rgn, pos, run_val, 1000);
+                run_len = 0;
+            }
+        } else {
+            if run_len > 0 {
+                pos = flush_run_at(rgn, pos, run_val, run_len);
+            }
+            run_val = mask;
+            run_len = 1;
+        }
+    }
+    (pos, run_val, run_len)
+}
+
 /// [`flush_sixel_run`] into an absolute position of a scratch region.
 /// Same bytes (`!n` + char for runs > 3, raw chars otherwise).
 #[inline]
@@ -389,13 +477,12 @@ fn encode_bands(
 ) {
     // Bands of 6 rows. Pixels are quantized band-at-a-time into a small
     // buffer (6*w bytes, L1-resident) instead of one full-frame map.
-    // Two RLE strategies, picked per call: while the transposed mask
-    // buffer (64*w bytes) fits comfortably in L1 the classic
-    // build-transpose-then-scalar-RLE wins (register-resident run state);
-    // past that the transpose pass thrashes, so per-color RLE runs stream
-    // straight into per-color regions, skipping the buffer entirely.
-    // Crossover at w = 512 (64*w = 32KB, the comfortable L1 share).
-    let use_stream = w > 512;
+    // Two widths, one fast RLE core: at w <= 512 the whole band transposes
+    // into 32KB of L1 and each color runs straight into `out`; past that a
+    // whole-band transpose thrashes L1 (2.7x slower measured at w = 1024),
+    // so 512-wide chunks stream through the same 32KB buffer with
+    // per-color trailing runs riding `carry_*` across chunks into staging.
+    // Both are byte-identical (splits still at multiples of 1000).
     let stride = 2 * w + 16;
     let mut rgn: Vec<u8> = Vec::new();
     let bands = h.div_ceil(6);
@@ -463,51 +550,23 @@ fn encode_bands(
             }
             continue;
         }
-        if !use_stream {
-            // L1-resident transpose path: single pass over x builds each
-            // band's column masks for ALL colors (old code re-scanned the
-            // band once per color, i.e. up to 64x the loads), landing
-            // transposed ([color][x]) for sequential scalar-RLE below.
-            // Grown lazily: flat frames never pay for it.
+        if w <= 512 {
+            // Single-chunk fast path: transpose the whole band (fits L1)
+            // and RLE each color straight into `out`: no staging, no
+            // carry, and runs stay < 1000 so no split checks.
             if mask_buf.len() < 64 * w {
                 mask_buf.resize(64 * w, 0);
             }
-            // Full bands (all 216 slots bound, color 0 among them) skip
-            // the unseen test: every lookup yields a real slot, so the
-            // OR-accumulation goes branchless. Noisy bands take this path;
-            // the fallback below covers the rest with identical bytes.
-            if order_len == 64 && zero_slot != 0xFF {
-                for x in 0..w {
-                    let mut m = [0u8; 64];
-                    for dy in 0..rows {
-                        m[slot_of[band_buf[dy * w + x] as usize] as usize] |= 1 << dy;
-                    }
-                    for ci in 0..order_len {
-                        mask_buf[ci * w + x] = m[ci];
-                    }
-                }
-            } else {
-                for x in 0..w {
-                    let mut m = [0u8; 64];
-                    for dy in 0..rows {
-                        let s = slot_of[band_buf[dy * w + x] as usize];
-                        if s != 0xFF {
-                            m[s as usize] |= 1 << dy;
-                        }
-                    }
-                    for ci in 0..order_len {
-                        mask_buf[ci * w + x] = m[ci];
-                    }
-                }
-            }
+            // One transpose call handles the whole band (fits L1).
+            transpose_chunk(
+                band_buf, rows, w, 0, w, w, &slot_of, order_len, zero_slot, mask_buf,
+            );
             for (ci, &c) in order.iter().enumerate() {
                 out.extend_from_slice(color_sel(c));
                 // Sequential read of this color's prebuilt column masks;
-                // run state stays scalar (register-resident). This path
-                // only runs for w <= 512, so runs can't reach the 1000
-                // split and the cap check folds away; x = 0 seeds the run
-                // (order non-empty implies w >= 1), leaving one branch
-                // per column in the loop.
+                // run state stays scalar (register-resident). w <= 512 so
+                // runs can't reach the 1000 split and the cap check folds
+                // away; x = 0 seeds the run, leaving one branch per column.
                 let col = &mask_buf[ci * w..ci * w + w];
                 let mut run_val = col[0];
                 let mut run_len = 1usize;
@@ -526,44 +585,48 @@ fn encode_bands(
                 }
             }
         } else {
-            // Streaming path (large w): one pass over x updates per-color
-            // run state and completed runs append straight to that color's
-            // region; the emit below just concatenates the regions. Same
-            // run splitting (1000 cap) and encodings as the loop above.
+            // Chunked transpose: one pass over each 512-wide chunk builds every
+            // color's column masks, landing [color][chunk-x] at fixed 512 stride
+            // for sequential RLE below. Chunks stream through the same 32KB
+            // buffer, so any width stays L1-resident. Grown lazily: flat bands
+            // (solid frames) never pay for it; only the used prefix is read.
+            if mask_buf.len() < 64 * 512 {
+                mask_buf.resize(64 * 512, 0);
+            }
+            // Staging regions (one per color); grown lazily so flat bands
+            // (solid frames) never pay for them.
             if rgn.is_empty() {
                 rgn.resize(64 * stride, 0);
             }
             let rgn = rgn.as_mut_slice();
-            let mut run_val = [0u8; 64];
-            let mut run_len = [0usize; 64];
+            // Per-color staging lengths plus the withheld trailing run
+            // (`carry_len == 0` = none) chaining chunks within this band.
             let mut lens = [0usize; 64];
-            for x in 0..w {
-                let mut m = [0u8; 64];
-                for dy in 0..rows {
-                    let s = slot_of[band_buf[dy * w + x] as usize];
-                    if s != 0xFF {
-                        m[s as usize] |= 1 << dy;
-                    }
-                }
+            let mut carry_val = [0u8; 64];
+            let mut carry_len = [0usize; 64];
+            let mut x0 = 0;
+            while x0 < w {
+                let cw = (w - x0).min(512);
+                // One transpose call per chunk through the same 32KB buffer.
+                transpose_chunk(
+                    band_buf, rows, w, x0, cw, 512, &slot_of, order_len, zero_slot, mask_buf,
+                );
+                // RLE each color's chunk column into its staging region,
+                // chaining the trailing run across chunks via carry.
                 for ci in 0..order_len {
-                    let mask = m[ci];
-                    if run_len[ci] == 0 {
-                        run_val[ci] = mask;
-                        run_len[ci] = 1;
-                    } else if mask == run_val[ci] && run_len[ci] < 1000 {
-                        run_len[ci] += 1;
-                    } else {
-                        let base = ci * stride;
-                        lens[ci] =
-                            flush_run_at(rgn, base + lens[ci], run_val[ci], run_len[ci]) - base;
-                        run_val[ci] = mask;
-                        run_len[ci] = 1;
-                    }
+                    let base = ci * stride;
+                    let col = &mask_buf[ci * 512..ci * 512 + cw];
+                    let (npos, nv, nl) =
+                        rle_chunk(rgn, base + lens[ci], col, carry_val[ci], carry_len[ci]);
+                    lens[ci] = npos - base;
+                    carry_val[ci] = nv;
+                    carry_len[ci] = nl;
                 }
+                x0 += cw;
             }
             for (ci, &c) in order.iter().enumerate() {
                 let base = ci * stride;
-                lens[ci] = flush_run_at(rgn, base + lens[ci], run_val[ci], run_len[ci]) - base;
+                lens[ci] = flush_run_at(rgn, base + lens[ci], carry_val[ci], carry_len[ci]) - base;
                 out.extend_from_slice(color_sel(c));
                 // The region holds exactly this color's runs, in order.
                 out.extend_from_slice(&rgn[base..base + lens[ci]]);
