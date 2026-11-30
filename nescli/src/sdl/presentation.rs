@@ -103,89 +103,21 @@ pub fn upscale_into(src: &[u8], dst: &mut [u8], zoom: u8) {
     debug_assert_eq!(src.len(), TOTAL_PIXELS as usize * 4);
     let (rw, rh) = record_dims(zoom);
     debug_assert_eq!(dst.len(), rw * rh * 4);
-    let src_stride = VISIBLE_WIDTH as usize * 4;
-    let dst_stride = rw * 4;
     let z = zoom as usize;
     if z == 1 {
         dst.copy_from_slice(src);
         return;
     }
-    // Fast paths: widen each 4-byte pixel to one 8-byte (z=2) or one
-    // 16-byte (z=4) unaligned store via raw pointers, so the horizontal
-    // pass issues no bounds checks and (for z=4) half the stores of a
-    // dual-u64 loop. Pointers advance incrementally (no per-pixel
-    // multiply) and 4 (z=2) / 2 (z=4) pixels are handled per iteration
-    // to cut loop-branch overhead; 256 is divisible by 4 so the
-    // remainder loop folds away. Vertical replication then uses bulk
-    // `copy_nonoverlapping` row copies (doubling for z=4: 2 copies
-    // instead of 3).
-    if z == 2 || z == 4 {
-        // SAFETY: debug_asserts above guarantee `src`/`dst` lengths;
-        // all offsets below stay inside those lengths, source and
-        // destination rows never overlap, and all accesses use
-        // `read_unaligned`/`write_unaligned` so no alignment is assumed.
-        unsafe {
-            let mut srow = src.as_ptr();
-            let mut drow = dst.as_mut_ptr();
-            const W: usize = VISIBLE_WIDTH as usize;
-            const H: usize = VISIBLE_HEIGHT as usize;
-            debug_assert_eq!(W % 4, 0);
-            if z == 2 {
-                let dstep = 2 * dst_stride;
-                for _ in 0..H {
-                    let mut s = srow;
-                    let mut d = drow;
-                    for _ in 0..W / 4 {
-                        let p0 = (s as *const u32).read_unaligned();
-                        (d as *mut u64).write_unaligned((p0 as u64) | ((p0 as u64) << 32));
-                        let p1 = (s.add(4) as *const u32).read_unaligned();
-                        (d.add(8) as *mut u64).write_unaligned((p1 as u64) | ((p1 as u64) << 32));
-                        let p2 = (s.add(8) as *const u32).read_unaligned();
-                        (d.add(16) as *mut u64).write_unaligned((p2 as u64) | ((p2 as u64) << 32));
-                        let p3 = (s.add(12) as *const u32).read_unaligned();
-                        (d.add(24) as *mut u64).write_unaligned((p3 as u64) | ((p3 as u64) << 32));
-                        s = s.add(16);
-                        d = d.add(32);
-                    }
-                    for _ in 0..W % 4 {
-                        let px = (s as *const u32).read_unaligned();
-                        (d as *mut u64).write_unaligned((px as u64) | ((px as u64) << 32));
-                        s = s.add(4);
-                        d = d.add(8);
-                    }
-                    std::ptr::copy_nonoverlapping(drow, drow.add(dst_stride), dst_stride);
-                    srow = srow.add(src_stride);
-                    drow = drow.add(dstep);
-                }
-            } else {
-                let dstep = 4 * dst_stride;
-                for _ in 0..H {
-                    let mut s = srow;
-                    let mut d = drow;
-                    for _ in 0..W / 2 {
-                        let p0 = (s as *const u32).read_unaligned() as u128;
-                        (d as *mut u128).write_unaligned(p0 | (p0 << 32) | (p0 << 64) | (p0 << 96));
-                        let p1 = (s.add(4) as *const u32).read_unaligned() as u128;
-                        (d.add(16) as *mut u128)
-                            .write_unaligned(p1 | (p1 << 32) | (p1 << 64) | (p1 << 96));
-                        s = s.add(8);
-                        d = d.add(32);
-                    }
-                    for _ in 0..W % 2 {
-                        let px = (s as *const u32).read_unaligned() as u128;
-                        (d as *mut u128).write_unaligned(px | (px << 32) | (px << 64) | (px << 96));
-                        s = s.add(4);
-                        d = d.add(16);
-                    }
-                    std::ptr::copy_nonoverlapping(drow, drow.add(dst_stride), dst_stride);
-                    std::ptr::copy_nonoverlapping(drow, drow.add(2 * dst_stride), 2 * dst_stride);
-                    srow = srow.add(src_stride);
-                    drow = drow.add(dstep);
-                }
-            }
-        }
+    if z == 2 {
+        upscale_z2(src, dst);
         return;
     }
+    if z == 4 {
+        upscale_z4(src, dst);
+        return;
+    }
+    let src_stride = VISIBLE_WIDTH as usize * 4;
+    let dst_stride = rw * 4;
     for y in 0..VISIBLE_HEIGHT as usize {
         let src_row = y * src_stride;
         let dst_row0 = y * z * dst_stride;
@@ -200,6 +132,322 @@ pub fn upscale_into(src: &[u8], dst: &mut [u8], zoom: u8) {
         // ... then replicate that row vertically with bulk copies.
         for dy in 1..z {
             dst.copy_within(dst_row0..dst_row0 + dst_stride, dst_row0 + dy * dst_stride);
+        }
+    }
+}
+
+/// z=2 dispatch: AVX2 (8px/iter) when present, else SSE2 (8px/iter as
+/// 2x128-bit) on x86_64; NEON on aarch64; u64 scalar elsewhere.
+fn upscale_z2(src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `upscale_into` debug-asserts exact 1x/2x lengths, so
+        // the row pointers below stay in-bounds and rows never overlap.
+        unsafe {
+            if std::is_x86_feature_detected!("avx2") {
+                upscale_z2_avx2(src.as_ptr(), dst.as_mut_ptr());
+            } else {
+                upscale_z2_sse2(src.as_ptr(), dst.as_mut_ptr());
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: same lengths as above; NEON is mandatory on aarch64.
+        unsafe {
+            upscale_z2_neon(src.as_ptr(), dst.as_mut_ptr());
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        // SAFETY: same lengths as above.
+        unsafe {
+            upscale_z2_scalar(src.as_ptr(), dst.as_mut_ptr());
+        }
+    }
+}
+
+/// z=4 dispatch: SSE2 on x86_64 (AVX2 lane shuffles buy nothing here),
+/// NEON on aarch64, u128 scalar elsewhere.
+fn upscale_z4(src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `upscale_into` debug-asserts exact 1x/4x lengths.
+        unsafe {
+            upscale_z4_sse2(src.as_ptr(), dst.as_mut_ptr());
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: same lengths; NEON mandatory on aarch64.
+        unsafe {
+            upscale_z4_neon(src.as_ptr(), dst.as_mut_ptr());
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        // SAFETY: same lengths.
+        unsafe {
+            upscale_z4_scalar(src.as_ptr(), dst.as_mut_ptr());
+        }
+    }
+}
+
+/// Scalar z=2 fallback: one u64 store replicates one pixel.
+/// Used on non-x86/non-ARM targets; x86/ARM use SIMD below.
+#[allow(dead_code)]
+unsafe fn upscale_z2_scalar(src: *const u8, dst: *mut u8) {
+    unsafe {
+        const W: usize = VISIBLE_WIDTH as usize;
+        const H: usize = VISIBLE_HEIGHT as usize;
+        const SRC_STRIDE: usize = W * 4;
+        const DST_STRIDE: usize = W * 2 * 4;
+        const DSTEP: usize = 2 * DST_STRIDE;
+        let mut srow = src;
+        let mut drow = dst;
+        for _ in 0..H {
+            let mut s = srow;
+            let mut d = drow;
+            for _ in 0..W {
+                let px = (s as *const u32).read_unaligned();
+                (d as *mut u64).write_unaligned((px as u64) | ((px as u64) << 32));
+                s = s.add(4);
+                d = d.add(8);
+            }
+            std::ptr::copy_nonoverlapping(drow, drow.add(DST_STRIDE), DST_STRIDE);
+            srow = srow.add(SRC_STRIDE);
+            drow = drow.add(DSTEP);
+        }
+    }
+}
+
+/// Scalar z=4 fallback: one u128 store replicates one pixel.
+#[allow(dead_code)]
+unsafe fn upscale_z4_scalar(src: *const u8, dst: *mut u8) {
+    unsafe {
+        const W: usize = VISIBLE_WIDTH as usize;
+        const H: usize = VISIBLE_HEIGHT as usize;
+        const SRC_STRIDE: usize = W * 4;
+        const DST_STRIDE: usize = W * 4 * 4;
+        const DSTEP: usize = 4 * DST_STRIDE;
+        let mut srow = src;
+        let mut drow = dst;
+        for _ in 0..H {
+            let mut s = srow;
+            let mut d = drow;
+            for _ in 0..W {
+                let px = (s as *const u32).read_unaligned() as u128;
+                (d as *mut u128).write_unaligned(px | (px << 32) | (px << 64) | (px << 96));
+                s = s.add(4);
+                d = d.add(16);
+            }
+            std::ptr::copy_nonoverlapping(drow, drow.add(DST_STRIDE), DST_STRIDE);
+            std::ptr::copy_nonoverlapping(drow, drow.add(2 * DST_STRIDE), 2 * DST_STRIDE);
+            srow = srow.add(SRC_STRIDE);
+            drow = drow.add(DSTEP);
+        }
+    }
+}
+
+/// x86_64 z=2 SSE2: 8 source pixels per iteration as 2x128-bit groups.
+/// One 16B load fans out via `punpckldq`/`punpckhdq` into two 16B
+/// stores, so 8px costs 2 loads + 4 stores.
+#[cfg(target_arch = "x86_64")]
+unsafe fn upscale_z2_sse2(src: *const u8, dst: *mut u8) {
+    unsafe {
+        use std::arch::x86_64::*;
+        const W: usize = VISIBLE_WIDTH as usize;
+        const H: usize = VISIBLE_HEIGHT as usize;
+        const SRC_STRIDE: usize = W * 4;
+        const DST_STRIDE: usize = W * 2 * 4;
+        const DSTEP: usize = 2 * DST_STRIDE;
+        // SAFETY: caller guarantees full 1x/2x rows; all offsets below
+        // stay in-bounds, rows never overlap, unaligned ops need no
+        // alignment. W=256 is divisible by 8 so the tail folds away.
+        let mut srow = src;
+        let mut drow = dst;
+        for _ in 0..H {
+            let mut s = srow;
+            let mut d = drow;
+            for _ in 0..W / 8 {
+                let v0 = _mm_loadu_si128(s as *const __m128i);
+                let v1 = _mm_loadu_si128(s.add(16) as *const __m128i);
+                _mm_storeu_si128(d as *mut __m128i, _mm_unpacklo_epi32(v0, v0));
+                _mm_storeu_si128(d.add(16) as *mut __m128i, _mm_unpackhi_epi32(v0, v0));
+                _mm_storeu_si128(d.add(32) as *mut __m128i, _mm_unpacklo_epi32(v1, v1));
+                _mm_storeu_si128(d.add(48) as *mut __m128i, _mm_unpackhi_epi32(v1, v1));
+                s = s.add(32);
+                d = d.add(64);
+            }
+            for _ in 0..W % 8 {
+                let px = (s as *const u32).read_unaligned();
+                (d as *mut u64).write_unaligned((px as u64) | ((px as u64) << 32));
+                s = s.add(4);
+                d = d.add(8);
+            }
+            std::ptr::copy_nonoverlapping(drow, drow.add(DST_STRIDE), DST_STRIDE);
+            srow = srow.add(SRC_STRIDE);
+            drow = drow.add(DSTEP);
+        }
+    }
+}
+
+/// x86_64 z=2 AVX2: 8 source pixels per iteration as one 256-bit group.
+/// `vpunpckldq`/`vpunpckhdq` are lane-local, so two `vpermute2x128`
+/// fix the lanes into linear `[a a b b c c d d]` / `[e e f f g g h h]`
+/// 32B stores. Costs 1 load + 2 stores + 4 shuffles per 8px.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn upscale_z2_avx2(src: *const u8, dst: *mut u8) {
+    unsafe {
+        use std::arch::x86_64::*;
+        const W: usize = VISIBLE_WIDTH as usize;
+        const H: usize = VISIBLE_HEIGHT as usize;
+        const SRC_STRIDE: usize = W * 4;
+        const DST_STRIDE: usize = W * 2 * 4;
+        const DSTEP: usize = 2 * DST_STRIDE;
+        // SAFETY: same bounds as the SSE2 path; AVX2 guarded by the
+        // runtime `is_x86_feature_detected!("avx2")` check in `upscale_z2`.
+        let mut srow = src;
+        let mut drow = dst;
+        for _ in 0..H {
+            let mut s = srow;
+            let mut d = drow;
+            for _ in 0..W / 8 {
+                let v = _mm256_loadu_si256(s as *const __m256i);
+                let lo = _mm256_unpacklo_epi32(v, v);
+                let hi = _mm256_unpackhi_epi32(v, v);
+                _mm256_storeu_si256(d as *mut __m256i, _mm256_permute2x128_si256(lo, hi, 0x20));
+                _mm256_storeu_si256(
+                    d.add(32) as *mut __m256i,
+                    _mm256_permute2x128_si256(lo, hi, 0x31),
+                );
+                s = s.add(32);
+                d = d.add(64);
+            }
+            for _ in 0..W % 8 {
+                let px = (s as *const u32).read_unaligned();
+                (d as *mut u64).write_unaligned((px as u64) | ((px as u64) << 32));
+                s = s.add(4);
+                d = d.add(8);
+            }
+            std::ptr::copy_nonoverlapping(drow, drow.add(DST_STRIDE), DST_STRIDE);
+            srow = srow.add(SRC_STRIDE);
+            drow = drow.add(DSTEP);
+        }
+    }
+}
+
+/// x86_64 z=4 SSE2: 8 source pixels per iteration as 2x128-bit groups.
+/// One 16B load fans out via four `pshufd` into four 16B stores
+/// (`[a a a a] [b b b b] [c c c c] [d d d d]`), so 8px costs 2 loads +
+/// 8 stores. No AVX2 path: the 256-bit lane split needs an extra fixup
+/// for one saved load per 8px.
+#[cfg(target_arch = "x86_64")]
+unsafe fn upscale_z4_sse2(src: *const u8, dst: *mut u8) {
+    unsafe {
+        use std::arch::x86_64::*;
+        const W: usize = VISIBLE_WIDTH as usize;
+        const H: usize = VISIBLE_HEIGHT as usize;
+        const SRC_STRIDE: usize = W * 4;
+        const DST_STRIDE: usize = W * 4 * 4;
+        const DSTEP: usize = 4 * DST_STRIDE;
+        // SAFETY: same bounds as above; W=256 divisible by 8.
+        let mut srow = src;
+        let mut drow = dst;
+        for _ in 0..H {
+            let mut s = srow;
+            let mut d = drow;
+            for _ in 0..W / 8 {
+                let v0 = _mm_loadu_si128(s as *const __m128i);
+                let v1 = _mm_loadu_si128(s.add(16) as *const __m128i);
+                _mm_storeu_si128(d as *mut __m128i, _mm_shuffle_epi32(v0, 0x00));
+                _mm_storeu_si128(d.add(16) as *mut __m128i, _mm_shuffle_epi32(v0, 0x55));
+                _mm_storeu_si128(d.add(32) as *mut __m128i, _mm_shuffle_epi32(v0, 0xAA));
+                _mm_storeu_si128(d.add(48) as *mut __m128i, _mm_shuffle_epi32(v0, 0xFF));
+                _mm_storeu_si128(d.add(64) as *mut __m128i, _mm_shuffle_epi32(v1, 0x00));
+                _mm_storeu_si128(d.add(80) as *mut __m128i, _mm_shuffle_epi32(v1, 0x55));
+                _mm_storeu_si128(d.add(96) as *mut __m128i, _mm_shuffle_epi32(v1, 0xAA));
+                _mm_storeu_si128(d.add(112) as *mut __m128i, _mm_shuffle_epi32(v1, 0xFF));
+                s = s.add(32);
+                d = d.add(128);
+            }
+            for _ in 0..W % 8 {
+                let px = (s as *const u32).read_unaligned() as u128;
+                (d as *mut u128).write_unaligned(px | (px << 32) | (px << 64) | (px << 96));
+                s = s.add(4);
+                d = d.add(16);
+            }
+            std::ptr::copy_nonoverlapping(drow, drow.add(DST_STRIDE), DST_STRIDE);
+            std::ptr::copy_nonoverlapping(drow, drow.add(2 * DST_STRIDE), 2 * DST_STRIDE);
+            srow = srow.add(SRC_STRIDE);
+            drow = drow.add(DSTEP);
+        }
+    }
+}
+
+/// aarch64 z=2 NEON: `zip1`/`zip2` duplicate each lane pair.
+/// NEON is mandatory on aarch64, no runtime check.
+#[cfg(target_arch = "aarch64")]
+unsafe fn upscale_z2_neon(src: *const u8, dst: *mut u8) {
+    unsafe {
+        use std::arch::aarch64::*;
+        const W: usize = VISIBLE_WIDTH as usize;
+        const H: usize = VISIBLE_HEIGHT as usize;
+        const SRC_STRIDE: usize = W * 4;
+        const DST_STRIDE: usize = W * 2 * 4;
+        const DSTEP: usize = 2 * DST_STRIDE;
+        // SAFETY: same bounds as above.
+        let mut srow = src;
+        let mut drow = dst;
+        for _ in 0..H {
+            let mut s = srow;
+            let mut d = drow;
+            for _ in 0..W / 4 {
+                let v = vld1q_u32(s as *const u32);
+                vst1q_u32(d as *mut u32, vzip1q_u32(v, v));
+                vst1q_u32(d.add(16) as *mut u32, vzip2q_u32(v, v));
+                s = s.add(16);
+                d = d.add(32);
+            }
+            std::ptr::copy_nonoverlapping(drow, drow.add(DST_STRIDE), DST_STRIDE);
+            srow = srow.add(SRC_STRIDE);
+            drow = drow.add(DSTEP);
+        }
+    }
+}
+
+/// aarch64 z=4 NEON: `dup lane` broadcasts one pixel to four.
+#[cfg(target_arch = "aarch64")]
+unsafe fn upscale_z4_neon(src: *const u8, dst: *mut u8) {
+    unsafe {
+        use std::arch::aarch64::*;
+        const W: usize = VISIBLE_WIDTH as usize;
+        const H: usize = VISIBLE_HEIGHT as usize;
+        const SRC_STRIDE: usize = W * 4;
+        const DST_STRIDE: usize = W * 4 * 4;
+        const DSTEP: usize = 4 * DST_STRIDE;
+        // SAFETY: same bounds as above.
+        let mut srow = src;
+        let mut drow = dst;
+        for _ in 0..H {
+            let mut s = srow;
+            let mut d = drow;
+            for _ in 0..W / 4 {
+                let v = vld1q_u32(s as *const u32);
+                vst1q_u32(d as *mut u32, vdupq_laneq_u32(v, 0));
+                vst1q_u32(d.add(16) as *mut u32, vdupq_laneq_u32(v, 1));
+                vst1q_u32(d.add(32) as *mut u32, vdupq_laneq_u32(v, 2));
+                vst1q_u32(d.add(48) as *mut u32, vdupq_laneq_u32(v, 3));
+                s = s.add(16);
+                d = d.add(64);
+            }
+            std::ptr::copy_nonoverlapping(drow, drow.add(DST_STRIDE), DST_STRIDE);
+            std::ptr::copy_nonoverlapping(drow, drow.add(2 * DST_STRIDE), 2 * DST_STRIDE);
+            srow = srow.add(SRC_STRIDE);
+            drow = drow.add(DSTEP);
         }
     }
 }
@@ -331,5 +579,120 @@ mod tests {
         let p = plan(&frame, &overlays, (1024, 960));
         assert_eq!(p.overlays[0].icon, 7);
         assert_eq!(p.overlays[1].icon, 11);
+    }
+
+    fn distinct_frame() -> Vec<u8> {
+        // Distinct colour per logical pixel, so any replication or lane
+        // mistake changes the comparison.
+        let mut frame = blank_frame();
+        for y in 0..240usize {
+            for x in 0..256usize {
+                let idx = (y * 256 + x) * 4;
+                frame[idx..idx + 4].copy_from_slice(&[
+                    (x.wrapping_mul(3)) as u8,
+                    (y.wrapping_mul(5)) as u8,
+                    (x ^ y) as u8,
+                    255,
+                ]);
+            }
+        }
+        frame
+    }
+
+    fn assert_nxn_replication(frame: &[u8], dst: &[u8], zoom: u8) {
+        let z = zoom as usize;
+        let dst_stride = 256 * z * 4;
+        for y in 0..240usize {
+            for x in 0..256usize {
+                let want = &frame[(y * 256 + x) * 4..][..4];
+                for dy in 0..z {
+                    let base = ((y * z + dy) * dst_stride) + x * z * 4;
+                    for dx in 0..z {
+                        assert_eq!(
+                            &dst[base + dx * 4..][..4],
+                            want,
+                            "pixel ({x},{y}) block ({dx},{dy}) at z={zoom}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn upscale_replicates_each_pixel_into_nxn_block() {
+        let frame = distinct_frame();
+        for zoom in [1u8, 2, 3, 4, 5] {
+            let (rw, rh) = record_dims(zoom);
+            let mut dst = vec![0u8; rw * rh * 4];
+            upscale_into(&frame, &mut dst, zoom);
+            assert_nxn_replication(&frame, &dst, zoom);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sse2_paths_match_scalar() {
+        let frame = distinct_frame();
+        let (rw2, rh2) = record_dims(2);
+        let mut expect = vec![0u8; rw2 * rh2 * 4];
+        let mut actual = vec![0u8; rw2 * rh2 * 4];
+        // SAFETY: exact 1x/2x lengths; pointers stay in-bounds.
+        unsafe {
+            upscale_z2_scalar(frame.as_ptr(), expect.as_mut_ptr());
+            upscale_z2_sse2(frame.as_ptr(), actual.as_mut_ptr());
+        }
+        assert_eq!(actual, expect);
+        let (rw4, rh4) = record_dims(4);
+        let mut expect = vec![0u8; rw4 * rh4 * 4];
+        let mut actual = vec![0u8; rw4 * rh4 * 4];
+        // SAFETY: exact 1x/4x lengths.
+        unsafe {
+            upscale_z4_scalar(frame.as_ptr(), expect.as_mut_ptr());
+            upscale_z4_sse2(frame.as_ptr(), actual.as_mut_ptr());
+        }
+        assert_eq!(actual, expect);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_z2_matches_scalar() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let frame = distinct_frame();
+        let (rw, rh) = record_dims(2);
+        let mut expect = vec![0u8; rw * rh * 4];
+        let mut actual = vec![0u8; rw * rh * 4];
+        // SAFETY: guarded by the runtime check above.
+        unsafe {
+            upscale_z2_scalar(frame.as_ptr(), expect.as_mut_ptr());
+            upscale_z2_avx2(frame.as_ptr(), actual.as_mut_ptr());
+        }
+        assert_eq!(actual, expect);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_paths_match_scalar() {
+        let frame = distinct_frame();
+        let (rw2, rh2) = record_dims(2);
+        let mut expect = vec![0u8; rw2 * rh2 * 4];
+        let mut actual = vec![0u8; rw2 * rh2 * 4];
+        // SAFETY: exact lengths; NEON mandatory on aarch64.
+        unsafe {
+            upscale_z2_scalar(frame.as_ptr(), expect.as_mut_ptr());
+            upscale_z2_neon(frame.as_ptr(), actual.as_mut_ptr());
+        }
+        assert_eq!(actual, expect);
+        let (rw4, rh4) = record_dims(4);
+        let mut expect = vec![0u8; rw4 * rh4 * 4];
+        let mut actual = vec![0u8; rw4 * rh4 * 4];
+        // SAFETY: same lengths.
+        unsafe {
+            upscale_z4_scalar(frame.as_ptr(), expect.as_mut_ptr());
+            upscale_z4_neon(frame.as_ptr(), actual.as_mut_ptr());
+        }
+        assert_eq!(actual, expect);
     }
 }
