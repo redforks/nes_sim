@@ -379,19 +379,25 @@ impl NesRender {
         }
 
         if self.terminal.is_some() {
-            // Bake once into the reused Nx scratch (same upscale + overlay
-            // as recording) and present it directly; no downsample.
-            upscale_into(frame_bytes, &mut self.record_scratch, self.zoom);
-            if self.enabled {
-                composite_overlay_icons(
-                    &mut self.record_scratch,
-                    &overlays,
-                    &self.baked_icons,
-                    self.zoom,
-                );
-            }
-            if let Some(ref mut term) = self.terminal {
-                term.present(&self.record_scratch);
+            if self.zoom == 1 && !self.enabled {
+                if let Some(ref mut term) = self.terminal {
+                    term.present(frame_bytes);
+                }
+            } else {
+                // Bake once into the reused Nx scratch (same upscale + overlay
+                // as recording) and present it directly; no downsample.
+                upscale_into(frame_bytes, &mut self.record_scratch, self.zoom);
+                if self.enabled {
+                    composite_overlay_icons(
+                        &mut self.record_scratch,
+                        &overlays,
+                        &self.baked_icons,
+                        self.zoom,
+                    );
+                }
+                if let Some(ref mut term) = self.terminal {
+                    term.present(&self.record_scratch);
+                }
             }
         }
 
