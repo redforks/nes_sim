@@ -75,8 +75,7 @@ impl TerminalPresenter {
         let _ = out.write_all(b"\x1b[H");
         match self.mode {
             TerminalVideo::Sixel => {
-                let bytes = sixel_encode(frame, self.width, self.height);
-                let _ = out.write_all(&bytes);
+                let _ = sixel_encode(frame, self.width, self.height, &mut out);
             }
             TerminalVideo::Kitty => {
                 kitty_present(frame, self.width, self.height, &mut out);
@@ -232,13 +231,13 @@ fn palette_bytes() -> &'static [u8] {
         for c in 0..216 {
             let (r, g, b) = palette_100(c);
             v.push(b'#');
-            push_decimal(&mut v, c);
+            let _ = push_decimal(&mut v, c);
             v.extend_from_slice(b";2;");
-            push_decimal(&mut v, r as usize);
+            let _ = push_decimal(&mut v, r as usize);
             v.push(b';');
-            push_decimal(&mut v, g as usize);
+            let _ = push_decimal(&mut v, g as usize);
             v.push(b';');
-            push_decimal(&mut v, b as usize);
+            let _ = push_decimal(&mut v, b as usize);
         }
         v
     })
@@ -256,10 +255,9 @@ fn palette_100(idx: usize) -> (u8, u8, u8) {
 }
 
 #[inline]
-fn push_decimal(out: &mut Vec<u8>, n: usize) {
+fn push_decimal(out: &mut impl Write, n: usize) -> std::io::Result<()> {
     if n == 0 {
-        out.push(b'0');
-        return;
+        return out.write_all(b"0");
     }
     let mut buf = [0u8; 20];
     let mut len = 0;
@@ -270,8 +268,9 @@ fn push_decimal(out: &mut Vec<u8>, n: usize) {
         v /= 10;
     }
     for i in (0..len).rev() {
-        out.push(buf[i]);
+        out.write_all(&buf[i..i + 1])?;
     }
+    Ok(())
 }
 
 #[inline]
@@ -406,49 +405,49 @@ fn flush_run_at(rgn: &mut [u8], mut pos: usize, v: u8, n: usize) -> usize {
 }
 
 #[inline]
-fn flush_sixel_run(out: &mut Vec<u8>, v: u8, n: usize) {
+fn flush_sixel_run(out: &mut impl Write, v: u8, n: usize) -> std::io::Result<()> {
     if n == 0 {
-        return;
+        return Ok(());
     }
     let ch = v + 63;
     if n > 3 {
-        out.push(b'!');
-        push_decimal(out, n);
-        out.push(ch);
+        out.write_all(b"!")?;
+        push_decimal(out, n)?;
+        out.write_all(&[ch])?;
     } else {
         for _ in 0..n {
-            out.push(ch);
+            out.write_all(&[ch])?;
         }
     }
+    Ok(())
 }
 
 /// Encode a baked 1x RGBA frame as one DECSIXEL sequence. Alpha is ignored
 /// (frames are opaque; overlay blends to 255 already).
-pub fn sixel_encode(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
+pub fn sixel_encode(frame: &[u8], w: usize, h: usize, out: &mut impl Write) -> std::io::Result<()> {
     debug_assert_eq!(frame.len(), w * h * 4);
-    // Noisy output runs ~0.4-2.6 bytes/px (plus a fixed ~2.6KB palette),
-    // worst at small z where RLE runs are short; under-reserving
-    // reallocates (and memcpys) mid-frame. Virtual over-reserve only
-    // faults written pages, so size for the worst case once.
-    let mut out = Vec::with_capacity((256 * 1024).max(w * h / 2 + 4096));
-    out.extend_from_slice(b"\x1bPq\"1;1");
+    // Caller owns the sink (stdout lock, reused `Vec` in tests/benches), so
+    // no per-frame output alloc here. Band/mask scratch stays thread-local
+    // (grown once, reused); flat bands never touch mask/RLE staging.
+    out.write_all(b"\x1bPq\"1;1")?;
     // Palette: #0..#215 as RGB 0..100 (cached, constant across frames).
-    out.extend_from_slice(palette_bytes());
+    out.write_all(palette_bytes())?;
     // Band scratch (6*w, reused across calls); the mask/RLE scratch is
     // grown lazily inside on the first non-flat band so solid frames pay
     // for neither (flat bands emit one run straight to `out`).
-    BAND_SCRATCH.with(|band_cell| {
+    let res = BAND_SCRATCH.with(|band_cell| {
         MASK_SCRATCH.with(|mask_cell| {
             let mut band_buf = band_cell.borrow_mut();
             let mut mask_buf = mask_cell.borrow_mut();
             if band_buf.len() < w * 6 {
                 band_buf.resize(w * 6, 0);
             }
-            encode_bands(frame, w, h, &mut band_buf, &mut mask_buf, &mut out);
+            encode_bands(frame, w, h, &mut band_buf, &mut mask_buf, out)
         })
     });
-    out.extend_from_slice(b"\x1b\\");
-    out
+    res?;
+    out.write_all(b"\x1b\\")?;
+    Ok(())
 }
 
 // Band/mask scratch reused across calls (thread-local so `present` stays
@@ -471,8 +470,8 @@ fn encode_bands(
     h: usize,
     band_buf: &mut [u8],
     mask_buf: &mut Vec<u8>,
-    out: &mut Vec<u8>,
-) {
+    out: &mut impl Write,
+) -> std::io::Result<()> {
     // Bands of 6 rows. Pixels are quantized band-at-a-time into a small
     // buffer (6*w bytes, L1-resident) instead of one full-frame map.
     // Two widths, one fast RLE core: at w <= 512 the whole band transposes
@@ -534,17 +533,17 @@ fn encode_bands(
         }
         // Flat bands (solid frames) need no mask buffer: one run of all-1s.
         if order_len == 1 {
-            out.extend_from_slice(color_sel(order[0]));
+            out.write_all(color_sel(order[0]))?;
             // Same 1000-cap run splitting as the generic RLE loop below.
             let v = ((1u16 << rows) - 1) as u8;
             let mut rem = w;
             while rem > 0 {
                 let n = rem.min(1000);
-                flush_sixel_run(out, v, n);
+                flush_sixel_run(out, v, n)?;
                 rem -= n;
             }
             if band + 1 < bands {
-                out.push(b'-'); // next band
+                out.write_all(b"-")?; // next band
             }
             continue;
         }
@@ -560,7 +559,7 @@ fn encode_bands(
                 band_buf, rows, w, 0, w, w, &slot_of, order_len, zero_slot, mask_buf,
             );
             for (ci, &c) in order.iter().enumerate() {
-                out.extend_from_slice(color_sel(c));
+                out.write_all(color_sel(c))?;
                 // Sequential read of this color's prebuilt column masks;
                 // run state stays scalar (register-resident). w <= 512 so
                 // runs can't reach the 1000 split and the cap check folds
@@ -572,14 +571,14 @@ fn encode_bands(
                     if mask == run_val {
                         run_len += 1;
                     } else {
-                        flush_sixel_run(out, run_val, run_len);
+                        flush_sixel_run(out, run_val, run_len)?;
                         run_val = mask;
                         run_len = 1;
                     }
                 }
-                flush_sixel_run(out, run_val, run_len);
+                flush_sixel_run(out, run_val, run_len)?;
                 if ci + 1 < order.len() {
-                    out.push(b'$'); // carriage return, same band next color
+                    out.write_all(b"$")?; // carriage return, same band next color
                 }
             }
         } else {
@@ -625,18 +624,19 @@ fn encode_bands(
             for (ci, &c) in order.iter().enumerate() {
                 let base = ci * stride;
                 lens[ci] = flush_run_at(rgn, base + lens[ci], carry_val[ci], carry_len[ci]) - base;
-                out.extend_from_slice(color_sel(c));
+                out.write_all(color_sel(c))?;
                 // The region holds exactly this color's runs, in order.
-                out.extend_from_slice(&rgn[base..base + lens[ci]]);
+                out.write_all(&rgn[base..base + lens[ci]])?;
                 if ci + 1 < order.len() {
-                    out.push(b'$'); // carriage return, same band next color
+                    out.write_all(b"$")?; // carriage return, same band next color
                 }
             }
         }
         if band + 1 < bands {
-            out.push(b'-'); // next band
+            out.write_all(b"-")?; // next band
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -671,7 +671,8 @@ mod tests {
     #[test]
     fn sixel_sequence_framing_and_palette() {
         let f = solid_frame(255, 0, 0);
-        let s = sixel_encode(&f, FRAME_W, FRAME_H);
+        let mut s = Vec::new();
+        sixel_encode(&f, FRAME_W, FRAME_H, &mut s).unwrap();
         assert!(s.starts_with(b"\x1bPq"), "missing sixel introducer");
         assert!(s.ends_with(b"\x1b\\"), "missing sixel terminator");
         assert!(s.windows(10).any(|w| w == b"#0;2;0;0;0"), "palette missing");
