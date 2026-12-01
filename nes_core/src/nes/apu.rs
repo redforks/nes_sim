@@ -120,7 +120,9 @@ impl Apu {
             triangle: self.triangle.capture_triangle_state(self.tick_count),
             noise: self.noise.capture_noise_state(self.tick_count),
             dmc: self.dmc.capture_dmc_state(self.tick_count),
-            frame_counter: self.frame_sequencer.capture_frame_counter_state(),
+            frame_counter: self
+                .frame_sequencer
+                .capture_frame_counter_state(self.tick_count),
             mixer: self.mixer.capture_mixer_state(),
             expansion: self.expansion,
             length_race_clobber: self.length_race_clobber,
@@ -239,8 +241,8 @@ impl Apu {
         self.length_race_clobber = [false; 4];
         self.tick_count = self.tick_count.wrapping_add(1);
         let now = self.tick_count;
-        self.frame_sequencer.tick_timer();
-        self.frame_sequencer.tick();
+        self.frame_sequencer.tick_timer(now);
+        self.frame_sequencer.tick(now);
         // Channel rate timers: skip all five compares while the earliest
         // deadline lies ahead (see `timer_min_deadline`). Firing ticks
         // recompute the min inline, so the gate stays exact.

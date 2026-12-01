@@ -459,13 +459,13 @@ const HALF_IRQ: FrameSequenceState = FrameSequenceState {
 fn frame_sequencer_counts_cpu_cycles() {
     let mut seq = FrameSequencer::default();
     for cycle in 1..=7456 {
-        seq.tick_timer();
+        seq.tick_timer(cycle as u64);
         assert!(
             seq.output_latch.is_none(),
             "a step fired at CPU cycle {cycle}, before 7457"
         );
     }
-    seq.tick_timer(); // CPU cycle 7457
+    seq.tick_timer(7457); // CPU cycle 7457
     assert_eq!(
         seq.output_latch,
         Some(QUARTER),
@@ -481,6 +481,9 @@ struct FrameSeqDriver {
     seq: FrameSequencer,
     tick: u64,
     write_tick: u64,
+    /// [`Apu`](super::Apu) tick count: advanced once per APU clock, this is
+    /// the `now` the frame-counter divider measures against.
+    apu_cycles: u64,
 }
 
 impl FrameSeqDriver {
@@ -489,6 +492,7 @@ impl FrameSeqDriver {
             seq: FrameSequencer::default(),
             tick: 0,
             write_tick: 0,
+            apu_cycles: 0,
         }
     }
 
@@ -496,8 +500,10 @@ impl FrameSeqDriver {
         self.tick += 1;
         let clock = SystemClock(self.tick);
         if clock.is_apu_clock() {
-            self.seq.tick_timer();
-            self.seq.tick();
+            self.apu_cycles += 1;
+            let now = self.apu_cycles;
+            self.seq.tick_timer(now);
+            self.seq.tick(now);
             if let Some(state) = self.seq.output_latch.take() {
                 // Apu sets the frame interrupt flag when it consumes a latch.
                 if state.irq {

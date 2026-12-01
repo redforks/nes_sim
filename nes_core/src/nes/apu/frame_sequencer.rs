@@ -72,9 +72,12 @@ pub(super) struct FrameSequencer {
     /// step inside the window is dropped, a mode-set landing does not clock
     /// its extra half frame. Mesen's `_blockFrameCounterTick`.
     block: u8,
-    /// Frame-counter divider, in CPU cycles. Advanced once per APU clock by
-    /// [`Self::tick_timer`].
-    cpu_cycles: u32,
+    /// Frame-counter divider epoch: the [`Apu`](super::Apu) tick count at
+    /// which the divider was last zeroed. The divider value is
+    /// `now.wrapping_sub(epoch) as u32`, advanced once per APU clock by
+    /// [`Self::tick_timer`] without a per-cycle store; the `as u32`
+    /// truncation keeps the old counter's 2^32 wrap bit-for-bit.
+    divider_epoch: u64,
     /// Next divider value that fires a scheduled step, and its index into
     /// the mode's schedule table. Lets [`Self::tick_timer`] pay one compare
     /// per cycle instead of two nested matches; derived from `(mode,
@@ -140,8 +143,10 @@ fn mode_from_tag(tag: FrameCounterModeTag) -> FrameSequencerMode {
 }
 
 impl FrameSequencer {
-    /// Capture the full frame-counter state.
-    pub(crate) fn capture_frame_counter_state(&self) -> FrameCounterState {
+    /// Capture the full frame-counter state. `now` is the current [`Apu`](super::Apu)
+    /// tick count; the serialized divider is `now - epoch` (the snapshot
+    /// format is unchanged).
+    pub(crate) fn capture_frame_counter_state(&self, now: u64) -> FrameCounterState {
         FrameCounterState {
             output_latch: self.output_latch.map(|step| LatchedFrameStepState {
                 irq: step.irq,
@@ -150,7 +155,7 @@ impl FrameSequencer {
             }),
             frame_interrupt: self.frame_interrupt,
             block: self.block,
-            cpu_cycles: self.cpu_cycles,
+            cpu_cycles: now.wrapping_sub(self.divider_epoch) as u32,
             frame_interrupt_inhibit: self.frame_interrupt_inhibit,
             pending_mode: self
                 .pending_mode
@@ -173,8 +178,12 @@ impl FrameSequencer {
         });
         self.frame_interrupt = s.frame_interrupt;
         self.block = s.block;
-        self.cpu_cycles = s.cpu_cycles;
-        self.resync_schedule();
+        // The APU zeroes its tick count before restoring, so the divider
+        // `now - epoch` must equal `s.cpu_cycles` at `now == 0`: anchor
+        // the epoch below zero. Later ticks advance the divider exactly as
+        // the old incrementing counter did (mod 2^32).
+        self.divider_epoch = 0u64.wrapping_sub(s.cpu_cycles as u64);
+        self.resync_after(s.cpu_cycles);
         self.frame_interrupt_inhibit = s.frame_interrupt_inhibit;
         self.pending_mode = s.pending_mode.map(|p| {
             (
@@ -192,7 +201,7 @@ impl Default for FrameSequencer {
         Self {
             frame_interrupt: false,
             block: 0,
-            cpu_cycles: 0,
+            divider_epoch: 0,
             next_trigger: FOUR_SCHEDULE[0],
             next_idx: 0,
             output_latch: Default::default(),
@@ -241,22 +250,30 @@ impl FrameSequencer {
         (u32::MAX, table.len() as u8)
     }
 
-    /// Recompute the cached next-trigger from `(mode, cpu_cycles)` after
-    /// any assignment outside [`Self::tick_timer`] (landing, wrap, restore).
+    /// Recompute the cached next-trigger from `(mode, divider)` after
+    /// any epoch move outside [`Self::tick_timer`] (landing, wrap, restore).
     #[cold]
-    fn resync_schedule(&mut self) {
-        let (at, idx) = Self::schedule_after(self.mode, self.cpu_cycles);
+    fn resync_after(&mut self, divider: u32) {
+        let (at, idx) = Self::schedule_after(self.mode, divider);
         self.next_trigger = at;
         self.next_idx = idx;
     }
 
-    /// Fire the scheduled step the divider just reached. Table order matches
+    /// [`Self::resync_after`] at the current divider value.
+    #[cold]
+    fn resync_schedule(&mut self, now: u64) {
+        self.resync_after(now.wrapping_sub(self.divider_epoch) as u32);
+    }
+
+    /// Fire the scheduled step the divider just reached. `now` is the current
+    /// [`Apu`](super::Apu) tick count, re-anchoring the epoch on wraps.
+    /// Table order matches
     /// the old nested matches arm-for-arm: four-step steps 3 and 5 only
     /// raise the IRQ flag (step 5 clears it again under inhibit), the
     /// period wrap resets the divider, and the five-step 29829 no-op slot
     /// is skipped by the table.
     #[cold]
-    fn fire_scheduled(&mut self) {
+    fn fire_scheduled(&mut self, now: u64) {
         match self.mode {
             FrameSequencerMode::FourStep => match self.next_idx {
                 0..=2 => self.apply_step(FOUR_STEP_TRIGGERS[self.next_idx as usize]),
@@ -267,8 +284,8 @@ impl FrameSequencer {
                     if self.frame_interrupt_inhibit {
                         self.frame_interrupt = false;
                     }
-                    self.cpu_cycles = 0;
-                    self.resync_schedule();
+                    self.divider_epoch = now;
+                    self.resync_schedule(now);
                     return;
                 }
             },
@@ -276,8 +293,8 @@ impl FrameSequencer {
                 0..=2 => self.apply_step(FIVE_STEP_TRIGGERS[self.next_idx as usize]),
                 3 => self.apply_step(FIVE_STEP_TRIGGERS[4]),
                 _ => {
-                    self.cpu_cycles = 0;
-                    self.resync_schedule();
+                    self.divider_epoch = now;
+                    self.resync_schedule(now);
                     return;
                 }
             },
@@ -292,12 +309,14 @@ impl FrameSequencer {
 
     /// Advance the frame-counter divider by one CPU cycle. Called once per
     /// APU clock ([`crate::SystemClock::is_apu_clock`]); the thresholds are
-    /// CPU-cycle counts (see [`FOUR_SCHEDULE`]/[`FIVE_SCHEDULE`]).
+    /// CPU-cycle counts (see [`FOUR_SCHEDULE`]/[`FIVE_SCHEDULE`]). `now` is
+    /// the [`Apu`](super::Apu) tick count after this cycle's increment: the
+    /// divider is `now - epoch`, so the per-cycle counter store is gone and
+    /// only the trigger compare remains on the hot path.
     #[inline(always)]
-    pub fn tick_timer(&mut self) {
-        self.cpu_cycles += 1;
-        if self.cpu_cycles == self.next_trigger {
-            self.fire_scheduled();
+    pub fn tick_timer(&mut self, now: u64) {
+        if now.wrapping_sub(self.divider_epoch) as u32 == self.next_trigger {
+            self.fire_scheduled(now);
         }
     }
 
@@ -321,15 +340,15 @@ impl FrameSequencer {
     /// unless a unit-clocking step was latched on this CPU cycle or the
     /// previous one (that step already clocked the units).
     #[inline(always)]
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self, now: u64) {
         if let Some((counter, delay)) = self.pending_mode {
             if delay > 0 {
                 self.pending_mode = Some((counter, delay - 1));
             } else {
                 self.pending_mode = None;
-                self.cpu_cycles = 0;
+                self.divider_epoch = now;
                 self.mode = counter.mode();
-                self.resync_schedule();
+                self.resync_schedule(now);
                 if counter.mode() == FrameSequencerMode::FiveStep && self.block == 0 {
                     // OR-merged: a same-dot IRQ pulse keeps its flag.
                     let mut latch = self.output_latch.unwrap_or_default();
