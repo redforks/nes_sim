@@ -604,10 +604,10 @@ pub(crate) const fn build_opcode_table() -> [ArrayVec<[Microcode; 7]>; 256] {
     r[TYA as usize] = microcode_arr!(Transfer(TransferDirection::YtoA));
     r[TSX as usize] = microcode_arr!(Transfer(TransferDirection::SPtoX));
     r[TXS as usize] = microcode_arr!(Transfer(TransferDirection::XtoSP));
-    r[INX as usize] = microcode_arr!(IncDec(IncDecTarget::IncrementX, ValueSource::Mem));
-    r[INY as usize] = microcode_arr!(IncDec(IncDecTarget::IncrementY, ValueSource::Mem));
-    r[DEX as usize] = microcode_arr!(IncDec(IncDecTarget::DecrementX, ValueSource::Mem));
-    r[DEY as usize] = microcode_arr!(IncDec(IncDecTarget::DecrementY, ValueSource::Mem));
+    r[INX as usize] = microcode_arr!(IncDecRegister(Register::X, IncDecDirection::Increment));
+    r[INY as usize] = microcode_arr!(IncDecRegister(Register::Y, IncDecDirection::Increment));
+    r[DEX as usize] = microcode_arr!(IncDecRegister(Register::X, IncDecDirection::Decrement));
+    r[DEY as usize] = microcode_arr!(IncDecRegister(Register::Y, IncDecDirection::Decrement));
     r[ORA_IMMEDIATE as usize] = microcode_arr!(ImmediateWithOp(ImmediateOp::Ora));
     r[ORA_ZERO_PAGE as usize] = microcode_arr!(ZeroPage, Ora(ValueSource::ZeroPage));
     r[ORA_ZERO_PAGE_X as usize] = zero_page_x_op(Ora(ValueSource::ZeroPage));
@@ -707,21 +707,21 @@ pub(crate) const fn build_opcode_table() -> [ArrayVec<[Microcode; 7]>; 256] {
     r[DCP_INDIRECT_INDEXED as usize] =
         indirect_indexed_rmw_op(Cold(ColdMicrocode::Dcp(ValueSource::Mem)));
     r[DEC_ZERO_PAGE as usize] =
-        zero_page_rmw_op(IncDec(IncDecTarget::DecrementAlu, ValueSource::ZeroPage));
+        zero_page_rmw_op(IncDecMem(IncDecDirection::Decrement, ValueSource::ZeroPage));
     r[DEC_ZERO_PAGE_X as usize] =
-        zero_page_x_rmw_op(IncDec(IncDecTarget::DecrementAlu, ValueSource::ZeroPage));
+        zero_page_x_rmw_op(IncDecMem(IncDecDirection::Decrement, ValueSource::ZeroPage));
     r[DEC_ABSOLUTE as usize] =
-        absolute_rmw_op(IncDec(IncDecTarget::DecrementAlu, ValueSource::Mem));
+        absolute_rmw_op(IncDecMem(IncDecDirection::Decrement, ValueSource::Mem));
     r[DEC_ABSOLUTE_INDEXED_X as usize] =
-        absolute_indexed_x_rmw_op(IncDec(IncDecTarget::DecrementAlu, ValueSource::Mem));
+        absolute_indexed_x_rmw_op(IncDecMem(IncDecDirection::Decrement, ValueSource::Mem));
     r[INC_ZERO_PAGE as usize] =
-        zero_page_rmw_op(IncDec(IncDecTarget::IncrementAlu, ValueSource::ZeroPage));
+        zero_page_rmw_op(IncDecMem(IncDecDirection::Increment, ValueSource::ZeroPage));
     r[INC_ZERO_PAGE_X as usize] =
-        zero_page_x_rmw_op(IncDec(IncDecTarget::IncrementAlu, ValueSource::ZeroPage));
+        zero_page_x_rmw_op(IncDecMem(IncDecDirection::Increment, ValueSource::ZeroPage));
     r[INC_ABSOLUTE as usize] =
-        absolute_rmw_op(IncDec(IncDecTarget::IncrementAlu, ValueSource::Mem));
+        absolute_rmw_op(IncDecMem(IncDecDirection::Increment, ValueSource::Mem));
     r[INC_ABSOLUTE_INDEXED_X as usize] =
-        absolute_indexed_x_rmw_op(IncDec(IncDecTarget::IncrementAlu, ValueSource::Mem));
+        absolute_indexed_x_rmw_op(IncDecMem(IncDecDirection::Increment, ValueSource::Mem));
     r[ISC_ZERO_PAGE as usize] = zero_page_rmw_op(Cold(ColdMicrocode::Isc(ValueSource::ZeroPage)));
     r[ISC_ZERO_PAGE_X as usize] =
         zero_page_x_rmw_op(Cold(ColdMicrocode::Isc(ValueSource::ZeroPage)));
@@ -904,13 +904,9 @@ pub enum TransferDirection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IncDecTarget {
-    IncrementX,
-    IncrementY,
-    DecrementX,
-    DecrementY,
-    IncrementAlu,
-    DecrementAlu,
+pub enum IncDecDirection {
+    Increment,
+    Decrement,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1006,11 +1002,12 @@ pub enum Microcode {
     // addressing microcodes
     /// Take a byte from instruction data stream, set cpu address_bus field by read from memory use zero page addressing
     ZeroPage,
-    /// Increment/decrement a register or the ALU latch. The second field is
+    /// Increment/decrement an index register. Purely internal, never touches memory.
+    IncDecRegister(Register, IncDecDirection),
+    /// Increment/decrement the ALU latch and write it back. The payload is
     /// the write route of the ALU result: the builders pass `ZeroPage` for
-    /// `$zp` modes and `Mem` for absolute and pointer-target modes. The
-    /// register forms never touch memory and carry `Mem`.
-    IncDec(IncDecTarget, ValueSource),
+    /// `$zp` modes and `Mem` for absolute and pointer-target modes.
+    IncDecMem(IncDecDirection, ValueSource),
     /// Read offset value from instruction data stream,
     /// If BranchTest is true, pc += offset, push one Noc if not cross page, push two Noc if cross page
     BranchRelative(BranchTest),
@@ -1735,60 +1732,8 @@ impl Microcode {
             Self::Transfer(TransferDirection::XtoSP) => {
                 Self::transfer(cpu, TransferDirection::XtoSP)
             }
-            Self::IncDec(IncDecTarget::IncrementX, ValueSource::Immediate) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::IncrementX, ValueSource::Immediate)
-            }
-            Self::IncDec(IncDecTarget::IncrementY, ValueSource::Immediate) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::IncrementY, ValueSource::Immediate)
-            }
-            Self::IncDec(IncDecTarget::IncrementAlu, ValueSource::Immediate) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::IncrementAlu, ValueSource::Immediate)
-            }
-            Self::IncDec(IncDecTarget::DecrementX, ValueSource::Immediate) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::DecrementX, ValueSource::Immediate)
-            }
-            Self::IncDec(IncDecTarget::DecrementY, ValueSource::Immediate) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::DecrementY, ValueSource::Immediate)
-            }
-            Self::IncDec(IncDecTarget::DecrementAlu, ValueSource::Immediate) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::DecrementAlu, ValueSource::Immediate)
-            }
-            Self::IncDec(IncDecTarget::IncrementX, ValueSource::ZeroPage) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::IncrementX, ValueSource::ZeroPage)
-            }
-            Self::IncDec(IncDecTarget::IncrementY, ValueSource::ZeroPage) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::IncrementY, ValueSource::ZeroPage)
-            }
-            Self::IncDec(IncDecTarget::IncrementAlu, ValueSource::ZeroPage) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::IncrementAlu, ValueSource::ZeroPage)
-            }
-            Self::IncDec(IncDecTarget::DecrementX, ValueSource::ZeroPage) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::DecrementX, ValueSource::ZeroPage)
-            }
-            Self::IncDec(IncDecTarget::DecrementY, ValueSource::ZeroPage) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::DecrementY, ValueSource::ZeroPage)
-            }
-            Self::IncDec(IncDecTarget::DecrementAlu, ValueSource::ZeroPage) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::DecrementAlu, ValueSource::ZeroPage)
-            }
-            Self::IncDec(IncDecTarget::IncrementX, ValueSource::Mem) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::IncrementX, ValueSource::Mem)
-            }
-            Self::IncDec(IncDecTarget::IncrementY, ValueSource::Mem) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::IncrementY, ValueSource::Mem)
-            }
-            Self::IncDec(IncDecTarget::IncrementAlu, ValueSource::Mem) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::IncrementAlu, ValueSource::Mem)
-            }
-            Self::IncDec(IncDecTarget::DecrementX, ValueSource::Mem) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::DecrementX, ValueSource::Mem)
-            }
-            Self::IncDec(IncDecTarget::DecrementY, ValueSource::Mem) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::DecrementY, ValueSource::Mem)
-            }
-            Self::IncDec(IncDecTarget::DecrementAlu, ValueSource::Mem) => {
-                Self::inc_dec(cpu, bus, IncDecTarget::DecrementAlu, ValueSource::Mem)
-            }
+            Self::IncDecRegister(register, dir) => Self::inc_dec_register_op(cpu, register, dir),
+            Self::IncDecMem(dir, src) => Self::inc_dec_mem(cpu, bus, dir, src),
 
             Self::BranchRelative(BranchTest::IfCarryClear) => {
                 Self::branch_relative(cpu, bus, BranchTest::IfCarryClear.test(cpu))
@@ -1952,26 +1897,32 @@ impl Microcode {
         cpu.write_value(bus, src, cpu.alu);
     }
 
-    fn inc_dec<M: Mcu>(cpu: &mut Cpu, bus: &mut Bus<M>, target: IncDecTarget, src: ValueSource) {
-        match target {
-            IncDecTarget::IncrementX => {
-                Self::inc_dec_register(cpu, Register::X, cpu.x.wrapping_add(1))
-            }
-            IncDecTarget::IncrementY => {
-                Self::inc_dec_register(cpu, Register::Y, cpu.y.wrapping_add(1))
-            }
-            IncDecTarget::DecrementX => {
-                Self::inc_dec_register(cpu, Register::X, cpu.x.wrapping_sub(1))
-            }
-            IncDecTarget::DecrementY => {
-                Self::inc_dec_register(cpu, Register::Y, cpu.y.wrapping_sub(1))
-            }
-            IncDecTarget::IncrementAlu => {
+    fn inc_dec_register_op(cpu: &mut Cpu, register: Register, dir: IncDecDirection) {
+        let current = match register {
+            Register::A => cpu.a,
+            Register::X => cpu.x,
+            Register::Y => cpu.y,
+        };
+        let value = match dir {
+            IncDecDirection::Increment => current.wrapping_add(1),
+            IncDecDirection::Decrement => current.wrapping_sub(1),
+        };
+        Self::inc_dec_register(cpu, register, value)
+    }
+
+    fn inc_dec_mem<M: Mcu>(
+        cpu: &mut Cpu,
+        bus: &mut Bus<M>,
+        dir: IncDecDirection,
+        src: ValueSource,
+    ) {
+        match dir {
+            IncDecDirection::Increment => {
                 cpu.alu = cpu.alu.wrapping_add(1);
                 Self::write_alu(cpu, bus, src);
                 cpu.update_zero_negative_flags(cpu.alu);
             }
-            IncDecTarget::DecrementAlu => {
+            IncDecDirection::Decrement => {
                 cpu.alu = cpu.alu.wrapping_sub(1);
                 Self::write_alu(cpu, bus, src);
                 cpu.update_zero_negative_flags(cpu.alu);

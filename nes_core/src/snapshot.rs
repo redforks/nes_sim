@@ -28,7 +28,7 @@ use crate::{
     cpu::{
         InterruptType, InterruptWindowTag, Register, ValueSource,
         microcode::{
-            AOrMemory, BranchTest, ColdMicrocode, CrossPageBehavior, ImmediateOp, IncDecTarget,
+            AOrMemory, BranchTest, ColdMicrocode, CrossPageBehavior, ImmediateOp, IncDecDirection,
             Microcode, OpAfterAddressing, PushTarget, TransferDirection,
         },
     },
@@ -391,26 +391,18 @@ fn decode_transfer(s: &str) -> Result<TransferDirection, SaveError> {
     }
 }
 
-fn encode_inc_dec(t: IncDecTarget) -> &'static str {
-    match t {
-        IncDecTarget::IncrementX => "IncrementX",
-        IncDecTarget::IncrementY => "IncrementY",
-        IncDecTarget::DecrementX => "DecrementX",
-        IncDecTarget::DecrementY => "DecrementY",
-        IncDecTarget::IncrementAlu => "IncrementAlu",
-        IncDecTarget::DecrementAlu => "DecrementAlu",
+fn encode_inc_dec_direction(d: IncDecDirection) -> &'static str {
+    match d {
+        IncDecDirection::Increment => "Increment",
+        IncDecDirection::Decrement => "Decrement",
     }
 }
 
-fn decode_inc_dec(s: &str) -> Result<IncDecTarget, SaveError> {
+fn decode_inc_dec_direction(s: &str) -> Result<IncDecDirection, SaveError> {
     match s {
-        "IncrementX" => Ok(IncDecTarget::IncrementX),
-        "IncrementY" => Ok(IncDecTarget::IncrementY),
-        "DecrementX" => Ok(IncDecTarget::DecrementX),
-        "DecrementY" => Ok(IncDecTarget::DecrementY),
-        "IncrementAlu" => Ok(IncDecTarget::IncrementAlu),
-        "DecrementAlu" => Ok(IncDecTarget::DecrementAlu),
-        other => Err(unknown_microcode("IncDecTarget", other)),
+        "Increment" => Ok(IncDecDirection::Increment),
+        "Decrement" => Ok(IncDecDirection::Decrement),
+        other => Err(unknown_microcode("IncDecDirection", other)),
     }
 }
 
@@ -688,9 +680,16 @@ fn encode_microcode(m: &Microcode) -> String {
         Microcode::SetFlag(f) => format!("SetFlag({})", encode_flag(*f)),
         Microcode::ClearFlag(f) => format!("ClearFlag({})", encode_flag(*f)),
         Microcode::Transfer(d) => format!("Transfer({})", encode_transfer(*d)),
-        Microcode::IncDec(t, v) => {
-            format!("IncDec({},{})", encode_inc_dec(*t), encode_value_source(*v))
-        }
+        Microcode::IncDecRegister(r, d) => format!(
+            "IncDecRegister({},{})",
+            encode_register(*r),
+            encode_inc_dec_direction(*d)
+        ),
+        Microcode::IncDecMem(d, v) => format!(
+            "IncDecMem({},{})",
+            encode_inc_dec_direction(*d),
+            encode_value_source(*v)
+        ),
         Microcode::BranchRelative(t) => {
             format!("BranchRelative({})", encode_branch_test(*t))
         }
@@ -945,10 +944,17 @@ fn decode_microcode(s: &str) -> Result<Microcode, SaveError> {
         "Transfer" => Ok(Microcode::Transfer(decode_transfer(&one_arg(
             name, &args, s,
         )?)?)),
-        "IncDec" => {
-            let (t, v) = two_args(name, &args, s)?;
-            Ok(Microcode::IncDec(
-                decode_inc_dec(&t)?,
+        "IncDecRegister" => {
+            let (r, d) = two_args(name, &args, s)?;
+            Ok(Microcode::IncDecRegister(
+                decode_register(&r)?,
+                decode_inc_dec_direction(&d)?,
+            ))
+        }
+        "IncDecMem" => {
+            let (d, v) = two_args(name, &args, s)?;
+            Ok(Microcode::IncDecMem(
+                decode_inc_dec_direction(&d)?,
                 decode_value_source(&v)?,
             ))
         }
