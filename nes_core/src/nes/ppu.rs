@@ -790,6 +790,13 @@ impl Ppu {
         std::mem::take(&mut self.vblank_entered)
     }
 
+    /// Peek whether vblank was entered (frame-loop fast path: avoids the
+    /// take's store on the ~30k cycles per frame that are not the entry).
+    #[inline]
+    pub fn vblank_entered(&self) -> bool {
+        self.vblank_entered
+    }
+
     pub fn oam_data(&self) -> &[u8; 256] {
         self.oam.as_bytes()
     }
