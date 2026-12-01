@@ -128,7 +128,8 @@ where
                 status = control;
                 break;
             }
-            if self.bus.mcu_mut().ppu_mut().take_vblank_entered() {
+            if self.bus.mcu().ppu().vblank_entered() {
+                self.bus.mcu_mut().ppu_mut().take_vblank_entered();
                 break;
             }
         }
@@ -202,11 +203,15 @@ where
         if dot == 0 || dot > 337 {
             return false;
         }
-        // Idle lines (240, 242–260) anywhere; visible lines only in hblank
-        // (257–340). Pre-render stays slow (304/338 reloads + odd skip);
-        // lines 241/261 carry the vblank transitions.
-        let idle_line = scanline == 240 || (242..=260).contains(&scanline);
-        if !idle_line && !(scanline < 240 && dot >= 257) {
+        // Visible lines (the common case) fail fast unless in hblank
+        // (257–340); idle lines (240, 242–260) qualify anywhere.
+        // Pre-render stays slow (304/338 reloads + odd skip); lines
+        // 241/261 carry the vblank transitions.
+        if scanline < 240 {
+            if dot < 257 {
+                return false;
+            }
+        } else if scanline != 240 && scanline.wrapping_sub(242) > 18 {
             return false;
         }
         // Mapper dot-hooks (A12 filtering, scanline bookkeeping) make
@@ -228,10 +233,12 @@ where
             mcu.ppu_mut().tick_quiet_3(hblank_257);
             (mcu.ppu().nmi_line(), mcu.ppu_mut().take_nmi_dirty())
         };
-        // Same split as the slow path: the sample-phase publish always
-        // runs (lagged sample + stamp quirk); the second is gated.
+        // Same gate as the slow path: skip the sample-phase publish when
+        // the line is idle-low with no refresh since the last take.
         let base = self.bus.clock();
-        self.cpu.update_nmi_line(nmi, base, true);
+        if nmi || nmi_moved {
+            self.cpu.update_nmi_line(nmi, base, true);
+        }
         let clock1 = self.bus.advance();
         if nmi_moved {
             self.cpu.update_nmi_line(nmi, clock1, false);

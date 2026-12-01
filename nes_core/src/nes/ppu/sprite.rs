@@ -200,7 +200,10 @@ impl SpriteManager {
             low: r.low,
             high: r.high,
         }));
-        // Derived, never serialized: rebuild from the restored rows.
+        // Derived, never serialized: rebuild from the restored rows
+        // (the mask may hold a stale line's bits — zero it first, since
+        // rebuild no longer fills).
+        self.column_mask.fill(0);
         self.rebuild_column_mask();
         self.rows_scanline = s.rows_scanline;
         self.zero_row_idx = s.zero_row_idx;
@@ -241,6 +244,13 @@ impl SpriteManager {
     /// $2000 control writes, on PPUDATA writes below the pattern-table
     /// boundary, and on reset.
     pub(crate) fn invalidate_rows(&mut self) {
+        // Empty rows cover no columns, so the mask is already zero
+        // (rebuild only sets bits per row): skip the 256-byte fill.
+        if self.rows.is_empty() {
+            self.rows_scanline = None;
+            self.zero_row_idx = None;
+            return;
+        }
         self.rows.clear();
         self.rows_scanline = None;
         self.zero_row_idx = None;
@@ -456,7 +466,10 @@ impl SpriteManager {
     /// Rebuild [`Self::column_mask`] from the current `rows`. Called after
     /// `ensure_rows` fills them and after a save-state restore puts them back.
     fn rebuild_column_mask(&mut self) {
-        self.column_mask.fill(0);
+        // No fill: the mask is zero on entry (dot-0/`$2000`/pattern-write
+        // invalidations zero it with the rows; restore zeroes it before
+        // calling). Re-ORing the same rows is idempotent either way.
+        debug_assert!(self.column_mask.iter().all(|&m| m == 0));
         for (i, row) in self.rows.iter().enumerate() {
             // A row at x=250 spans columns 250..=257; the last two fall off
             // the screen and get no bits.
@@ -608,6 +621,7 @@ impl SpriteManager {
         }
         self.rows_scanline = Some(scanline);
         self.zero_row_idx = None;
+        self.column_mask.fill(0);
         self.rebuild_column_mask();
     }
 
