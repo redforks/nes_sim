@@ -341,11 +341,11 @@ Soft reset (front-panel RESET) preserves the visible screen: the PPU keeps runni
 _Avoid_: blank-vs-preserved as accident, theme reset on power cycle
 
 **Window Zoom**:
-Host-side integer scale N (`--zoom`, 1-8, default 2): the SDL window, the `--output` recording, and the sixel/kitty terminal frames are all `256*N x 240*N`. The PPU stays 1x; SDL scales the 1x frame with one nearest copy while recording/terminal upscale host-side. Overlay icons stay 16px logical (SDL keeps 64px textures; baked paths use `16*N`px).
+Host-side integer scale N (`--zoom`, 1-8, default 2): the SDL window, the `--output` recording, and the sixel/kitty terminal frames all display `256*N x 240*N`. The PPU stays 1x; SDL scales the 1x frame with one nearest copy, recording/sixel upscale host-side into Nx scratch, kitty sends wire 1x `256x240` with `c,r` display rect (terminal linear upscale, blur accepted) and falls back to host-baked Nx when cell size is unknown. Overlay icons stay 16px logical (SDL keeps 64px textures; baked paths use `16*N`px).
 _Avoid_: PPU Zoom, zoom-factor generic
 
 **Presentation Plan**:
-The pure, SDL-free description of what one frame puts on screen: `FramePresentation { bytes, width, height, dst, overlays }`, built by `plan(frame_bytes, overlays, dst_size)` in `nescli::sdl::presentation`. It carries the logical 1x frame's RGBA bytes and dimensions, the destination rect (the whole window), and the overlay placements scaled from logical 1x 256x240 coordinates into destination pixels; consumed by the SDL adapter `FramePresenter`. Playback passes the 1x frame bytes, so SDL scales the logical picture to the window with one nearest copy; the `--output` recording path instead upscales the frame host-side into its own Nx scratch frame (`256*N x 240*N`).
+The pure, SDL-free description of what one frame puts on screen: `FramePresentation { bytes, width, height, dst, overlays }`, built by `plan(frame_bytes, overlays, dst_size)` in `nescli::sdl::presentation`. It carries the logical 1x frame's RGBA bytes and dimensions, the destination rect (the whole window), and the overlay placements scaled from logical 1x 256x240 coordinates into destination pixels; consumed by the SDL adapter `FramePresenter`. Playback passes the 1x frame bytes, so SDL scales the logical picture to the window with one nearest copy; the `--output` recording path instead upscales the frame host-side into its own Nx scratch frame (`256*N x 240*N`). The kitty terminal path likewise passes 1x with a `c,r` display rect for terminal-side upscale; sixel keeps host-baked Nx.
 _Avoid_: render plan, draw plan, frame plan, PPU zoom-factor generic
 
 **Reused Frame Texture**:

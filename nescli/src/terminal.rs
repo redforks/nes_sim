@@ -54,6 +54,9 @@ pub struct TerminalPresenter {
     mode: TerminalVideo,
     width: usize,
     height: usize,
+    /// Kitty terminal-side zoom: `Some((cols, rows))` sends wire 1x with
+    /// `c,r` display rect; `None` sends wire Nx (fallback, sixel, zoom 1).
+    kitty_display: Option<(usize, usize)>,
     // Owns the alternate-screen guard for the life of the run.
     _guard: TerminalGuard,
 }
@@ -64,11 +67,29 @@ impl TerminalPresenter {
             mode,
             width,
             height,
+            kitty_display: None,
             _guard: TerminalGuard::enter(),
         }
     }
 
-    /// Encode one baked Nx frame and write it to stdout with cursor-home.
+    /// Kitty protocol-zoom presenter: wire 1x `256x240`, display `cols x rows`.
+    pub fn new_kitty_scaled(cols: usize, rows: usize) -> Self {
+        Self {
+            mode: TerminalVideo::Kitty,
+            width: FRAME_W,
+            height: FRAME_H,
+            kitty_display: Some((cols, rows)),
+            _guard: TerminalGuard::enter(),
+        }
+    }
+
+    /// True when kitty sends 1x and the terminal scales to Nx.
+    pub fn is_kitty_scaled(&self) -> bool {
+        self.mode == TerminalVideo::Kitty && self.kitty_display.is_some()
+    }
+
+    /// Encode one frame and write it to stdout with cursor-home.
+    /// Sixel and kitty fallback take baked Nx; kitty scaled takes 1x.
     pub fn present(&mut self, frame: &[u8]) {
         debug_assert_eq!(frame.len(), self.width * self.height * 4);
         let mut out = std::io::stdout().lock();
@@ -78,7 +99,11 @@ impl TerminalPresenter {
                 let _ = sixel_encode(frame, self.width, self.height, &mut out);
             }
             TerminalVideo::Kitty => {
-                kitty_present(frame, self.width, self.height, &mut out);
+                if let Some((cols, rows)) = self.kitty_display {
+                    kitty_present_scaled(frame, self.width, self.height, cols, rows, &mut out);
+                } else {
+                    kitty_present(frame, self.width, self.height, &mut out);
+                }
             }
         }
         let _ = out.flush();
@@ -106,6 +131,34 @@ fn png_bytes(frame: &[u8], w: usize, h: usize) -> Vec<u8> {
 }
 
 pub fn kitty_present(frame: &[u8], w: usize, h: usize, out: &mut impl Write) {
+    kitty_present_inner(frame, w, h, None, out);
+}
+
+/// Kitty protocol zoom: wire 1x PNG, terminal scales to `cols x rows` cells.
+/// Same chunking/replacement as [`kitty_present`] plus `C=1,c,r` so the
+/// larger display rect never moves the cursor (frames re-home each time).
+/// Linear-filter upscale in the terminal: blur accepted, pixels not crisp.
+/// Header grows by `,C=1` + `,c=`, `,r=` decimals: buffer is 4096+160.
+///
+/// [`kitty_present`]: fn.kitty_present.html
+pub fn kitty_present_scaled(
+    frame: &[u8],
+    w: usize,
+    h: usize,
+    cols: usize,
+    rows: usize,
+    out: &mut impl Write,
+) {
+    kitty_present_inner(frame, w, h, Some((cols, rows)), out);
+}
+
+fn kitty_present_inner(
+    frame: &[u8],
+    w: usize,
+    h: usize,
+    display: Option<(usize, usize)>,
+    out: &mut impl Write,
+) {
     let png = png_bytes(frame, w, h);
     // Kitty chunked transfer: 4096-byte payloads, m=1 while more follows.
     // Stable image id + placement id so each 60 FPS frame replaces the
@@ -119,27 +172,41 @@ pub fn kitty_present(frame: &[u8], w: usize, h: usize, out: &mut impl Write) {
     // One `write_all` per chunk: the buffer holds [header][payload][ST]
     // contiguously, so the old 3-write sequence (header, payload,
     // terminator) collapses to one. Max first header is 27 + 20 + 3 + 20
-    // + 5 = 75 bytes (`push_decimal_at` caps at 20 digits per dim);
+    // + 5 = 75 bytes unscaled (`push_decimal_at` caps at 20 digits per dim),
+    // +4 (`,C=1`) +3+20 (`,c=`) +3+20 (`,r=`) = ~125 scaled;
     // continuation headers are 7 bytes, payload <= 4096, ST is 2.
     use base64::{
         Engine as _,
         engine::{general_purpose::PAD, simd::Simd},
     };
     let simd = Simd::standard(PAD);
-    let mut enc = [0u8; 4096 + 80];
+    let mut enc = [0u8; 4096 + 160];
     let mut first = true;
     let n_blocks = png.len().div_ceil(3072).max(1);
     for (bi, block) in png.chunks(3072).enumerate() {
         let last = bi + 1 == n_blocks;
         // Header first, straight into the chunk buffer (no `format!`, no
-        // extra writes); byte-identical to the old multi-write sequence.
+        // extra writes); unscaled path stays byte-identical to the old
+        // multi-write sequence.
         let hlen = if first {
             let mut p = 0;
-            enc[p..p + 27].copy_from_slice(b"\x1b_Ga=T,f=100,i=1,p=1,q=2,s=");
-            p += 27;
-            p = push_decimal_at(&mut enc, p, w);
-            enc[p..p + 3].copy_from_slice(b",v=");
-            p = push_decimal_at(&mut enc, p + 3, h);
+            if let Some((cols, rows)) = display {
+                enc[p..p + 31].copy_from_slice(b"\x1b_Ga=T,f=100,i=1,p=1,q=2,C=1,s=");
+                p += 31;
+                p = push_decimal_at(&mut enc, p, w);
+                enc[p..p + 3].copy_from_slice(b",v=");
+                p = push_decimal_at(&mut enc, p + 3, h);
+                enc[p..p + 3].copy_from_slice(b",c=");
+                p = push_decimal_at(&mut enc, p + 3, cols);
+                enc[p..p + 3].copy_from_slice(b",r=");
+                p = push_decimal_at(&mut enc, p + 3, rows);
+            } else {
+                enc[p..p + 27].copy_from_slice(b"\x1b_Ga=T,f=100,i=1,p=1,q=2,s=");
+                p += 27;
+                p = push_decimal_at(&mut enc, p, w);
+                enc[p..p + 3].copy_from_slice(b",v=");
+                p = push_decimal_at(&mut enc, p + 3, h);
+            }
             let tail = if last { b",m=0;" } else { b",m=1;" };
             enc[p..p + 5].copy_from_slice(tail);
             p + 5
@@ -148,7 +215,7 @@ pub fn kitty_present(frame: &[u8], w: usize, h: usize, out: &mut impl Write) {
             7
         };
         // Payload is `ceil(len / 3) * 4` (4096 for full 3072B blocks) after a
-        // <= 75-byte header inside a 4176-byte buffer. SIMD AVX2 needs the
+        // <= ~125-byte header inside a 4256-byte buffer. SIMD AVX2 needs the
         // v3 target; scalar `STANDARD` is ~3x slower here (measured).
         let out_len = block.len().div_ceil(3) * 4;
         let n = simd
@@ -158,6 +225,75 @@ pub fn kitty_present(frame: &[u8], w: usize, h: usize, out: &mut impl Write) {
         let _ = out.write_all(&enc[..hlen + n + 2]);
         first = false;
     }
+}
+
+/// Kitty display rect in cells for `Window Zoom` N: `ceil(256*N/cell_w)` x
+/// `ceil(240*N/cell_h)`. `None` for zoom 1 (native size, no `c,r`) or when
+/// the cell size is unknown: caller falls back to host-baked Nx.
+///
+/// Reads `TIOCGWINSZ` once (call at startup, not per frame); two integer
+/// divides per run, no per-frame cost.
+pub fn kitty_display_cells(zoom: u8) -> Option<(usize, usize)> {
+    if zoom <= 1 {
+        return None;
+    }
+    let (cell_w, cell_h) = terminal_cell_pixels()?;
+    if cell_w == 0 || cell_h == 0 {
+        return None;
+    }
+    let z = zoom as u32;
+    let cols = (FRAME_W as u32 * z).div_ceil(cell_w) as usize;
+    let rows = (FRAME_H as u32 * z).div_ceil(cell_h) as usize;
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    Some((cols, rows))
+}
+
+/// Cell size in pixels from `TIOCGWINSZ`: `(xpixel/cols, ypixel/rows)`.
+/// `None` when stdout is not a tty, the ioctl fails, or the kernel reports
+/// zeros. No `libc` dep: raw `ioctl` with platform `TIOCGWINSZ`.
+#[cfg(unix)]
+fn terminal_cell_pixels() -> Option<(u32, u32)> {
+    #[repr(C)]
+    struct Winsize {
+        ws_row: u16,
+        ws_col: u16,
+        ws_xpixel: u16,
+        ws_ypixel: u16,
+    }
+    #[cfg(target_os = "linux")]
+    const TIOCGWINSZ: u64 = 0x5413;
+    #[cfg(target_os = "macos")]
+    const TIOCGWINSZ: u64 = 0x4008_7468;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    const TIOCGWINSZ: u64 = 0;
+    unsafe extern "C" {
+        fn ioctl(fd: i32, request: u64, ws: *mut Winsize) -> i32;
+    }
+    if TIOCGWINSZ == 0 {
+        return None;
+    }
+    let mut ws = Winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: plain-old-data out-param, stdout fd, read-only ioctl.
+    let rc = unsafe { ioctl(1, TIOCGWINSZ, &mut ws) };
+    if rc != 0 || ws.ws_col == 0 || ws.ws_row == 0 || ws.ws_xpixel == 0 || ws.ws_ypixel == 0 {
+        return None;
+    }
+    Some((
+        ws.ws_xpixel as u32 / ws.ws_col as u32,
+        ws.ws_ypixel as u32 / ws.ws_row as u32,
+    ))
+}
+
+#[cfg(not(unix))]
+fn terminal_cell_pixels() -> Option<(u32, u32)> {
+    None
 }
 
 // --- sixel (216-color web palette, banded RLE) -----------------------------
@@ -730,6 +866,61 @@ mod tests {
             chunks.last().unwrap().0.ends_with(b"m=0"),
             "last chunk must close"
         );
+    }
+
+    #[test]
+    fn kitty_unscaled_header_has_no_display_rect() {
+        let f = solid_frame(1, 2, 3);
+        let mut out = Vec::new();
+        kitty_present(&f, FRAME_W, FRAME_H, &mut out);
+        let chunks = kitty_chunks(&out);
+        let first = &chunks[0].0;
+        let keys: Vec<&[u8]> = first.split(|&b| b == b',').collect();
+        assert!(
+            !keys.iter().any(|k| k.starts_with(b"c=")),
+            "unscaled must not carry c"
+        );
+        assert!(
+            !keys.iter().any(|k| k.starts_with(b"r=")),
+            "unscaled must not carry r"
+        );
+        assert!(
+            !keys.iter().any(|k| *k == b"C=1"),
+            "unscaled must not carry C=1"
+        );
+    }
+
+    #[test]
+    fn kitty_scaled_header_carries_cr_and_no_move() {
+        let f = solid_frame(1, 2, 3);
+        let mut out = Vec::new();
+        kitty_present_scaled(&f, FRAME_W, FRAME_H, 64, 30, &mut out);
+        let chunks = kitty_chunks(&out);
+        assert!(!chunks.is_empty(), "no kitty sequence emitted");
+        let first = &chunks[0].0;
+        for key in [
+            &b"a=T"[..],
+            b"f=100",
+            b"i=1",
+            b"p=1",
+            b"q=2",
+            b"C=1",
+            b"s=256",
+            b"v=240",
+            b"c=64",
+            b"r=30",
+        ] {
+            assert!(
+                first.split(|&b| b == b',').any(|k| k == key),
+                "scaled header missing {key:?}: {first:?}"
+            );
+        }
+        assert!(out.ends_with(b"\x1b\\"), "missing ST terminator");
+    }
+
+    #[test]
+    fn kitty_display_cells_zoom1_is_native() {
+        assert_eq!(kitty_display_cells(1), None, "zoom 1 needs no c,r");
     }
 
     #[test]

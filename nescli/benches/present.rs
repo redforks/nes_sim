@@ -6,9 +6,10 @@
 //!
 //! Fixtures: `solid` is one flat colour (best case for sixel RLE and PNG);
 //! `noisy` is a deterministic x/y gradient (worst case, forces kitty past
-//! one 4096-byte chunk). Both start as 1x 256x240 RGBA; sixel/kitty bench
-//! the Nx baked frame (`Window Zoom`: 1x 256x240, 2x 512x480, 4x 1024x960)
-//! that `NesRender` hands to the terminal presenter.
+//! one 4096-byte chunk). Both start as 1x 256x240 RGBA; sixel benches the Nx
+//! baked frame (`Window Zoom` display Nx). Kitty benches wire 1x 256x240 with
+//! `c,r` display rect (protocol zoom, representative 8x16 cell), except z1
+//! native (no `c,r`); recording/upscale path unchanged.
 //!
 //! Both encoders write into a caller sink, so each bench hands it a fresh
 //! `Vec` per sample via `iter_batched` (sink alloc excluded) to time the
@@ -111,28 +112,51 @@ fn bench_sixel(criterion: &mut Criterion) {
 }
 
 fn bench_kitty(criterion: &mut Criterion) {
+    fn rep_cells(zoom: u8) -> (usize, usize) {
+        // Representative 8x16 cell: same `ceil(Nx/cell)` math as production.
+        let z = zoom as usize;
+        ((256 * z).div_ceil(8), (240 * z).div_ceil(16))
+    }
     let mut group = criterion.benchmark_group("kitty");
     for (name, src) in [("solid", solid_1x()), ("noisy", noisy_1x())] {
+        group.throughput(Throughput::Bytes(src.len() as u64));
         for zoom in ZOOMS {
-            let (baked, w, h) = baked(&src, zoom);
-            group.throughput(Throughput::Bytes(baked.len() as u64));
             group.bench_with_input(
                 BenchmarkId::new(name, format!("z{zoom}")),
                 &zoom,
-                |bench, _| {
-                    bench.iter_batched(
-                        Vec::new,
-                        |mut sink| {
-                            terminal::kitty_present(
-                                black_box(&baked),
-                                black_box(w),
-                                black_box(h),
-                                &mut sink,
-                            );
-                            black_box(sink);
-                        },
-                        BatchSize::SmallInput,
-                    );
+                |bench, &zoom| {
+                    if zoom == 1 {
+                        bench.iter_batched(
+                            Vec::new,
+                            |mut sink| {
+                                terminal::kitty_present(
+                                    black_box(&src),
+                                    black_box(256),
+                                    black_box(240),
+                                    &mut sink,
+                                );
+                                black_box(sink);
+                            },
+                            BatchSize::SmallInput,
+                        );
+                    } else {
+                        let (cols, rows) = rep_cells(zoom);
+                        bench.iter_batched(
+                            Vec::new,
+                            |mut sink| {
+                                terminal::kitty_present_scaled(
+                                    black_box(&src),
+                                    black_box(256),
+                                    black_box(240),
+                                    black_box(cols),
+                                    black_box(rows),
+                                    &mut sink,
+                                );
+                                black_box(sink);
+                            },
+                            BatchSize::SmallInput,
+                        );
+                    }
                 },
             );
         }

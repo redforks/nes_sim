@@ -265,12 +265,14 @@ fn blit_icon(
 }
 
 pub(crate) struct NesRender {
-    /// Zoom factor N (1-8): recording/terminal frames are `256*N x 240*N`.
-    /// PPU stays 1x; SDL scales the 1x frame with one nearest copy.
+    /// Zoom factor N (1-8): recording frames are `256*N x 240*N`; SDL window
+    /// is `256*N x 240*N`; terminal is Nx display (sixel wire Nx, kitty wire
+    /// 1x with `c,r` display rect, fallback wire Nx). PPU stays 1x.
     zoom: u8,
     /// Nx recording frame: raw RGBA pixels fed to ffmpeg (`rw*rh*4` bytes).
-    /// Reused across frames; sent frames cloned for encoder thread. Terminal
-    /// reuses the same scratch and presents it directly (no downsample).
+    /// Reused across frames; sent frames cloned for encoder thread. Sixel
+    /// and kitty-fallback reuse the same scratch; kitty protocol-zoom sends
+    /// 1x straight and never touches it.
     record_scratch: Vec<u8>,
     #[cfg_attr(not(feature = "sdl"), allow(dead_code))]
     canvas: Option<super::SdlCanvas>,
@@ -355,6 +357,15 @@ impl NesRender {
     }
 
     pub(crate) fn set_terminal(&mut self, mode: TerminalVideo) {
+        if mode == TerminalVideo::Kitty
+            && self.zoom > 1
+            && let Some((cols, rows)) = crate::terminal::kitty_display_cells(self.zoom)
+        {
+            // Protocol zoom: wire 1x, terminal scales to Nx. Zero-ioctl
+            // falls through to host-baked Nx below.
+            self.terminal = Some(TerminalPresenter::new_kitty_scaled(cols, rows));
+            return;
+        }
         let (rw, rh) = record_dims(self.zoom);
         self.terminal = Some(TerminalPresenter::new(mode, rw, rh));
     }
@@ -382,19 +393,18 @@ impl NesRender {
         }
 
         let mut baked_clean = false;
-        if self.terminal.is_some() {
-            if self.zoom == 1 {
-                if let Some(ref mut term) = self.terminal {
-                    term.present(frame_bytes);
-                }
+        if let Some(ref mut term) = self.terminal {
+            if term.is_kitty_scaled() {
+                // Protocol zoom: 1x straight in, terminal scales to Nx.
+                term.present(frame_bytes);
+            } else if self.zoom == 1 {
+                term.present(frame_bytes);
             } else {
                 // Clean Nx upscale only, no overlay. Recording adds its own
                 // overlay later.
                 upscale_into(frame_bytes, &mut self.record_scratch, self.zoom);
                 baked_clean = true;
-                if let Some(ref mut term) = self.terminal {
-                    term.present(&self.record_scratch);
-                }
+                term.present(&self.record_scratch);
             }
         }
 
