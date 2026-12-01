@@ -2,8 +2,8 @@ use crate::microcode::fetch_and_decode;
 use crate::view::MachineView;
 use crate::{SystemClock, bus::Bus, mcu::Mcu};
 use microcode::{
-    AOrMemory, CrossPageBehavior, IncDecTarget, InterruptSequences, InterruptWindow, Microcode,
-    OpAfterAddressing,
+    AOrMemory, ColdMicrocode, CrossPageBehavior, IncDecTarget, InterruptSequences, InterruptWindow,
+    Microcode, OpAfterAddressing,
 };
 
 pub(crate) mod microcode;
@@ -687,13 +687,14 @@ impl Cpu {
 
     /// The bus cycle this Microcode would drive as the pending cycle,
     /// resolved against current CPU state. Exec drives every classified
-    /// cycle: `Nop` repeats a PC fetch (the implied-op dummy read), the
+    /// cycle: `Nop` is a true internal no-op (no bus activity), the
     /// zero-page index-add cycle repeats the unindexed read, and the
     /// stack/branch dummy reads drive their hardware addresses.
     pub(crate) fn bus_cycle(&self, mc: Microcode) -> BusCycle {
         match mc {
             // Instruction-stream fetches (opcode, operands, branch offsets,
-            // the JSR high byte) and the implied-op dummy read (`Nop`).
+            // the JSR high byte). `Nop` is a real no-op (internal, no bus
+            // activity) and lives in the internal arm below.
             Microcode::FetchAndDecode
             | Microcode::FetchOnly
             | Microcode::AbsoluteL
@@ -702,14 +703,13 @@ impl Cpu {
             | Microcode::SkipImmediate
             | Microcode::BranchRelative(_)
             | Microcode::ImmediateWithOp(_)
-            | Microcode::AlrImmediate
-            | Microcode::AncImmediate
-            | Microcode::ArrImmediate
-            | Microcode::AxsImmediate
-            | Microcode::AneImmediate
-            | Microcode::LaxImmediate
-            | Microcode::LoadPcAbsoluteH
-            | Microcode::Nop => BusCycle::Read(ReadAddress::ProgramCounter),
+            | Microcode::Cold(ColdMicrocode::AlrImmediate)
+            | Microcode::Cold(ColdMicrocode::AncImmediate)
+            | Microcode::Cold(ColdMicrocode::ArrImmediate)
+            | Microcode::Cold(ColdMicrocode::AxsImmediate)
+            | Microcode::Cold(ColdMicrocode::AneImmediate)
+            | Microcode::Cold(ColdMicrocode::LaxImmediate)
+            | Microcode::LoadPcAbsoluteH => BusCycle::Read(ReadAddress::ProgramCounter),
             // Immediate-mode operand fetch.
             Microcode::LoadR(ValueSource::Immediate, _) => {
                 BusCycle::Read(ReadAddress::ProgramCounter)
@@ -759,8 +759,10 @@ impl Cpu {
             | Microcode::LoadR(ValueSource::Mem, _)
             | Microcode::LoadIntoAlu(_)
             | Microcode::IndexedL(_)
-            | Microcode::Lax(_)
-            | Microcode::Las => BusCycle::Read(ReadAddress::Latch(self.ab.get())),
+            | Microcode::Cold(ColdMicrocode::Lax(_))
+            | Microcode::Cold(ColdMicrocode::Las) => {
+                BusCycle::Read(ReadAddress::Latch(self.ab.get()))
+            }
             // ALU operand reads; the immediate payload (never built into
             // sequences) classifies as its mode's fetch.
             Microcode::Adc(src)
@@ -781,17 +783,17 @@ impl Cpu {
             // (first write of the old value, second of the new).
             Microcode::StoreR(..)
             | Microcode::StoreAlu(..)
-            | Microcode::Shx
-            | Microcode::Shy
-            | Microcode::Sha
-            | Microcode::Tas
-            | Microcode::Sax(_)
-            | Microcode::Rla(_)
-            | Microcode::Dcp(_)
-            | Microcode::Isc(_)
-            | Microcode::Rra(_)
-            | Microcode::Slo(_)
-            | Microcode::Sre(_)
+            | Microcode::Cold(ColdMicrocode::Shx)
+            | Microcode::Cold(ColdMicrocode::Shy)
+            | Microcode::Cold(ColdMicrocode::Sha)
+            | Microcode::Cold(ColdMicrocode::Tas)
+            | Microcode::Cold(ColdMicrocode::Sax(_))
+            | Microcode::Cold(ColdMicrocode::Rla(_))
+            | Microcode::Cold(ColdMicrocode::Dcp(_))
+            | Microcode::Cold(ColdMicrocode::Isc(_))
+            | Microcode::Cold(ColdMicrocode::Rra(_))
+            | Microcode::Cold(ColdMicrocode::Slo(_))
+            | Microcode::Cold(ColdMicrocode::Sre(_))
             | Microcode::PushStatus { .. }
             | Microcode::PushStack(_)
             | Microcode::Asl(AOrMemory::Memory, _)
@@ -802,7 +804,7 @@ impl Cpu {
                 BusCycle::Write
             }
             // Purely internal cycles: flags, transfers, register INC/DEC,
-            // the ALU shift/rotate step, JAM.
+            // the ALU shift/rotate step, JAM, and the true no-op `Nop`.
             Microcode::Asl(AOrMemory::Accumulator, _)
             | Microcode::Lsr(AOrMemory::Accumulator, _)
             | Microcode::Rol(AOrMemory::Accumulator, _)
@@ -820,7 +822,8 @@ impl Cpu {
             | Microcode::IncPc
             | Microcode::UpdateAFromAlu
             | Microcode::SkipDetectInterrupt
-            | Microcode::Kill => BusCycle::Internal,
+            | Microcode::Nop
+            | Microcode::Cold(ColdMicrocode::Kill) => BusCycle::Internal,
         }
     }
 
@@ -1384,12 +1387,11 @@ impl Cpu {
         // capacity. Truncation matches the old `extend_back` overflow
         // path (unreachable: sequences fit the capacity-8 window).
         debug_assert!(self.microcode_pos == self.microcode_len);
-        self.microcode_pos = 0;
-        self.microcode_len = 0;
-        let n = microcodes.len().min(8);
         debug_assert!(microcodes.len() <= 8);
+        let n = microcodes.len();
         self.microcode_buf[..n].copy_from_slice(microcodes);
         self.microcode_len = n as u8;
+        self.microcode_pos = 0;
     }
 
     /// Arm the recognition window of an interrupt sequence about to run.

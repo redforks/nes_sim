@@ -28,8 +28,8 @@ use crate::{
     cpu::{
         InterruptType, InterruptWindowTag, Register, ValueSource,
         microcode::{
-            AOrMemory, BranchTest, CrossPageBehavior, ImmediateOp, IncDecTarget, Microcode,
-            OpAfterAddressing, PushTarget, TransferDirection,
+            AOrMemory, BranchTest, ColdMicrocode, CrossPageBehavior, ImmediateOp, IncDecTarget,
+            Microcode, OpAfterAddressing, PushTarget, TransferDirection,
         },
     },
     dma_bus::DmaBusState,
@@ -633,10 +633,10 @@ fn encode_microcode(m: &Microcode) -> String {
         Microcode::LoadIntoAlu(v) => {
             format!("LoadIntoAlu({})", encode_value_source(*v))
         }
-        Microcode::Shx => "Shx".to_string(),
-        Microcode::Shy => "Shy".to_string(),
-        Microcode::Sha => "Sha".to_string(),
-        Microcode::Tas => "Tas".to_string(),
+        Microcode::Cold(ColdMicrocode::Shx) => "Shx".to_string(),
+        Microcode::Cold(ColdMicrocode::Shy) => "Shy".to_string(),
+        Microcode::Cold(ColdMicrocode::Sha) => "Sha".to_string(),
+        Microcode::Cold(ColdMicrocode::Tas) => "Tas".to_string(),
         Microcode::ImmediateWithOp(op) => {
             format!("ImmediateWithOp({})", encode_immediate_op(*op))
         }
@@ -648,9 +648,9 @@ fn encode_microcode(m: &Microcode) -> String {
         Microcode::Ora(v) => format!("Ora({})", encode_value_source(*v)),
         Microcode::Eor(v) => format!("Eor({})", encode_value_source(*v)),
         Microcode::And(v) => format!("And({})", encode_value_source(*v)),
-        Microcode::AneImmediate => "AneImmediate".to_string(),
-        Microcode::LaxImmediate => "LaxImmediate".to_string(),
-        Microcode::Las => "Las".to_string(),
+        Microcode::Cold(ColdMicrocode::AneImmediate) => "AneImmediate".to_string(),
+        Microcode::Cold(ColdMicrocode::LaxImmediate) => "LaxImmediate".to_string(),
+        Microcode::Cold(ColdMicrocode::Las) => "Las".to_string(),
         Microcode::Bit(v) => format!("Bit({})", encode_value_source(*v)),
         Microcode::Asl(a, v) => format!(
             "Asl({},{})",
@@ -672,18 +672,18 @@ fn encode_microcode(m: &Microcode) -> String {
             encode_a_or_memory(*a),
             encode_value_source(*v)
         ),
-        Microcode::AlrImmediate => "AlrImmediate".to_string(),
-        Microcode::AncImmediate => "AncImmediate".to_string(),
-        Microcode::ArrImmediate => "ArrImmediate".to_string(),
-        Microcode::AxsImmediate => "AxsImmediate".to_string(),
-        Microcode::Lax(v) => format!("Lax({})", encode_value_source(*v)),
-        Microcode::Sax(v) => format!("Sax({})", encode_value_source(*v)),
-        Microcode::Rla(v) => format!("Rla({})", encode_value_source(*v)),
-        Microcode::Dcp(v) => format!("Dcp({})", encode_value_source(*v)),
-        Microcode::Isc(v) => format!("Isc({})", encode_value_source(*v)),
-        Microcode::Rra(v) => format!("Rra({})", encode_value_source(*v)),
-        Microcode::Slo(v) => format!("Slo({})", encode_value_source(*v)),
-        Microcode::Sre(v) => format!("Sre({})", encode_value_source(*v)),
+        Microcode::Cold(ColdMicrocode::AlrImmediate) => "AlrImmediate".to_string(),
+        Microcode::Cold(ColdMicrocode::AncImmediate) => "AncImmediate".to_string(),
+        Microcode::Cold(ColdMicrocode::ArrImmediate) => "ArrImmediate".to_string(),
+        Microcode::Cold(ColdMicrocode::AxsImmediate) => "AxsImmediate".to_string(),
+        Microcode::Cold(ColdMicrocode::Lax(v)) => format!("Lax({})", encode_value_source(*v)),
+        Microcode::Cold(ColdMicrocode::Sax(v)) => format!("Sax({})", encode_value_source(*v)),
+        Microcode::Cold(ColdMicrocode::Rla(v)) => format!("Rla({})", encode_value_source(*v)),
+        Microcode::Cold(ColdMicrocode::Dcp(v)) => format!("Dcp({})", encode_value_source(*v)),
+        Microcode::Cold(ColdMicrocode::Isc(v)) => format!("Isc({})", encode_value_source(*v)),
+        Microcode::Cold(ColdMicrocode::Rra(v)) => format!("Rra({})", encode_value_source(*v)),
+        Microcode::Cold(ColdMicrocode::Slo(v)) => format!("Slo({})", encode_value_source(*v)),
+        Microcode::Cold(ColdMicrocode::Sre(v)) => format!("Sre({})", encode_value_source(*v)),
         Microcode::IndexedHAndJump => "IndexedHAndJump".to_string(),
         Microcode::SetFlag(f) => format!("SetFlag({})", encode_flag(*f)),
         Microcode::ClearFlag(f) => format!("ClearFlag({})", encode_flag(*f)),
@@ -702,7 +702,7 @@ fn encode_microcode(m: &Microcode) -> String {
         Microcode::PushStack(t) => format!("PushStack({})", encode_push_target(*t)),
         Microcode::PopStack => "PopStack".to_string(),
         Microcode::UpdateAFromAlu => "UpdateAFromAlu".to_string(),
-        Microcode::Kill => "Kill".to_string(),
+        Microcode::Cold(ColdMicrocode::Kill) => "Kill".to_string(),
         Microcode::LoadResetPcL => "LoadResetPcL".to_string(),
         Microcode::LoadResetPcH => "LoadResetPcH".to_string(),
         Microcode::LoadNmiPcL => "LoadNmiPcL".to_string(),
@@ -810,19 +810,19 @@ fn decode_microcode(s: &str) -> Result<Microcode, SaveError> {
         )?)?)),
         "Shx" => {
             no_args(name, &args, s)?;
-            Ok(Microcode::Shx)
+            Ok(Microcode::Cold(ColdMicrocode::Shx))
         }
         "Shy" => {
             no_args(name, &args, s)?;
-            Ok(Microcode::Shy)
+            Ok(Microcode::Cold(ColdMicrocode::Shy))
         }
         "Sha" => {
             no_args(name, &args, s)?;
-            Ok(Microcode::Sha)
+            Ok(Microcode::Cold(ColdMicrocode::Sha))
         }
         "Tas" => {
             no_args(name, &args, s)?;
-            Ok(Microcode::Tas)
+            Ok(Microcode::Cold(ColdMicrocode::Tas))
         }
         "ImmediateWithOp" => Ok(Microcode::ImmediateWithOp(decode_immediate_op(&one_arg(
             name, &args, s,
@@ -853,15 +853,15 @@ fn decode_microcode(s: &str) -> Result<Microcode, SaveError> {
         )?)?)),
         "AneImmediate" => {
             no_args(name, &args, s)?;
-            Ok(Microcode::AneImmediate)
+            Ok(Microcode::Cold(ColdMicrocode::AneImmediate))
         }
         "LaxImmediate" => {
             no_args(name, &args, s)?;
-            Ok(Microcode::LaxImmediate)
+            Ok(Microcode::Cold(ColdMicrocode::LaxImmediate))
         }
         "Las" => {
             no_args(name, &args, s)?;
-            Ok(Microcode::Las)
+            Ok(Microcode::Cold(ColdMicrocode::Las))
         }
         "Bit" => Ok(Microcode::Bit(decode_value_source(&one_arg(
             name, &args, s,
@@ -896,44 +896,44 @@ fn decode_microcode(s: &str) -> Result<Microcode, SaveError> {
         }
         "AlrImmediate" => {
             no_args(name, &args, s)?;
-            Ok(Microcode::AlrImmediate)
+            Ok(Microcode::Cold(ColdMicrocode::AlrImmediate))
         }
         "AncImmediate" => {
             no_args(name, &args, s)?;
-            Ok(Microcode::AncImmediate)
+            Ok(Microcode::Cold(ColdMicrocode::AncImmediate))
         }
         "ArrImmediate" => {
             no_args(name, &args, s)?;
-            Ok(Microcode::ArrImmediate)
+            Ok(Microcode::Cold(ColdMicrocode::ArrImmediate))
         }
         "AxsImmediate" => {
             no_args(name, &args, s)?;
-            Ok(Microcode::AxsImmediate)
+            Ok(Microcode::Cold(ColdMicrocode::AxsImmediate))
         }
-        "Lax" => Ok(Microcode::Lax(decode_value_source(&one_arg(
-            name, &args, s,
-        )?)?)),
-        "Sax" => Ok(Microcode::Sax(decode_value_source(&one_arg(
-            name, &args, s,
-        )?)?)),
-        "Rla" => Ok(Microcode::Rla(decode_value_source(&one_arg(
-            name, &args, s,
-        )?)?)),
-        "Dcp" => Ok(Microcode::Dcp(decode_value_source(&one_arg(
-            name, &args, s,
-        )?)?)),
-        "Isc" => Ok(Microcode::Isc(decode_value_source(&one_arg(
-            name, &args, s,
-        )?)?)),
-        "Rra" => Ok(Microcode::Rra(decode_value_source(&one_arg(
-            name, &args, s,
-        )?)?)),
-        "Slo" => Ok(Microcode::Slo(decode_value_source(&one_arg(
-            name, &args, s,
-        )?)?)),
-        "Sre" => Ok(Microcode::Sre(decode_value_source(&one_arg(
-            name, &args, s,
-        )?)?)),
+        "Lax" => Ok(Microcode::Cold(ColdMicrocode::Lax(decode_value_source(
+            &one_arg(name, &args, s)?,
+        )?))),
+        "Sax" => Ok(Microcode::Cold(ColdMicrocode::Sax(decode_value_source(
+            &one_arg(name, &args, s)?,
+        )?))),
+        "Rla" => Ok(Microcode::Cold(ColdMicrocode::Rla(decode_value_source(
+            &one_arg(name, &args, s)?,
+        )?))),
+        "Dcp" => Ok(Microcode::Cold(ColdMicrocode::Dcp(decode_value_source(
+            &one_arg(name, &args, s)?,
+        )?))),
+        "Isc" => Ok(Microcode::Cold(ColdMicrocode::Isc(decode_value_source(
+            &one_arg(name, &args, s)?,
+        )?))),
+        "Rra" => Ok(Microcode::Cold(ColdMicrocode::Rra(decode_value_source(
+            &one_arg(name, &args, s)?,
+        )?))),
+        "Slo" => Ok(Microcode::Cold(ColdMicrocode::Slo(decode_value_source(
+            &one_arg(name, &args, s)?,
+        )?))),
+        "Sre" => Ok(Microcode::Cold(ColdMicrocode::Sre(decode_value_source(
+            &one_arg(name, &args, s)?,
+        )?))),
         "IndexedHAndJump" => {
             no_args(name, &args, s)?;
             Ok(Microcode::IndexedHAndJump)
@@ -993,7 +993,7 @@ fn decode_microcode(s: &str) -> Result<Microcode, SaveError> {
         }
         "Kill" => {
             no_args(name, &args, s)?;
-            Ok(Microcode::Kill)
+            Ok(Microcode::Cold(ColdMicrocode::Kill))
         }
         "LoadResetPcL" => {
             no_args(name, &args, s)?;
