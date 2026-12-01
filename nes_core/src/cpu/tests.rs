@@ -1,6 +1,6 @@
 use super::microcode::{
-    BranchTest, CrossPageBehavior, ImmediateOp, OpAfterAddressing, PushTarget, TransferDirection,
-    build_opcode_table, opcode,
+    BranchTest, ColdMicrocode, CrossPageBehavior, ImmediateOp, OpAfterAddressing, PushTarget,
+    TransferDirection, build_opcode_table, opcode,
 };
 use super::*;
 use crate::test_utils::MockMcu;
@@ -4642,7 +4642,7 @@ fn las_cross_refetch_reads_the_latch() {
     // latch there. Exec performs that read via `load_alu`, and the
     // projection classifies the cycle as Read(Latch).
     let mut cpu = classification_cpu();
-    pending(&mut cpu, Microcode::Las);
+    pending(&mut cpu, Microcode::cold(ColdMicrocode::Las));
     assert_eq!(cpu.dma_halt_bus_addr(), Some(STUB_AB));
 }
 
@@ -4715,9 +4715,9 @@ fn nop_zero_page_x_reads_base_then_effective() {
 //
 // Sequence-context note (ADR-0007): the NOP-addr modes (0x04/0x0C/0x14/…)
 // were restructured to end in `LoadIntoAlu` so the classifier's Read(Latch)
-// matches exec. `Nop` itself classifies as BC_PC and is exact for implied
-// ops, stack ops, branch add cycles and the RESET dead cycles; stage-2
-// unification makes exec drive those cycles too.
+// matches exec. `Microcode::Nop` itself is a true internal no-op (no bus
+// activity): it covers implied ops, stack ops, branch add cycles and the
+// RESET dead cycles; exec drives nothing on those cycles.
 
 #[test]
 fn taken_branch_page_cross_fixup_reads_fault_address() {
@@ -4759,7 +4759,7 @@ const GOLDEN_BUS_CYCLE: [&[BusCycle]; 256] = [
     &[BC_PC, BC_AB],                              // 0x05
     &[BC_PC, BC_AB, BC_W, BC_W],                  // 0x06
     &[BC_PC, BC_AB, BC_W, BC_W],                  // 0x07
-    &[BC_PC, BC_W],                               // 0x08
+    &[BC_I, BC_W],                                // 0x08
     &[BC_PC],                                     // 0x09
     &[BC_I],                                      // 0x0A
     &[BC_PC],                                     // 0x0B
@@ -4777,13 +4777,13 @@ const GOLDEN_BUS_CYCLE: [&[BusCycle]; 256] = [
     &[BC_PC, BC_AB, BC_AB, BC_W, BC_W],           // 0x17
     &[BC_I],                                      // 0x18
     &[BC_PC, BC_PC, BC_AB],                       // 0x19
-    &[BC_PC],                                     // 0x1A
+    &[BC_I],                                      // 0x1A
     &[BC_PC, BC_PC, BC_AB, BC_AB, BC_W, BC_W],    // 0x1B
     &[BC_PC, BC_PC, BC_AB],                       // 0x1C
     &[BC_PC, BC_PC, BC_AB],                       // 0x1D
     &[BC_PC, BC_PC, BC_AB, BC_AB, BC_W, BC_W],    // 0x1E
     &[BC_PC, BC_PC, BC_AB, BC_AB, BC_W, BC_W],    // 0x1F
-    &[BC_PC, BC_PC, BC_W, BC_W, BC_PC],           // 0x20
+    &[BC_PC, BC_I, BC_W, BC_W, BC_PC],            // 0x20
     &[BC_PC, BC_AB, BC_AB, BC_AB_INC, BC_AB],     // 0x21
     &[BC_I],                                      // 0x22
     &[BC_PC, BC_AB, BC_AB, BC_AB_INC, BC_AB, BC_W, BC_W], // 0x23
@@ -4791,7 +4791,7 @@ const GOLDEN_BUS_CYCLE: [&[BusCycle]; 256] = [
     &[BC_PC, BC_AB],                              // 0x25
     &[BC_PC, BC_AB, BC_W, BC_W],                  // 0x26
     &[BC_PC, BC_AB, BC_W, BC_W],                  // 0x27
-    &[BC_PC, BC_STK_DUMMY, BC_STK],               // 0x28
+    &[BC_I, BC_STK_DUMMY, BC_STK],                // 0x28
     &[BC_PC],                                     // 0x29
     &[BC_I],                                      // 0x2A
     &[BC_PC],                                     // 0x2B
@@ -4809,7 +4809,7 @@ const GOLDEN_BUS_CYCLE: [&[BusCycle]; 256] = [
     &[BC_PC, BC_AB, BC_AB, BC_W, BC_W],           // 0x37
     &[BC_I],                                      // 0x38
     &[BC_PC, BC_PC, BC_AB],                       // 0x39
-    &[BC_PC],                                     // 0x3A
+    &[BC_I],                                      // 0x3A
     &[BC_PC, BC_PC, BC_AB, BC_AB, BC_W, BC_W],    // 0x3B
     &[BC_PC, BC_PC, BC_AB],                       // 0x3C
     &[BC_PC, BC_PC, BC_AB],                       // 0x3D
@@ -4823,7 +4823,7 @@ const GOLDEN_BUS_CYCLE: [&[BusCycle]; 256] = [
     &[BC_PC, BC_AB],                              // 0x45
     &[BC_PC, BC_AB, BC_W, BC_W],                  // 0x46
     &[BC_PC, BC_AB, BC_W, BC_W],                  // 0x47
-    &[BC_PC, BC_W],                               // 0x48
+    &[BC_I, BC_W],                                // 0x48
     &[BC_PC],                                     // 0x49
     &[BC_I],                                      // 0x4A
     &[BC_PC],                                     // 0x4B
@@ -4841,7 +4841,7 @@ const GOLDEN_BUS_CYCLE: [&[BusCycle]; 256] = [
     &[BC_PC, BC_AB, BC_AB, BC_W, BC_W],           // 0x57
     &[BC_I],                                      // 0x58
     &[BC_PC, BC_PC, BC_AB],                       // 0x59
-    &[BC_PC],                                     // 0x5A
+    &[BC_I],                                      // 0x5A
     &[BC_PC, BC_PC, BC_AB, BC_AB, BC_W, BC_W],    // 0x5B
     &[BC_PC, BC_PC, BC_AB],                       // 0x5C
     &[BC_PC, BC_PC, BC_AB],                       // 0x5D
@@ -4855,7 +4855,7 @@ const GOLDEN_BUS_CYCLE: [&[BusCycle]; 256] = [
     &[BC_PC, BC_AB],                              // 0x65
     &[BC_PC, BC_AB, BC_W, BC_W],                  // 0x66
     &[BC_PC, BC_AB, BC_W, BC_W],                  // 0x67
-    &[BC_PC, BC_STK, BC_I],                       // 0x68
+    &[BC_I, BC_STK, BC_I],                        // 0x68
     &[BC_PC],                                     // 0x69
     &[BC_I],                                      // 0x6A
     &[BC_PC],                                     // 0x6B
@@ -4873,7 +4873,7 @@ const GOLDEN_BUS_CYCLE: [&[BusCycle]; 256] = [
     &[BC_PC, BC_AB, BC_AB, BC_W, BC_W],           // 0x77
     &[BC_I],                                      // 0x78
     &[BC_PC, BC_PC, BC_AB],                       // 0x79
-    &[BC_PC],                                     // 0x7A
+    &[BC_I],                                      // 0x7A
     &[BC_PC, BC_PC, BC_AB, BC_AB, BC_W, BC_W],    // 0x7B
     &[BC_PC, BC_PC, BC_AB],                       // 0x7C
     &[BC_PC, BC_PC, BC_AB],                       // 0x7D
@@ -4969,7 +4969,7 @@ const GOLDEN_BUS_CYCLE: [&[BusCycle]; 256] = [
     &[BC_PC, BC_AB, BC_AB, BC_W, BC_W],           // 0xD7
     &[BC_I],                                      // 0xD8
     &[BC_PC, BC_PC, BC_AB],                       // 0xD9
-    &[BC_PC],                                     // 0xDA
+    &[BC_I],                                      // 0xDA
     &[BC_PC, BC_PC, BC_AB, BC_AB, BC_W, BC_W],    // 0xDB
     &[BC_PC, BC_PC, BC_AB],                       // 0xDC
     &[BC_PC, BC_PC, BC_AB],                       // 0xDD
@@ -4985,7 +4985,7 @@ const GOLDEN_BUS_CYCLE: [&[BusCycle]; 256] = [
     &[BC_PC, BC_AB, BC_W, BC_W],                  // 0xE7
     &[BC_I],                                      // 0xE8
     &[BC_PC],                                     // 0xE9
-    &[BC_PC],                                     // 0xEA
+    &[BC_I],                                      // 0xEA
     &[BC_PC],                                     // 0xEB
     &[BC_PC, BC_PC, BC_AB],                       // 0xEC
     &[BC_PC, BC_PC, BC_AB],                       // 0xED
@@ -5001,7 +5001,7 @@ const GOLDEN_BUS_CYCLE: [&[BusCycle]; 256] = [
     &[BC_PC, BC_AB, BC_AB, BC_W, BC_W],           // 0xF7
     &[BC_I],                                      // 0xF8
     &[BC_PC, BC_PC, BC_AB],                       // 0xF9
-    &[BC_PC],                                     // 0xFA
+    &[BC_I],                                      // 0xFA
     &[BC_PC, BC_PC, BC_AB, BC_AB, BC_W, BC_W],    // 0xFB
     &[BC_PC, BC_PC, BC_AB],                       // 0xFC
     &[BC_PC, BC_PC, BC_AB],                       // 0xFD
@@ -5010,10 +5010,10 @@ const GOLDEN_BUS_CYCLE: [&[BusCycle]; 256] = [
 ];
 
 const GOLDEN_INTERRUPT_BUS_CYCLE: [&[BusCycle]; 4] = [
-    &[BC_PC, BC_PC, BC_PC, BC_PC, BC_PC, BC_PC, BC_V_RL, BC_V_RH], // RESET
-    &[BC_PC, BC_PC, BC_W, BC_W, BC_W, BC_V_NL, BC_V_NH],           // NMI
-    &[BC_PC, BC_PC, BC_W, BC_W, BC_W, BC_V_IL, BC_V_IH],           // IRQ
-    &[BC_PC, BC_W, BC_W, BC_W, BC_V_IL, BC_V_IH],                  // BRK
+    &[BC_I, BC_I, BC_I, BC_I, BC_I, BC_I, BC_V_RL, BC_V_RH], // RESET
+    &[BC_PC, BC_PC, BC_W, BC_W, BC_W, BC_V_NL, BC_V_NH],     // NMI
+    &[BC_PC, BC_PC, BC_W, BC_W, BC_W, BC_V_IL, BC_V_IH],     // IRQ
+    &[BC_PC, BC_W, BC_W, BC_W, BC_V_IL, BC_V_IH],            // BRK
 ];
 
 #[test]
@@ -5070,10 +5070,10 @@ fn interrupt_sequences_bus_cycle_matches_golden() {
 fn bus_cycle_invariants() {
     let cpu = classification_cpu();
 
-    // Nop is the hardware dummy read at PC (implied ops, stack ops, branch
-    // add cycles, RESET dead cycles) — pinned explicitly so a fetch-arm
-    // grouping can never silently absorb it.
-    assert_eq!(cpu.bus_cycle(Microcode::Nop), BC_PC);
+    // Nop is a true no-op (internal, no bus activity): implied-op padding,
+    // stack-op padding, JSR cycle 3, branch add cycles, RESET dead cycles.
+    // Pinned explicitly so a fetch-arm grouping can never silently absorb it.
+    assert_eq!(cpu.bus_cycle(Microcode::Nop), BC_I);
 
     // Fixed reads are exactly the six interrupt vector constants.
     let vectors = [0xFFFA, 0xFFFB, 0xFFFC, 0xFFFD, 0xFFFE, 0xFFFF];

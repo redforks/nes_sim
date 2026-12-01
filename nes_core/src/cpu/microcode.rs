@@ -359,7 +359,7 @@ pub(crate) const fn build_opcode_table() -> [ArrayVec<[Microcode; 7]>; 256] {
     use Register::*;
     use opcode::*;
 
-    let mut r = [ArrayVec::from_array_empty([Microcode::Kill; 7]); 256];
+    let mut r = [ArrayVec::from_array_empty([Microcode::Cold(ColdMicrocode::Kill); 7]); 256];
     r[AND_IMMEDIATE as usize] = microcode_arr!(ImmediateWithOp(ImmediateOp::And));
     r[AND_ZERO_PAGE as usize] = zero_page_op(And(ValueSource::ZeroPage));
     r[AND_ZERO_PAGE_X as usize] = zero_page_x_op(And(ValueSource::ZeroPage));
@@ -526,18 +526,18 @@ pub(crate) const fn build_opcode_table() -> [ArrayVec<[Microcode; 7]>; 256] {
         absolute_indexed_x_op(OpAfterAddressing::Nop, CrossPageBehavior::FirstClock);
     r[NOP_ABSOLUTE_INDEXED_X6 as usize] =
         absolute_indexed_x_op(OpAfterAddressing::Nop, CrossPageBehavior::FirstClock);
-    r[KIL1 as usize] = microcode_arr!(Kill);
-    r[KIL2 as usize] = microcode_arr!(Kill);
-    r[KIL3 as usize] = microcode_arr!(Kill);
-    r[KIL4 as usize] = microcode_arr!(Kill);
-    r[KIL5 as usize] = microcode_arr!(Kill);
-    r[KIL6 as usize] = microcode_arr!(Kill);
-    r[KIL7 as usize] = microcode_arr!(Kill);
-    r[KIL8 as usize] = microcode_arr!(Kill);
-    r[KIL9 as usize] = microcode_arr!(Kill);
-    r[KIL10 as usize] = microcode_arr!(Kill);
-    r[KIL11 as usize] = microcode_arr!(Kill);
-    r[KIL12 as usize] = microcode_arr!(Kill);
+    r[KIL1 as usize] = microcode_arr!(Cold(ColdMicrocode::Kill));
+    r[KIL2 as usize] = microcode_arr!(Cold(ColdMicrocode::Kill));
+    r[KIL3 as usize] = microcode_arr!(Cold(ColdMicrocode::Kill));
+    r[KIL4 as usize] = microcode_arr!(Cold(ColdMicrocode::Kill));
+    r[KIL5 as usize] = microcode_arr!(Cold(ColdMicrocode::Kill));
+    r[KIL6 as usize] = microcode_arr!(Cold(ColdMicrocode::Kill));
+    r[KIL7 as usize] = microcode_arr!(Cold(ColdMicrocode::Kill));
+    r[KIL8 as usize] = microcode_arr!(Cold(ColdMicrocode::Kill));
+    r[KIL9 as usize] = microcode_arr!(Cold(ColdMicrocode::Kill));
+    r[KIL10 as usize] = microcode_arr!(Cold(ColdMicrocode::Kill));
+    r[KIL11 as usize] = microcode_arr!(Cold(ColdMicrocode::Kill));
+    r[KIL12 as usize] = microcode_arr!(Cold(ColdMicrocode::Kill));
     r[BRK as usize] = InterruptSequences::BRK;
     r[SBC_IMMEDIATE as usize] = microcode_arr!(ImmediateWithOp(ImmediateOp::Sbc));
     r[USBC as usize] = microcode_arr!(ImmediateWithOp(ImmediateOp::Sbc));
@@ -654,19 +654,20 @@ pub(crate) const fn build_opcode_table() -> [ArrayVec<[Microcode; 7]>; 256] {
     r[EOR_INDEXED_INDIRECT as usize] = indexed_indirect_op(Eor(ValueSource::Mem));
     r[EOR_INDIRECT_INDEXED as usize] =
         indirect_indexed_op(OpAfterAddressing::Eor, CrossPageBehavior::FirstClock);
-    r[ALR as usize] = microcode_arr!(AlrImmediate);
-    r[ANE as usize] = microcode_arr!(AneImmediate);
-    r[ANC as usize] = microcode_arr!(AncImmediate);
-    r[ANC1 as usize] = microcode_arr!(AncImmediate);
-    r[ANC2 as usize] = microcode_arr!(AncImmediate);
-    r[ARR as usize] = microcode_arr!(ArrImmediate);
-    r[AXS as usize] = microcode_arr!(AxsImmediate);
+    r[ALR as usize] = microcode_arr!(Cold(ColdMicrocode::AlrImmediate));
+    r[ANE as usize] = microcode_arr!(Cold(ColdMicrocode::AneImmediate));
+    r[ANC as usize] = microcode_arr!(Cold(ColdMicrocode::AncImmediate));
+    r[ANC1 as usize] = microcode_arr!(Cold(ColdMicrocode::AncImmediate));
+    r[ANC2 as usize] = microcode_arr!(Cold(ColdMicrocode::AncImmediate));
+    r[ARR as usize] = microcode_arr!(Cold(ColdMicrocode::ArrImmediate));
+    r[AXS as usize] = microcode_arr!(Cold(ColdMicrocode::AxsImmediate));
     // LAX immediate should be a two-cycle instruction: FetchAndDecode + LaxImmediate
     // Make the immediate microcode a single micro-op (LaxImmediate) so total cycles = 2
-    r[LAX_IMMEDIATE as usize] = microcode_arr!(LaxImmediate);
-    r[LAX_ZERO_PAGE as usize] = microcode_arr!(ZeroPage, Lax(ValueSource::ZeroPage));
-    r[LAX_ZERO_PAGE_Y as usize] = zero_page_y_op(Lax(ValueSource::ZeroPage));
-    r[LAX_ABSOLUTE as usize] = absolute_op(Lax(ValueSource::Mem));
+    r[LAX_IMMEDIATE as usize] = microcode_arr!(Cold(ColdMicrocode::LaxImmediate));
+    r[LAX_ZERO_PAGE as usize] =
+        microcode_arr!(ZeroPage, Cold(ColdMicrocode::Lax(ValueSource::ZeroPage)));
+    r[LAX_ZERO_PAGE_Y as usize] = zero_page_y_op(Cold(ColdMicrocode::Lax(ValueSource::ZeroPage)));
+    r[LAX_ABSOLUTE as usize] = absolute_op(Cold(ColdMicrocode::Lax(ValueSource::Mem)));
     r[LAX_ABSOLUTE_INDEXED_Y as usize] = microcode_arr!(
         AbsoluteL,
         AbsoluteH,
@@ -683,20 +684,28 @@ pub(crate) const fn build_opcode_table() -> [ArrayVec<[Microcode; 7]>; 256] {
             first_clock: CrossPageBehavior::FirstClock
         }
     );
-    r[LAX_INDEXED_INDIRECT as usize] = indexed_indirect_op(Lax(ValueSource::Mem));
+    r[LAX_INDEXED_INDIRECT as usize] =
+        indexed_indirect_op(Cold(ColdMicrocode::Lax(ValueSource::Mem)));
     r[LAX_INDIRECT_INDEXED as usize] =
         indirect_indexed_op(OpAfterAddressing::Lax, CrossPageBehavior::FirstClock);
-    r[SAX_ZERO_PAGE as usize] = microcode_arr!(ZeroPage, Sax(ValueSource::ZeroPage));
-    r[SAX_ZERO_PAGE_Y as usize] = zero_page_y_op(Sax(ValueSource::ZeroPage));
-    r[SAX_ABSOLUTE as usize] = absolute_op(Sax(ValueSource::Mem));
-    r[SAX_INDEXED_INDIRECT as usize] = indexed_indirect_op(Sax(ValueSource::Mem));
-    r[DCP_ZERO_PAGE as usize] = zero_page_rmw_op(Dcp(ValueSource::ZeroPage));
-    r[DCP_ZERO_PAGE_X as usize] = zero_page_x_rmw_op(Dcp(ValueSource::ZeroPage));
-    r[DCP_ABSOLUTE as usize] = absolute_rmw_op(Dcp(ValueSource::Mem));
-    r[DCP_ABSOLUTE_INDEXED_X as usize] = absolute_indexed_x_rmw_op(Dcp(ValueSource::Mem));
-    r[DCP_ABSOLUTE_INDEXED_Y as usize] = absolute_indexed_y_rmw_op(Dcp(ValueSource::Mem));
-    r[DCP_INDEXED_INDIRECT as usize] = indexed_indirect_rmw_op(Dcp(ValueSource::Mem));
-    r[DCP_INDIRECT_INDEXED as usize] = indirect_indexed_rmw_op(Dcp(ValueSource::Mem));
+    r[SAX_ZERO_PAGE as usize] =
+        microcode_arr!(ZeroPage, Cold(ColdMicrocode::Sax(ValueSource::ZeroPage)));
+    r[SAX_ZERO_PAGE_Y as usize] = zero_page_y_op(Cold(ColdMicrocode::Sax(ValueSource::ZeroPage)));
+    r[SAX_ABSOLUTE as usize] = absolute_op(Cold(ColdMicrocode::Sax(ValueSource::Mem)));
+    r[SAX_INDEXED_INDIRECT as usize] =
+        indexed_indirect_op(Cold(ColdMicrocode::Sax(ValueSource::Mem)));
+    r[DCP_ZERO_PAGE as usize] = zero_page_rmw_op(Cold(ColdMicrocode::Dcp(ValueSource::ZeroPage)));
+    r[DCP_ZERO_PAGE_X as usize] =
+        zero_page_x_rmw_op(Cold(ColdMicrocode::Dcp(ValueSource::ZeroPage)));
+    r[DCP_ABSOLUTE as usize] = absolute_rmw_op(Cold(ColdMicrocode::Dcp(ValueSource::Mem)));
+    r[DCP_ABSOLUTE_INDEXED_X as usize] =
+        absolute_indexed_x_rmw_op(Cold(ColdMicrocode::Dcp(ValueSource::Mem)));
+    r[DCP_ABSOLUTE_INDEXED_Y as usize] =
+        absolute_indexed_y_rmw_op(Cold(ColdMicrocode::Dcp(ValueSource::Mem)));
+    r[DCP_INDEXED_INDIRECT as usize] =
+        indexed_indirect_rmw_op(Cold(ColdMicrocode::Dcp(ValueSource::Mem)));
+    r[DCP_INDIRECT_INDEXED as usize] =
+        indirect_indexed_rmw_op(Cold(ColdMicrocode::Dcp(ValueSource::Mem)));
     r[DEC_ZERO_PAGE as usize] =
         zero_page_rmw_op(IncDec(IncDecTarget::DecrementAlu, ValueSource::ZeroPage));
     r[DEC_ZERO_PAGE_X as usize] =
@@ -713,41 +722,66 @@ pub(crate) const fn build_opcode_table() -> [ArrayVec<[Microcode; 7]>; 256] {
         absolute_rmw_op(IncDec(IncDecTarget::IncrementAlu, ValueSource::Mem));
     r[INC_ABSOLUTE_INDEXED_X as usize] =
         absolute_indexed_x_rmw_op(IncDec(IncDecTarget::IncrementAlu, ValueSource::Mem));
-    r[ISC_ZERO_PAGE as usize] = zero_page_rmw_op(Isc(ValueSource::ZeroPage));
-    r[ISC_ZERO_PAGE_X as usize] = zero_page_x_rmw_op(Isc(ValueSource::ZeroPage));
-    r[ISC_ABSOLUTE as usize] = absolute_rmw_op(Isc(ValueSource::Mem));
-    r[ISC_ABSOLUTE_INDEXED_X as usize] = absolute_indexed_x_rmw_op(Isc(ValueSource::Mem));
-    r[ISC_ABSOLUTE_INDEXED_Y as usize] = absolute_indexed_y_rmw_op(Isc(ValueSource::Mem));
-    r[ISC_INDEXED_INDIRECT as usize] = indexed_indirect_rmw_op(Isc(ValueSource::Mem));
-    r[ISC_INDIRECT_INDEXED as usize] = indirect_indexed_rmw_op(Isc(ValueSource::Mem));
-    r[RRA_ZERO_PAGE as usize] = zero_page_rmw_op(Rra(ValueSource::ZeroPage));
-    r[RRA_ZERO_PAGE_X as usize] = zero_page_x_rmw_op(Rra(ValueSource::ZeroPage));
-    r[RRA_ABSOLUTE as usize] = absolute_rmw_op(Rra(ValueSource::Mem));
-    r[RRA_ABSOLUTE_INDEXED_X as usize] = absolute_indexed_x_rmw_op(Rra(ValueSource::Mem));
-    r[RRA_ABSOLUTE_INDEXED_Y as usize] = absolute_indexed_y_rmw_op(Rra(ValueSource::Mem));
-    r[RRA_INDEXED_INDIRECT as usize] = indexed_indirect_rmw_op(Rra(ValueSource::Mem));
-    r[RRA_INDIRECT_INDEXED as usize] = indirect_indexed_rmw_op(Rra(ValueSource::Mem));
-    r[RLA_ZERO_PAGE as usize] = zero_page_rmw_op(Rla(ValueSource::ZeroPage));
-    r[RLA_ZERO_PAGE_X as usize] = zero_page_x_rmw_op(Rla(ValueSource::ZeroPage));
-    r[RLA_ABSOLUTE as usize] = absolute_rmw_op(Rla(ValueSource::Mem));
-    r[RLA_ABSOLUTE_INDEXED_X as usize] = absolute_indexed_x_rmw_op(Rla(ValueSource::Mem));
-    r[RLA_ABSOLUTE_INDEXED_Y as usize] = absolute_indexed_y_rmw_op(Rla(ValueSource::Mem));
-    r[RLA_INDEXED_INDIRECT as usize] = indexed_indirect_rmw_op(Rla(ValueSource::Mem));
-    r[RLA_INDIRECT_INDEXED as usize] = indirect_indexed_rmw_op(Rla(ValueSource::Mem));
-    r[SLO_ZERO_PAGE as usize] = zero_page_rmw_op(Slo(ValueSource::ZeroPage));
-    r[SLO_ZERO_PAGE_X as usize] = zero_page_x_rmw_op(Slo(ValueSource::ZeroPage));
-    r[SLO_ABSOLUTE as usize] = absolute_rmw_op(Slo(ValueSource::Mem));
-    r[SLO_ABSOLUTE_INDEXED_X as usize] = absolute_indexed_x_rmw_op(Slo(ValueSource::Mem));
-    r[SLO_ABSOLUTE_INDEXED_Y as usize] = absolute_indexed_y_rmw_op(Slo(ValueSource::Mem));
-    r[SLO_INDEXED_INDIRECT as usize] = indexed_indirect_rmw_op(Slo(ValueSource::Mem));
-    r[SLO_INDIRECT_INDEXED as usize] = indirect_indexed_rmw_op(Slo(ValueSource::Mem));
-    r[SRE_ZERO_PAGE as usize] = zero_page_rmw_op(Sre(ValueSource::ZeroPage));
-    r[SRE_ZERO_PAGE_X as usize] = zero_page_x_rmw_op(Sre(ValueSource::ZeroPage));
-    r[SRE_ABSOLUTE as usize] = absolute_rmw_op(Sre(ValueSource::Mem));
-    r[SRE_ABSOLUTE_INDEXED_X as usize] = absolute_indexed_x_rmw_op(Sre(ValueSource::Mem));
-    r[SRE_ABSOLUTE_INDEXED_Y as usize] = absolute_indexed_y_rmw_op(Sre(ValueSource::Mem));
-    r[SRE_INDEXED_INDIRECT as usize] = indexed_indirect_rmw_op(Sre(ValueSource::Mem));
-    r[SRE_INDIRECT_INDEXED as usize] = indirect_indexed_rmw_op(Sre(ValueSource::Mem));
+    r[ISC_ZERO_PAGE as usize] = zero_page_rmw_op(Cold(ColdMicrocode::Isc(ValueSource::ZeroPage)));
+    r[ISC_ZERO_PAGE_X as usize] =
+        zero_page_x_rmw_op(Cold(ColdMicrocode::Isc(ValueSource::ZeroPage)));
+    r[ISC_ABSOLUTE as usize] = absolute_rmw_op(Cold(ColdMicrocode::Isc(ValueSource::Mem)));
+    r[ISC_ABSOLUTE_INDEXED_X as usize] =
+        absolute_indexed_x_rmw_op(Cold(ColdMicrocode::Isc(ValueSource::Mem)));
+    r[ISC_ABSOLUTE_INDEXED_Y as usize] =
+        absolute_indexed_y_rmw_op(Cold(ColdMicrocode::Isc(ValueSource::Mem)));
+    r[ISC_INDEXED_INDIRECT as usize] =
+        indexed_indirect_rmw_op(Cold(ColdMicrocode::Isc(ValueSource::Mem)));
+    r[ISC_INDIRECT_INDEXED as usize] =
+        indirect_indexed_rmw_op(Cold(ColdMicrocode::Isc(ValueSource::Mem)));
+    r[RRA_ZERO_PAGE as usize] = zero_page_rmw_op(Cold(ColdMicrocode::Rra(ValueSource::ZeroPage)));
+    r[RRA_ZERO_PAGE_X as usize] =
+        zero_page_x_rmw_op(Cold(ColdMicrocode::Rra(ValueSource::ZeroPage)));
+    r[RRA_ABSOLUTE as usize] = absolute_rmw_op(Cold(ColdMicrocode::Rra(ValueSource::Mem)));
+    r[RRA_ABSOLUTE_INDEXED_X as usize] =
+        absolute_indexed_x_rmw_op(Cold(ColdMicrocode::Rra(ValueSource::Mem)));
+    r[RRA_ABSOLUTE_INDEXED_Y as usize] =
+        absolute_indexed_y_rmw_op(Cold(ColdMicrocode::Rra(ValueSource::Mem)));
+    r[RRA_INDEXED_INDIRECT as usize] =
+        indexed_indirect_rmw_op(Cold(ColdMicrocode::Rra(ValueSource::Mem)));
+    r[RRA_INDIRECT_INDEXED as usize] =
+        indirect_indexed_rmw_op(Cold(ColdMicrocode::Rra(ValueSource::Mem)));
+    r[RLA_ZERO_PAGE as usize] = zero_page_rmw_op(Cold(ColdMicrocode::Rla(ValueSource::ZeroPage)));
+    r[RLA_ZERO_PAGE_X as usize] =
+        zero_page_x_rmw_op(Cold(ColdMicrocode::Rla(ValueSource::ZeroPage)));
+    r[RLA_ABSOLUTE as usize] = absolute_rmw_op(Cold(ColdMicrocode::Rla(ValueSource::Mem)));
+    r[RLA_ABSOLUTE_INDEXED_X as usize] =
+        absolute_indexed_x_rmw_op(Cold(ColdMicrocode::Rla(ValueSource::Mem)));
+    r[RLA_ABSOLUTE_INDEXED_Y as usize] =
+        absolute_indexed_y_rmw_op(Cold(ColdMicrocode::Rla(ValueSource::Mem)));
+    r[RLA_INDEXED_INDIRECT as usize] =
+        indexed_indirect_rmw_op(Cold(ColdMicrocode::Rla(ValueSource::Mem)));
+    r[RLA_INDIRECT_INDEXED as usize] =
+        indirect_indexed_rmw_op(Cold(ColdMicrocode::Rla(ValueSource::Mem)));
+    r[SLO_ZERO_PAGE as usize] = zero_page_rmw_op(Cold(ColdMicrocode::Slo(ValueSource::ZeroPage)));
+    r[SLO_ZERO_PAGE_X as usize] =
+        zero_page_x_rmw_op(Cold(ColdMicrocode::Slo(ValueSource::ZeroPage)));
+    r[SLO_ABSOLUTE as usize] = absolute_rmw_op(Cold(ColdMicrocode::Slo(ValueSource::Mem)));
+    r[SLO_ABSOLUTE_INDEXED_X as usize] =
+        absolute_indexed_x_rmw_op(Cold(ColdMicrocode::Slo(ValueSource::Mem)));
+    r[SLO_ABSOLUTE_INDEXED_Y as usize] =
+        absolute_indexed_y_rmw_op(Cold(ColdMicrocode::Slo(ValueSource::Mem)));
+    r[SLO_INDEXED_INDIRECT as usize] =
+        indexed_indirect_rmw_op(Cold(ColdMicrocode::Slo(ValueSource::Mem)));
+    r[SLO_INDIRECT_INDEXED as usize] =
+        indirect_indexed_rmw_op(Cold(ColdMicrocode::Slo(ValueSource::Mem)));
+    r[SRE_ZERO_PAGE as usize] = zero_page_rmw_op(Cold(ColdMicrocode::Sre(ValueSource::ZeroPage)));
+    r[SRE_ZERO_PAGE_X as usize] =
+        zero_page_x_rmw_op(Cold(ColdMicrocode::Sre(ValueSource::ZeroPage)));
+    r[SRE_ABSOLUTE as usize] = absolute_rmw_op(Cold(ColdMicrocode::Sre(ValueSource::Mem)));
+    r[SRE_ABSOLUTE_INDEXED_X as usize] =
+        absolute_indexed_x_rmw_op(Cold(ColdMicrocode::Sre(ValueSource::Mem)));
+    r[SRE_ABSOLUTE_INDEXED_Y as usize] =
+        absolute_indexed_y_rmw_op(Cold(ColdMicrocode::Sre(ValueSource::Mem)));
+    r[SRE_INDEXED_INDIRECT as usize] =
+        indexed_indirect_rmw_op(Cold(ColdMicrocode::Sre(ValueSource::Mem)));
+    r[SRE_INDIRECT_INDEXED as usize] =
+        indirect_indexed_rmw_op(Cold(ColdMicrocode::Sre(ValueSource::Mem)));
     r[SHX_ABSOLUTE_INDEXED_Y as usize] = microcode_arr!(
         AbsoluteL,
         AbsoluteH,
@@ -755,7 +789,7 @@ pub(crate) const fn build_opcode_table() -> [ArrayVec<[Microcode; 7]>; 256] {
             op: OpAfterAddressing::Shx,
             first_clock: CrossPageBehavior::FirstClockAlways
         },
-        Shx
+        Cold(ColdMicrocode::Shx)
     );
     r[SHA_ABSOLUTE_INDEXED_Y as usize] = microcode_arr!(
         AbsoluteL,
@@ -764,7 +798,7 @@ pub(crate) const fn build_opcode_table() -> [ArrayVec<[Microcode; 7]>; 256] {
             op: OpAfterAddressing::Sha,
             first_clock: CrossPageBehavior::FirstClockAlways
         },
-        Sha
+        Cold(ColdMicrocode::Sha)
     );
     r[SHY_ABSOLUTE_INDEXED_X as usize] = microcode_arr!(
         AbsoluteL,
@@ -773,7 +807,7 @@ pub(crate) const fn build_opcode_table() -> [ArrayVec<[Microcode; 7]>; 256] {
             op: OpAfterAddressing::Shy,
             first_clock: CrossPageBehavior::FirstClockAlways
         },
-        Shy
+        Cold(ColdMicrocode::Shy)
     );
     r[TAS_ABSOLUTE_INDEXED_Y as usize] = microcode_arr!(
         AbsoluteL,
@@ -782,7 +816,7 @@ pub(crate) const fn build_opcode_table() -> [ArrayVec<[Microcode; 7]>; 256] {
             op: OpAfterAddressing::Tas,
             first_clock: CrossPageBehavior::FirstClockAlways
         },
-        Tas
+        Cold(ColdMicrocode::Tas)
     );
     r[SHA_INDIRECT_INDEXED_Y as usize] = microcode_arr!(
         ZeroPage,
@@ -792,7 +826,7 @@ pub(crate) const fn build_opcode_table() -> [ArrayVec<[Microcode; 7]>; 256] {
             op: OpAfterAddressing::Sha,
             first_clock: CrossPageBehavior::FirstClockAlways
         },
-        Sha
+        Cold(ColdMicrocode::Sha)
     );
     r
 }
@@ -831,17 +865,17 @@ impl OpAfterAddressing {
             OpAfterAddressing::StoreA => Microcode::StoreR(ValueSource::Mem, Register::A),
             OpAfterAddressing::Ora => Microcode::Ora(ValueSource::Mem),
             OpAfterAddressing::Eor => Microcode::Eor(ValueSource::Mem),
-            OpAfterAddressing::Lax => Microcode::Lax(ValueSource::Mem),
-            OpAfterAddressing::Las => Microcode::Las,
+            OpAfterAddressing::Lax => Microcode::cold(ColdMicrocode::Lax(ValueSource::Mem)),
+            OpAfterAddressing::Las => Microcode::cold(ColdMicrocode::Las),
             OpAfterAddressing::Sbc => Microcode::Sbc(ValueSource::Mem),
             OpAfterAddressing::Adc => Microcode::Adc(ValueSource::Mem),
-            OpAfterAddressing::Shx => Microcode::Shx,
-            OpAfterAddressing::Shy => Microcode::Shy,
+            OpAfterAddressing::Shx => Microcode::cold(ColdMicrocode::Shx),
+            OpAfterAddressing::Shy => Microcode::cold(ColdMicrocode::Shy),
             // Unofficial NOP abs,X: the with-op cycle reads and discards,
             // exactly like every other read op on this path.
             OpAfterAddressing::Nop => Microcode::LoadIntoAlu(ValueSource::Mem),
-            OpAfterAddressing::Sha => Microcode::Sha,
-            OpAfterAddressing::Tas => Microcode::Tas,
+            OpAfterAddressing::Sha => Microcode::cold(ColdMicrocode::Sha),
+            OpAfterAddressing::Tas => Microcode::cold(ColdMicrocode::Tas),
             OpAfterAddressing::Cmp => Microcode::Cmp(ValueSource::Mem),
         }
     }
@@ -916,70 +950,11 @@ pub enum CrossPageBehavior {
     FirstClockAlways,
 }
 
-/// Each Microcode instruction executed by the CPU in a single cycle
-#[derive(Debug, Clone, Copy, Default, strum_macros::Display)]
-pub enum Microcode {
-    /// Fetch and decode next op code
-    FetchAndDecode,
-    /// Fetch byte at the pc address, but do nothing, pc not increase
-    FetchOnly,
-    /// Load register with value from memory
-    LoadR(ValueSource, Register),
-    /// Store register value to memory
-    StoreR(ValueSource, Register),
-
-    /// Store cpu alu register into memory at cpu.ab, through the payload's
-    /// route: `ZeroPage` for `$zp` modes, `Mem` otherwise.
-    StoreAlu(ValueSource),
-
-    // addressing microcodes
-    /// Take a byte from instruction data stream, set cpu address_bus field by read from memory use zero page addressing
-    ZeroPage,
-    /// Impl ZeroPageIndexedX addressing, work after ZeroPage, set abl = (abl + x) % 256, set abh = 00
-    ZeroPageIndexedX,
-    ZeroPageIndexedY,
-    /// Take a byte from instruction data stream, set cpu abl field
-    AbsoluteL,
-    /// Take a byte from instruction data stream, set cpu abh field
-    AbsoluteH,
-    IndexedXWithOp {
-        op: OpAfterAddressing,
-        /// if cross paged, push this Microcode with `first_clock` to be false
-        first_clock: CrossPageBehavior,
-    },
-    /// address_latch += Y, doing and operation with register A
-    IndexedYWithOp {
-        op: OpAfterAddressing,
-        /// if cross paged, push this Microcode with `first_clock` to be false
-        first_clock: CrossPageBehavior,
-    },
-    /// Dummy fetch at PC ("read next instruction byte and throw it away"):
-    /// implied ops, stack-op padding, JSR cycle 3, the first taken-branch
-    /// fixup cycle, and the interrupt/RESET dead cycles.
-    Nop,
-    /// Taken-branch page-cross fixup cycle: hardware re-reads the
-    /// (old PCH | new PBL) address while fixing the high byte.
-    DummyReadAt(u16),
-    /// Stack-page dummy read at $0100 | SP (the RTS/RTI/PLP pre-increment
-    /// cycle): hardware reads and discards without changing SP.
-    DummyStackRead,
-    SkipDetectInterrupt,
-    /// Load the low byte of the address latch through the payload's route:
-    /// `ZeroPage` reads the `(zp,X)`/`(zp),Y` pointer through
-    /// `Mcu::read_zero_page`; `Mem` reads it through the generic path, which
-    /// is what `JMP ($xxxx)` needs (its pointer is a program-chosen absolute
-    /// address with no zero-page guarantee).
-    IndexedL(ValueSource),
-    /// Load the high byte of the address latch, at the incremented (no
-    /// carry) low byte, through the payload's route — the same contract as
-    /// [`Microcode::IndexedL`].
-    IndexedH(ValueSource),
-    /// Read immediate value from instruction data stream, but do not use it
-    SkipImmediate,
-
-    /// Load byte into alu at memory ab, through the payload's route:
-    /// `ZeroPage` for `$zp` modes, `Mem` otherwise.
-    LoadIntoAlu(ValueSource),
+/// Rarely-used micro-ops (undocumented/illegal opcodes: SHx, LAS, LAX,
+/// SAX, RMW combos, immediate combos). Boxed behind `Microcode::Cold`
+/// so the hot `Microcode` match stays small.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, strum_macros::Display)]
+pub enum ColdMicrocode {
     /// Store SHX result at memory ab
     Shx,
     /// Store SHY result at memory ab
@@ -988,26 +963,6 @@ pub enum Microcode {
     Sha,
     /// Store TAS result at memory ab
     Tas,
-
-    /// Take immediate value from instruction data stream and save into alu, then perform the operation.
-    ImmediateWithOp(ImmediateOp),
-
-    /// Fetch a byte from memory, then add to accumulator with carry
-    Adc(ValueSource),
-    /// Fetch a byte from memory, then subtract with carry from accumulator
-    Sbc(ValueSource),
-    /// Fetch a byte from memory, then compare with accumulator
-    Cmp(ValueSource),
-    /// Fetch a byte from memory, then compare with x register
-    Cpx(ValueSource),
-    /// Fetch a byte from memory, then compare with y register
-    Cpy(ValueSource),
-    /// Fetch a byte from memory, then or with accumulator
-    Ora(ValueSource),
-    /// Fetch a byte from memory, then xor with accumulator
-    Eor(ValueSource),
-    /// Fetch a byte from memory, then and with accumulator
-    And(ValueSource),
     /// Undocumented ANE/XAA: (A OR CONST) AND X AND oper -> A
     /// Implemented deterministically as A := X & oper
     AneImmediate,
@@ -1015,29 +970,14 @@ pub enum Microcode {
     LaxImmediate,
     /// Execute LAS/LAR semantics
     Las,
-    /// Test bits in accumulator against ALU value
-    Bit(ValueSource),
-
-    /// Shift/rotate one byte. The first field selects the accumulator (no
-    /// bus access) or memory at the address latch. The second is the write
-    /// route of the result: the builders pass `ZeroPage` for `$zp`/`$zp,X`
-    /// and `Mem` for absolute and pointer-target modes; the accumulator
-    /// form carries `Mem` because it never reaches memory.
-    Asl(AOrMemory, ValueSource),
-    Lsr(AOrMemory, ValueSource),
-    Rol(AOrMemory, ValueSource),
-    Ror(AOrMemory, ValueSource),
-
     AlrImmediate,
     AncImmediate,
     ArrImmediate,
     AxsImmediate,
-
     /// Fetch a byte from memory, then load it into A and X. The payload is
     /// the read route: the builders pass `ZeroPage` for `$zp`/`$zp,Y` and
     /// `Mem` for absolute, absolute-indexed and pointer-target modes.
     Lax(ValueSource),
-
     /// The undocumented RMW and `SAX` micro-ops. The payload is the write
     /// route of the modified value: the builders pass `ZeroPage` for `$zp`
     /// modes and `Mem` for absolute, absolute-indexed and pointer-target
@@ -1050,28 +990,144 @@ pub enum Microcode {
     Rra(ValueSource),
     Slo(ValueSource),
     Sre(ValueSource),
+    /// Cpu will trapped infinitely if execute this microcode, used to impl illegal instructions that will lock up the CPU
+    /// Only reset can restore the CPU from this state
+    #[default]
+    Kill,
+}
 
+/// Each Microcode instruction executed by the CPU in a single cycle
+#[derive(Debug, Clone, Copy, strum_macros::Display)]
+pub enum Microcode {
+    /// Take a byte from instruction data stream, set cpu abl field
+    AbsoluteL,
+    /// Set pc to address_latch | absolute << 8
+    LoadPcAbsoluteH,
+    // addressing microcodes
+    /// Take a byte from instruction data stream, set cpu address_bus field by read from memory use zero page addressing
+    ZeroPage,
+    /// Increment/decrement a register or the ALU latch. The second field is
+    /// the write route of the ALU result: the builders pass `ZeroPage` for
+    /// `$zp` modes and `Mem` for absolute and pointer-target modes. The
+    /// register forms never touch memory and carry `Mem`.
+    IncDec(IncDecTarget, ValueSource),
+    /// Read offset value from instruction data stream,
+    /// If BranchTest is true, pc += offset, push one Noc if not cross page, push two Noc if cross page
+    BranchRelative(BranchTest),
+    /// Load byte into alu at memory ab, through the payload's route:
+    /// `ZeroPage` for `$zp` modes, `Mem` otherwise.
+    LoadIntoAlu(ValueSource),
+    /// Store cpu alu register into memory at cpu.ab, through the payload's
+    /// route: `ZeroPage` for `$zp` modes, `Mem` otherwise.
+    StoreAlu(ValueSource),
+    /// Load register with value from memory
+    LoadR(ValueSource, Register),
+    /// Store register value to memory
+    StoreR(ValueSource, Register),
+    /// Take a byte from instruction data stream, set cpu abh field
+    AbsoluteH,
+    SkipDetectInterrupt,
+    /// Take immediate value from instruction data stream and save into alu, then perform the operation.
+    ImmediateWithOp(ImmediateOp),
+    IndexedXWithOp {
+        op: OpAfterAddressing,
+        /// if cross paged, push this Microcode with `first_clock` to be false
+        first_clock: CrossPageBehavior,
+    },
+    /// Fetch a byte from memory, then add to accumulator with carry
+    Adc(ValueSource),
+    PushStack(PushTarget),
+    /// address_latch += Y, doing and operation with register A
+    IndexedYWithOp {
+        op: OpAfterAddressing,
+        /// if cross paged, push this Microcode with `first_clock` to be false
+        first_clock: CrossPageBehavior,
+    },
+    /// True no-op: burns one cycle with no bus activity. Covers implied-op
+    /// padding, stack-op padding, JSR cycle 3, the taken-branch fixup
+    /// cycle, and the interrupt/RESET dead cycles. Historically a dummy
+    /// PC fetch; now a real Nop, so it classifies as `Internal` and saves
+    /// the memory operation.
+    Nop,
+    /// Stack-page dummy read at $0100 | SP (the RTS/RTI/PLP pre-increment
+    /// cycle): hardware reads and discards without changing SP.
+    DummyStackRead,
+    /// Pop low byte of PC from stack
+    PopPcL,
+    /// Pop high byte of PC from stack
+    PopPcH,
+    /// Read immediate value from instruction data stream, but do not use it
+    SkipImmediate,
+    IncPc,
+    Transfer(TransferDirection),
+    /// Impl ZeroPageIndexedX addressing, work after ZeroPage, set abl = (abl + x) % 256, set abh = 00
+    ZeroPageIndexedX,
+    ZeroPageIndexedY,
+    /// Load the low byte of the address latch through the payload's route:
+    /// `ZeroPage` reads the `(zp,X)`/`(zp),Y` pointer through
+    /// `Mcu::read_zero_page`; `Mem` reads it through the generic path, which
+    /// is what `JMP ($xxxx)` needs (its pointer is a program-chosen absolute
+    /// address with no zero-page guarantee).
+    IndexedL(ValueSource),
+    /// Shift/rotate one byte. The first field selects the accumulator (no
+    /// bus access) or memory at the address latch. The second is the write
+    /// route of the result: the builders pass `ZeroPage` for `$zp`/`$zp,X`
+    /// and `Mem` for absolute and pointer-target modes; the accumulator
+    /// form carries `Mem` because it never reaches memory.
+    Lsr(AOrMemory, ValueSource),
+    /// Load the high byte of the address latch, at the incremented (no
+    /// carry) low byte, through the payload's route — the same contract as
+    /// [`Microcode::IndexedL`].
+    IndexedH(ValueSource),
+    ClearFlag(Flag),
+    /// Shift/rotate one byte. The first field selects the accumulator (no
+    /// bus access) or memory at the address latch. The second is the write
+    /// route of the result: the builders pass `ZeroPage` for `$zp`/`$zp,X`
+    /// and `Mem` for absolute and pointer-target modes; the accumulator
+    /// form carries `Mem` because it never reaches memory.
+    Asl(AOrMemory, ValueSource),
+    /// Fetch a byte from memory, then or with accumulator
+    Ora(ValueSource),
+    /// Fetch a byte from memory, then subtract with carry from accumulator
+    Sbc(ValueSource),
+    /// Set register A to alu
+    UpdateAFromAlu,
+    /// pop stack into alu
+    PopStack,
+    /// Taken-branch page-cross fixup cycle: hardware re-reads the
+    /// (old PCH | new PBL) address while fixing the high byte.
+    DummyReadAt(u16),
+    /// Fetch a byte from memory, then compare with accumulator
+    Cmp(ValueSource),
+    /// Shift/rotate one byte. The first field selects the accumulator (no
+    /// bus access) or memory at the address latch. The second is the write
+    /// route of the result: the builders pass `ZeroPage` for `$zp`/`$zp,X`
+    /// and `Mem` for absolute and pointer-target modes; the accumulator
+    /// form carries `Mem` because it never reaches memory.
+    Rol(AOrMemory, ValueSource),
+    SetFlag(Flag),
+    /// Fetch a byte from memory, then and with accumulator
+    And(ValueSource),
+    /// Fetch a byte from memory, then xor with accumulator
+    Eor(ValueSource),
     /// `JMP ($xxxx)`: load the address latch through the pointer's high
     /// byte and jump to it. Both pointer bytes use the `Mem` route by
     /// design — the pointer is a program-chosen absolute address, not an
     /// addressing-mode guarantee, so a legal `JMP ($00FF)` must not be
     /// re-routed through the zero-page fast path.
     IndexedHAndJump,
-
-    SetFlag(Flag),
-    ClearFlag(Flag),
-
-    Transfer(TransferDirection),
-    /// Increment/decrement a register or the ALU latch. The second field is
-    /// the write route of the ALU result: the builders pass `ZeroPage` for
-    /// `$zp` modes and `Mem` for absolute and pointer-target modes. The
-    /// register forms never touch memory and carry `Mem`.
-    IncDec(IncDecTarget, ValueSource),
-
-    /// Read offset value from instruction data stream,
-    /// If BranchTest is true, pc += offset, push one Noc if not cross page, push two Noc if cross page
-    BranchRelative(BranchTest),
-
+    /// Shift/rotate one byte. The first field selects the accumulator (no
+    /// bus access) or memory at the address latch. The second is the write
+    /// route of the result: the builders pass `ZeroPage` for `$zp`/`$zp,X`
+    /// and `Mem` for absolute and pointer-target modes; the accumulator
+    /// form carries `Mem` because it never reaches memory.
+    Ror(AOrMemory, ValueSource),
+    /// Fetch byte at the pc address, but do nothing, pc not increase
+    FetchOnly,
+    /// Pop cpu status register from stack, used to return from interrupt handler, and PLP
+    Plp,
+    LoadNmiPcH,
+    LoadNmiPcL,
     /// Push cpu status register into stack. When executed inside an
     /// interrupt sequence whose window declares a LatchedOnly hijack site
     /// at this index, the NMI-hijack check runs before the push (see
@@ -1080,36 +1136,51 @@ pub enum Microcode {
         /// break flag of status to set
         break_flag: bool,
     },
-    /// Pop cpu status register from stack, used to return from interrupt handler, and PLP
-    Plp,
-    /// Pop low byte of PC from stack
-    PopPcL,
-    /// Pop high byte of PC from stack
-    PopPcH,
-    IncPc,
-    PushStack(PushTarget),
-    /// pop stack into alu
-    PopStack,
-    /// Set register A to alu
-    UpdateAFromAlu,
-
-    /// Cpu will trapped infinitely if execute this microcode, used to impl illegal instructions that will lock up the CPU
-    /// Only reset can restore the CPU from this state
-    #[default]
-    Kill,
-
+    /// Test bits in accumulator against ALU value
+    Bit(ValueSource),
+    /// Fetch a byte from memory, then compare with x register
+    Cpx(ValueSource),
+    /// Fetch a byte from memory, then compare with y register
+    Cpy(ValueSource),
     LoadResetPcL,
     LoadResetPcH,
-    LoadNmiPcL,
-    LoadNmiPcH,
-
-    /// Set pc to address_latch | absolute << 8
-    LoadPcAbsoluteH,
     /// Fetch the interrupt vector low byte ($FFFE, or $FFFA when an NMI
     /// assertion hijacks the vector; see `Cpu::load_irq_pcl`). The
     /// sequence's window declares this site's hijack deadline.
     LoadIrqPcL,
     LoadIrqPcH,
+    // Declaration order follows the measured busy-frame profile
+    // (smb + contra + galaxian fixtures, ~3.7M execs): hottest first.
+    // `FetchAndDecode` stays head as the entry point (dispatched, never
+    // exec-counted); the unobserved tail (`Bit`/`Cpx`/`Cpy`, reset/IRQ
+    // vectors, `Cold` box) closes the enum.
+    /// Fetch and decode next op code
+    FetchAndDecode,
+    /// Rarely-used (undocumented) micro-ops, see `ColdMicrocode`.
+    Cold(ColdMicrocode),
+}
+
+impl Microcode {
+    /// Wrap a rarely-used micro-op. Lowercase to match the requested
+    /// `Microcode::cold(ColdMicrocode)` construction site.
+    #[inline]
+    pub const fn cold(c: ColdMicrocode) -> Self {
+        Self::Cold(c)
+    }
+}
+
+impl Default for Microcode {
+    #[inline]
+    fn default() -> Self {
+        Self::Cold(ColdMicrocode::Kill)
+    }
+}
+
+impl From<ColdMicrocode> for Microcode {
+    #[inline]
+    fn from(c: ColdMicrocode) -> Self {
+        Self::Cold(c)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -1486,6 +1557,64 @@ pub(super) fn fetch_and_decode<M: Mcu>(cpu: &mut Cpu, bus: &mut Bus<M>) {
     }
 }
 
+impl ColdMicrocode {
+    /// Second phase for rarely-used micro-ops.
+    #[cold]
+    pub fn exec<M: Mcu>(self, cpu: &mut Cpu, bus: &mut Bus<M>) {
+        match self {
+            Self::Shx => cpu.shx(bus),
+            Self::Shy => cpu.shy(bus),
+            Self::Sha => cpu.sha(bus),
+            Self::Tas => cpu.tas(bus),
+            Self::AlrImmediate => {
+                cpu.alu = cpu.inc_read_byte(bus);
+                cpu.alr();
+            }
+            Self::AncImmediate => {
+                cpu.alu = cpu.inc_read_byte(bus);
+                cpu.anc();
+            }
+            Self::ArrImmediate => {
+                cpu.alu = cpu.inc_read_byte(bus);
+                cpu.arr();
+            }
+            Self::AxsImmediate => {
+                cpu.alu = cpu.inc_read_byte(bus);
+                cpu.axs();
+            }
+            Self::AneImmediate => {
+                let t = cpu.inc_read_byte(bus);
+                cpu.set_register(Register::A, cpu.x & t);
+            }
+            Self::LaxImmediate => {
+                let t = cpu.inc_read_byte(bus);
+                cpu.a = t;
+                cpu.x = t;
+                cpu.update_zero_negative_flags(t);
+            }
+            Self::Las => {
+                cpu.load_alu::<Mem, _>(bus);
+                let v = cpu.alu & cpu.sp;
+                cpu.a = v;
+                cpu.x = v;
+                cpu.sp = v;
+                cpu.update_zero_negative_flags(v);
+            }
+            Self::Lax(ValueSource::ZeroPage) => cpu.lax::<ZeroPage, _>(bus),
+            Self::Lax(ValueSource::Mem) => cpu.lax::<Mem, _>(bus),
+            Self::Lax(ValueSource::Immediate) => unreachable!(),
+            Self::Sax(src) => cpu.sax(bus, src),
+            Self::Rla(src) => cpu.rla(bus, src),
+            Self::Dcp(src) => cpu.dcp(bus, src),
+            Self::Isc(src) => cpu.isc(bus, src),
+            Self::Rra(src) => cpu.rra(bus, src),
+            Self::Slo(src) => cpu.slo(bus, src),
+            Self::Sre(src) => cpu.sre(bus, src),
+            Self::Kill => cpu.halt(),
+        }
+    }
+}
+
 impl Microcode {
     /// perform second phase of this Microcode
     /// Inlined: the single hottest call in the frame loop (one per CPU tick).
@@ -1503,9 +1632,6 @@ impl Microcode {
             return;
         }
         match self {
-            Self::FetchAndDecode => {
-                fetch_and_decode(cpu, bus);
-            }
             Self::FetchOnly => cpu.read_pc_byte(bus),
             Self::LoadR(ValueSource::Immediate, r) => load_r::<Immediate, _>(cpu, bus, r),
             Self::LoadR(ValueSource::ZeroPage, r) => load_r::<ZeroPage, _>(cpu, bus, r),
@@ -1544,10 +1670,6 @@ impl Microcode {
             Self::And(ValueSource::Immediate) => cpu.and::<Immediate, _>(bus),
             Self::And(ValueSource::ZeroPage) => cpu.and::<ZeroPage, _>(bus),
             Self::And(ValueSource::Mem) => cpu.and::<Mem, _>(bus),
-            Self::Shx => cpu.shx(bus),
-            Self::Shy => cpu.shy(bus),
-            Self::Sha => cpu.sha(bus),
-            Self::Tas => cpu.tas(bus),
             Self::IndexedXWithOp {
                 op,
                 first_clock: CrossPageBehavior::FirstClock,
@@ -1577,7 +1699,9 @@ impl Microcode {
             Self::IndexedL(ValueSource::Mem) => cpu.indexed_l::<Mem, _>(bus),
             Self::IndexedH(ValueSource::ZeroPage) => cpu.indexed_h::<ZeroPage, _>(bus),
             Self::IndexedH(ValueSource::Mem) => cpu.indexed_h::<Mem, _>(bus),
-            Self::Nop => cpu.read_pc_byte(bus),
+            Self::Nop => {
+                // True no-op: no bus activity (internal cycle).
+            }
             Self::DummyReadAt(addr) => {
                 cpu.read_byte(bus, addr);
             }
@@ -1588,60 +1712,6 @@ impl Microcode {
             Self::Lsr(target, src) => Self::shift_rotate(cpu, bus, target, ShiftRotateOp::Lsr, src),
             Self::Rol(target, src) => Self::shift_rotate(cpu, bus, target, ShiftRotateOp::Rol, src),
             Self::Ror(target, src) => Self::shift_rotate(cpu, bus, target, ShiftRotateOp::Ror, src),
-
-            Self::AlrImmediate => {
-                cpu.alu = cpu.inc_read_byte(bus);
-                cpu.alr();
-            }
-            Self::AncImmediate => {
-                cpu.alu = cpu.inc_read_byte(bus);
-                cpu.anc();
-            }
-            Self::ArrImmediate => {
-                cpu.alu = cpu.inc_read_byte(bus);
-                cpu.arr();
-            }
-            Self::AxsImmediate => {
-                cpu.alu = cpu.inc_read_byte(bus);
-                cpu.axs();
-            }
-            Self::AneImmediate => {
-                // Undocumented ANE/XAA: hardware behaviour uncertain; use deterministic
-                // approximation: A := X & oper. Read immediate operand into alu first.
-                let t = cpu.inc_read_byte(bus);
-                // Compute X & operand into A, update flags accordingly
-                cpu.set_register(Register::A, cpu.x & t);
-            }
-            Self::LaxImmediate => {
-                // Read immediate operand into alu and perform LAX semantics in one micro-op.
-                let t = cpu.inc_read_byte(bus);
-                cpu.a = t;
-                cpu.x = t;
-                cpu.update_zero_negative_flags(t);
-            }
-            Self::Las => {
-                // LAS/LAR: M AND SP -> A, X, SP. The operand read happens
-                // here on both paths — the with-op cycle execs Las directly
-                // (non-page-cross) or as the page-crossed refetch at the
-                // (already index-adjusted) latch — closing the former exec
-                // defect where register math ran on a stale ALU.
-                cpu.load_alu::<Mem, _>(bus);
-                let v = cpu.alu & cpu.sp;
-                cpu.a = v;
-                cpu.x = v;
-                cpu.sp = v;
-                cpu.update_zero_negative_flags(v);
-            }
-
-            Self::Lax(ValueSource::ZeroPage) => cpu.lax::<ZeroPage, _>(bus),
-            Self::Lax(ValueSource::Mem) => cpu.lax::<Mem, _>(bus),
-            Self::Sax(src) => cpu.sax(bus, src),
-            Self::Rla(src) => cpu.rla(bus, src),
-            Self::Dcp(src) => cpu.dcp(bus, src),
-            Self::Isc(src) => cpu.isc(bus, src),
-            Self::Rra(src) => cpu.rra(bus, src),
-            Self::Slo(src) => cpu.slo(bus, src),
-            Self::Sre(src) => cpu.sre(bus, src),
 
             Self::IndexedHAndJump => {
                 cpu.indexed_h::<Mem, _>(bus);
@@ -1745,8 +1815,6 @@ impl Microcode {
                 Self::branch_relative(cpu, bus, BranchTest::IfOverflowClear.test(cpu))
             }
 
-            Self::Kill => cpu.halt(),
-
             Self::LoadIrqPcH => cpu.load_irq_pch(bus),
             Self::LoadNmiPcL => cpu.load_nmi_pcl(bus),
             Self::LoadNmiPcH => cpu.load_nmi_pch(bus),
@@ -1781,10 +1849,11 @@ impl Microcode {
                 cpu.load_alu::<Mem, _>(bus);
             }
             Self::ImmediateWithOp(op) => Self::immediate_with_op(cpu, bus, op),
+            Self::SkipDetectInterrupt => cpu.request_detect_interrupt = Some(false),
+            Self::Cold(c) => c.exec(cpu, bus),
             Self::StoreAlu(_)
             | Self::Bit(_)
             | Self::LoadIntoAlu(_)
-            | Self::Lax(ValueSource::Immediate)
             | Self::StoreR(_, _)
             | Self::Adc(_)
             | Self::Sbc(_)
@@ -1797,8 +1866,9 @@ impl Microcode {
             | Self::IndexedH(ValueSource::Immediate)
             // follow two handled above for speed, but should never be reached in the wild
             | Self::AbsoluteL
-            | Self::LoadPcAbsoluteH => unreachable!(),
-            Self::SkipDetectInterrupt => cpu.request_detect_interrupt = Some(false),
+            | Self::LoadPcAbsoluteH
+            | Self::FetchAndDecode // always directly called
+            => unreachable!(),
         }
     }
 
