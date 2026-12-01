@@ -2,8 +2,8 @@ use crate::microcode::fetch_and_decode;
 use crate::view::MachineView;
 use crate::{SystemClock, bus::Bus, mcu::Mcu};
 use microcode::{
-    AOrMemory, ColdMicrocode, CrossPageBehavior, IncDecTarget, InterruptSequences, InterruptWindow,
-    Microcode, OpAfterAddressing,
+    AOrMemory, ColdMicrocode, CrossPageBehavior, InterruptSequences, InterruptWindow, Microcode,
+    OpAfterAddressing,
 };
 
 pub(crate) mod microcode;
@@ -800,22 +800,14 @@ impl Cpu {
             | Microcode::Lsr(AOrMemory::Memory, _)
             | Microcode::Rol(AOrMemory::Memory, _)
             | Microcode::Ror(AOrMemory::Memory, _)
-            | Microcode::IncDec(IncDecTarget::IncrementAlu | IncDecTarget::DecrementAlu, _) => {
-                BusCycle::Write
-            }
+            | Microcode::IncDecMem(_, _) => BusCycle::Write,
             // Purely internal cycles: flags, transfers, register INC/DEC,
             // the ALU shift/rotate step, JAM, and the true no-op `Nop`.
             Microcode::Asl(AOrMemory::Accumulator, _)
             | Microcode::Lsr(AOrMemory::Accumulator, _)
             | Microcode::Rol(AOrMemory::Accumulator, _)
             | Microcode::Ror(AOrMemory::Accumulator, _)
-            | Microcode::IncDec(
-                IncDecTarget::IncrementX
-                | IncDecTarget::IncrementY
-                | IncDecTarget::DecrementX
-                | IncDecTarget::DecrementY,
-                _,
-            )
+            | Microcode::IncDecRegister(_, _)
             | Microcode::SetFlag(_)
             | Microcode::ClearFlag(_)
             | Microcode::Transfer(_)
