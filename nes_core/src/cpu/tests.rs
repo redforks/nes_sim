@@ -4486,6 +4486,51 @@ fn interrupt_handler_entry_21_dots_after_boundary() {
     assert_eq!(entry - boundary, 21, "IRQ: boundary → handler entry");
 }
 
+// ---- Microcode queue ----------------------------------------------------
+
+#[test]
+fn front_push_onto_an_empty_queue_keeps_head_order() {
+    // Every push lands on a fresh queue, so it exercises the head shift
+    // (AVX2 or `copy_within`): the newest op must come out first. Empty the
+    // queue by hand — `clear_queue` parks `pos` at `len` and would take the
+    // slot-reuse path instead. Fill all eight live slots so the shifted
+    // tail lands in the spare 9th slot.
+    let mut cpu = Cpu {
+        microcode_pos: 0,
+        microcode_len: 0,
+        ..Cpu::default()
+    };
+    cpu.push_microcode(Microcode::Nop);
+    cpu.push_microcode(Microcode::FetchAndDecode);
+    cpu.push_microcode(Microcode::SkipDetectInterrupt);
+    cpu.push_microcode(Microcode::ZeroPage);
+    cpu.push_microcode(Microcode::AbsoluteL);
+    cpu.push_microcode(Microcode::AbsoluteH);
+    cpu.push_microcode(Microcode::LoadPcAbsoluteH);
+    cpu.push_microcode(Microcode::SetFlag(Flag::InterruptDisabled));
+    assert!(matches!(
+        cpu.pop_microcode(),
+        Some(Microcode::SetFlag(Flag::InterruptDisabled))
+    ));
+    assert!(matches!(
+        cpu.pop_microcode(),
+        Some(Microcode::LoadPcAbsoluteH)
+    ));
+    assert!(matches!(cpu.pop_microcode(), Some(Microcode::AbsoluteH)));
+    assert!(matches!(cpu.pop_microcode(), Some(Microcode::AbsoluteL)));
+    assert!(matches!(cpu.pop_microcode(), Some(Microcode::ZeroPage)));
+    assert!(matches!(
+        cpu.pop_microcode(),
+        Some(Microcode::SkipDetectInterrupt)
+    ));
+    assert!(matches!(
+        cpu.pop_microcode(),
+        Some(Microcode::FetchAndDecode)
+    ));
+    assert!(matches!(cpu.pop_microcode(), Some(Microcode::Nop)));
+    assert!(cpu.pop_microcode().is_none());
+}
+
 // ---- Bus cycle classification (ADR-0007) --------------------------------
 //
 // Stub state: pc = 0x1234, ab = 0x56FF (low byte 0xFF pins the no-carry
