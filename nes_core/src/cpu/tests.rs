@@ -4490,16 +4490,11 @@ fn interrupt_handler_entry_21_dots_after_boundary() {
 
 #[test]
 fn front_push_onto_an_empty_queue_keeps_head_order() {
-    // Every push lands on a fresh queue, so it exercises the head shift
-    // (AVX2 or `copy_within`): the newest op must come out first. Empty the
-    // queue by hand — `clear_queue` parks `pos` at `len` and would take the
-    // slot-reuse path instead. Fill all eight live slots so the shifted
-    // tail lands in the spare 9th slot.
-    let mut cpu = Cpu {
-        microcode_pos: 0,
-        microcode_len: 0,
-        ..Cpu::default()
-    };
+    // Every push lands on a fresh ring, so it exercises the wrap path:
+    // the first push goes behind slot 0 and the newest op must come out
+    // first. Fill all eight live slots.
+    let mut cpu = Cpu::default();
+    cpu.clear_queue();
     cpu.push_microcode(Microcode::Nop);
     cpu.push_microcode(Microcode::FetchAndDecode);
     cpu.push_microcode(Microcode::SkipDetectInterrupt);
@@ -4528,6 +4523,56 @@ fn front_push_onto_an_empty_queue_keeps_head_order() {
         Some(Microcode::FetchAndDecode)
     ));
     assert!(matches!(cpu.pop_microcode(), Some(Microcode::Nop)));
+    assert!(cpu.pop_microcode().is_none());
+}
+
+#[test]
+fn mirrored_ring_keeps_the_live_window_contiguous() {
+    // A full live window that wraps past slot 8: seven queued ops plus a
+    // front-push into slot 7. The mirror copy is what lets `snapshot` read
+    // `microcode_buf[pos..pos + len]` as one contiguous slice, so capture
+    // must report the wrapped order and pops must follow it.
+    let mut cpu = Cpu::default();
+    cpu.clear_queue();
+    cpu.push_microcodes(&[
+        Microcode::Nop,
+        Microcode::FetchAndDecode,
+        Microcode::SkipDetectInterrupt,
+        Microcode::ZeroPage,
+        Microcode::AbsoluteL,
+        Microcode::AbsoluteH,
+        Microcode::LoadPcAbsoluteH,
+    ]);
+    cpu.push_microcode(Microcode::SetFlag(Flag::InterruptDisabled));
+
+    let expected = [
+        Microcode::SetFlag(Flag::InterruptDisabled),
+        Microcode::Nop,
+        Microcode::FetchAndDecode,
+        Microcode::SkipDetectInterrupt,
+        Microcode::ZeroPage,
+        Microcode::AbsoluteL,
+        Microcode::AbsoluteH,
+        Microcode::LoadPcAbsoluteH,
+    ];
+    let captured = cpu.capture_cpu_state().microcode_queue;
+    assert_eq!(captured.len(), expected.len());
+    for (slot, (got, want)) in captured.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            core::mem::discriminant(got),
+            core::mem::discriminant(want),
+            "captured slot {slot} out of order"
+        );
+    }
+    for want in expected {
+        let got = cpu.pop_microcode().expect("queued microcode");
+        assert_eq!(
+            core::mem::discriminant(&got),
+            core::mem::discriminant(&want),
+            "pop out of order"
+        );
+    }
+    assert!(cpu.microcodes_empty());
     assert!(cpu.pop_microcode().is_none());
 }
 

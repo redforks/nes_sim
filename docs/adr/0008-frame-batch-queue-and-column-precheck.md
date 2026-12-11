@@ -12,6 +12,12 @@ We decided on three changes, all bit-exact and snapshot-compatible:
    the same overflow behavior the `ArrayDeque` release path had. This removes
    the deque head/tail loads and bounds checks from every CPU cycle. Pinned
    A/B: smb 663.1 vs 677.8 (-2.2%), contra -0.6%, galaxian -0.2%.
+   Later update — mirrored ring: the buffer is now `[Microcode; 16]`, the 8
+   slots stored twice. `push_front` wraps the front index and writes the
+   slot plus its mirror instead of shifting the window, `push_microcodes`
+   writes each op twice instead of `copy_from_slice`ing, and `clear_queue`
+   drops the live count. The mirror keeps `buf[pos..pos + len]` contiguous
+   for snapshot capture, so no push or pop moves an element.
 2. Sprite column pre-check (`SpriteManager::mask_line` +
    `column_may_hit`, `nes_core/src/nes/ppu/sprite.rs`, wired in
    `Ppu::render_pixel`). Before the first sprite fetch of a scanline the mask

@@ -340,18 +340,22 @@ pub struct Cpu {
     /// `None` = normal; `Some` = frozen and/or halted (see [`FrozenReason`]).
     frozen_reason: Option<FrozenReason>,
 
-    /// Pending micro-ops, front (next to execute) first: the live window
-    /// is `microcode_buf[microcode_pos..microcode_len]` (capacity 8 ops,
-    /// same as the old `ArrayDeque`; the 9th slot is spare, so the head
-    /// shift's 32-byte store stays in bounds). Pushes only extend an
-    /// empty queue or front-push a single op (page-cross fixups, DMC
-    /// retain); pops bump `microcode_pos`, so the hot path moves no
-    /// elements. `clear_queue` parks `pos` at `len`; the next extend
-    /// resets both to zero.
-    microcode_buf: [Microcode; 9],
+    /// Pending micro-ops, front (next to execute) first, as a mirrored
+    /// ring: the 8 slots (same capacity as the old `ArrayDeque`) are
+    /// stored twice, so the live window `microcode_buf[pos..pos + len]`
+    /// is contiguous wherever it wraps and no push or pop moves an
+    /// element. `microcode_pos` is the front slot, `microcode_len` the
+    /// live count. `push_microcodes` starts a fresh window at slot 0;
+    /// `clear_queue` drops the count.
+    microcode_buf: [Microcode; MICROCODE_SLOTS as usize * 2],
     microcode_len: u8,
     microcode_pos: u8,
 }
+
+/// Live microcode slots (capacity 8, same as the old `ArrayDeque`).
+const MICROCODE_SLOTS: u8 = 8;
+/// Front-index mask for the ring (`MICROCODE_SLOTS - 1`).
+const MICROCODE_MASK: u8 = MICROCODE_SLOTS - 1;
 
 /// Which interrupt window an armed [`ActiveInterruptWindow`] points at.
 /// Threaded through `arm_interrupt_window` at every arming site (pointer
@@ -413,8 +417,8 @@ impl Cpu {
             ab: self.ab.get(),
             db: self.db,
             alu: self.alu,
-            microcode_queue: self.microcode_buf
-                [self.microcode_pos as usize..self.microcode_len as usize]
+            microcode_queue: self.microcode_buf[self.microcode_pos as usize
+                ..self.microcode_pos as usize + self.microcode_len as usize]
                 .to_vec(),
             active_interrupt_window,
             nmi_last_lagged_sample: self.nmi_detecteor.last_lagged_sample,
@@ -443,9 +447,7 @@ impl Cpu {
         self.clear_queue();
         let n = s.microcode_queue.len().min(8);
         debug_assert!(s.microcode_queue.len() <= 8);
-        self.microcode_buf[..n].copy_from_slice(&s.microcode_queue[..n]);
-        self.microcode_pos = 0;
-        self.microcode_len = n as u8;
+        self.push_microcodes(&s.microcode_queue[..n]);
         self.active_interrupt_window = s.active_interrupt_window.map(|(tag, started_at)| {
             let window = match tag {
                 InterruptWindowTag::Reset => &InterruptSequences::RESET_WINDOW,
@@ -490,7 +492,7 @@ impl Cpu {
             ab: Register16::default(),
             db: 0,
             alu: 0,
-            microcode_buf: [Microcode::Nop; 9],
+            microcode_buf: [Microcode::Nop; MICROCODE_SLOTS as usize * 2],
             microcode_len: 0,
             microcode_pos: 0,
             frozen_reason: None,
@@ -567,7 +569,7 @@ impl Cpu {
     }
 
     pub fn microcodes_empty(&self) -> bool {
-        self.microcode_pos == self.microcode_len
+        self.microcode_len == 0
     }
 
     /// Drain microcodes to the next instruction boundary (queue empty).
@@ -590,7 +592,7 @@ impl Cpu {
     }
 
     pub(crate) fn next_microcode(&self) -> Microcode {
-        if self.microcode_pos < self.microcode_len {
+        if self.microcode_len > 0 {
             unsafe {
                 *self
                     .microcode_buf
@@ -1379,15 +1381,25 @@ impl Cpu {
 
     #[inline]
     fn push_microcodes(&mut self, microcodes: &[Microcode]) {
-        // Pushes only extend an empty queue (fetch on an empty pop,
+        // Pushes only start an empty window (fetch on an empty pop,
         // interrupt entry on an empty pop, hijack tails after
-        // `clear_queue`): park first so a drained `pos` cannot strand
-        // capacity. Truncation matches the old `extend_back` overflow
-        // path (unreachable: sequences fit the capacity-8 window).
-        debug_assert!(self.microcode_pos == self.microcode_len);
-        debug_assert!(microcodes.len() <= 8);
-        let n = microcodes.len();
-        self.microcode_buf[..n].copy_from_slice(microcodes);
+        // `clear_queue`): restart the ring at slot 0 so the window and
+        // its mirror copy are one contiguous run. Truncation matches the
+        // old `extend_back` overflow path (unreachable: sequences fit
+        // the capacity-8 window).
+        debug_assert!(self.microcode_len == 0);
+        debug_assert!(microcodes.len() <= MICROCODE_SLOTS as usize);
+        let n = microcodes.len().min(MICROCODE_SLOTS as usize);
+        for (slot, &microcode) in microcodes[..n].iter().enumerate() {
+            // SAFETY: `slot < 8`, so both the slot and its `+8` mirror
+            // are inside the 16-slot buffer.
+            unsafe {
+                *self.microcode_buf.get_unchecked_mut(slot) = microcode;
+                *self
+                    .microcode_buf
+                    .get_unchecked_mut(slot + MICROCODE_SLOTS as usize) = microcode;
+            }
+        }
         self.microcode_len = n as u8;
         self.microcode_pos = 0;
     }
@@ -1469,13 +1481,14 @@ impl Cpu {
 
     #[inline]
     fn pop_microcode(&mut self) -> Option<Microcode> {
-        if self.microcode_pos < self.microcode_len {
+        if self.microcode_len > 0 {
             let code = unsafe {
                 *self
                     .microcode_buf
                     .get_unchecked(self.microcode_pos as usize)
             };
-            self.microcode_pos += 1;
+            self.microcode_pos = (self.microcode_pos + 1) & MICROCODE_MASK;
+            self.microcode_len -= 1;
             Some(code)
         } else {
             None
@@ -1483,23 +1496,23 @@ impl Cpu {
     }
 
     fn push_microcode(&mut self, microcode: Microcode) {
-        // Front-pushes (page-cross fixups, DMC retain) land while a
-        // sequence is in flight (`pos > 0`): the consumed slot is free,
-        // so reuse it with no moves. From a fresh head (`pos == 0`)
-        // shift the live window right; a full queue drops, matching the
-        // old `push_front` error path (release keeps running, debug
-        // asserts).
-        if self.microcode_pos > 0 {
-            self.microcode_pos -= 1;
+        // Front-pushes (page-cross fixups, DMC retain) land ahead of an
+        // in-flight sequence. The mirrored ring reclaims the slot behind
+        // the head without moving anything: wrap the front index and
+        // write both copies. A full queue drops, matching the old
+        // `push_front` error path (release keeps running, debug asserts).
+        if self.microcode_len < MICROCODE_SLOTS {
+            let pos = (self.microcode_pos.wrapping_sub(1)) & MICROCODE_MASK;
+            self.microcode_pos = pos;
+            self.microcode_len += 1;
+            // SAFETY: `pos` is masked to the 8 ring slots, so both the
+            // slot and its `+8` mirror are inside the 16-slot buffer.
             unsafe {
+                *self.microcode_buf.get_unchecked_mut(pos as usize) = microcode;
                 *self
                     .microcode_buf
-                    .get_unchecked_mut(self.microcode_pos as usize) = microcode;
+                    .get_unchecked_mut(pos as usize + MICROCODE_SLOTS as usize) = microcode;
             }
-        } else if self.microcode_len < 8 {
-            self.shift_window_right();
-            self.microcode_buf[0] = microcode;
-            self.microcode_len += 1;
         } else {
             debug_assert!(
                 false,
@@ -1508,31 +1521,12 @@ impl Cpu {
         }
     }
 
-    /// Open the head slot of a fresh queue by moving the live window one
-    /// slot right. The window is 32 bytes and the buffer keeps a spare
-    /// 9th slot, so on x86_64 with AVX2 one unaligned 32-byte load/store
-    /// replaces the `memmove` the `copy_within` fallback compiles to.
-    #[inline]
-    fn shift_window_right(&mut self) {
-        debug_assert_eq!(self.microcode_pos, 0);
-        debug_assert!(self.microcode_len < 8);
-        #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 was just detected; the shift moves the live
-            // slots one position right inside the buffer, and every slot
-            // holds a valid `Microcode` value.
-            unsafe { shift_window_right_avx2(&mut self.microcode_buf) };
-            return;
-        }
-        self.microcode_buf
-            .copy_within(..self.microcode_len as usize, 1);
-    }
-
-    /// Empty the live window. The next extend resets the cursor (see
-    /// `push_microcodes`), so this is one store on the hot path.
+    /// Empty the live window. The front index stays where it is: every
+    /// push writes both ring copies, so a drained index cannot strand
+    /// capacity, and `push_microcodes` restarts at slot 0.
     #[inline]
     fn clear_queue(&mut self) {
-        self.microcode_pos = self.microcode_len;
+        self.microcode_len = 0;
     }
 
     fn retain_cycle(&mut self) {
@@ -1613,26 +1607,6 @@ impl Cpu {
         self.ab.wrapping_inc_low();
         let high = S::value(self, bus);
         self.ab.set(self.db as u16 | ((high as u16) << 8));
-    }
-}
-
-/// Move the live window one slot right with one unaligned 32-byte load and
-/// store; the caller overwrites slot 0 with the op being pushed. The spare
-/// 9th slot absorbs the spill, so the store stays inside the array.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn shift_window_right_avx2(buf: &mut [Microcode; 9]) {
-    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
-
-    // The 8 live slots are one YMM register: 8 x 4-byte slots = 32 bytes.
-    const _: () = assert!(core::mem::size_of::<Microcode>() == 4);
-
-    // SAFETY: the load reads slots 0..8 and the store writes 1..9 — both
-    // inside the 9-slot array. The store overlaps the loaded bytes, but
-    // the load completes first, so the result is a plain right shift.
-    unsafe {
-        let slots = _mm256_loadu_si256(buf.as_ptr() as *const __m256i);
-        _mm256_storeu_si256(buf.as_mut_ptr().add(1) as *mut __m256i, slots);
     }
 }
 
