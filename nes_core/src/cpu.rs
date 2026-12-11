@@ -129,15 +129,14 @@ impl NmiDetector {
         let sampled = self.lagged_sample;
         let rising_edge = sampled != 0 && self.last_lagged_sample == 0;
         self.last_lagged_sample = sampled;
-        if rising_edge {
-            let stamp = sampled;
+        if rising_edge && !self.edge_consumed(sampled) {
             // Skip edges whose assertion was already consumed while high
             // (see `mark_consumed`): stamps are monotonic, so only a
             // genuinely newer assertion may latch.
-            if !self.edge_consumed(stamp) {
-                self.pending_asserted_since = stamp;
-            }
+            self.pending_asserted_since = sampled;
+            return sampled != 0;
         }
+
         self.pending_asserted_since != 0
     }
 
