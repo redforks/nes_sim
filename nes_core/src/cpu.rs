@@ -344,9 +344,8 @@ pub struct Cpu {
     /// moves an element. `microcode_pos` is the front slot,
     /// `microcode_len` the live count; the live window may wrap past
     /// slot 7, and only cold save-state capture reconstructs that
-    /// wrapped order. `load_microcodes` is only called on an empty
-    /// queue and starts a fresh window at slot 0; `clear_queue` drops
-    /// the count.
+    /// wrapped order. `load_microcodes` replaces the queue contents
+    /// with a fresh window at slot 0.
     microcode_buf: [Microcode; MICROCODE_SLOTS as usize],
     microcode_len: u8,
     microcode_pos: u8,
@@ -451,7 +450,6 @@ impl Cpu {
         self.ab.set(s.ab);
         self.db = s.db;
         self.alu = s.alu;
-        self.clear_queue();
         let n = s.microcode_queue.len().min(8);
         debug_assert!(s.microcode_queue.len() <= 8);
         self.load_microcodes(&s.microcode_queue[..n]);
@@ -660,8 +658,7 @@ impl Cpu {
     #[cfg(test)]
     pub(crate) fn stage_pending_cycle_for_test(&mut self, mc: Microcode, latch: Option<u16>) {
         self.set_frozen(false);
-        self.clear_queue();
-        self.push_microcode(mc);
+        self.load_microcodes(&[mc]);
         if let Some(addr) = latch {
             self.ab.set(addr);
         }
@@ -876,7 +873,6 @@ impl Cpu {
     pub fn reset(&mut self) {
         self.set_flag(Flag::InterruptDisabled, true);
         self.set_flag(Flag::NotUsed, true);
-        self.clear_queue();
         self.interrupt_detected = InterruptType::None;
         self.frozen_reason = None;
         self.sp = self.sp.wrapping_sub(3);
@@ -1386,15 +1382,15 @@ impl Cpu {
         self.update_zero_flag(self.a & v);
     }
 
+    /// Replace the pending microcode queue with `microcodes`, clearing
+    /// any existing microcodes. The ring parks at slot 0 and the fresh
+    /// window is stored once; an empty slice empties the queue.
     #[inline]
     fn load_microcodes(&mut self, microcodes: &[Microcode]) {
-        // Only called on an empty queue (fetch on an empty pop,
-        // interrupt entry on an empty pop, hijack tails after
-        // `clear_queue`, reset and restore after `clear_queue`): park
-        // the ring at slot 0 and store the fresh window once.
-        // Truncation matches the old `extend_back` overflow path
-        // (unreachable: sequences fit the capacity-8 window).
-        debug_assert!(self.microcode_len == 0);
+        // Fetch and interrupt entry arrive on an empty pop; hijack,
+        // reset, and restore rely on this replacement. Truncation
+        // matches the old `extend_back` overflow path (unreachable:
+        // sequences fit the capacity-8 window).
         debug_assert!(microcodes.len() <= MICROCODE_SLOTS as usize);
         let n = microcodes.len().min(MICROCODE_SLOTS as usize);
         for (slot, &microcode) in microcodes[..n].iter().enumerate() {
@@ -1456,7 +1452,6 @@ impl Cpu {
             InterruptWindowTag::Nmi,
             None,
         );
-        self.clear_queue();
         self.load_microcodes(tail);
     }
 
@@ -1518,14 +1513,6 @@ impl Cpu {
                 "Microcode queue overflow, maybe some microcode is too long?"
             );
         }
-    }
-
-    /// Empty the live window. The front index stays where it is: a
-    /// drained index cannot strand capacity, and `load_microcodes`
-    /// restarts at slot 0.
-    #[inline]
-    fn clear_queue(&mut self) {
-        self.microcode_len = 0;
     }
 
     fn retain_cycle(&mut self) {
