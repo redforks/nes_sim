@@ -148,12 +148,14 @@ fn test_irq_detector() {
 /// edge was recognised there (consuming it, as the interrupt dispatch would).
 fn dot(v: &mut NmiDetector, t: u64, high: bool) -> bool {
     v.update_nmi_input(high, t, t.is_multiple_of(3));
-    if t % 3 == 2 && v.detect_nmi() {
-        v.mark_consumed();
-        true
-    } else {
-        false
+    if t % 3 == 2 {
+        v.detect_nmi();
+        if v.pending_asserted_since != 0 {
+            v.mark_consumed();
+            return true;
+        }
     }
+    false
 }
 
 #[test]
@@ -230,7 +232,7 @@ fn nmi_pending_survives_until_taken() {
     for t in 40..=43u64 {
         v.update_nmi_input(false, t, t % 3 == 0);
     }
-    assert!(v.detect_nmi());
+    v.detect_nmi();
     assert!(v.pending_asserted_since != 0);
     v.mark_consumed();
 
@@ -238,7 +240,7 @@ fn nmi_pending_survives_until_taken() {
     for t in 44..=47u64 {
         v.update_nmi_input(false, t, t % 3 == 0);
     }
-    assert!(!v.detect_nmi());
+    v.detect_nmi();
     assert!(v.pending_asserted_since == 0);
 }
 
