@@ -18,6 +18,17 @@ We decided on three changes, all bit-exact and snapshot-compatible:
    writes each op twice instead of `copy_from_slice`ing, and `clear_queue`
    drops the live count. The mirror keeps `buf[pos..pos + len]` contiguous
    for snapshot capture, so no push or pop moves an element.
+   Later update — mirror removed: `load_microcodes` is only called on an
+   empty queue, so the buffer is back to `[Microcode; 8]` and each push
+   stores every op once. Cold save-state capture reconstructs a wrapped
+   live window from at most two slices; no push or pop moves an element.
+   A bulk `copy_from_slice` variant regressed (+5.8% smb, +3.2% contra,
+   +4.6% galaxian vs the mirrored baseline; tiny copies pay memcpy call
+   overhead) and was rejected. Pinned A/B for the scalar single-store
+   removal (`taskset -c 14,15`, baseline smb 614.08 µs / contra
+   791.61 µs / galaxian 690.64 µs): run 1 −1.07% / −1.40% / −0.02%,
+   run 2 −0.76% / −0.85% / −0.61% — each run within criterion noise,
+   direction consistent, no regression in either run.
 2. Sprite column pre-check (`SpriteManager::mask_line` +
    `column_may_hit`, `nes_core/src/nes/ppu/sprite.rs`, wired in
    `Ppu::render_pixel`). Before the first sprite fetch of a scanline the mask

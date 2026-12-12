@@ -4527,14 +4527,14 @@ fn front_push_onto_an_empty_queue_keeps_head_order() {
 }
 
 #[test]
-fn mirrored_ring_keeps_the_live_window_contiguous() {
-    // A full live window that wraps past slot 8: seven queued ops plus a
-    // front-push into slot 7. The mirror copy is what lets `snapshot` read
-    // `microcode_buf[pos..pos + len]` as one contiguous slice, so capture
-    // must report the wrapped order and pops must follow it.
+fn wrapped_ring_capture_keeps_the_live_order() {
+    // A full live window that wraps past the last slot: seven queued
+    // ops plus a front-push into slot 7. The window is not contiguous
+    // in the buffer, so capture must reconstruct the wrapped order
+    // (slot 7, then slots 0..7) and pops must follow it.
     let mut cpu = Cpu::default();
     cpu.clear_queue();
-    cpu.push_microcodes(&[
+    cpu.load_microcodes(&[
         Microcode::Nop,
         Microcode::FetchAndDecode,
         Microcode::SkipDetectInterrupt,

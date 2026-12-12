@@ -339,14 +339,15 @@ pub struct Cpu {
     /// `None` = normal; `Some` = frozen and/or halted (see [`FrozenReason`]).
     frozen_reason: Option<FrozenReason>,
 
-    /// Pending micro-ops, front (next to execute) first, as a mirrored
-    /// ring: the 8 slots (same capacity as the old `ArrayDeque`) are
-    /// stored twice, so the live window `microcode_buf[pos..pos + len]`
-    /// is contiguous wherever it wraps and no push or pop moves an
-    /// element. `microcode_pos` is the front slot, `microcode_len` the
-    /// live count. `push_microcodes` starts a fresh window at slot 0;
-    /// `clear_queue` drops the count.
-    microcode_buf: [Microcode; MICROCODE_SLOTS as usize * 2],
+    /// Pending micro-ops, front (next to execute) first, as a ring of
+    /// 8 slots (same capacity as the old `ArrayDeque`): no push or pop
+    /// moves an element. `microcode_pos` is the front slot,
+    /// `microcode_len` the live count; the live window may wrap past
+    /// slot 7, and only cold save-state capture reconstructs that
+    /// wrapped order. `load_microcodes` is only called on an empty
+    /// queue and starts a fresh window at slot 0; `clear_queue` drops
+    /// the count.
+    microcode_buf: [Microcode; MICROCODE_SLOTS as usize],
     microcode_len: u8,
     microcode_pos: u8,
 }
@@ -406,6 +407,15 @@ impl Cpu {
             .active_interrupt_window
             .as_ref()
             .map(|w| (w.tag, w.started_at.map(|c| c.cycles())));
+        // Cold path (save-state encode only): the live window may wrap
+        // past the last slot, so read it as at most two slices.
+        let pos = self.microcode_pos as usize;
+        let len = self.microcode_len as usize;
+        debug_assert!(pos < MICROCODE_SLOTS as usize);
+        let first_len = len.min(MICROCODE_SLOTS as usize - pos);
+        let mut microcode_queue = Vec::with_capacity(len);
+        microcode_queue.extend_from_slice(&self.microcode_buf[pos..pos + first_len]);
+        microcode_queue.extend_from_slice(&self.microcode_buf[..len - first_len]);
         CpuState {
             a: self.a,
             x: self.x,
@@ -416,9 +426,7 @@ impl Cpu {
             ab: self.ab.get(),
             db: self.db,
             alu: self.alu,
-            microcode_queue: self.microcode_buf[self.microcode_pos as usize
-                ..self.microcode_pos as usize + self.microcode_len as usize]
-                .to_vec(),
+            microcode_queue,
             active_interrupt_window,
             nmi_last_lagged_sample: self.nmi_detecteor.last_lagged_sample,
             nmi_lagged_sample: self.nmi_detecteor.lagged_sample,
@@ -446,7 +454,7 @@ impl Cpu {
         self.clear_queue();
         let n = s.microcode_queue.len().min(8);
         debug_assert!(s.microcode_queue.len() <= 8);
-        self.push_microcodes(&s.microcode_queue[..n]);
+        self.load_microcodes(&s.microcode_queue[..n]);
         self.active_interrupt_window = s.active_interrupt_window.map(|(tag, started_at)| {
             let window = match tag {
                 InterruptWindowTag::Reset => &InterruptSequences::RESET_WINDOW,
@@ -491,7 +499,7 @@ impl Cpu {
             ab: Register16::default(),
             db: 0,
             alu: 0,
-            microcode_buf: [Microcode::Nop; MICROCODE_SLOTS as usize * 2],
+            microcode_buf: [Microcode::Nop; MICROCODE_SLOTS as usize],
             microcode_len: 0,
             microcode_pos: 0,
             frozen_reason: None,
@@ -876,7 +884,7 @@ impl Cpu {
         self.irq_detector = Default::default();
         self.request_detect_interrupt = None;
 
-        self.push_microcodes(&InterruptSequences::RESET);
+        self.load_microcodes(&InterruptSequences::RESET);
         self.arm_interrupt_window(
             &InterruptSequences::RESET_WINDOW,
             InterruptWindowTag::Reset,
@@ -1379,24 +1387,20 @@ impl Cpu {
     }
 
     #[inline]
-    fn push_microcodes(&mut self, microcodes: &[Microcode]) {
-        // Pushes only start an empty window (fetch on an empty pop,
+    fn load_microcodes(&mut self, microcodes: &[Microcode]) {
+        // Only called on an empty queue (fetch on an empty pop,
         // interrupt entry on an empty pop, hijack tails after
-        // `clear_queue`): restart the ring at slot 0 so the window and
-        // its mirror copy are one contiguous run. Truncation matches the
-        // old `extend_back` overflow path (unreachable: sequences fit
-        // the capacity-8 window).
+        // `clear_queue`, reset and restore after `clear_queue`): park
+        // the ring at slot 0 and store the fresh window once.
+        // Truncation matches the old `extend_back` overflow path
+        // (unreachable: sequences fit the capacity-8 window).
         debug_assert!(self.microcode_len == 0);
         debug_assert!(microcodes.len() <= MICROCODE_SLOTS as usize);
         let n = microcodes.len().min(MICROCODE_SLOTS as usize);
         for (slot, &microcode) in microcodes[..n].iter().enumerate() {
-            // SAFETY: `slot < 8`, so both the slot and its `+8` mirror
-            // are inside the 16-slot buffer.
+            // SAFETY: `slot < 8`, inside the 8-slot buffer.
             unsafe {
                 *self.microcode_buf.get_unchecked_mut(slot) = microcode;
-                *self
-                    .microcode_buf
-                    .get_unchecked_mut(slot + MICROCODE_SLOTS as usize) = microcode;
             }
         }
         self.microcode_len = n as u8;
@@ -1453,7 +1457,7 @@ impl Cpu {
             None,
         );
         self.clear_queue();
-        self.push_microcodes(tail);
+        self.load_microcodes(tail);
     }
 
     /// Push the NMI/IRQ microcode sequence and return its head for
@@ -1474,7 +1478,7 @@ impl Cpu {
             InterruptWindowTag::Irq
         };
         self.arm_interrupt_window(window, tag, Some(clock));
-        self.push_microcodes(&sequence[1..]);
+        self.load_microcodes(&sequence[1..]);
         sequence[0]
     }
 
@@ -1496,21 +1500,17 @@ impl Cpu {
 
     fn push_microcode(&mut self, microcode: Microcode) {
         // Front-pushes (page-cross fixups, DMC retain) land ahead of an
-        // in-flight sequence. The mirrored ring reclaims the slot behind
-        // the head without moving anything: wrap the front index and
-        // write both copies. A full queue drops, matching the old
-        // `push_front` error path (release keeps running, debug asserts).
+        // in-flight sequence. The ring reclaims the slot behind the
+        // head without moving anything: wrap the front index and write
+        // that slot. A full queue drops, matching the old `push_front`
+        // error path (release keeps running, debug asserts).
         if self.microcode_len < MICROCODE_SLOTS {
             let pos = (self.microcode_pos.wrapping_sub(1)) & MICROCODE_MASK;
             self.microcode_pos = pos;
             self.microcode_len += 1;
-            // SAFETY: `pos` is masked to the 8 ring slots, so both the
-            // slot and its `+8` mirror are inside the 16-slot buffer.
+            // SAFETY: `pos` is masked to the 8 ring slots.
             unsafe {
                 *self.microcode_buf.get_unchecked_mut(pos as usize) = microcode;
-                *self
-                    .microcode_buf
-                    .get_unchecked_mut(pos as usize + MICROCODE_SLOTS as usize) = microcode;
             }
         } else {
             debug_assert!(
@@ -1520,9 +1520,9 @@ impl Cpu {
         }
     }
 
-    /// Empty the live window. The front index stays where it is: every
-    /// push writes both ring copies, so a drained index cannot strand
-    /// capacity, and `push_microcodes` restarts at slot 0.
+    /// Empty the live window. The front index stays where it is: a
+    /// drained index cannot strand capacity, and `load_microcodes`
+    /// restarts at slot 0.
     #[inline]
     fn clear_queue(&mut self) {
         self.microcode_len = 0;
