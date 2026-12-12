@@ -18,9 +18,9 @@ We decided on three changes, all bit-exact and snapshot-compatible:
    writes each op twice instead of `copy_from_slice`ing, and `clear_queue`
    drops the live count. The mirror keeps `buf[pos..pos + len]` contiguous
    for snapshot capture, so no push or pop moves an element.
-   Later update — mirror removed: `load_microcodes` is only called on an
-   empty queue, so the buffer is back to `[Microcode; 8]` and each push
-   stores every op once. Cold save-state capture reconstructs a wrapped
+   Later update — mirror removed: `load_microcodes` replaces the queue
+   contents from slot 0, so the buffer is back to `[Microcode; 8]` and
+   each load stores every op once. Cold save-state capture reconstructs a wrapped
    live window from at most two slices; no push or pop moves an element.
    A bulk `copy_from_slice` variant regressed (+5.8% smb, +3.2% contra,
    +4.6% galaxian vs the mirrored baseline; tiny copies pay memcpy call

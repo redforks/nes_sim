@@ -4494,7 +4494,7 @@ fn front_push_onto_an_empty_queue_keeps_head_order() {
     // the first push goes behind slot 0 and the newest op must come out
     // first. Fill all eight live slots.
     let mut cpu = Cpu::default();
-    cpu.clear_queue();
+    cpu.load_microcodes(&[]);
     cpu.push_microcode(Microcode::Nop);
     cpu.push_microcode(Microcode::FetchAndDecode);
     cpu.push_microcode(Microcode::SkipDetectInterrupt);
@@ -4533,7 +4533,6 @@ fn wrapped_ring_capture_keeps_the_live_order() {
     // in the buffer, so capture must reconstruct the wrapped order
     // (slot 7, then slots 0..7) and pops must follow it.
     let mut cpu = Cpu::default();
-    cpu.clear_queue();
     cpu.load_microcodes(&[
         Microcode::Nop,
         Microcode::FetchAndDecode,
@@ -4576,6 +4575,21 @@ fn wrapped_ring_capture_keeps_the_live_order() {
     assert!(cpu.pop_microcode().is_none());
 }
 
+#[test]
+fn load_microcodes_replaces_pending_ops() {
+    // Load clears existing pending ops: a shorter fresh window replaces
+    // a longer pending one wholesale, and an empty slice empties.
+    let mut cpu = Cpu::default();
+    cpu.load_microcodes(&[Microcode::Nop, Microcode::FetchAndDecode]);
+    cpu.load_microcodes(&[Microcode::AbsoluteL]);
+    let captured = cpu.capture_cpu_state().microcode_queue;
+    assert_eq!(captured.len(), 1);
+    assert!(matches!(captured[0], Microcode::AbsoluteL));
+    cpu.load_microcodes(&[]);
+    assert!(cpu.microcodes_empty());
+    assert!(cpu.pop_microcode().is_none());
+}
+
 // ---- Bus cycle classification (ADR-0007) --------------------------------
 //
 // Stub state: pc = 0x1234, ab = 0x56FF (low byte 0xFF pins the no-carry
@@ -4596,8 +4610,7 @@ fn classification_cpu() -> Harness<MockMcu> {
 }
 
 fn pending(cpu: &mut Harness<MockMcu>, mc: Microcode) {
-    cpu.clear_queue();
-    cpu.push_microcode(mc);
+    cpu.load_microcodes(&[mc]);
 }
 
 #[test]
