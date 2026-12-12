@@ -339,22 +339,112 @@ pub struct Cpu {
     /// `None` = normal; `Some` = frozen and/or halted (see [`FrozenReason`]).
     frozen_reason: Option<FrozenReason>,
 
-    /// Pending micro-ops, front (next to execute) first, as a ring of
-    /// 8 slots (same capacity as the old `ArrayDeque`): no push or pop
-    /// moves an element. `microcode_pos` is the front slot,
-    /// `microcode_len` the live count; the live window may wrap past
-    /// slot 7, and only cold save-state capture reconstructs that
-    /// wrapped order. `load_microcodes` replaces the queue contents
-    /// with a fresh window at slot 0.
-    microcode_buf: [Microcode; MICROCODE_SLOTS as usize],
-    microcode_len: u8,
-    microcode_pos: u8,
+    /// Pending micro-ops, front (next to execute) first.
+    microcode_queue: MicrocodeQueue,
 }
 
 /// Live microcode slots (capacity 8, same as the old `ArrayDeque`).
 const MICROCODE_SLOTS: u8 = 8;
 /// Front-index mask for the ring (`MICROCODE_SLOTS - 1`).
 const MICROCODE_MASK: u8 = MICROCODE_SLOTS - 1;
+
+/// Pending micro-ops, front (next to execute) first, as a ring of 8
+/// slots: no push or pop moves an element. `pos` is the front slot,
+/// `len` the live count; the live window may wrap past slot 7, and
+/// only cold save-state capture reconstructs that wrapped order.
+struct MicrocodeQueue {
+    buf: [Microcode; MICROCODE_SLOTS as usize],
+    len: u8,
+    pos: u8,
+}
+
+impl MicrocodeQueue {
+    fn new() -> Self {
+        Self {
+            buf: [Microcode::Nop; MICROCODE_SLOTS as usize],
+            len: 0,
+            pos: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Replace the pending microcode queue with `microcodes`, clearing
+    /// any existing microcodes. The ring parks at slot 0 and the fresh
+    /// window is stored once; an empty slice empties the queue.
+    #[inline]
+    fn load(&mut self, microcodes: &[Microcode]) {
+        // Fetch and interrupt entry arrive on an empty pop; hijack,
+        // reset, and restore rely on this replacement. Truncation
+        // matches the old `extend_back` overflow path (unreachable:
+        // sequences fit the capacity-8 window).
+        debug_assert!(microcodes.len() <= MICROCODE_SLOTS as usize);
+        self.buf[..]
+            .iter_mut()
+            .zip(&microcodes[..])
+            .for_each(|(slot, &microcode)| *slot = microcode);
+        self.len = microcodes.len() as u8;
+        self.pos = 0;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<Microcode> {
+        if self.len > 0 {
+            let code = unsafe { *self.buf.get_unchecked(self.pos as usize) };
+            self.pos = (self.pos + 1) & MICROCODE_MASK;
+            self.len -= 1;
+            Some(code)
+        } else {
+            None
+        }
+    }
+
+    fn push_front(&mut self, microcode: Microcode) {
+        // Front-pushes (page-cross fixups, DMC retain) land ahead of an
+        // in-flight sequence. The ring reclaims the slot behind the
+        // head without moving anything: wrap the front index and write
+        // that slot. A full queue drops, matching the old `push_front`
+        // error path (release keeps running, debug asserts).
+        if self.len < MICROCODE_SLOTS {
+            let pos = (self.pos.wrapping_sub(1)) & MICROCODE_MASK;
+            self.pos = pos;
+            self.len += 1;
+            // SAFETY: `pos` is masked to the 8 ring slots.
+            unsafe {
+                *self.buf.get_unchecked_mut(pos as usize) = microcode;
+            }
+        } else {
+            debug_assert!(
+                false,
+                "Microcode queue overflow, maybe some microcode is too long?"
+            );
+        }
+    }
+
+    fn next(&self) -> Microcode {
+        if self.len > 0 {
+            unsafe { *self.buf.get_unchecked(self.pos as usize) }
+        } else {
+            Microcode::FetchAndDecode
+        }
+    }
+
+    /// Live ops, front first. Cold path (save-state encode only): the
+    /// live window may wrap past the last slot, read as two slices.
+    #[cold]
+    fn live_ops(&self) -> Vec<Microcode> {
+        let pos = self.pos as usize;
+        let len = self.len as usize;
+        debug_assert!(pos < MICROCODE_SLOTS as usize);
+        let first_len = len.min(MICROCODE_SLOTS as usize - pos);
+        let mut ops = Vec::with_capacity(len);
+        ops.extend_from_slice(&self.buf[pos..pos + first_len]);
+        ops.extend_from_slice(&self.buf[..len - first_len]);
+        ops
+    }
+}
 
 /// Which interrupt window an armed [`ActiveInterruptWindow`] points at.
 /// Threaded through `arm_interrupt_window` at every arming site (pointer
@@ -406,15 +496,6 @@ impl Cpu {
             .active_interrupt_window
             .as_ref()
             .map(|w| (w.tag, w.started_at.map(|c| c.cycles())));
-        // Cold path (save-state encode only): the live window may wrap
-        // past the last slot, so read it as at most two slices.
-        let pos = self.microcode_pos as usize;
-        let len = self.microcode_len as usize;
-        debug_assert!(pos < MICROCODE_SLOTS as usize);
-        let first_len = len.min(MICROCODE_SLOTS as usize - pos);
-        let mut microcode_queue = Vec::with_capacity(len);
-        microcode_queue.extend_from_slice(&self.microcode_buf[pos..pos + first_len]);
-        microcode_queue.extend_from_slice(&self.microcode_buf[..len - first_len]);
         CpuState {
             a: self.a,
             x: self.x,
@@ -425,7 +506,7 @@ impl Cpu {
             ab: self.ab.get(),
             db: self.db,
             alu: self.alu,
-            microcode_queue,
+            microcode_queue: self.microcode_queue.live_ops(),
             active_interrupt_window,
             nmi_last_lagged_sample: self.nmi_detecteor.last_lagged_sample,
             nmi_lagged_sample: self.nmi_detecteor.lagged_sample,
@@ -450,8 +531,8 @@ impl Cpu {
         self.ab.set(s.ab);
         self.db = s.db;
         self.alu = s.alu;
-        let n = s.microcode_queue.len().min(8);
-        debug_assert!(s.microcode_queue.len() <= 8);
+        let n = s.microcode_queue.len().min(MICROCODE_SLOTS as usize);
+        debug_assert!(s.microcode_queue.len() <= MICROCODE_SLOTS as usize);
         self.load_microcodes(&s.microcode_queue[..n]);
         self.active_interrupt_window = s.active_interrupt_window.map(|(tag, started_at)| {
             let window = match tag {
@@ -497,9 +578,7 @@ impl Cpu {
             ab: Register16::default(),
             db: 0,
             alu: 0,
-            microcode_buf: [Microcode::Nop; MICROCODE_SLOTS as usize],
-            microcode_len: 0,
-            microcode_pos: 0,
+            microcode_queue: MicrocodeQueue::new(),
             frozen_reason: None,
         };
         r.reset();
@@ -574,7 +653,7 @@ impl Cpu {
     }
 
     pub fn microcodes_empty(&self) -> bool {
-        self.microcode_len == 0
+        self.microcode_queue.is_empty()
     }
 
     /// Drain microcodes to the next instruction boundary (queue empty).
@@ -597,15 +676,7 @@ impl Cpu {
     }
 
     pub(crate) fn next_microcode(&self) -> Microcode {
-        if self.microcode_len > 0 {
-            unsafe {
-                *self
-                    .microcode_buf
-                    .get_unchecked(self.microcode_pos as usize)
-            }
-        } else {
-            Microcode::FetchAndDecode
-        }
+        self.microcode_queue.next()
     }
 
     /// True if the CPU can be paused for DMA: the pending cycle is not a
@@ -1382,25 +1453,9 @@ impl Cpu {
         self.update_zero_flag(self.a & v);
     }
 
-    /// Replace the pending microcode queue with `microcodes`, clearing
-    /// any existing microcodes. The ring parks at slot 0 and the fresh
-    /// window is stored once; an empty slice empties the queue.
     #[inline]
     fn load_microcodes(&mut self, microcodes: &[Microcode]) {
-        // Fetch and interrupt entry arrive on an empty pop; hijack,
-        // reset, and restore rely on this replacement. Truncation
-        // matches the old `extend_back` overflow path (unreachable:
-        // sequences fit the capacity-8 window).
-        debug_assert!(microcodes.len() <= MICROCODE_SLOTS as usize);
-        let n = microcodes.len().min(MICROCODE_SLOTS as usize);
-        for (slot, &microcode) in microcodes[..n].iter().enumerate() {
-            // SAFETY: `slot < 8`, inside the 8-slot buffer.
-            unsafe {
-                *self.microcode_buf.get_unchecked_mut(slot) = microcode;
-            }
-        }
-        self.microcode_len = n as u8;
-        self.microcode_pos = 0;
+        self.microcode_queue.load(microcodes);
     }
 
     /// Arm the recognition window of an interrupt sequence about to run.
@@ -1479,40 +1534,11 @@ impl Cpu {
 
     #[inline]
     fn pop_microcode(&mut self) -> Option<Microcode> {
-        if self.microcode_len > 0 {
-            let code = unsafe {
-                *self
-                    .microcode_buf
-                    .get_unchecked(self.microcode_pos as usize)
-            };
-            self.microcode_pos = (self.microcode_pos + 1) & MICROCODE_MASK;
-            self.microcode_len -= 1;
-            Some(code)
-        } else {
-            None
-        }
+        self.microcode_queue.pop()
     }
 
     fn push_microcode(&mut self, microcode: Microcode) {
-        // Front-pushes (page-cross fixups, DMC retain) land ahead of an
-        // in-flight sequence. The ring reclaims the slot behind the
-        // head without moving anything: wrap the front index and write
-        // that slot. A full queue drops, matching the old `push_front`
-        // error path (release keeps running, debug asserts).
-        if self.microcode_len < MICROCODE_SLOTS {
-            let pos = (self.microcode_pos.wrapping_sub(1)) & MICROCODE_MASK;
-            self.microcode_pos = pos;
-            self.microcode_len += 1;
-            // SAFETY: `pos` is masked to the 8 ring slots.
-            unsafe {
-                *self.microcode_buf.get_unchecked_mut(pos as usize) = microcode;
-            }
-        } else {
-            debug_assert!(
-                false,
-                "Microcode queue overflow, maybe some microcode is too long?"
-            );
-        }
+        self.microcode_queue.push_front(microcode);
     }
 
     fn retain_cycle(&mut self) {
