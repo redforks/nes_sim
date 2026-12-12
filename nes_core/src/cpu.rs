@@ -73,6 +73,7 @@ impl IrqDetector {
         !interrupt_disabled && self.irq_input
     }
 }
+
 #[derive(Default, Debug)]
 struct NmiDetector {
     /// The lagged sample `detect_nmi` saw on the previous CPU dot.
@@ -124,7 +125,7 @@ impl NmiDetector {
     }
 
     #[inline]
-    fn detect_nmi(&mut self) -> bool {
+    fn detect_nmi(&mut self) {
         // Sample even while a previous edge is still pending: freezing the
         // sampler would hide newer edges (and leave a stale last sample
         // behind once the pending edge is taken).
@@ -136,10 +137,7 @@ impl NmiDetector {
             // (see `mark_consumed`): stamps are monotonic, so only a
             // genuinely newer assertion may latch.
             self.pending_asserted_since = sampled;
-            return sampled != 0;
         }
-
-        self.pending_asserted_since != 0
     }
 
     /// Newest assertion stamp visible to the consume paths: the pending
