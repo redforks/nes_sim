@@ -9,7 +9,7 @@ use crate::mcu::Mcu;
 pub struct MachineView<'a, M: Mcu> {
     pub cpu: CpuSnapshot,
     mcu: &'a M,
-    pub clock: SystemClock,
+    pub(crate) clock: SystemClock,
 }
 
 impl<'a, M: Mcu> MachineView<'a, M> {
@@ -23,7 +23,8 @@ impl<'a, M: Mcu> MachineView<'a, M> {
     }
 
     /// Borrow the CPU snapshot (registers + PC).
-    pub fn cpu(&self) -> &CpuSnapshot {
+    #[allow(dead_code)]
+    pub(crate) fn cpu(&self) -> &CpuSnapshot {
         &self.cpu
     }
 
@@ -65,7 +66,8 @@ impl<'a> MachineView<'a, crate::nes::NesMcu> {
     pub fn read_vram(&self, addr: u16) -> u8 {
         self.mcu.read_vram(addr)
     }
-    pub fn in_vblank(&self) -> bool {
+    #[allow(dead_code)]
+    pub(crate) fn in_vblank(&self) -> bool {
         self.ppu_in_vblank()
     } // alias for older code
     pub fn ppu_timing(&self) -> &crate::nes::ppu::Timing {
@@ -81,7 +83,7 @@ impl<'a> MachineView<'a, crate::nes::NesMcu> {
     /// Typed RGBA pixels (`width*height` entries of `[R,G,B,A]`) for
     /// per-dot plugin reads (see above); per-frame consumers use
     /// `FrameOutput::frame` instead.
-    pub fn borrow_pixels(&self) -> &[[u8; 4]] {
+    pub(crate) fn borrow_pixels(&self) -> &[[u8; 4]] {
         self.mcu.ppu().frame_pixels()
     }
 

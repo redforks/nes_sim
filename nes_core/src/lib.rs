@@ -19,37 +19,39 @@ pub mod view;
 #[cfg(test)]
 mod test_utils;
 
-pub use cpu::*;
+pub(crate) use cpu::*;
+pub use cpu::{Cpu, EmptyPlugin, ExecuteResult, Flag, Plugin};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock(u64);
 
 impl SystemClock {
     #[inline]
-    pub fn inc(self) -> SystemClock {
+    pub(crate) fn inc(self) -> SystemClock {
         SystemClock(self.0.wrapping_add(1))
     }
 
     /// Rebuilds a clock from a saved cycle count (mapper state restore).
     #[inline]
-    pub fn from_cycles(cycles: u64) -> SystemClock {
+    pub(crate) fn from_cycles(cycles: u64) -> SystemClock {
         SystemClock(cycles)
     }
 
     #[inline]
-    pub fn is_apu_clock(self) -> bool {
+    #[allow(dead_code)]
+    pub(crate) fn is_apu_clock(self) -> bool {
         self.is_cpu_clock()
         // self.cpu_clock_phase() == CpuClockPhase::Last
     }
 
     #[inline]
-    pub fn is_cpu_clock(self) -> bool {
+    pub(crate) fn is_cpu_clock(self) -> bool {
         // self.0.is_multiple_of(SYSTEM_CYCLES_PER_CPU_CYCLE)
         (self.0 % SYSTEM_CYCLES_PER_CPU_CYCLE) == 2
     }
 
     #[inline]
-    pub fn is_even_cpu_cycle(self) -> bool {
+    pub(crate) fn is_even_cpu_cycle(self) -> bool {
         (self.0 / SYSTEM_CYCLES_PER_CPU_CYCLE).is_multiple_of(2)
     }
 
@@ -58,7 +60,7 @@ impl SystemClock {
     /// cycles — the alignment blargg's test ROM tables encode
     /// (cpu_interrupts_v2 4-irq_and_dma, sprdma_and_dmc_dma).
     #[inline]
-    pub fn is_apu_get_clock(self) -> bool {
+    pub(crate) fn is_apu_get_clock(self) -> bool {
         !self.is_even_cpu_cycle()
     }
 
@@ -70,4 +72,5 @@ impl SystemClock {
 
 pub const SYSTEM_CYCLES_PER_PPU_CYCLE: u64 = 1;
 const PPU_CYCLES_PER_CPU_CYCLE: u64 = 3;
-pub const SYSTEM_CYCLES_PER_CPU_CYCLE: u64 = SYSTEM_CYCLES_PER_PPU_CYCLE * PPU_CYCLES_PER_CPU_CYCLE;
+pub(crate) const SYSTEM_CYCLES_PER_CPU_CYCLE: u64 =
+    SYSTEM_CYCLES_PER_PPU_CYCLE * PPU_CYCLES_PER_CPU_CYCLE;

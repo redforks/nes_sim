@@ -3,13 +3,13 @@ use crate::SystemClock;
 
 /// AxROM: one 32 KB PRG bank over the whole window, flat 8 KB CHR, and the
 /// single-screen mirroring bit written with every bank select.
-pub struct AxRom {
+pub(super) struct AxRom {
     selected_prg_bank: usize,
     prg_bank_count: usize,
 }
 
 impl AxRom {
-    pub fn new(memory: &mut CartridgeMemory) -> Self {
+    pub(crate) fn new(memory: &mut CartridgeMemory) -> Self {
         let prg_bank_count = memory.prg_bank_count_32k();
         let mapper = Self {
             selected_prg_bank: 0,
@@ -68,8 +68,8 @@ impl Mapper for AxRom {
 /// The mirroring bit, windows, and RAM ride in the shared
 /// `CartridgeMemory` capture (ticket #186).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct AxRomState {
-    pub selected_prg_bank: u8,
+pub(crate) struct AxRomState {
+    pub(crate) selected_prg_bank: u8,
 }
 
 #[cfg(test)]

@@ -1,31 +1,33 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable, Default)]
 #[repr(transparent)]
-pub struct Pixel(pub [u8; 4]);
+pub(crate) struct Pixel(pub [u8; 4]);
 
 impl Pixel {
-    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+    pub(crate) const fn new(r: u8, g: u8, b: u8) -> Self {
         Self([r, g, b, 0xff])
     }
 
-    pub fn to_u32(self) -> u32 {
+    #[allow(dead_code)]
+    pub(super) fn to_u32(self) -> u32 {
         u32::from_le_bytes(self.0)
     }
 
     /// Inverse of [`Self::to_u32`]: rebuild a pixel from its
     /// little-endian encoded word.
-    pub fn from_u32(word: u32) -> Self {
+    #[allow(dead_code)]
+    pub(super) fn from_u32(word: u32) -> Self {
         Self(word.to_le_bytes())
     }
 
-    pub fn to_rgb(self) -> (u8, u8, u8) {
+    pub(super) fn to_rgb(self) -> (u8, u8, u8) {
         (self.0[0], self.0[1], self.0[2])
     }
 }
 
 /// Memory layout of .pal file, contains 64 pixels, each pixel has three bytes (r, g, b)
-pub type PalBuf = [u8; 192];
+pub(super) type PalBuf = [u8; 192];
 
-pub struct ColorTheme(pub Box<[Pixel; 64]>);
+pub struct ColorTheme(pub(crate) Box<[Pixel; 64]>);
 
 impl Default for ColorTheme {
     fn default() -> Self {
@@ -42,13 +44,13 @@ impl ColorTheme {
         Self(Box::new(pixels))
     }
 
-    pub fn color(&self, index: u8) -> Pixel {
+    pub(super) fn color(&self, index: u8) -> Pixel {
         self.0[(index as usize) & 0x3F]
     }
 }
 
-pub struct Palette {
-    pub data: [u8; 0x20],
+pub(super) struct Palette {
+    pub(crate) data: [u8; 0x20],
     /// Per-pixel LUTs derived from `data`: `bg_lut[(p << 2) | idx]` and
     /// `spr_lut[(p << 2) | idx]` replay `get_color_index` bit-exactly
     /// (idx 0 maps to `data[0]` for every palette). Refreshed on every
@@ -90,7 +92,7 @@ const fn addr_to_index(addr: u16) -> u16 {
 }
 
 impl Palette {
-    pub fn read(&self, address: u16) -> u8 {
+    pub(super) fn read(&self, address: u16) -> u8 {
         self.data[addr_to_index(address) as usize]
     }
 
@@ -120,12 +122,12 @@ impl Palette {
         self.spr_lut = spr;
     }
 
-    pub fn write(&mut self, address: u16, value: u8) {
+    pub(super) fn write(&mut self, address: u16, value: u8) {
         self.data[addr_to_index(address) as usize] = value;
         self.refresh_lut();
     }
 
-    pub fn disabled_color_index(&self, address: u16) -> u8 {
+    pub(super) fn disabled_color_index(&self, address: u16) -> u8 {
         if (address & 0xff00) == 0x3f00 {
             self.read(address)
         } else {
@@ -134,7 +136,8 @@ impl Palette {
     }
 
     #[inline(always)]
-    pub fn get_background_color_index(&self, palette_idx: u8, idx: u8) -> u8 {
+    #[allow(dead_code)]
+    pub(super) fn get_background_color_index(&self, palette_idx: u8, idx: u8) -> u8 {
         // SAFETY: both inputs are 2-bit by construction (attribute bits and
         // expanded pattern bits), so the OR-index lands in range with no
         // mask and no panic branch on the per-pixel path.
@@ -150,7 +153,7 @@ impl Palette {
     /// time): the renderer pays one OR per pixel instead of a
     /// shift plus an OR.
     #[inline(always)]
-    pub fn get_background_color_index_base(&self, palette_base: u8, idx: u8) -> u8 {
+    pub(super) fn get_background_color_index_base(&self, palette_base: u8, idx: u8) -> u8 {
         // SAFETY: `palette_base` is a 2-bit palette index shifted
         // left by two and `idx` is a 2-bit color index by
         // construction, so the OR-index lands in range.
@@ -158,7 +161,7 @@ impl Palette {
     }
 
     #[inline(always)]
-    pub fn get_sprite_color_index(&self, palette_idx: u8, idx: u8) -> u8 {
+    pub(super) fn get_sprite_color_index(&self, palette_idx: u8, idx: u8) -> u8 {
         // SAFETY: as above.
         unsafe {
             *self

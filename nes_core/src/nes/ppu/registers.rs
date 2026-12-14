@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 use modular_bitfield::prelude::*;
 
 use super::oam::{PatternBank, TilePosition};
@@ -5,22 +6,22 @@ use super::{Pixel, open_bus_decay_ticks};
 
 #[bitfield]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PpuCtrl {
-    pub name_table_select: B2,
-    pub increment_mode: bool,
-    pub sprite_pattern_table: bool,
-    pub background_pattern_table: bool,
-    pub sprite_size_16: bool,
-    pub ppu_master: bool,
-    pub nmi_enable: bool,
+pub(super) struct PpuCtrl {
+    pub(super) name_table_select: B2,
+    pub(super) increment_mode: bool,
+    pub(super) sprite_pattern_table: bool,
+    pub(super) background_pattern_table: bool,
+    pub(super) sprite_size_16: bool,
+    pub(super) ppu_master: bool,
+    pub(super) nmi_enable: bool,
 }
 
 impl PpuCtrl {
-    pub fn inc_ppu_addr(self, ppu_addr: &mut u16) {
+    pub(super) fn inc_ppu_addr(self, ppu_addr: &mut u16) {
         *ppu_addr = ppu_addr.wrapping_add(if self.increment_mode() { 32 } else { 1 });
     }
 
-    pub fn background_tile_position(self, tile_idx: u8) -> TilePosition {
+    pub(super) fn background_tile_position(self, tile_idx: u8) -> TilePosition {
         let bank = if self.background_pattern_table() {
             PatternBank::Second
         } else {
@@ -29,22 +30,22 @@ impl PpuCtrl {
         TilePosition::Size8(bank, tile_idx)
     }
 
-    pub fn sprite_height(self) -> u8 {
+    pub(super) fn sprite_height(self) -> u8 {
         if self.sprite_size_16() { 16 } else { 8 }
     }
 }
 
 #[bitfield]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PpuMask {
-    pub grayscale: bool,
-    pub background_left_enabled: bool,
-    pub sprite_left_enabled: bool,
-    pub background_enabled: bool,
-    pub sprite_enabled: bool,
-    pub red_tint: bool,
-    pub green_tint: bool,
-    pub blue_tint: bool,
+pub(super) struct PpuMask {
+    pub(super) grayscale: bool,
+    pub(super) background_left_enabled: bool,
+    pub(super) sprite_left_enabled: bool,
+    pub(super) background_enabled: bool,
+    pub(super) sprite_enabled: bool,
+    pub(super) red_tint: bool,
+    pub(super) green_tint: bool,
+    pub(super) blue_tint: bool,
 }
 
 impl PpuMask {
@@ -56,27 +57,27 @@ impl PpuMask {
     /// asserted against the accessors in the tests, so a field reorder fails
     /// loudly instead of silently moving a bit.
     #[inline]
-    pub fn bits(&self) -> u8 {
+    pub(super) fn bits(&self) -> u8 {
         self.into_bytes()[0]
     }
 
-    pub const GRAYSCALE: u8 = 1 << 0;
-    pub const BACKGROUND_LEFT_ENABLED: u8 = 1 << 1;
-    pub const SPRITE_LEFT_ENABLED: u8 = 1 << 2;
-    pub const BACKGROUND_ENABLED: u8 = 1 << 3;
-    pub const SPRITE_ENABLED: u8 = 1 << 4;
-    pub const RED_TINT: u8 = 1 << 5;
-    pub const GREEN_TINT: u8 = 1 << 6;
-    pub const BLUE_TINT: u8 = 1 << 7;
+    pub(super) const GRAYSCALE: u8 = 1 << 0;
+    pub(super) const BACKGROUND_LEFT_ENABLED: u8 = 1 << 1;
+    pub(super) const SPRITE_LEFT_ENABLED: u8 = 1 << 2;
+    pub(super) const BACKGROUND_ENABLED: u8 = 1 << 3;
+    pub(super) const SPRITE_ENABLED: u8 = 1 << 4;
+    pub(super) const RED_TINT: u8 = 1 << 5;
+    pub(super) const GREEN_TINT: u8 = 1 << 6;
+    pub(super) const BLUE_TINT: u8 = 1 << 7;
     /// Either enable bit: the PPU renders when background or sprites are on.
-    pub const RENDERING_ENABLED: u8 = Self::BACKGROUND_ENABLED | Self::SPRITE_ENABLED;
+    pub(super) const RENDERING_ENABLED: u8 = Self::BACKGROUND_ENABLED | Self::SPRITE_ENABLED;
 
     /// Whether this mask changes colors at all: grayscale (index domain)
     /// or any emphasis tint (RGB domain). `false` means the per-pixel
     /// resolution is a plain palette lookup, which lets the batch LUT
     /// fill skip the index mask and the tint pass.
     #[inline]
-    pub fn has_color_effects(&self) -> bool {
+    pub(super) fn has_color_effects(&self) -> bool {
         self.grayscale() || self.red_tint() || self.green_tint() || self.blue_tint()
     }
 
@@ -86,7 +87,7 @@ impl PpuMask {
     /// implementation shared by the mask, the segment flush, and the
     /// live brightness path (ticket #67).
     #[inline]
-    pub fn grayscale_index(&self, index: u8) -> u8 {
+    pub(super) fn grayscale_index(&self, index: u8) -> u8 {
         if self.grayscale() {
             index & 0x30
         } else {
@@ -98,7 +99,7 @@ impl PpuMask {
     /// handled here: it applies to the palette index before the lookup
     /// (see [`Self::grayscale_index`]).
     #[inline]
-    pub fn apply_effects(&self, pixel: Pixel) -> Pixel {
+    pub(super) fn apply_effects(&self, pixel: Pixel) -> Pixel {
         if !self.red_tint() && !self.green_tint() && !self.blue_tint() {
             pixel
         } else {
@@ -125,31 +126,31 @@ impl PpuMask {
 
 #[bitfield]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PpuStatus {
+pub(super) struct PpuStatus {
     #[skip]
-    pub __: B5,
-    pub sprite_overflow: bool,
-    pub sprite_zero_hit: bool,
-    pub v_blank: bool,
+    pub(super) __: B5,
+    pub(super) sprite_overflow: bool,
+    pub(super) sprite_zero_hit: bool,
+    pub(super) v_blank: bool,
 }
 
 impl PpuStatus {
-    pub const EMPTY: Self = Self::new();
+    pub(super) const EMPTY: Self = Self::new();
 }
 
-pub struct Registers {
-    pub ctrl: PpuCtrl,
-    pub mask: PpuMask,
-    pub status: PpuStatus,
+pub(super) struct Registers {
+    pub(crate) ctrl: PpuCtrl,
+    pub(super) mask: PpuMask,
+    pub(crate) status: PpuStatus,
 
     // VRAM address registers: v (current), t (temporary), x (fine X), w (write toggle)
-    pub vram_addr: u16,
-    pub temp_vram_addr: u16,
-    pub fine_x: u8,
-    pub write_toggle: bool,
+    pub(crate) vram_addr: u16,
+    pub(crate) temp_vram_addr: u16,
+    pub(crate) fine_x: u8,
+    pub(crate) write_toggle: bool,
 
     // PPUDATA read buffer
-    pub ppudata_buffer: u8,
+    pub(crate) ppudata_buffer: u8,
 
     // PPU open bus / data latch. The latch holds the last value driven
     // onto the PPU data bus; each 1-bit decays to 0 on its own deadline,
@@ -160,13 +161,13 @@ pub struct Registers {
     // and 9). `bus_latch_earliest_decay` caches the minimum live deadline
     // (`u64::MAX` when no 1-bits are pending) so the read fast path is a
     // single compare -- the 8-bit scan only runs once decay is actually due.
-    pub bus_latch: u8,
-    pub bus_latch_decay_deadlines: [u64; 8],
-    pub bus_latch_earliest_decay: u64,
+    pub(crate) bus_latch: u8,
+    pub(crate) bus_latch_decay_deadlines: [u64; 8],
+    pub(crate) bus_latch_earliest_decay: u64,
 }
 
 impl Registers {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Registers {
             ctrl: PpuCtrl::new(),
             mask: PpuMask::new(),
@@ -182,17 +183,17 @@ impl Registers {
         }
     }
 
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         *self = Self::new();
     }
 
-    pub fn set_control_flags(&mut self, flags: PpuCtrl) {
+    pub(super) fn set_control_flags(&mut self, flags: PpuCtrl) {
         self.ctrl = flags;
         self.temp_vram_addr =
             (self.temp_vram_addr & !0x0C00) | ((self.ctrl.name_table_select() as u16) << 10);
     }
 
-    pub fn write_scroll(&mut self, value: u8) {
+    pub(super) fn write_scroll(&mut self, value: u8) {
         if !self.write_toggle {
             self.fine_x = value & 0x07;
             self.temp_vram_addr = (self.temp_vram_addr & 0xFFE0) | (value as u16 >> 3);
@@ -207,7 +208,7 @@ impl Registers {
 
     /// Write to PPUADDR register. Returns `true` when the second write completes
     /// (i.e., vram_addr has been updated from temp_vram_addr).
-    pub fn write_vram_addr(&mut self, value: u8) -> bool {
+    pub(super) fn write_vram_addr(&mut self, value: u8) -> bool {
         if !self.write_toggle {
             self.temp_vram_addr = (self.temp_vram_addr & 0x00FF) | ((value as u16 & 0x3F) << 8);
             self.write_toggle = true;
@@ -221,7 +222,7 @@ impl Registers {
     }
 
     #[inline]
-    pub fn current_bus_latch(&mut self, cycle: u64) -> u8 {
+    pub(super) fn current_bus_latch(&mut self, cycle: u64) -> u8 {
         self.apply_bus_decay(cycle);
         self.bus_latch
     }
@@ -260,7 +261,7 @@ impl Registers {
     }
 
     #[inline]
-    pub fn refresh_bus_latch(&mut self, value: u8, cycle: u64) {
+    pub(super) fn refresh_bus_latch(&mut self, value: u8, cycle: u64) {
         // No pre-decay: the old latch is overwritten unconditionally, so
         // decaying it first would be dead work. Deadlines differ per bit
         // (bit 7 lives 3 ms, bit 0 lives 30 ms), so the earliest must be
@@ -280,7 +281,7 @@ impl Registers {
     }
 
     #[inline]
-    pub fn refresh_bus_latch_bits(&mut self, mask: u8, value: u8, cycle: u64) {
+    pub(super) fn refresh_bus_latch_bits(&mut self, mask: u8, value: u8, cycle: u64) {
         self.apply_bus_decay(cycle);
         self.bus_latch = (self.bus_latch & !mask) | (value & mask);
         // Per-bit semantics: only masked bits get new deadlines; untouched

@@ -10,9 +10,9 @@ const INITIAL_SHIFT_REGISTER: u8 = 0x10;
 #[bitfield]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 struct ControlFlags {
-    pub mirroring: B2,
-    pub prg_mode: B2,
-    pub chr_in_4k: bool,
+    pub(crate) mirroring: B2,
+    pub(crate) prg_mode: B2,
+    pub(super) chr_in_4k: bool,
     #[skip]
     _not_used: B3,
 }
@@ -47,7 +47,7 @@ impl From<ControlFlags> for PrgRomMode {
     }
 }
 
-pub struct MMC1 {
+pub(super) struct MMC1 {
     control: ControlFlags,
     chr_bank0: u8,
     chr_bank1: u8,
@@ -59,7 +59,7 @@ pub struct MMC1 {
 }
 
 impl MMC1 {
-    pub fn new(memory: &mut CartridgeMemory) -> Self {
+    pub(crate) fn new(memory: &mut CartridgeMemory) -> Self {
         let instance = Self {
             control: ControlFlags::new()
                 .with_mirroring(Self::mirroring_bits(memory.mirroring()))
@@ -297,13 +297,13 @@ impl Mapper for MMC1 {
 /// `prg_len_bytes`) is rebuilt by the factory and never stored.
 /// `last_write_cycle` is nullable: `None` serializes as null.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Mmc1State {
-    pub control: u8,
-    pub chr_bank0: u8,
-    pub chr_bank1: u8,
-    pub prg_bank: u8,
-    pub shift_register: u8,
-    pub last_write_cycle: Option<u64>,
+pub(crate) struct Mmc1State {
+    pub(crate) control: u8,
+    pub(crate) chr_bank0: u8,
+    pub(crate) chr_bank1: u8,
+    pub(crate) prg_bank: u8,
+    pub(crate) shift_register: u8,
+    pub(crate) last_write_cycle: Option<u64>,
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use winnow::token::{literal, take};
 
 const NES_SIGNATURE: &[u8] = &[0x4e, 0x45, 0x53, 0x1a];
 
-pub fn check_signature(image: &[u8]) -> bool {
+pub(super) fn check_signature(image: &[u8]) -> bool {
     literal::<_, _, ContextError>(NES_SIGNATURE)
         .parse_peek(image)
         .is_ok()
@@ -128,7 +128,7 @@ fn _parse_file(input: &mut &[u8]) -> Result<INesFile, ContextError> {
     })
 }
 
-pub fn parse_file(buf: &[u8]) -> Result<INesFile, ContextError> {
+pub(super) fn parse_file(buf: &[u8]) -> Result<INesFile, ContextError> {
     let mut input = buf;
     _parse_file(&mut input)
 }

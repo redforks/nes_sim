@@ -24,14 +24,14 @@ fn masked_bank(outer: u16, inner: u16, game_size: usize) -> u16 {
 /// entries. Register file: CHR / inner / mode / outer; the outer-size /
 /// program-mode matrix follows the reference board contract with
 /// outer-size-dependent address-line decoding.
-pub struct Action53 {
+pub(super) struct Action53 {
     regs: [u8; 4],
     selected: usize,
     mirroring_bit: u8,
 }
 
 impl Action53 {
-    pub fn new(memory: &mut CartridgeMemory) -> Self {
+    pub(crate) fn new(memory: &mut CartridgeMemory) -> Self {
         let mapper = Self {
             // Outer bank $FF: through the 32 KiB recompute below this maps
             // the last 32 KiB bank across the whole program window, so the
@@ -156,10 +156,10 @@ impl Mapper for Action53 {
 /// Saved mutable state for [`Action53`] (ticket #188): the full register
 /// file, the select latch, and the single-screen mirroring latch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Action53State {
-    pub regs: [u8; 4],
-    pub selected: usize,
-    pub mirroring_bit: u8,
+pub(crate) struct Action53State {
+    pub(crate) regs: [u8; 4],
+    pub(crate) selected: usize,
+    pub(crate) mirroring_bit: u8,
 }
 
 #[cfg(test)]

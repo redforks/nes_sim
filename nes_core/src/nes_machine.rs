@@ -24,7 +24,8 @@ impl<'a> FrameOutput<'a> {
     /// Byte view of [`Self::audio`] (little-endian `f32` bytes).
     /// Zero-copy: the same frame buffer, so it always matches the
     /// sample slice in length (`4x`) and content.
-    pub fn audio_bytes(&self) -> &[u8] {
+    #[allow(dead_code)]
+    pub(super) fn audio_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(self.audio)
     }
 }
@@ -79,7 +80,7 @@ where
 
     /// The ROM this machine was built from (ticket #192: ROM-identity
     /// check on save/load; [`Self::hard_reset`] rebuilds from it too).
-    pub fn rom(&self) -> &INesFile {
+    pub(crate) fn rom(&self) -> &INesFile {
         &self.file
     }
 

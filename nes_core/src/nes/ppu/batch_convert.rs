@@ -55,7 +55,7 @@ use super::registers::PpuMask;
 /// the SSSE3 shuffle gather. Alpha is always `0xFF` (see `Pixel::new`).
 #[derive(Debug)]
 pub(super) struct FinalColorLut {
-    pub words: [Pixel; 64],
+    pub(super) words: [Pixel; 64],
     // Only consumed by the SIMD gathers (x86_64 SSSE3, aarch64 NEON);
     // on other targets (incl. wasm32) the scalar gather uses `words` alone.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

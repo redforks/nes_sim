@@ -1,18 +1,18 @@
 /// A struct to represent 16 bit register, can be access as u16, and two
 /// high/low u8 byte.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Register16 {
+pub(super) struct Register16 {
     bytes: [u8; 2],
 }
 
 impl Register16 {
     #[inline(always)]
-    pub fn get(self) -> u16 {
+    pub(super) fn get(self) -> u16 {
         u16::from_ne_bytes(self.bytes)
     }
 
     #[inline(always)]
-    pub fn set(&mut self, v: u16) {
+    pub(super) fn set(&mut self, v: u16) {
         self.bytes = v.to_ne_bytes();
     }
 
@@ -21,32 +21,32 @@ impl Register16 {
     const HIGH: usize = 1 - Self::LOW;
 
     #[inline(always)]
-    pub fn low(&self) -> u8 {
+    pub(crate) fn low(&self) -> u8 {
         self.bytes[Self::LOW]
     }
 
     #[inline(always)]
-    pub fn set_low(&mut self, v: u8) {
+    pub(super) fn set_low(&mut self, v: u8) {
         self.bytes[Self::LOW] = v;
     }
 
     #[inline(always)]
-    pub fn high(&self) -> u8 {
+    pub(crate) fn high(&self) -> u8 {
         self.bytes[Self::HIGH]
     }
 
     #[inline(always)]
-    pub fn set_high(&mut self, v: u8) {
+    pub(super) fn set_high(&mut self, v: u8) {
         self.bytes[Self::HIGH] = v;
     }
 
     #[inline(always)]
-    pub fn wrapping_add(&mut self, v: u16) {
+    pub(super) fn wrapping_add(&mut self, v: u16) {
         self.set(self.get().wrapping_add(v));
     }
 
     #[inline(always)]
-    pub fn wrapping_inc_low(&mut self) {
+    pub(super) fn wrapping_inc_low(&mut self) {
         self.bytes[Self::LOW] = self.bytes[Self::LOW].wrapping_add(1);
     }
 }

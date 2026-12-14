@@ -5,7 +5,7 @@ use crate::SystemClock;
 /// whole window, CHR in two 4 KB banks selected by registers at `$7FFE`
 /// and `$7FFF`, PRG bank selected by `$7FFD` bit 0 and by
 /// `$8000-$FFFF`.
-pub struct Nina001 {
+pub(super) struct Nina001 {
     selected_prg_bank: usize,
     prg_bank_count: usize,
     chr_bank0: u16,
@@ -13,7 +13,7 @@ pub struct Nina001 {
 }
 
 impl Nina001 {
-    pub fn new(memory: &mut CartridgeMemory) -> Self {
+    pub(crate) fn new(memory: &mut CartridgeMemory) -> Self {
         memory.map_prg_32k(0);
         memory.map_chr_4k(0, 0);
         memory.map_chr_4k(1, 0);
@@ -86,10 +86,10 @@ impl Mapper for Nina001 {
 /// Windows, RAM, and mirroring ride in the shared `CartridgeMemory`
 /// capture (ticket #186).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Nina001State {
-    pub selected_prg_bank: u8,
-    pub chr_bank0: u8,
-    pub chr_bank1: u8,
+pub(crate) struct Nina001State {
+    pub(crate) selected_prg_bank: u8,
+    pub(crate) chr_bank0: u8,
+    pub(crate) chr_bank1: u8,
 }
 
 #[cfg(test)]

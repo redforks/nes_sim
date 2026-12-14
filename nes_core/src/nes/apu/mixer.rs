@@ -61,7 +61,7 @@ const PCM_PART_TABLE: [f32; 256] = {
     table
 };
 
-pub struct Mixer {
+pub(super) struct Mixer {
     sample_accumulator: u32,
     sample_rate: u32,
     dc_last_input: f32,
@@ -73,9 +73,9 @@ pub struct Mixer {
 /// `sample_rate` is a fixed construction constant, never saved.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MixerState {
-    pub sample_accumulator: u32,
-    pub dc_last_input_bits: u32,
-    pub dc_last_output_bits: u32,
+    pub(crate) sample_accumulator: u32,
+    pub(crate) dc_last_input_bits: u32,
+    pub(crate) dc_last_output_bits: u32,
 }
 
 impl Mixer {
@@ -97,7 +97,7 @@ impl Mixer {
 }
 
 impl Mixer {
-    pub fn new(sample_rate: u32) -> Self {
+    pub(crate) fn new(sample_rate: u32) -> Self {
         Self {
             sample_accumulator: 0,
             sample_rate,
@@ -110,7 +110,7 @@ impl Mixer {
     /// All-zero expansion — every non-MMC5 board — is bit-identical to the
     /// APU-alone mix (`x + 0.0 == x`, and the zero-sum branch is unchanged).
     #[inline]
-    pub fn emit_samples(
+    pub(super) fn emit_samples(
         &mut self,
         get_channel_samples: impl Fn() -> (u8, u8, u8, u8, u8, ExpansionMix),
         mut receive_output: impl FnMut(f32),

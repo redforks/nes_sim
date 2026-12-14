@@ -3,10 +3,10 @@ use crate::SystemClock;
 
 /// J87 (mapper 87): one fixed 32 KB PRG image (16 KB images mirror) and CHR
 /// switched in four 8 KB bands by any write in `$6000-$FFFF`.
-pub struct J87;
+pub(super) struct J87;
 
 impl J87 {
-    pub fn new(memory: &mut CartridgeMemory) -> Self {
+    pub(crate) fn new(memory: &mut CartridgeMemory) -> Self {
         debug_assert!(
             memory.prg_len_bytes() == 32 * 1024 || memory.prg_len_bytes() == 16 * 1024,
             "mapper 87 expects a 16 KB or 32 KB PRG image"
@@ -46,7 +46,7 @@ impl Mapper for J87 {
 /// `CartridgeMemory` window capture (ticket #186), so the tag check
 /// carries the mapper save.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct J87State;
+pub(crate) struct J87State;
 
 #[cfg(test)]
 mod tests {

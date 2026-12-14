@@ -7,7 +7,7 @@ const PRG_BANK_SIZE: usize = 0x2000;
 const PPU_DOTS_PER_SCANLINE: u16 = 341;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VrcVariant {
+pub(crate) enum VrcVariant {
     Vrc4a,
     Vrc4c,
     Vrc2a,
@@ -20,18 +20,18 @@ pub enum VrcVariant {
 }
 
 impl VrcVariant {
-    pub fn is_vrc4(self) -> bool {
+    pub(super) fn is_vrc4(self) -> bool {
         matches!(
             self,
             Self::Vrc4a | Self::Vrc4c | Self::Vrc4f | Self::Vrc4e | Self::Vrc4b | Self::Vrc4d
         )
     }
 
-    pub fn chr_shift_low_bit(self) -> bool {
+    pub(super) fn chr_shift_low_bit(self) -> bool {
         matches!(self, Self::Vrc2a)
     }
 
-    pub fn bit_positions(self) -> (u8, u8) {
+    pub(super) fn bit_positions(self) -> (u8, u8) {
         match self {
             Self::Vrc4a => (1, 2),
             Self::Vrc4c => (6, 7),
@@ -46,7 +46,7 @@ impl VrcVariant {
     }
 }
 
-pub struct Vrc24 {
+pub(super) struct Vrc24 {
     variant: VrcVariant,
     s0: u8,
     s1: u8,
@@ -68,7 +68,7 @@ pub struct Vrc24 {
 }
 
 impl Vrc24 {
-    pub fn new(memory: &mut CartridgeMemory, variant: VrcVariant) -> Self {
+    pub(crate) fn new(memory: &mut CartridgeMemory, variant: VrcVariant) -> Self {
         let (s0, s1) = variant.bit_positions();
         let mapper = Self {
             variant,
@@ -358,20 +358,20 @@ impl Mapper for Vrc24 {
 /// (`variant`, `s0`, `s1`) is config rebuilt by the factory and never
 /// stored, as are the ROM-derived bank counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Vrc24State {
-    pub prg_ram_enabled: bool,
-    pub prg_select_0: u8,
-    pub prg_select_1: u8,
-    pub prg_swap_mode: bool,
-    pub irq_latch: u8,
-    pub irq_counter: u8,
-    pub irq_prescaler: u16,
-    pub irq_mode: bool,
-    pub irq_enable: bool,
-    pub irq_enable_after_ack: bool,
-    pub irq_pending: bool,
-    pub microwire_latch: u8,
-    pub chr_nibbles: [u8; 16],
+pub(crate) struct Vrc24State {
+    pub(crate) prg_ram_enabled: bool,
+    pub(crate) prg_select_0: u8,
+    pub(crate) prg_select_1: u8,
+    pub(crate) prg_swap_mode: bool,
+    pub(crate) irq_latch: u8,
+    pub(crate) irq_counter: u8,
+    pub(crate) irq_prescaler: u16,
+    pub(crate) irq_mode: bool,
+    pub(crate) irq_enable: bool,
+    pub(crate) irq_enable_after_ack: bool,
+    pub(crate) irq_pending: bool,
+    pub(crate) microwire_latch: u8,
+    pub(crate) chr_nibbles: [u8; 16],
 }
 
 #[cfg(test)]

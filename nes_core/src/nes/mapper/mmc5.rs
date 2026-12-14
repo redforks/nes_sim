@@ -122,7 +122,7 @@ enum ChrSet {
 /// `$6000` bank, and cleared ROM/RAM-select bits map it into the `$8000+`
 /// windows. Battery backing is tracked per 8 KB bank for future save/load;
 /// with no persistence layer yet it has no read/write effect.
-pub struct MMC5 {
+pub(super) struct MMC5 {
     /// PRG banking mode from `$5100` bits 1-0.
     prg_mode: u8,
     /// Last values written to `$5113-$5117`: `$5113` is the 8 KB WRAM bank at
@@ -234,7 +234,11 @@ pub struct MMC5 {
 }
 
 impl MMC5 {
-    pub fn new(memory: &mut CartridgeMemory, wram_size_bytes: usize, battery_bytes: usize) -> Self {
+    pub(crate) fn new(
+        memory: &mut CartridgeMemory,
+        wram_size_bytes: usize,
+        battery_bytes: usize,
+    ) -> Self {
         memory.add_wram_banks(wram_size_bytes.min(MAX_WRAM_BYTES));
         let wram_8k_run_count = memory.wram_8k_run_count();
         // Battery covers whole 8 KB runs from run 0 up; the ETROM
@@ -312,7 +316,7 @@ impl MMC5 {
     /// No persistence layer reads this yet; it pins the header rule for the
     /// future save/load path.
     #[allow(dead_code)]
-    pub fn wram_bank_is_battery_backed(&self, bank_8k: usize) -> bool {
+    pub(super) fn wram_bank_is_battery_backed(&self, bank_8k: usize) -> bool {
         bank_8k < 16 && self.battery_mask & (1 << bank_8k) != 0
     }
 
@@ -1053,40 +1057,40 @@ impl Mapper for MMC5 {
 /// counts are factory config and never saved (`last_chr_set` persists as
 /// one bool).
 #[derive(Debug, PartialEq, Eq)]
-pub struct Mmc5State {
-    pub prg_mode: u8,
-    pub prg_banks: [u8; 5],
-    pub protect1: u8,
-    pub protect2: u8,
-    pub audio: Mmc5AudioState,
-    pub chr_mode: u8,
-    pub chr_spr: [u16; 8],
-    pub chr_bg: [u16; 4],
-    pub chr_high: u8,
-    pub last_chr_set_is_bg: bool,
-    pub exram_mode: u8,
-    pub nt_select: u8,
-    pub fill_tile: u8,
-    pub fill_attr: u8,
-    pub exram: [u8; 1024],
-    pub rendering: bool,
-    pub tile_latch: u16,
-    pub irq_target: u8,
-    pub irq_enabled: bool,
-    pub irq_pending: bool,
-    pub irq_in_frame: bool,
-    pub irq_counter: u8,
-    pub last_tick_scanline: u16,
-    pub dots_in_line: u16,
-    pub render_seen: bool,
-    pub split_fetch: u8,
-    pub split_active: bool,
-    pub split_mode: u8,
-    pub split_scroll: u8,
-    pub split_bank: u8,
-    pub mult_a: u8,
-    pub mult_b: u8,
-    pub mult_result: u16,
+pub(crate) struct Mmc5State {
+    pub(crate) prg_mode: u8,
+    pub(crate) prg_banks: [u8; 5],
+    pub(crate) protect1: u8,
+    pub(crate) protect2: u8,
+    pub(crate) audio: Mmc5AudioState,
+    pub(crate) chr_mode: u8,
+    pub(crate) chr_spr: [u16; 8],
+    pub(crate) chr_bg: [u16; 4],
+    pub(crate) chr_high: u8,
+    pub(crate) last_chr_set_is_bg: bool,
+    pub(crate) exram_mode: u8,
+    pub(crate) nt_select: u8,
+    pub(crate) fill_tile: u8,
+    pub(crate) fill_attr: u8,
+    pub(crate) exram: [u8; 1024],
+    pub(crate) rendering: bool,
+    pub(crate) tile_latch: u16,
+    pub(crate) irq_target: u8,
+    pub(crate) irq_enabled: bool,
+    pub(crate) irq_pending: bool,
+    pub(crate) irq_in_frame: bool,
+    pub(crate) irq_counter: u8,
+    pub(crate) last_tick_scanline: u16,
+    pub(crate) dots_in_line: u16,
+    pub(crate) render_seen: bool,
+    pub(crate) split_fetch: u8,
+    pub(crate) split_active: bool,
+    pub(crate) split_mode: u8,
+    pub(crate) split_scroll: u8,
+    pub(crate) split_bank: u8,
+    pub(crate) mult_a: u8,
+    pub(crate) mult_b: u8,
+    pub(crate) mult_result: u16,
 }
 
 impl Default for Mmc5State {

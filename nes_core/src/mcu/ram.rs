@@ -12,7 +12,8 @@ impl<const SIZE: usize> RamMcu<SIZE> {
         RamMcu { start: 0, ram }
     }
 
-    pub fn start_from(start: u16, ram: [u8; SIZE]) -> Self {
+    #[allow(dead_code)]
+    pub(crate) fn start_from(start: u16, ram: [u8; SIZE]) -> Self {
         RamMcu { start, ram }
     }
 

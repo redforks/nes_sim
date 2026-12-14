@@ -1,5 +1,5 @@
 /// nes Controller struct that represent a controller of nes.
-pub struct AController {
+pub(super) struct AController {
     strobe: bool,
     /// current button state
     bits: u8,
@@ -17,7 +17,7 @@ pub struct AController {
 
 #[allow(clippy::new_without_default)]
 impl AController {
-    pub fn new() -> AController {
+    pub(crate) fn new() -> AController {
         AController {
             strobe: false,
             bits: 0,
@@ -35,7 +35,7 @@ impl AController {
     /// Hard reset (power cycle): the strobe line drops and the shift
     /// register rewinds. Physically held buttons stay held, so `bits`
     /// is preserved — only the sampled/shifted state returns to power-up.
-    pub fn reset_hard(&mut self) {
+    pub(super) fn reset_hard(&mut self) {
         self.strobe = false;
         self.bit_position = 0;
         self.locked_bits = self.bits;
@@ -78,11 +78,11 @@ impl AController {
         if pressed { 0x41 } else { 0x40 }
     }
 
-    pub fn press(&mut self, btn: Button) {
+    pub(super) fn press(&mut self, btn: Button) {
         self.bits |= btn as u8;
     }
 
-    pub fn release(&mut self, btn: Button) {
+    pub(super) fn release(&mut self, btn: Button) {
         self.bits &= !(btn as u8);
     }
 }
@@ -94,7 +94,7 @@ impl AController {
 /// sensing samples the rendered framebuffer through a small aperture around
 /// the aim point, gated by where the electron beam has already drawn this
 /// frame (ported from tetanes-core `Zapper::light_sense`).
-pub struct Zapper {
+pub(crate) struct Zapper {
     connected: bool,
     x: u16,
     y: u16,
@@ -112,7 +112,7 @@ const SCREEN_HEIGHT: u16 = 240;
 
 #[allow(clippy::new_without_default)]
 impl Zapper {
-    pub fn new() -> Zapper {
+    pub(crate) fn new() -> Zapper {
         Zapper {
             connected: false,
             x: 0,
@@ -122,31 +122,31 @@ impl Zapper {
         }
     }
 
-    pub fn set_connected(&mut self, connected: bool) {
+    pub(super) fn set_connected(&mut self, connected: bool) {
         self.connected = connected;
     }
 
-    pub fn aim(&mut self, x: u16, y: u16) {
+    pub(super) fn aim(&mut self, x: u16, y: u16) {
         self.x = x;
         self.y = y;
     }
 
     /// Hard reset (power cycle): aborts an in-flight trigger hold. The
     /// aim point and connection are physical, so they are preserved.
-    pub fn reset_hard(&mut self) {
+    pub(super) fn reset_hard(&mut self) {
         self.trigger_cycles = 0;
     }
 
     /// Pull the trigger. A no-op while a previous hold is still in flight:
     /// hardware releases on a fixed timer, not when the button comes up.
-    pub fn trigger(&mut self) {
+    pub(super) fn trigger(&mut self) {
         if self.trigger_cycles == 0 {
             self.trigger_cycles = ZAPPER_TRIGGER_RELEASE_DELAY;
         }
     }
 
     /// Advance one CPU cycle.
-    pub fn clock(&mut self) {
+    pub(crate) fn clock(&mut self) {
         // Idle almost every cycle (no trigger in flight); skip the store
         // when already zero (idempotent, saves ~30k stores/frame).
         if self.trigger_cycles != 0 {
@@ -156,7 +156,7 @@ impl Zapper {
 
     /// Port-2 bits at the given beam position. `brightness(x, y)` reports
     /// the R+G+B luminance of the rendered pixel there.
-    pub fn read(&self, scanline: u16, dot: u16, brightness: impl Fn(u16, u16) -> u32) -> u8 {
+    pub(super) fn read(&self, scanline: u16, dot: u16, brightness: impl Fn(u16, u16) -> u32) -> u8 {
         if !self.connected {
             return 0x00;
         }
@@ -202,18 +202,18 @@ pub enum Button {
     Right = 0x80,
 }
 
-pub struct Controller {
+pub(super) struct Controller {
     /// The first controller.
-    pub a: AController,
+    pub(crate) a: AController,
     /// The second controller.
-    pub b: AController,
+    pub(crate) b: AController,
     /// The Zapper light gun, read through port 2 ($4017).
-    pub zapper: Zapper,
+    pub(super) zapper: Zapper,
 }
 
 #[allow(clippy::new_without_default)]
 impl Controller {
-    pub fn new() -> Controller {
+    pub(crate) fn new() -> Controller {
         Controller {
             a: AController::new(),
             b: AController::new(),
@@ -223,7 +223,7 @@ impl Controller {
 
     /// Hard reset (power cycle): both pads and the Zapper return to
     /// power-up shift state. Soft reset leaves controllers untouched.
-    pub fn reset_hard(&mut self) {
+    pub(super) fn reset_hard(&mut self) {
         self.a.reset_hard();
         self.b.reset_hard();
         self.zapper.reset_hard();
@@ -235,10 +235,10 @@ impl Controller {
 /// the save format per the spec; the frozen `locked_bits` drive reads.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PadState {
-    pub strobe: bool,
-    pub locked_bits: u8,
-    pub bit_position: u8,
-    pub oe: bool,
+    pub(crate) strobe: bool,
+    pub(crate) locked_bits: u8,
+    pub(crate) bit_position: u8,
+    pub(crate) oe: bool,
 }
 
 /// Full [`Controller`] state for save-states (ticket #184): both pads'
@@ -246,9 +246,9 @@ pub(crate) struct PadState {
 /// bits, Zapper connection/aim/radius are host-side, excluded.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ControllerState {
-    pub a: PadState,
-    pub b: PadState,
-    pub zapper_trigger_cycles: u32,
+    pub(crate) a: PadState,
+    pub(crate) b: PadState,
+    pub(crate) zapper_trigger_cycles: u32,
 }
 
 impl Controller {

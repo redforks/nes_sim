@@ -70,20 +70,20 @@ const PPUDATA_IGNORE_WINDOW_DOTS: u64 = 5;
 /// Save-state mirror of [`TileCache`] in core types.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TileCacheState {
-    pub bitplane_low: u8,
-    pub bitplane_high: u8,
-    pub palette_idx: u8,
-    pub remaining: u8,
+    pub(crate) bitplane_low: u8,
+    pub(crate) bitplane_high: u8,
+    pub(crate) palette_idx: u8,
+    pub(crate) remaining: u8,
 }
 
 /// Save-state mirror of [`BackgroundActivation`]: the register snapshot a
 /// pending tile-cache fill will draw from.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BackgroundActivationState {
-    pub screen_x: u8,
-    pub vram_addr: u16,
-    pub fine_x: u8,
-    pub ctrl: u8,
+    pub(crate) screen_x: u8,
+    pub(crate) vram_addr: u16,
+    pub(crate) fine_x: u8,
+    pub(crate) ctrl: u8,
 }
 
 /// Full [`Ppu`] execution state for save-states (ticket #184).
@@ -94,33 +94,33 @@ pub(crate) struct BackgroundActivationState {
 /// theme.
 #[derive(Debug, Clone)]
 pub(crate) struct PpuState {
-    pub scanline: u16,
-    pub dot: u16,
-    pub odd_frame: bool,
-    pub frame_no: usize,
-    pub cycle: u64,
-    pub vblank_entered: bool,
-    pub suppress_vblank_pending: bool,
-    pub ren_latched_at_338: bool,
-    pub registers_ctrl: u8,
-    pub registers_mask: u8,
-    pub registers_status: u8,
-    pub vram_addr: u16,
-    pub temp_vram_addr: u16,
-    pub fine_x: u8,
-    pub write_toggle: bool,
-    pub ppudata_buffer: u8,
-    pub bus_latch: u8,
-    pub bus_latch_decay_deadlines: [u64; 8],
-    pub bus_latch_earliest_decay: u64,
-    pub palette_data: [u8; 0x20],
-    pub oam_data: [u8; 256],
-    pub oam_addr: u8,
-    pub sprite: SpriteManagerState,
-    pub tile_cache: TileCacheState,
-    pub background_anchor: Option<BackgroundActivationState>,
-    pub pending_background_activation: Option<BackgroundActivationState>,
-    pub ppudata_last_read: Option<(NonZeroU64, u8)>,
+    pub(crate) scanline: u16,
+    pub(crate) dot: u16,
+    pub(crate) odd_frame: bool,
+    pub(crate) frame_no: usize,
+    pub(crate) cycle: u64,
+    pub(crate) vblank_entered: bool,
+    pub(crate) suppress_vblank_pending: bool,
+    pub(crate) ren_latched_at_338: bool,
+    pub(crate) registers_ctrl: u8,
+    pub(crate) registers_mask: u8,
+    pub(crate) registers_status: u8,
+    pub(crate) vram_addr: u16,
+    pub(crate) temp_vram_addr: u16,
+    pub(crate) fine_x: u8,
+    pub(crate) write_toggle: bool,
+    pub(crate) ppudata_buffer: u8,
+    pub(crate) bus_latch: u8,
+    pub(crate) bus_latch_decay_deadlines: [u64; 8],
+    pub(crate) bus_latch_earliest_decay: u64,
+    pub(crate) palette_data: [u8; 0x20],
+    pub(crate) oam_data: [u8; 256],
+    pub(crate) oam_addr: u8,
+    pub(crate) sprite: SpriteManagerState,
+    pub(crate) tile_cache: TileCacheState,
+    pub(crate) background_anchor: Option<BackgroundActivationState>,
+    pub(crate) pending_background_activation: Option<BackgroundActivationState>,
+    pub(crate) ppudata_last_read: Option<(NonZeroU64, u8)>,
 }
 
 fn background_activation_state(a: &BackgroundActivation) -> BackgroundActivationState {
@@ -475,7 +475,7 @@ impl Timing {
         }
     }
 
-    pub fn frame_no(&self) -> usize {
+    pub(crate) fn frame_no(&self) -> usize {
         self.frame_no
     }
 
@@ -626,7 +626,7 @@ fn normalize_vram_addr(address: u16) -> u16 {
 }
 
 impl Ppu {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Ppu {
             registers: Registers::new(),
             palette: Palette::default(),
@@ -651,14 +651,14 @@ impl Ppu {
         }
     }
 
-    pub fn set_color_theme(&mut self, theme: ColorTheme) {
+    pub(crate) fn set_color_theme(&mut self, theme: ColorTheme) {
         self.color_theme = theme;
     }
 
     /// Soft reset (front-panel RESET button): the PPU keeps running
     /// mid-frame — scanline, dot, and frame count survive — while the
     /// registers re-latch. OAM, palette, and VRAM survive with it.
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         // https://www.nesdev.org/wiki/PPU_power_up_state
         self.registers.reset();
         self.background_anchor = None;
@@ -680,7 +680,7 @@ impl Ppu {
     /// restarts at pre-render scanline 261 with frame count zero, OAM,
     /// palette, and the frame buffer return to their power-up contents.
     /// The color theme is host configuration, so it is preserved.
-    pub fn reset_hard(&mut self) {
+    pub(super) fn reset_hard(&mut self) {
         // https://www.nesdev.org/wiki/PPU_power_up_state
         self.registers.reset();
         self.palette = Palette::default();
@@ -705,7 +705,7 @@ impl Ppu {
         self.nmi_dirty = true;
     }
 
-    pub fn timing(&self) -> &Timing {
+    pub(crate) fn timing(&self) -> &Timing {
         &self.timing
     }
 
@@ -716,7 +716,8 @@ impl Ppu {
 
     /// Cumulative system cycle counter (ticket #192: saved as `clock`,
     /// restored into both the bus clock and this counter).
-    pub fn cycle(&self) -> u64 {
+    #[allow(dead_code)]
+    pub(crate) fn cycle(&self) -> u64 {
         self.cycle
     }
 
@@ -727,19 +728,21 @@ impl Ppu {
 
     /// Output width in pixels (`256`).
     #[inline]
-    pub const fn width() -> u32 {
+    #[allow(dead_code)]
+    pub(super) const fn width() -> u32 {
         VISIBLE_WIDTH as u32
     }
 
     /// Output height in pixels (`240`).
     #[inline]
-    pub const fn height() -> u32 {
+    #[allow(dead_code)]
+    pub(super) const fn height() -> u32 {
         VISIBLE_HEIGHT as u32
     }
 
     /// Raw byte view (`W*H*4` bytes, row-major RGBA) for SDL `texture.update`.
     #[inline]
-    pub fn frame_bytes(&self) -> &[u8] {
+    pub(crate) fn frame_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&*self.framebuffer)
     }
 
@@ -750,7 +753,8 @@ impl Ppu {
     }
 
     /// Read a single output pixel (for tests). Caller must guarantee bounds.
-    pub fn get_pixel(&self, x: u16, y: u16) -> [u8; 4] {
+    #[allow(dead_code)]
+    pub(crate) fn get_pixel(&self, x: u16, y: u16) -> [u8; 4] {
         let idx = (y * VISIBLE_WIDTH + x) as usize;
         bytemuck::cast(self.framebuffer[idx])
     }
@@ -811,7 +815,7 @@ impl Ppu {
             (self.registers.vram_addr & !0x7BE0) | (self.registers.temp_vram_addr & 0x7BE0);
     }
 
-    pub fn rendering_enabled(&self) -> bool {
+    pub(crate) fn rendering_enabled(&self) -> bool {
         self.registers.mask.background_enabled() || self.registers.mask.sprite_enabled()
     }
 
@@ -852,22 +856,23 @@ impl Ppu {
     /// Returns `true` once per entry into vblank (scanline 241, dot 1)
     /// and resets the internal flag, so `$2002` reads by the emulated
     /// program cannot interfere with frame stepping.
-    pub fn take_vblank_entered(&mut self) -> bool {
+    pub(crate) fn take_vblank_entered(&mut self) -> bool {
         std::mem::take(&mut self.vblank_entered)
     }
 
     /// Peek whether vblank was entered (frame-loop fast path: avoids the
     /// take's store on the ~30k cycles per frame that are not the entry).
     #[inline]
-    pub fn vblank_entered(&self) -> bool {
+    pub(crate) fn vblank_entered(&self) -> bool {
         self.vblank_entered
     }
 
-    pub fn oam_data(&self) -> &[u8; 256] {
+    #[allow(dead_code)]
+    pub(crate) fn oam_data(&self) -> &[u8; 256] {
         self.oam.as_bytes()
     }
 
-    pub fn write_oam_data(&mut self, value: u8) {
+    pub(crate) fn write_oam_data(&mut self, value: u8) {
         fn normalize_oam_byte(addr: u8, value: u8) -> u8 {
             if addr & 0x03 == 0x02 {
                 value & 0xE3
@@ -1179,7 +1184,7 @@ impl Ppu {
         debug_assert!(self.timing.dot <= 340);
     }
 
-    pub fn tick(&mut self, cartridge: &mut Cartridge) {
+    pub(crate) fn tick(&mut self, cartridge: &mut Cartridge) {
         crate::hotpath_cpu::hotpath_cpu_alias!(
             Self,
             concat!(module_path!(), "::Ppu::tick"),
@@ -1336,7 +1341,7 @@ impl Ppu {
     /// not yet written this frame report black, matching the
     /// framebuffer's behaviour until the flush. Out-of-bounds
     /// coordinates also report black.
-    pub fn pixel_brightness(&self, x: u16, y: u16) -> u32 {
+    pub(super) fn pixel_brightness(&self, x: u16, y: u16) -> u32 {
         if x >= VISIBLE_WIDTH || y >= VISIBLE_HEIGHT {
             return 0;
         }
@@ -1363,7 +1368,7 @@ impl Ppu {
     /// and clear, on `$2000` writes, and on restore, each of which calls
     /// [`Self::refresh_nmi_level`].
     #[inline]
-    pub fn nmi_line(&self) -> bool {
+    pub(crate) fn nmi_line(&self) -> bool {
         self.nmi_level
     }
 
@@ -1376,7 +1381,7 @@ impl Ppu {
     /// Take the publish-pending flag (see `nmi_dirty`): true when the line
     /// may have moved since the last detector update.
     #[inline]
-    pub fn take_nmi_dirty(&mut self) -> bool {
+    pub(crate) fn take_nmi_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.nmi_dirty, false)
     }
 
@@ -1519,7 +1524,7 @@ impl Ppu {
         }
     }
 
-    pub fn read_vram(&self, address: u16, cartridge: &Cartridge) -> u8 {
+    pub(crate) fn read_vram(&self, address: u16, cartridge: &Cartridge) -> u8 {
         let addr = normalize_vram_addr(address);
         if addr < 0x3f00 {
             cartridge.read_vram(addr, self.ppu_render_state())

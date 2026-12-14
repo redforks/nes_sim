@@ -45,14 +45,14 @@ pub struct NesMcu {
 /// framebuffer-adjacent PPU outputs stay excluded (see [`PpuState`]).
 #[derive(Debug, Clone)]
 pub(crate) struct McuState {
-    pub ram: [u8; 0x800],
-    pub ppu: PpuState,
-    pub apu: ApuState,
-    pub controller: ControllerState,
-    pub oam_dma_pending: Option<u8>,
-    pub open_bus: u8,
+    pub(crate) ram: [u8; 0x800],
+    pub(crate) ppu: PpuState,
+    pub(crate) apu: ApuState,
+    pub(crate) controller: ControllerState,
+    pub(super) oam_dma_pending: Option<u8>,
+    pub(super) open_bus: u8,
     /// Pending length-counter register writes, oldest first (max 2).
-    pub deferred_apu_writes: Vec<(u64, u16, u8)>,
+    pub(super) deferred_apu_writes: Vec<(u64, u16, u8)>,
 }
 
 impl NesMcu {
@@ -71,7 +71,8 @@ impl NesMcu {
         }
         value
     }
-    pub fn new(file: &INesFile) -> Self {
+    #[allow(dead_code)]
+    pub(crate) fn new(file: &INesFile) -> Self {
         Self::new_with_mmc3_irq_override(file, Mmc3IrqOverride::Auto)
     }
 
@@ -108,7 +109,7 @@ impl NesMcu {
     /// Deferred APU writes are discarded, not re-anchored: each write
     /// anchors itself to the `SystemClock` carried by its own `write` call,
     /// so no time-relative state needs surviving the reset boundary.
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         debug_assert!(self.oam_dma_pending.is_none());
         self.deferred_apu_writes.clear();
         self.ppu.reset();
@@ -123,7 +124,7 @@ impl NesMcu {
     /// Unlike soft reset this aborts DMA instead of draining it: power loss
     /// does not wait for in-flight transfers, so the caller resets the
     /// `DmaBus` without ticking. OAM pending is cleared, not asserted on.
-    pub fn reset_hard(&mut self, file: &INesFile, irq_override: Mmc3IrqOverride) {
+    pub(super) fn reset_hard(&mut self, file: &INesFile, irq_override: Mmc3IrqOverride) {
         self.cartridge = mapper::create_cartridge_with_mmc3_irq_override(file, irq_override);
         self.lower_ram.reset_hard();
         self.ppu.reset_hard();
@@ -137,7 +138,7 @@ impl NesMcu {
     /// True while an OAM DMA request is still queued in the producer.
     /// The active transfer lives in `DmaBus`; use
     /// `DmaBus::is_busy(mcu)` for the full quiescence predicate.
-    pub fn has_oam_dma_pending(&self) -> bool {
+    pub(super) fn has_oam_dma_pending(&self) -> bool {
         self.oam_dma_pending.is_some()
     }
 
@@ -156,7 +157,7 @@ impl NesMcu {
     /// pending. Without this, a continuously playing DMC channel would spawn
     /// fresh DMA requests forever during the reset drain, keeping the bus
     /// busy until the safety bound trips.
-    pub fn suppress_new_dmc_dma_requests(&mut self) {
+    pub(super) fn suppress_new_dmc_dma_requests(&mut self) {
         while self.apu.take_dmc_dma_request().is_some() {}
     }
 
@@ -167,7 +168,7 @@ impl NesMcu {
     /// Tick the PPU one dot, returning the /NMI line level after the tick.
     /// Fused seam: the machine loop samples NMI on the same borrow.
     #[inline]
-    pub fn tick_ppu(&mut self) -> bool {
+    pub(super) fn tick_ppu(&mut self) -> bool {
         self.ppu.tick(&mut self.cartridge);
         self.ppu.nmi_line()
     }
@@ -188,7 +189,7 @@ impl NesMcu {
     /// loop's per-dot NMI publishes see the same values in the same order
     /// as three `tick_ppu` calls; folding the flag take into the same call
     /// only merges three identical reads.
-    pub fn tick_ppu_3(&mut self) -> ([bool; 3], bool) {
+    pub(super) fn tick_ppu_3(&mut self) -> ([bool; 3], bool) {
         let nmi0 = self.tick_ppu();
         let nmi1 = self.tick_ppu();
         let nmi2 = self.tick_ppu();
@@ -206,7 +207,7 @@ impl NesMcu {
         ),
         hotpath::measure(impl_type = "NesMcu")
     )]
-    pub fn tick_apu(&mut self, clock: SystemClock) {
+    pub(super) fn tick_apu(&mut self, clock: SystemClock) {
         // Expansion audio (MMC5 `$5000-$5015`) advances on the same CPU
         // cycle and its levels reach the APU mixer before the tick emits:
         // silence (zeros) for boards without expansion audio.
@@ -224,58 +225,60 @@ impl NesMcu {
     }
 
     #[inline]
-    pub fn apu_irq_pending(&self) -> bool {
+    pub(super) fn apu_irq_pending(&self) -> bool {
         self.apu.request_irq()
     }
 
     #[inline]
-    pub fn cartridge_irq_pending(&self) -> bool {
+    pub(super) fn cartridge_irq_pending(&self) -> bool {
         self.cartridge.irq_pending()
     }
 
-    pub fn clear_audio_buffer(&mut self) {
+    pub(super) fn clear_audio_buffer(&mut self) {
         self.apu.clear_audio_buffer();
     }
 
-    pub fn press_controller_a(&mut self, button: Button) {
+    pub(crate) fn press_controller_a(&mut self, button: Button) {
         self.controller.a.press(button);
     }
 
-    pub fn release_controller_a(&mut self, button: Button) {
+    pub(crate) fn release_controller_a(&mut self, button: Button) {
         self.controller.a.release(button);
     }
 
-    pub fn press_controller_b(&mut self, button: Button) {
+    pub(crate) fn press_controller_b(&mut self, button: Button) {
         self.controller.b.press(button);
     }
 
-    pub fn release_controller_b(&mut self, button: Button) {
+    pub(crate) fn release_controller_b(&mut self, button: Button) {
         self.controller.b.release(button);
     }
 
-    pub fn connect_zapper(&mut self, connected: bool) {
+    pub(crate) fn connect_zapper(&mut self, connected: bool) {
         self.controller.zapper.set_connected(connected);
     }
 
-    pub fn aim_zapper(&mut self, x: u16, y: u16) {
+    pub(crate) fn aim_zapper(&mut self, x: u16, y: u16) {
         self.controller.zapper.aim(x, y);
     }
 
-    pub fn trigger_zapper(&mut self) {
+    pub(crate) fn trigger_zapper(&mut self) {
         self.controller.zapper.trigger();
     }
 
     /// Advance the Zapper by one CPU cycle.
     #[inline]
-    pub fn tick_zapper(&mut self) {
+    pub(super) fn tick_zapper(&mut self) {
         self.controller.zapper.clock();
     }
 
-    pub fn zapper(&self) -> &Zapper {
+    #[allow(dead_code)]
+    pub(super) fn zapper(&self) -> &Zapper {
         &self.controller.zapper
     }
 
-    pub fn zapper_mut(&mut self) -> &mut Zapper {
+    #[allow(dead_code)]
+    pub(super) fn zapper_mut(&mut self) -> &mut Zapper {
         &mut self.controller.zapper
     }
 
@@ -293,7 +296,7 @@ impl NesMcu {
             })
     }
 
-    pub fn ppu_timing(&self) -> &Timing {
+    pub(crate) fn ppu_timing(&self) -> &Timing {
         self.ppu.timing()
     }
 
@@ -301,7 +304,7 @@ impl NesMcu {
         &self.ppu
     }
 
-    pub fn ppu_mut(&mut self) -> &mut Ppu {
+    pub(super) fn ppu_mut(&mut self) -> &mut Ppu {
         &mut self.ppu
     }
 
@@ -349,11 +352,11 @@ impl NesMcu {
         &self.apu
     }
 
-    pub fn apu_mut(&mut self) -> &mut Apu {
+    pub(super) fn apu_mut(&mut self) -> &mut Apu {
         &mut self.apu
     }
 
-    pub fn read_vram(&self, addr: u16) -> u8 {
+    pub(crate) fn read_vram(&self, addr: u16) -> u8 {
         self.ppu().read_vram(addr, &self.cartridge)
     }
 

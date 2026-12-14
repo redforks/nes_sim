@@ -3,10 +3,10 @@ use crate::SystemClock;
 
 /// NROM: no banking at all. Both 16 KB PRG slots are fixed, 16 KB images
 /// mirror into the upper half, CHR is one flat 8 KB window.
-pub struct NRom;
+pub(super) struct NRom;
 
 impl NRom {
-    pub fn new(memory: &mut CartridgeMemory) -> Self {
+    pub(crate) fn new(memory: &mut CartridgeMemory) -> Self {
         memory.map_prg_16k(0, 0);
         let upper = if memory.prg_bank_count_16k() == 1 {
             0
@@ -51,7 +51,7 @@ impl Default for NRom {
 /// state, so the tag check carries the mapper save; PRG-RAM, nametables,
 /// and windows ride in the shared `CartridgeMemory` capture (#186).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct NRomState;
+pub(crate) struct NRomState;
 
 #[cfg(test)]
 mod tests {

@@ -115,7 +115,7 @@ const PULSE_DUTY_TABLE: [[u8; 8]; 4] = [
     [1, 0, 0, 1, 1, 1, 1, 1],
 ];
 
-pub struct Pulse {
+pub(super) struct Pulse {
     timer: DeadlineTimer,
     divider_2: Divider<u8>,
     length: LengthControl,
@@ -132,29 +132,29 @@ pub struct Pulse {
 /// Full [`Pulse`] channel state for save-states (ticket #184) in core types.
 #[derive(Debug, Clone)]
 pub(crate) struct PulseState {
-    pub timer_period: u16,
-    pub timer_counter: u16,
-    pub divider2_period: u8,
-    pub divider2_counter: u8,
-    pub length_counter: u8,
-    pub length_halt: bool,
-    pub length_enabled: bool,
-    pub envelope_period: u8,
-    pub envelope_divider_counter: u8,
-    pub envelope_counter: u8,
-    pub envelope_loop: bool,
-    pub envelope_disabled: bool,
-    pub envelope_reset_pending: bool,
-    pub sweep_divider_period: u8,
-    pub sweep_divider_counter: u8,
-    pub sweep_reload: bool,
-    pub sweep_enabled: bool,
-    pub sweep_negate: bool,
-    pub sweep_is_second: bool,
-    pub sweep_shift: u8,
+    pub(crate) timer_period: u16,
+    pub(crate) timer_counter: u16,
+    pub(crate) divider2_period: u8,
+    pub(crate) divider2_counter: u8,
+    pub(crate) length_counter: u8,
+    pub(crate) length_halt: bool,
+    pub(crate) length_enabled: bool,
+    pub(crate) envelope_period: u8,
+    pub(crate) envelope_divider_counter: u8,
+    pub(crate) envelope_counter: u8,
+    pub(crate) envelope_loop: bool,
+    pub(crate) envelope_disabled: bool,
+    pub(crate) envelope_reset_pending: bool,
+    pub(crate) sweep_divider_period: u8,
+    pub(crate) sweep_divider_counter: u8,
+    pub(crate) sweep_reload: bool,
+    pub(crate) sweep_enabled: bool,
+    pub(crate) sweep_negate: bool,
+    pub(crate) sweep_is_second: bool,
+    pub(crate) sweep_shift: u8,
     /// Index into [`PULSE_DUTY_TABLE`] (0-3).
-    pub duty: u8,
-    pub sequencer_position: usize,
+    pub(crate) duty: u8,
+    pub(crate) sequencer_position: usize,
 }
 
 impl Pulse {
@@ -225,7 +225,7 @@ impl Pulse {
 }
 
 impl Pulse {
-    pub fn new(is_second_pulse_channel: bool) -> Self {
+    pub(crate) fn new(is_second_pulse_channel: bool) -> Self {
         let mut channel = Self {
             timer: DeadlineTimer::new(u16::MAX),
             divider_2: Divider::new(1),
@@ -239,11 +239,11 @@ impl Pulse {
         channel
     }
 
-    pub fn set_enabled(&mut self, enabled: bool) {
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
         self.length.set_enabled(enabled);
     }
 
-    pub fn write_control(&mut self, value: PulseControlBits) {
+    pub(super) fn write_control(&mut self, value: PulseControlBits) {
         self.envelope.config(value.into_bytes()[0]);
         self.envelope_output = self.envelope.output();
         self.length.set_halt(value.loop_and_is_halt());
@@ -251,17 +251,17 @@ impl Pulse {
             .replace_items(&PULSE_DUTY_TABLE[value.duty() as usize]);
     }
 
-    pub fn write_sweep(&mut self, value: SweepBits) {
+    pub(super) fn write_sweep(&mut self, value: SweepBits) {
         self.sweep.config(value);
         self.sweep.refresh_muted(self.timer.period());
     }
 
-    pub fn write_timer_low(&mut self, value: u8) {
+    pub(super) fn write_timer_low(&mut self, value: u8) {
         self.timer.set_period_low(value);
         self.sweep.refresh_muted(self.timer.period());
     }
 
-    pub fn write_timer_high(&mut self, load: LengthTimerHigh3Bits, suppress_length: bool) {
+    pub(super) fn write_timer_high(&mut self, load: LengthTimerHigh3Bits, suppress_length: bool) {
         self.timer.set_period_high(load.high3());
         self.sweep.refresh_muted(self.timer.period());
         if !suppress_length {
@@ -278,33 +278,33 @@ impl Pulse {
     }
 
     #[inline(always)]
-    pub fn tick_timer(&mut self, now: u64) {
+    pub(super) fn tick_timer(&mut self, now: u64) {
         if self.timer.tick(now) && self.divider_2.tick() {
             self.sequencer.tick();
         }
     }
 
     #[inline(always)]
-    pub fn tick_envelope(&mut self) {
+    pub(super) fn tick_envelope(&mut self) {
         self.envelope.tick();
         self.envelope_output = self.envelope.output();
     }
 
     #[inline(always)]
-    pub fn tick_length_and_sweep(&mut self) -> bool {
+    pub(super) fn tick_length_and_sweep(&mut self) -> bool {
         let decremented = self.length.tick();
         self.sweep.tick(self.timer.period_mut());
         decremented
     }
 
-    pub fn output(&self) -> u8 {
+    pub(crate) fn output(&self) -> u8 {
         // Branchless gate: the duty sequencer and length counter both change
         // often enough that short-circuit branches mispredict.
         let gate = (self.sequencer.output() != 0) & !self.length.is_zero() & !self.sweep.is_muted();
         self.envelope_output * gate as u8
     }
 
-    pub fn status_bit(&self) -> bool {
+    pub(super) fn status_bit(&self) -> bool {
         !self.length.is_zero()
     }
 }

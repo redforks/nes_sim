@@ -62,11 +62,11 @@ impl INesFile {
         self.file_version
     }
 
-    pub fn read_chr_rom(&self) -> &[u8] {
+    pub(super) fn read_chr_rom(&self) -> &[u8] {
         &self.chr_rom
     }
 
-    pub fn read_prg_rom(&self) -> &[u8] {
+    pub(crate) fn read_prg_rom(&self) -> &[u8] {
         &self.prg_rom
     }
 

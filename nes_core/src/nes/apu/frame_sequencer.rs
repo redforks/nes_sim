@@ -60,7 +60,7 @@ const FIVE_SCHEDULE: [u32; 5] = [7457, 14913, 22371, 37281, 37282];
 
 #[derive(Debug)]
 pub(super) struct FrameSequencer {
-    pub output_latch: Option<FrameSequenceState>,
+    pub(crate) output_latch: Option<FrameSequenceState>,
 
     /// Raw frame-IRQ flag as visible in `$4015` bit 6. Unlike the CPU IRQ
     /// line it stays set while `frame_interrupt_inhibit` is raised, for the
@@ -103,29 +103,29 @@ pub(crate) enum FrameCounterModeTag {
 /// plus the CPU cycles left before it lands.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PendingFrameModeState {
-    pub control_byte: u8,
-    pub cycles_left: u8,
+    pub(crate) control_byte: u8,
+    pub(crate) cycles_left: u8,
 }
 
 /// Save-state mirror of a latched [`FrameSequenceState`] step.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LatchedFrameStepState {
-    pub irq: bool,
-    pub length_and_sweep: bool,
-    pub envelop_and_linear: bool,
+    pub(crate) irq: bool,
+    pub(crate) length_and_sweep: bool,
+    pub(crate) envelop_and_linear: bool,
 }
 
 /// Full [`FrameSequencer`] state for save-states (ticket #184).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FrameCounterState {
-    pub output_latch: Option<LatchedFrameStepState>,
-    pub frame_interrupt: bool,
-    pub block: u8,
-    pub cpu_cycles: u32,
-    pub frame_interrupt_inhibit: bool,
-    pub pending_mode: Option<PendingFrameModeState>,
-    pub mode: FrameCounterModeTag,
-    pub saved_mode: FrameCounterModeTag,
+    pub(crate) output_latch: Option<LatchedFrameStepState>,
+    pub(crate) frame_interrupt: bool,
+    pub(crate) block: u8,
+    pub(crate) cpu_cycles: u32,
+    pub(crate) frame_interrupt_inhibit: bool,
+    pub(crate) pending_mode: Option<PendingFrameModeState>,
+    pub(crate) mode: FrameCounterModeTag,
+    pub(crate) saved_mode: FrameCounterModeTag,
 }
 
 fn mode_tag(mode: FrameSequencerMode) -> FrameCounterModeTag {
@@ -214,14 +214,14 @@ impl Default for FrameSequencer {
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FrameSequenceState {
-    pub irq: bool,
-    pub length_and_sweep: bool,
-    pub envelop_and_linear: bool,
+pub(super) struct FrameSequenceState {
+    pub(crate) irq: bool,
+    pub(crate) length_and_sweep: bool,
+    pub(crate) envelop_and_linear: bool,
 }
 
 impl FrameSequencer {
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.frame_interrupt = false;
         self.block = 0;
         self.output_latch = Default::default();
@@ -314,7 +314,7 @@ impl FrameSequencer {
     /// divider is `now - epoch`, so the per-cycle counter store is gone and
     /// only the trigger compare remains on the hot path.
     #[inline(always)]
-    pub fn tick_timer(&mut self, now: u64) {
+    pub(super) fn tick_timer(&mut self, now: u64) {
         if now.wrapping_sub(self.divider_epoch) as u32 == self.next_trigger {
             self.fire_scheduled(now);
         }
@@ -340,7 +340,7 @@ impl FrameSequencer {
     /// unless a unit-clocking step was latched on this CPU cycle or the
     /// previous one (that step already clocked the units).
     #[inline(always)]
-    pub fn tick(&mut self, now: u64) {
+    pub(crate) fn tick(&mut self, now: u64) {
         if let Some((counter, delay)) = self.pending_mode {
             if delay > 0 {
                 self.pending_mode = Some((counter, delay - 1));
@@ -369,20 +369,20 @@ impl FrameSequencer {
         }
     }
 
-    pub fn request_irq(&self) -> bool {
+    pub(super) fn request_irq(&self) -> bool {
         self.frame_interrupt && !self.frame_interrupt_inhibit
     }
 
     /// Raw IRQ flag as `$4015` bit 6 sees it (unmasked by inhibit).
-    pub fn interrupt_flag(&self) -> bool {
+    pub(super) fn interrupt_flag(&self) -> bool {
         self.frame_interrupt
     }
 
-    pub fn set_interrupt(&mut self) {
+    pub(super) fn set_interrupt(&mut self) {
         self.frame_interrupt = true;
     }
 
-    pub fn clear_interrupt(&mut self) {
+    pub(super) fn clear_interrupt(&mut self) {
         self.frame_interrupt = false;
     }
 
@@ -392,7 +392,7 @@ impl FrameSequencer {
     /// the buffered delay plus one CPU cycle. An even-cycle write lands
     /// 3 CPU cycles later, an odd-cycle write 4 (Mesen2 `ApuFrameCounter`).
     /// A write that raises inhibit clears the IRQ flag immediately.
-    pub fn write_control_bits(&mut self, bits: FrameSequencerBits, cpu_odd_cycle: bool) {
+    pub(super) fn write_control_bits(&mut self, bits: FrameSequencerBits, cpu_odd_cycle: bool) {
         debug_assert!(self.pending_mode.is_none());
         self.frame_interrupt_inhibit = bits.disable_interrupt();
         if self.frame_interrupt_inhibit {
