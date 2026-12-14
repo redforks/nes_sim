@@ -167,16 +167,19 @@ where
         // Dot 0 is the sampling phase: always publish (refreshes the
         // detector's lagged sample and the cycle-0 stamp quirk).
         self.cpu.update_nmi_line(nmi0, base, true);
-        let clock1 = self.bus.advance();
+        // The bus clock stays at `base` across all three PPU dots; the
+        // intermediate stamps are locals. One store stages base+2 for
+        // the tail (dot C reads `bus.clock()`), replacing two RMW
+        // advances whose stored values nothing else observes.
+        let clock1 = SystemClock::from_cycles(base.cycles().wrapping_add(1));
+        let clock2 = SystemClock::from_cycles(base.cycles().wrapping_add(2));
+        self.bus.set_clock(clock2);
         // Dots 1–2 only maintain the assertion stamp: skip while the line
         // is unchanged (see `Ppu::nmi_dirty`). The batch returns the OR of
         // the three per-tick flags — a refresh on a later tick only adds
         // a value-identical republish.
         if nmi_moved {
             self.cpu.update_nmi_line(nmi1, clock1, false);
-        }
-        let clock2 = self.bus.advance();
-        if nmi_moved {
             self.cpu.update_nmi_line(nmi2, clock2, false);
         }
         let control = self.tick_tail(clock2);
@@ -234,16 +237,17 @@ where
             (mcu.ppu().nmi_line(), mcu.ppu_mut().take_nmi_dirty())
         };
         // Same gate as the slow path: skip the sample-phase publish when
-        // the line is idle-low with no refresh since the last take.
+        // the line is idle-low with no refresh since the last take. The
+        // bus clock is not advanced here (stamps are locals); the tail
+        // stages base+2 with one store, mirroring the slow path.
         let base = self.bus.clock();
         if nmi || nmi_moved {
             self.cpu.update_nmi_line(nmi, base, true);
         }
-        let clock1 = self.bus.advance();
         if nmi_moved {
+            let clock1 = SystemClock::from_cycles(base.cycles().wrapping_add(1));
             self.cpu.update_nmi_line(nmi, clock1, false);
         }
-        self.bus.advance();
         true
     }
 
@@ -251,7 +255,10 @@ where
     /// DMA/CPU, final advance. Mirrors the slow path after its dot-C lines.
     #[inline]
     fn tick_quiet_tail(&mut self) -> ExecuteResult {
-        let clock = self.bus.clock();
+        // `tick_quiet_cycle` left the bus clock at base; stage base+2
+        // for the tail in one store (see the slow path in `tick`).
+        let clock = SystemClock::from_cycles(self.bus.clock().cycles().wrapping_add(2));
+        self.bus.set_clock(clock);
         let control = self.tick_tail(clock);
         self.bus.advance();
         control

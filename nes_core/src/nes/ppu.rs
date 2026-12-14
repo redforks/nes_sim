@@ -214,20 +214,22 @@ impl Ppu {
         self.tile_cache.col = 8 - s.tile_cache.remaining;
         // Derived, never serialized: re-expand from the restored planes.
         self.tile_cache.pat = expand_pat(s.tile_cache.bitplane_low, s.tile_cache.bitplane_high);
-        self.background_anchor = s.background_anchor.map(|a| BackgroundActivation {
-            screen_x: a.screen_x,
-            vram_addr: a.vram_addr,
-            fine_x: a.fine_x,
-            ctrl: PpuCtrl::from_bytes([a.ctrl]),
+        self.background_anchor = s.background_anchor.map(|a| {
+            BackgroundActivation::from_parts(
+                a.screen_x,
+                a.vram_addr,
+                a.fine_x,
+                PpuCtrl::from_bytes([a.ctrl]),
+            )
         });
-        self.pending_background_activation =
-            s.pending_background_activation
-                .map(|a| BackgroundActivation {
-                    screen_x: a.screen_x,
-                    vram_addr: a.vram_addr,
-                    fine_x: a.fine_x,
-                    ctrl: PpuCtrl::from_bytes([a.ctrl]),
-                });
+        self.pending_background_activation = s.pending_background_activation.map(|a| {
+            BackgroundActivation::from_parts(
+                a.screen_x,
+                a.vram_addr,
+                a.fine_x,
+                PpuCtrl::from_bytes([a.ctrl]),
+            )
+        });
         self.ppudata_last_read = s.ppudata_last_read;
     }
 }
@@ -304,6 +306,7 @@ impl Default for TileCache {
 }
 
 impl TileCache {
+    #[inline]
     fn consume(&mut self) -> (u8, u8) {
         // `col` is `0..=7` by construction (`consume` only runs with
         // `col < 8`); masking keeps the index in range without a
@@ -331,15 +334,53 @@ struct BackgroundActivation {
     vram_addr: u16,
     fine_x: u8,
     ctrl: PpuCtrl,
+    // Anchor geometry derived once at snapshot/restore: the vertical half
+    // and the nametable selects are screen_x-invariant, so the per-tile
+    // fetch (`fetch_tile_data`, ~7680/frame) pays only the world_x add.
+    // World X of the anchor tile's first column (`coarse_x * 8 + fine_x`).
+    world_x_base: u16,
+    /// Coarse tile row after the 240-fold (`wrapped_y >> 3`).
+    nt_y: u8,
+    /// Nametable X select bit of the anchor (`nt_select & 1`).
+    nt_select_x_base: u8,
+    /// Nametable Y select bit, including the 240-fold toggle.
+    nt_select_y: u8,
+    /// Fine Y row within the tile (`world_y & 7`; the fold at 240, a
+    /// multiple of 8, leaves it untouched).
+    fine_y: u8,
 }
 
 impl BackgroundActivation {
     fn snapshot(ppu: &Ppu, screen_x: u8) -> Self {
+        Self::from_parts(
+            screen_x,
+            ppu.registers.vram_addr,
+            ppu.registers.fine_x,
+            ppu.registers.ctrl,
+        )
+    }
+
+    fn from_parts(screen_x: u8, vram_addr: u16, fine_x: u8, ctrl: PpuCtrl) -> Self {
+        let coarse_x = vram_addr & 0x001F;
+        let coarse_y = (vram_addr >> 5) & 0x001F;
+        let fine_y = ((vram_addr >> 12) & 0x0007) as u8;
+        let nt_select = ((vram_addr >> 10) & 0x03) as u8;
+        let world_y = coarse_y * 8 + u16::from(fine_y);
+        let wrapped_y = if world_y >= 240 {
+            world_y - 240
+        } else {
+            world_y
+        };
         Self {
             screen_x,
-            vram_addr: ppu.registers.vram_addr,
-            fine_x: ppu.registers.fine_x,
-            ctrl: ppu.registers.ctrl,
+            vram_addr,
+            fine_x,
+            ctrl,
+            world_x_base: coarse_x * 8 + u16::from(fine_x),
+            nt_y: (wrapped_y >> 3) as u8,
+            nt_select_x_base: nt_select & 0x01,
+            nt_select_y: ((nt_select >> 1) + u8::from(world_y >= 240)) & 0x01,
+            fine_y,
         }
     }
 }
@@ -1525,12 +1566,20 @@ impl Ppu {
 
     #[inline]
     fn fill_tile_cache(&mut self, screen_x: u8, cartridge: &Cartridge, mask_bits: u8) {
-        let background = self
-            .background_anchor
-            .unwrap_or_else(|| BackgroundActivation::snapshot(self, 0));
+        // Borrow the anchor in place instead of copying it out per fill;
+        // the snapshot fallback only materializes before the first dot-0
+        // anchor of a frame.
+        let snapshot;
+        let background = match &self.background_anchor {
+            Some(bg) => bg,
+            None => {
+                snapshot = BackgroundActivation::snapshot(self, 0);
+                &snapshot
+            }
+        };
 
         self.tile_cache = fetch_tile_data(
-            &background,
+            background,
             screen_x,
             cartridge,
             self.render_state_from(mask_bits),
@@ -1777,25 +1826,16 @@ fn fetch_tile_data(
     // unaffected — the bank hook declines `$2000+`).
     render.fetch = PpuFetchKind::Background;
 
-    let coarse_x = background.vram_addr & 0x001F;
-    let coarse_y = (background.vram_addr >> 5) & 0x001F;
-    let fine_y = (background.vram_addr >> 12) & 0x0007;
-    let nt_select = ((background.vram_addr >> 10) & 0x03) as u8;
+    // Anchor geometry (coarse/fine decomposition, 240-fold, nametable
+    // selects) is precomputed in `BackgroundActivation::from_parts`; only
+    // the screen_x-dependent world X is computed here.
+    let world_x = background.world_x_base + screen_x as u16;
 
-    let world_x = coarse_x * 8 + background.fine_x as u16 + screen_x as u16;
-    let world_y = coarse_y * 8 + fine_y;
-    let wrapped_y = if world_y >= 240 {
-        world_y - 240
-    } else {
-        world_y
-    };
-
-    let nt_select_x = (((nt_select & 0x01) as u16 + (world_x >> 8)) & 0x01) as u8;
-    let nt_select_y = (((nt_select >> 1) as u16 + u16::from(world_y >= 240)) & 0x01) as u8;
-    let nt_idx = (nt_select_y << 1) | nt_select_x;
+    let nt_select_x = ((u16::from(background.nt_select_x_base) + (world_x >> 8)) & 0x01) as u8;
+    let nt_idx = (background.nt_select_y << 1) | nt_select_x;
 
     let nt_x = ((world_x & 0xFF) >> 3) as u8;
-    let nt_y = (wrapped_y >> 3) as u8;
+    let nt_y = background.nt_y;
 
     let nt_base = 0x2000 + nt_idx as u16 * 0x0400;
     let nt_addr = nt_base + nt_y as u16 * 32 + nt_x as u16;
@@ -1808,8 +1848,7 @@ fn fetch_tile_data(
     let palette_idx = (attr_byte >> shift) & 0x03;
 
     let tile_position = background.ctrl.background_tile_position(nt_byte);
-    let tile_fine_y = (world_y & 7) as u8;
-    let low_addr = tile_position.resolve_pixel_addr(tile_fine_y);
+    let low_addr = tile_position.resolve_pixel_addr(background.fine_y);
     let (bitplane_low, bitplane_high) = cartridge.read_tile_low_high(low_addr.0, render);
 
     TileCache {

@@ -52,12 +52,21 @@ pub struct SpriteManager {
     /// the first pixel request of a scanline (one resolve_pixel_addr plus two
     /// cartridge VRAM reads per Sprite), then decoded per pixel.
     rows: ArrayVec<[SpriteRow; 8]>,
-    /// Screen Y the rows were resolved for; None means the cache is empty or
-    /// invalidated.
-    rows_scanline: Option<u8>,
+    /// Screen Y the rows were resolved for; `u16::MAX` means the cache is
+    /// empty or invalidated. Sentinel form (not `Option`): the per-pixel
+    /// checks compare this every pixel, and one compare beats a
+    /// discriminant+value compare. The save-state mirror keeps `Option`.
+    rows_scanline: u16,
     /// Index of the evaluated OAM entry 0 within rows, when it survived
-    /// evaluation; the sprite-0 hit reads that cached row.
-    zero_row_idx: Option<usize>,
+    /// evaluation; the sprite-0 hit reads that cached row. `u8::MAX` = none
+    /// (valid indices are `0..8`).
+    zero_row_idx: u8,
+    /// `rows_scanline` gated on sprite 0 surviving evaluation: the scanline
+    /// sprite 0's row is cached for, or `u16::MAX`. Folds the two compares
+    /// of the old `zero_row_on_scanline` into one per-pixel compare; set
+    /// exactly where `rows_scanline`/`zero_row_idx` are (fill, invalidate,
+    /// restore).
+    zero_row_scanline: u16,
     /// Per-column bitmask of the rows whose 8-pixel span covers that column:
     /// bit `i` set means `rows[i]` reaches column `x`. Rebuilt whenever the
     /// rows are (one scanline at a time), so `find_sprite_pixel` loads one
@@ -75,9 +84,11 @@ pub struct SpriteManager {
 }
 
 fn sprite_in_range(y: u8, target_scanline: u16, sprite_height: u8) -> bool {
-    let top = y as i16 + 1;
-    let sprite_y = target_scanline as i16 - top;
-    sprite_y >= 0 && sprite_y < (sprite_height as i16)
+    // sprite_y = target_scanline - (y + 1) as an integer in [-256, 261]:
+    // in range iff it lands in [0, sprite_height). The wrapping u16
+    // subtraction maps every negative value to >= 65280, above any sprite
+    // height (8 or 16), so one unsigned compare replaces the i16 casts.
+    target_scanline.wrapping_sub(1).wrapping_sub(u16::from(y)) < u16::from(sprite_height)
 }
 
 /// Save-state mirror of [`SpriteOverflowEvalMode`]: the tag plus the
@@ -162,8 +173,8 @@ impl SpriteManager {
                     high: r.high,
                 })
                 .collect(),
-            rows_scanline: self.rows_scanline,
-            zero_row_idx: self.zero_row_idx,
+            rows_scanline: (self.rows_scanline != u16::MAX).then_some(self.rows_scanline as u8),
+            zero_row_idx: (self.zero_row_idx != u8::MAX).then_some(self.zero_row_idx as usize),
             oam_copybuffer: self.oam_copybuffer,
         }
     }
@@ -205,8 +216,12 @@ impl SpriteManager {
         // rebuild no longer fills).
         self.column_mask.fill(0);
         self.rebuild_column_mask();
-        self.rows_scanline = s.rows_scanline;
-        self.zero_row_idx = s.zero_row_idx;
+        self.rows_scanline = s.rows_scanline.map_or(u16::MAX, u16::from);
+        self.zero_row_idx = s.zero_row_idx.map_or(u8::MAX, |i| i as u8);
+        self.zero_row_scanline = match (s.rows_scanline, s.zero_row_idx) {
+            (Some(y), Some(_)) => u16::from(y),
+            _ => u16::MAX,
+        };
         self.oam_copybuffer = s.oam_copybuffer;
     }
 }
@@ -221,8 +236,9 @@ impl SpriteManager {
             current_zero_sprite: None,
             next_zero_sprite: None,
             rows: ArrayVec::new(),
-            rows_scanline: None,
-            zero_row_idx: None,
+            rows_scanline: u16::MAX,
+            zero_row_idx: u8::MAX,
+            zero_row_scanline: u16::MAX,
             column_mask: [0; 256],
             oam_copybuffer: 0xFF,
         }
@@ -247,13 +263,15 @@ impl SpriteManager {
         // Empty rows cover no columns, so the mask is already zero
         // (rebuild only sets bits per row): skip the 256-byte fill.
         if self.rows.is_empty() {
-            self.rows_scanline = None;
-            self.zero_row_idx = None;
+            self.rows_scanline = u16::MAX;
+            self.zero_row_idx = u8::MAX;
+            self.zero_row_scanline = u16::MAX;
             return;
         }
         self.rows.clear();
-        self.rows_scanline = None;
-        self.zero_row_idx = None;
+        self.rows_scanline = u16::MAX;
+        self.zero_row_idx = u8::MAX;
+        self.zero_row_scanline = u16::MAX;
         self.column_mask.fill(0);
     }
 
@@ -430,16 +448,17 @@ impl SpriteManager {
         screen_y: u8,
         mut render: PpuRenderState,
     ) {
-        if self.rows_scanline == Some(screen_y) {
+        if self.rows_scanline == u16::from(screen_y) {
             return;
         }
 
         // Ticket #78: sprite fetches carry the Sprite kind so MMC5 picks
         // the sprite CHR bank set in 8x16 mode.
         render.fetch = PpuFetchKind::Sprite;
-        self.rows_scanline = Some(screen_y);
+        self.rows_scanline = u16::from(screen_y);
         self.rows.clear();
-        self.zero_row_idx = None;
+        self.zero_row_idx = u8::MAX;
+        self.zero_row_scanline = u16::MAX;
         let sprite_height = ctrl.sprite_height();
 
         for (i, sprite) in self.current_scanline_oam.iter().copied().enumerate() {
@@ -456,7 +475,8 @@ impl SpriteManager {
             });
 
             if self.current_zero_sprite == Some(sprite) {
-                self.zero_row_idx = Some(i);
+                self.zero_row_idx = i as u8;
+                self.zero_row_scanline = u16::from(screen_y);
             }
         }
 
@@ -494,7 +514,7 @@ impl SpriteManager {
     /// columns by hardware, so most pixels of every line are empty.
     #[inline]
     pub fn column_may_hit(&self, screen_x: u8, scanline: u8) -> bool {
-        self.rows_scanline != Some(scanline) || self.column_mask[screen_x as usize] != 0
+        self.rows_scanline != u16::from(scanline) || self.column_mask[screen_x as usize] != 0
     }
 
     #[inline]
@@ -529,7 +549,7 @@ impl SpriteManager {
     /// the row lookup would be.
     #[inline]
     pub fn zero_row_on_scanline(&self, screen_y: u8) -> bool {
-        self.rows_scanline == Some(screen_y) && self.zero_row_idx.is_some()
+        self.zero_row_scanline == u16::from(screen_y)
     }
 
     /// Sprite-0 hit source pixel: opaque only when OAM entry 0 survived
@@ -542,8 +562,10 @@ impl SpriteManager {
         if !self.zero_row_on_scanline(screen_y) {
             return false;
         }
-        self.zero_row_idx
-            .and_then(|idx| self.rows[idx].pixel(screen_x))
+        // `zero_row_on_scanline` above guarantees `zero_row_idx` names a
+        // live row of the current cache.
+        self.rows[self.zero_row_idx as usize]
+            .pixel(screen_x)
             .is_some_and(|pixel| pixel.color_idx != 0)
     }
 }
@@ -619,8 +641,9 @@ impl SpriteManager {
                 high,
             });
         }
-        self.rows_scanline = Some(scanline);
-        self.zero_row_idx = None;
+        self.rows_scanline = u16::from(scanline);
+        self.zero_row_idx = u8::MAX;
+        self.zero_row_scanline = u16::MAX;
         self.column_mask.fill(0);
         self.rebuild_column_mask();
     }
