@@ -235,12 +235,12 @@ fn ppudata_second_read_fully_ignored_within_window() {
     mcu.write(0x2006, 0x00, SystemClock::default());
     // A $2007 read is only serviced after at least one PPU tick, so the
     // cycle 0 power-up dot can never be a read stamp.
-    mcu.ppu.tick_one(&mut mcu.cartridge);
+    mcu.ppu.tick_dot(&mut mcu.cartridge);
     assert_eq!(mcu.read(0x2007), 0x00); // initial buffer, loads VRAM[0]
     // 9 dots (3 CPU cycles) clear the 6-dot ignore window: the next read
     // is normal-paced.
     for _ in 0..9 {
-        mcu.ppu.tick_one(&mut mcu.cartridge);
+        mcu.ppu.tick_dot(&mut mcu.cartridge);
     }
 
     // Normal-paced read: returns buffered VRAM[0], loads VRAM[1],
@@ -255,15 +255,15 @@ fn ppudata_second_read_fully_ignored_within_window() {
     // The ignored read must not have advanced the address: paced reads
     // continue from VRAM[1] (only `dummy`'s increment landed), then VRAM[2].
     for _ in 0..9 {
-        mcu.ppu.tick_one(&mut mcu.cartridge);
+        mcu.ppu.tick_dot(&mut mcu.cartridge);
     }
     assert_eq!(mcu.read(0x2007), 0x22);
     for _ in 0..9 {
-        mcu.ppu.tick_one(&mut mcu.cartridge);
+        mcu.ppu.tick_dot(&mut mcu.cartridge);
     }
     assert_eq!(mcu.read(0x2007), 0x33);
     for _ in 0..9 {
-        mcu.ppu.tick_one(&mut mcu.cartridge);
+        mcu.ppu.tick_dot(&mut mcu.cartridge);
     }
     assert_eq!(mcu.read(0x2007), 0x44);
 }
@@ -706,7 +706,7 @@ fn oam_dma_during_rendering_does_not_corrupt_oam() {
     bus.mcu_mut().write(0x2001, 0x08, SystemClock::default()); // background enable
     for _ in 0..(100 * 341 + 100) {
         let mcu = bus.mcu_mut();
-        mcu.ppu.tick_one(&mut mcu.cartridge);
+        mcu.ppu.tick_dot(&mut mcu.cartridge);
     }
 
     // Scratch page $0200 with a ramp whose every byte differs from the
@@ -798,7 +798,7 @@ fn zapper_light_detected_mid_frame_before_drain() {
     // is 262*341 = 89k dots) replaces a scanline bound.
     let mut reached = false;
     for _ in 0..90_000 {
-        mcu.ppu.tick_one(&mut mcu.cartridge);
+        mcu.ppu.tick_dot(&mut mcu.cartridge);
         let timing = mcu.ppu_timing();
         if timing.scanline() == 10 && timing.dot() > 60 {
             reached = true;

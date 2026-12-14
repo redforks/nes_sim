@@ -492,7 +492,7 @@ fn run_scanline(ppu: &mut Ppu, pattern: &[u8], scanline: u16) {
     ppu.timing.scanline = scanline;
     ppu.timing.dot = 0;
     for _ in 0..341 {
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
 }
 
@@ -527,7 +527,7 @@ fn run_visible_scanline(ppu: &mut Ppu, cart: &mut Cartridge, scanline: u16) {
     ppu.timing.scanline = scanline;
     ppu.timing.dot = 1;
     for _ in 1..=340 {
-        ppu.tick_one(cart);
+        ppu.tick_dot(cart);
     }
     flush_frame_at_vblank(ppu, cart);
 }
@@ -538,8 +538,8 @@ fn run_visible_scanline(ppu: &mut Ppu, cart: &mut Cartridge, scanline: u16) {
 fn flush_frame_at_vblank(ppu: &mut Ppu, cart: &mut Cartridge) {
     ppu.timing.scanline = 241;
     ppu.timing.dot = 0;
-    ppu.tick_one(cart);
-    ppu.tick_one(cart);
+    ppu.tick_dot(cart);
+    ppu.tick_dot(cart);
 }
 
 fn render_pixel_with_setup<F>(ppu: &mut Ppu, pattern: &[u8], setup: F, x: u8, y: u8) -> u8
@@ -628,9 +628,9 @@ fn test_tick_renders_palette_color_when_rendering_disabled_and_vram_points_to_pa
     ppu.timing.scanline = 0;
     ppu.timing.dot = 0;
 
-    ppu.tick_one(&mut cart);
-    ppu.tick_one(&mut cart);
-    ppu.tick_one(&mut cart);
+    ppu.tick_dot(&mut cart);
+    ppu.tick_dot(&mut cart);
+    ppu.tick_dot(&mut cart);
     // Visible dots only buffer palette indices now; the frame flushes at
     // the VBL set dot.
     flush_frame_at_vblank(&mut ppu, &mut cart);
@@ -647,9 +647,9 @@ fn test_tick_renders_background_color_when_rendering_disabled_and_vram_not_palet
     ppu.timing.scanline = 0;
     ppu.timing.dot = 0;
 
-    ppu.tick_one(&mut cart);
-    ppu.tick_one(&mut cart);
-    ppu.tick_one(&mut cart);
+    ppu.tick_dot(&mut cart);
+    ppu.tick_dot(&mut cart);
+    ppu.tick_dot(&mut cart);
     // The pixel is buffered on its dot and flushes at the VBL set dot.
     flush_frame_at_vblank(&mut ppu, &mut cart);
     assert_eq!(ppu.get_pixel(0, 0), ppu.color_theme.color(0x16).0);
@@ -668,9 +668,9 @@ fn test_tick_grayscale_masks_palette_index_before_lookup(entry: u8, expected: u8
     ppu.timing.scanline = 0;
     ppu.timing.dot = 0;
 
-    ppu.tick_one(&mut cart);
-    ppu.tick_one(&mut cart);
-    ppu.tick_one(&mut cart);
+    ppu.tick_dot(&mut cart);
+    ppu.tick_dot(&mut cart);
+    ppu.tick_dot(&mut cart);
     // The pixel is buffered on its dot and flushes at the VBL set dot, where
     // the grayscale mask applies to the indexed entry.
     flush_frame_at_vblank(&mut ppu, &mut cart);
@@ -1410,7 +1410,7 @@ fn ppu_tick_detects_sprite_overflow_on_odd_dots() {
     let mut saw_overflow = false;
     for _ in 65..=256 {
         let processed_dot = ppu.timing.dot;
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
         if !saw_overflow && ppu.registers.status.sprite_overflow() {
             saw_overflow = true;
             // Pending overflow applies at the top of the tick following the
@@ -1567,7 +1567,7 @@ fn sprite_status_clears_one_dot_before_vblank() {
     // Pre-render dot 0 drops the sprite status bits ...
     ppu.timing.scanline = 261;
     ppu.timing.dot = 0;
-    ppu.tick_one(&mut cart);
+    ppu.tick_dot(&mut cart);
     assert!(!ppu.registers.status.sprite_zero_hit());
     assert!(!ppu.registers.status.sprite_overflow());
     assert!(
@@ -1576,7 +1576,7 @@ fn sprite_status_clears_one_dot_before_vblank() {
     );
 
     // ... and dot 1 clears vblank (blargg vbl_nmi_timing 4.vbl_clear_timing).
-    ppu.tick_one(&mut cart);
+    ppu.tick_dot(&mut cart);
     assert!(!ppu.registers.status.v_blank());
 }
 
@@ -1738,9 +1738,9 @@ fn test_oamaddr_is_zeroed_during_sprite_fetches(scanline: u16) {
     // OAMADDR alone; the tick that processes dot 257 — the start of the
     // sprite tile-fetch window — drives it to 0, on visible lines and
     // the pre-render line alike.
-    ppu.tick_one(&mut cart);
+    ppu.tick_dot(&mut cart);
     assert_eq!(ppu.oam_addr, 0x50);
-    ppu.tick_one(&mut cart);
+    ppu.tick_dot(&mut cart);
     assert_eq!(ppu.oam_addr, 0);
 }
 
@@ -1837,7 +1837,7 @@ fn tick_to_dot(ppu: &mut Ppu, scanline: u16, dot: u16) {
     ppu.timing.scanline = scanline;
     ppu.timing.dot = 0;
     for _ in 0..dot {
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
 }
 
@@ -1990,7 +1990,7 @@ fn test_pre_render_line_skips_sprite_evaluation() {
     // Process dots 65..=256 of scanline 261: the next-scanline eval
     // window must not run here.
     for _ in 65..=256 {
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
     // Nothing was copied into either buffer: the dot-0 swap crossed an
     // already-empty next-buffer, so the live line is empty too.
@@ -2020,7 +2020,7 @@ fn test_scanline_zero_renders_no_freshly_evaluated_sprites() {
     // Process dots 339-340 of 261, then render all of scanline 0 (dots
     // 0..340): its eval window (65-256) targets line 1, unused here.
     for _ in 0..343 {
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
     // Scanline 0's dot-0 swap brought in an empty next-buffer: line 0
     // has no sprites.
@@ -2034,7 +2034,7 @@ fn test_scanline_zero_renders_no_freshly_evaluated_sprites() {
     );
     // Now cross scanline 0's wrap: line 1's dot-0 swap brings in the sprites
     // evaluation selected during scanline 0 — both Y=0 sprites.
-    ppu.tick_one(&mut cart);
+    ppu.tick_dot(&mut cart);
     assert_eq!(ppu.sprite.secondary_oam_len(), 2);
     assert!(ppu.sprite.current_zero_sprite().is_some());
 }
@@ -2154,7 +2154,7 @@ fn timing_in_sprite_eval_dots(dot: u16, expected: bool) {
 /// The owned framebuffer is written exactly once per frame at that dot.
 fn tick_until_vblank(ppu: &mut Ppu, cart: &mut Cartridge) {
     for _ in 0..200_000 {
-        ppu.tick_one(cart);
+        ppu.tick_dot(cart);
         if ppu.take_vblank_entered() {
             return;
         }
@@ -2184,7 +2184,7 @@ fn flush_emits_full_frame_once_at_vblank_in_raster_order() {
     // untouched (flush happens once at vblank).
     let blank = frame_snapshot(&ppu);
     for _ in 0..2_000 {
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
         // Drain any vblank event from a wrapped frame so the tick below
         // observes a fresh one; the framebuffer must stay untouched.
         let _ = ppu.take_vblank_entered();
@@ -2274,7 +2274,7 @@ fn flush_applies_prior_color_below_midframe_grayscale_split() {
     // Tick dot 0 (idle) plus dots 1..=100, buffering x = 0..=99 of
     // scanline 0. Timing now points at dot 101, the next pixel (index 100).
     for _ in 0..101 {
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
 
     // Mid-frame $2001 write: grayscale on (bit 0). Enable bits stay off,
@@ -2311,7 +2311,7 @@ fn flush_applies_each_segment_for_multiple_midframe_grayscale_toggles() {
 
     // Buffer x = 0..=99 of scanline 0, then toggle grayscale on.
     for _ in 0..101 {
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
     ppu.write_ppureg(0x2001, 0x01, &mut cart);
 
@@ -2321,7 +2321,7 @@ fn flush_applies_each_segment_for_multiple_midframe_grayscale_toggles() {
         if ppu.timing.scanline() == 120 && ppu.timing.dot() == 1 {
             break;
         }
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
     assert_eq!((ppu.timing.scanline(), ppu.timing.dot()), (120, 1));
 
@@ -2363,7 +2363,7 @@ fn flush_applies_prior_color_below_midframe_emphasis_split() {
 
     // Buffer x = 0..=99 of scanline 0. Timing now points at dot 101.
     for _ in 0..101 {
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
 
     // Mid-frame $2001 write: red emphasis on (bit 5 = $20). Enable bits
@@ -2409,12 +2409,12 @@ fn palette_write_mid_frame_takes_effect_from_beam_position() {
     ppu.timing.scanline = 0;
     ppu.timing.dot = 0;
     for _ in 0..11 {
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
     // Write the backdrop entry mid-frame; continue the line and flush.
     ppu.palette.write(0x3f00, 0x16);
     for _ in 0..250 {
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
     flush_frame_at_vblank(&mut ppu, &mut cart);
 
@@ -2455,7 +2455,7 @@ fn live_pixel_brightness_resolves_buffered_index_mid_frame() {
     ppu.timing.scanline = 0;
     ppu.timing.dot = 0;
     for _ in 0..11 {
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
     assert_eq!(
         ppu.get_pixel(0, 0),
@@ -2508,7 +2508,7 @@ fn live_pixel_brightness_applies_current_grayscale() {
     ppu.timing.scanline = 0;
     ppu.timing.dot = 0;
     for _ in 0..3 {
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
 
     assert_eq!(
@@ -2586,7 +2586,7 @@ fn sprite_zero_hit_and_overflow_unchanged_with_deferred_color() {
         if ppu.timing.scanline() == 30 {
             break;
         }
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
     assert_eq!(
         ppu.get_pixel(0, 1),
@@ -2627,7 +2627,7 @@ fn scroll_write_mid_line_takes_effect_at_dot_257() {
     ppu.timing.scanline = 0;
     ppu.timing.dot = 0;
     for _ in 0..101 {
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
     ppu.write_ppureg(0x2005, 8, &mut cart);
 
@@ -2636,7 +2636,7 @@ fn scroll_write_mid_line_takes_effect_at_dot_257() {
         if ppu.timing.scanline() == 1 && ppu.timing.dot() == 257 {
             break;
         }
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
     assert_eq!((ppu.timing.scanline(), ppu.timing.dot()), (1, 257));
     flush_frame_at_vblank(&mut ppu, &mut cart);
@@ -2665,7 +2665,7 @@ fn ppuaddr_write_mid_line_full_reload_at_dot_257() {
     ppu.timing.scanline = 0;
     ppu.timing.dot = 0;
     for _ in 0..251 {
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
     ppu.write_ppureg(0x2006, 0x24, &mut cart);
     ppu.write_ppureg(0x2006, 0x07, &mut cart);
@@ -2675,7 +2675,7 @@ fn ppuaddr_write_mid_line_full_reload_at_dot_257() {
         if ppu.timing.scanline() == 1 && ppu.timing.dot() == 257 {
             break;
         }
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
     assert_eq!((ppu.timing.scanline(), ppu.timing.dot()), (1, 257));
     flush_frame_at_vblank(&mut ppu, &mut cart);
@@ -2707,7 +2707,7 @@ fn flush_applies_grayscale_with_rendering_disabled() {
         if ppu.timing.scanline() == 1 && ppu.timing.dot() == 257 {
             break;
         }
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
     flush_frame_at_vblank(&mut ppu, &mut cart);
 
@@ -2745,7 +2745,7 @@ fn flush_applies_emphasis_with_rendering_disabled() {
         if ppu.timing.scanline() == 1 && ppu.timing.dot() == 257 {
             break;
         }
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
     }
     flush_frame_at_vblank(&mut ppu, &mut cart);
 
@@ -2786,7 +2786,7 @@ fn nmi_line_cache_matches_registers_across_a_frame() {
             }
             _ => {}
         }
-        ppu.tick_one(&mut cart);
+        ppu.tick_dot(&mut cart);
         assert_eq!(
             ppu.nmi_line(),
             ppu.registers.status.v_blank() & ppu.registers.ctrl.nmi_enable(),
