@@ -523,6 +523,21 @@ impl SpriteManager {
         self.rows_scanline != u16::from(scanline) || self.column_mask[screen_x as usize] != 0
     }
 
+    /// Block form of [`Self::column_may_hit`] for a run of pixels: true when
+    /// any column in `screen_x..screen_x + len` may be covered (or the rows
+    /// are not resolved for `scanline`, the conservative answer). Callers
+    /// use it to prove the per-pixel sprite path is skippable for the run.
+    #[inline]
+    pub(super) fn columns_may_hit(&self, screen_x: u8, len: u8, scanline: u8) -> bool {
+        if self.rows_scanline != u16::from(scanline) {
+            return true;
+        }
+        let start = screen_x as usize;
+        self.column_mask[start..start + len as usize]
+            .iter()
+            .any(|&mask| mask != 0)
+    }
+
     #[inline]
     pub(super) fn find_sprite_pixel(
         &mut self,

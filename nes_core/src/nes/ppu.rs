@@ -1277,7 +1277,8 @@ impl Ppu {
     fn tick_3_visible_pixels(&mut self, cartridge: &mut Cartridge) -> Option<u8> {
         let dot = self.timing.dot;
         let scanline = self.timing.scanline;
-        if scanline >= 240 || !(2..=253).contains(&dot) {
+        // `2..=253` as one unsigned compare instead of a range check.
+        if scanline >= 240 || dot.wrapping_sub(2) > 251 {
             return None;
         }
         // Groups 63-65 contain dot 65 (sprite-eval begin).
@@ -1298,13 +1299,43 @@ impl Ppu {
         // monotonic; a later no-op step after it flips is value-identical.
         let eval_region = dot >= 65;
         let eval_active = eval_region && !self.sprite.is_eval_done();
+        // Batched background output: when background is enabled and no
+        // sprite column can reach these three pixels, the whole per-pixel
+        // sprite/zero-hit/left-clip machinery is provably skipped by
+        // `render_pixel`, so emit the three background colors directly
+        // (same tile-cache consume, same `bg_lut` lookup) with one buffer
+        // index instead of three. The leftmost eight pixels keep the exact
+        // path for the left-clip flags.
+        let x0 = (dot - 1) as u8;
+        let batch = mask_bits & PpuMask::BACKGROUND_ENABLED != 0
+            && x0 >= 8
+            && (mask_bits & PpuMask::SPRITE_ENABLED == 0
+                || !self.sprite.columns_may_hit(x0, 3, scanline as u8));
+        let mut index = scanline * VISIBLE_WIDTH + (dot - 1);
         for offset in 0..3u16 {
             let d = dot + offset;
             if eval_active && d & 1 == 1 {
                 self.sprite
                     .step_sprite_overflow_eval(scanline, ctrl, &self.oam);
             }
-            self.render_and_store_pixel(cartridge, mask_bits, ctrl, (d - 1) as u8, scanline, d);
+            if batch {
+                let x = (d - 1) as u8;
+                if self.tile_cache.col >= 8 {
+                    self.fill_tile_cache(x, cartridge, mask_bits);
+                }
+                let (palette_base, color_idx) = self.tile_cache.consume();
+                let color = self
+                    .palette
+                    .get_background_color_index_base(palette_base, color_idx);
+                // SAFETY: `index` walks the same three slots as the
+                // per-pixel store, all inside the 256x240 buffer.
+                unsafe {
+                    *self.palette_index_buffer.get_unchecked_mut(index as usize) = color;
+                }
+                index += 1;
+            } else {
+                self.render_and_store_pixel(cartridge, mask_bits, ctrl, (d - 1) as u8, scanline, d);
+            }
         }
         self.timing.dot = dot + 3;
         self.cycle += 3;
