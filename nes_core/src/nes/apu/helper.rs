@@ -5,26 +5,26 @@ const LENGTH_TABLE: [u8; 32] = [
 ];
 
 #[derive(Debug, Default)]
-pub struct LengthControl {
+pub(crate) struct LengthControl {
     counter: u8,
     is_halt: bool,
     enabled: bool,
 }
 
 impl LengthControl {
-    pub fn set_halt(&mut self, is_halt: bool) {
+    pub(crate) fn set_halt(&mut self, is_halt: bool) {
         self.is_halt = is_halt;
     }
 
-    pub fn is_halt(&self) -> bool {
+    pub(crate) fn is_halt(&self) -> bool {
         self.is_halt
     }
 
-    pub fn set_halt_flag(&mut self, is_halt: bool) {
+    pub(super) fn set_halt_flag(&mut self, is_halt: bool) {
         self.is_halt = is_halt;
     }
 
-    pub fn set_enabled(&mut self, enabled: bool) {
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
             self.counter = 0;
@@ -32,30 +32,30 @@ impl LengthControl {
     }
 
     /// Should zero output if counter reaches zero
-    pub fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool {
         self.counter == 0
     }
 
     /// Raw counter value for save-state capture (ticket #190).
-    pub fn counter_value(&self) -> u8 {
+    pub(crate) fn counter_value(&self) -> u8 {
         self.counter
     }
 
     /// Whether the channel is enabled (length loads gate on this).
-    pub fn is_enabled(&self) -> bool {
+    pub(crate) fn is_enabled(&self) -> bool {
         self.enabled
     }
 
     /// Restores a captured counter/halt/enabled triple without tripping
     /// the enable-clear side effect of [`Self::set_enabled`].
-    pub fn restore(&mut self, counter: u8, halt: bool, enabled: bool) {
+    pub(crate) fn restore(&mut self, counter: u8, halt: bool, enabled: bool) {
         self.counter = counter;
         self.is_halt = halt;
         self.enabled = enabled;
     }
 
     /// Load counter from length timer high 5 bits. Length timer high also reloads the counter.
-    pub fn load(&mut self, length_idx: u8) {
+    pub(crate) fn load(&mut self, length_idx: u8) {
         if self.enabled {
             self.counter = LENGTH_TABLE[length_idx as usize];
         }
@@ -63,7 +63,7 @@ impl LengthControl {
 
     /// Decrement counter if it's > 0, returning whether it did. A same-tick
     /// reload write must be suppressed when this returns true.
-    pub fn tick(&mut self) -> bool {
+    pub(crate) fn tick(&mut self) -> bool {
         if self.is_halt {
             return false;
         }
@@ -95,7 +95,7 @@ mod envelope_bits {
 use envelope_bits::EnvelopeBits;
 
 #[derive(Debug)]
-pub struct Envelope {
+pub(crate) struct Envelope {
     divider: Divider<u8>,
     counter: u8,
     enable_loop: bool,
@@ -116,11 +116,11 @@ impl Default for Envelope {
 }
 
 impl Envelope {
-    pub fn request_reset(&mut self) {
+    pub(crate) fn request_reset(&mut self) {
         self.request_reset = true;
     }
 
-    pub fn config(&mut self, bits: u8) {
+    pub(crate) fn config(&mut self, bits: u8) {
         let bits = EnvelopeBits::from_bytes([bits]);
         self.divider.set_period(bits.period());
         self.enable_loop = bits.enable_loop();
@@ -128,7 +128,7 @@ impl Envelope {
     }
 
     #[inline(always)]
-    pub fn tick(&mut self) {
+    pub(crate) fn tick(&mut self) {
         if self.request_reset {
             self.request_reset = false;
             self.counter = 15;
@@ -147,7 +147,7 @@ impl Envelope {
         }
     }
 
-    pub fn output(&self) -> u8 {
+    pub(crate) fn output(&self) -> u8 {
         if self.disabled {
             self.divider.period()
         } else {
@@ -156,37 +156,37 @@ impl Envelope {
     }
 
     /// Divider period (`$x000` volume/rate nibble) for save-state capture.
-    pub fn divider_period(&self) -> u8 {
+    pub(crate) fn divider_period(&self) -> u8 {
         self.divider.period()
     }
 
     /// Divider countdown for save-state capture (ticket #190).
-    pub fn divider_counter(&self) -> u8 {
+    pub(crate) fn divider_counter(&self) -> u8 {
         self.divider.counter()
     }
 
     /// Decay counter for save-state capture (ticket #190).
-    pub fn counter_value(&self) -> u8 {
+    pub(crate) fn counter_value(&self) -> u8 {
         self.counter
     }
 
     /// Loop flag for save-state capture (ticket #190).
-    pub fn loop_enabled(&self) -> bool {
+    pub(crate) fn loop_enabled(&self) -> bool {
         self.enable_loop
     }
 
     /// Constant-volume flag for save-state capture (ticket #190).
-    pub fn is_disabled(&self) -> bool {
+    pub(crate) fn is_disabled(&self) -> bool {
         self.disabled
     }
 
     /// Pending start-flag reset for save-state capture (ticket #190).
-    pub fn reset_pending(&self) -> bool {
+    pub(crate) fn reset_pending(&self) -> bool {
         self.request_reset
     }
 
     /// Restores a captured envelope without running a frame tick.
-    pub fn restore(
+    pub(crate) fn restore(
         &mut self,
         period: u8,
         divider_counter: u8,
@@ -226,20 +226,20 @@ impl CounterPub for u8 {
 }
 
 #[derive(Debug, Copy, Clone)]
-pub struct Divider<C: Copy> {
+pub(crate) struct Divider<C: Copy> {
     period: C,
     counter: C,
 }
 
 impl<C: CounterPub> Divider<C> {
-    pub fn new(period: C) -> Self {
+    pub(crate) fn new(period: C) -> Self {
         Self {
             period,
             counter: period,
         }
     }
 
-    pub fn tick(&mut self) -> bool {
+    pub(crate) fn tick(&mut self) -> bool {
         let r = self.counter == C::ZERO;
         if r {
             self.reset();
@@ -249,25 +249,25 @@ impl<C: CounterPub> Divider<C> {
         r
     }
 
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.counter = self.period;
     }
 
-    pub fn set_period(&mut self, period: C) {
+    pub(super) fn set_period(&mut self, period: C) {
         self.period = period;
     }
 
-    pub fn period(self) -> C {
+    pub(crate) fn period(self) -> C {
         self.period
     }
 
     /// Countdown for save-state capture (ticket #190).
-    pub fn counter(&self) -> C {
+    pub(crate) fn counter(&self) -> C {
         self.counter
     }
 
     /// Restores a captured period/countdown pair verbatim.
-    pub fn restore(&mut self, period: C, counter: C) {
+    pub(crate) fn restore(&mut self, period: C, counter: C) {
         self.period = period;
         self.counter = counter;
     }
@@ -287,13 +287,13 @@ impl<C: CounterPub> Divider<C> {
 /// so the persisted countdown values are unchanged and the snapshot format
 /// is untouched.
 #[derive(Debug, Clone, Copy)]
-pub struct DeadlineTimer {
+pub(super) struct DeadlineTimer {
     period: u16,
     deadline: u64,
 }
 
 impl DeadlineTimer {
-    pub fn new(period: u16) -> Self {
+    pub(crate) fn new(period: u16) -> Self {
         // Matches Divider::new(period): the countdown starts at `period`,
         // i.e. the first fire lands period + 1 ticks after the epoch.
         Self {
@@ -305,7 +305,7 @@ impl DeadlineTimer {
     /// Advance one tick against the APU tick counter. Non-firing ticks are
     /// a load-compare-branch with no store; only the firing tick stores
     /// the next deadline.
-    pub fn tick(&mut self, now: u64) -> bool {
+    pub(crate) fn tick(&mut self, now: u64) -> bool {
         if now == self.deadline {
             self.deadline = now + self.period as u64 + 1;
             true
@@ -317,27 +317,27 @@ impl DeadlineTimer {
     /// Next firing tick. The machine loop skips all five channel timers
     /// while the APU counter runs below the minimum of these (see
     /// [`super::Apu::timer_min_deadline`]).
-    pub fn deadline(&self) -> u64 {
+    pub(super) fn deadline(&self) -> u64 {
         self.deadline
     }
 
-    pub fn set_period(&mut self, period: u16) {
+    pub(super) fn set_period(&mut self, period: u16) {
         self.period = period;
     }
 
-    pub fn set_period_high(&mut self, high: u8) {
+    pub(crate) fn set_period_high(&mut self, high: u8) {
         self.period = (self.period & 0x00FF) | ((high as u16) << 8);
     }
 
-    pub fn set_period_low(&mut self, low: u8) {
+    pub(crate) fn set_period_low(&mut self, low: u8) {
         self.period = (self.period & 0xFF00) | (low as u16);
     }
 
-    pub fn period_mut(&mut self) -> &mut u16 {
+    pub(super) fn period_mut(&mut self) -> &mut u16 {
         &mut self.period
     }
 
-    pub fn period(self) -> u16 {
+    pub(crate) fn period(self) -> u16 {
         self.period
     }
 
@@ -345,7 +345,7 @@ impl DeadlineTimer {
     /// [`Divider::counter`]: the firing tick itself reports 0. The caller
     /// passes the same `now` the ticks advance against, so the result is
     /// always in `0..=period` (the deadline is at least one tick out).
-    pub fn counter(&self, now: u64) -> u16 {
+    pub(crate) fn counter(&self, now: u64) -> u16 {
         debug_assert!(self.deadline > now);
         (self.deadline - now - 1) as u16
     }
@@ -353,65 +353,65 @@ impl DeadlineTimer {
     /// Restore a captured `(period, counter)` pair against a zeroed epoch
     /// (the owner zeroes its tick counter first): the next fire lands
     /// `counter + 1` ticks out, exactly like [`Divider::restore`].
-    pub fn restore(&mut self, period: u16, counter: u16) {
+    pub(crate) fn restore(&mut self, period: u16, counter: u16) {
         self.period = period;
         self.deadline = counter as u64 + 1;
     }
 }
 
 impl Divider<u16> {
-    pub fn set_period_high(&mut self, high: u8) {
+    pub(crate) fn set_period_high(&mut self, high: u8) {
         self.period = (self.period & 0x00FF) | ((high as u16) << 8);
     }
 
-    pub fn set_period_low(&mut self, low: u8) {
+    pub(crate) fn set_period_low(&mut self, low: u8) {
         self.period = (self.period & 0xFF00) | (low as u16);
     }
 }
 
 #[derive(Debug)]
-pub struct SequencerN<I: 'static, const N: usize> {
+pub(crate) struct SequencerN<I: 'static, const N: usize> {
     items: &'static [I; N],
     cur_idx: usize,
 }
 
 impl<I: Copy, const N: usize> SequencerN<I, N> {
-    pub fn new(items: &'static [I; N]) -> Self {
+    pub(crate) fn new(items: &'static [I; N]) -> Self {
         Self { items, cur_idx: 0 }
     }
 
-    pub fn replace_items(&mut self, items: &'static [I; N]) {
+    pub(crate) fn replace_items(&mut self, items: &'static [I; N]) {
         self.items = items;
         self.cur_idx = self.cur_idx.min(N - 1);
     }
 
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.cur_idx = 0;
     }
 
-    pub fn tick(&mut self) -> I {
+    pub(crate) fn tick(&mut self) -> I {
         let item = unsafe { *self.items.get_unchecked(self.cur_idx) };
         self.cur_idx = (self.cur_idx + 1) % N;
         item
     }
 
-    pub fn output(&self) -> I {
+    pub(crate) fn output(&self) -> I {
         unsafe { *self.items.get_unchecked(self.cur_idx) }
     }
 
     /// Step position for save-state capture (ticket #190).
-    pub fn position(&self) -> usize {
+    pub(crate) fn position(&self) -> usize {
         self.cur_idx
     }
 
     /// Backing table for save-state capture (ticket #190): the caller
     /// maps the pointer to a table selector it can persist.
-    pub fn items(&self) -> &'static [I] {
+    pub(crate) fn items(&self) -> &'static [I] {
         self.items
     }
 
     /// Restores a captured table + step position verbatim.
-    pub fn restore(&mut self, items: &'static [I; N], position: usize) {
+    pub(crate) fn restore(&mut self, items: &'static [I; N], position: usize) {
         self.items = items;
         self.cur_idx = position.min(N.saturating_sub(1));
     }

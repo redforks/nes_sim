@@ -22,7 +22,7 @@ use std::cell::{Cell, RefCell};
 /// let mut mcu = MockMcu::new()
 ///     .with_tick_ppu_result(true);
 /// ```
-pub struct MockMcu {
+pub(super) struct MockMcu {
     memory: RefCell<[u8; 0x10000]>,
     tick_ppu_result: Cell<bool>,
     is_regional: Cell<bool>,
@@ -32,7 +32,7 @@ pub struct MockMcu {
 
 impl MockMcu {
     /// Creates a new full 64KB address space MCU
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         MockMcu {
             memory: RefCell::new([0; 0x10000]),
             tick_ppu_result: Cell::new(false),
@@ -43,7 +43,7 @@ impl MockMcu {
     }
 
     /// Creates a regional MCU that only responds to addresses in [start, end]
-    pub fn regional(start: u16, end: u16) -> Self {
+    pub(super) fn regional(start: u16, end: u16) -> Self {
         MockMcu {
             memory: RefCell::new([0; 0x10000]),
             tick_ppu_result: Cell::new(false),
@@ -54,7 +54,7 @@ impl MockMcu {
     }
 
     /// Sets program data at the specified address (builder pattern)
-    pub fn with_program(self, addr: u16, program: &[u8]) -> Self {
+    pub(super) fn with_program(self, addr: u16, program: &[u8]) -> Self {
         for (i, &byte) in program.iter().enumerate() {
             self.memory.borrow_mut()[(addr as usize) + i] = byte;
         }
@@ -62,19 +62,19 @@ impl MockMcu {
     }
 
     /// Sets the PPU tick result (builder pattern)
-    pub fn with_tick_ppu_result(self, result: bool) -> Self {
+    pub(super) fn with_tick_ppu_result(self, result: bool) -> Self {
         self.tick_ppu_result.set(result);
         self
     }
 
     /// Writes a 16-bit value in little-endian format
-    pub fn write_word(&self, addr: u16, value: u16) {
+    pub(super) fn write_word(&self, addr: u16, value: u16) {
         self.memory.borrow_mut()[addr as usize] = (value & 0xFF) as u8;
         self.memory.borrow_mut()[(addr + 1) as usize] = ((value >> 8) & 0xFF) as u8;
     }
 
     /// Returns the region bounds for regional MCUs
-    pub fn region(&self) -> Option<(u16, u16)> {
+    pub(super) fn region(&self) -> Option<(u16, u16)> {
         if self.is_regional.get() {
             Some((self.region_start.get(), self.region_end.get()))
         } else {
@@ -100,7 +100,7 @@ impl Mcu for MockMcu {
 impl MockMcu {
     /// Inherent method to emulate ticking the PPU. Kept as an inherent method
     /// so tests and callers that know the concrete type can still invoke it.
-    pub fn tick_ppu(&self) -> bool {
+    pub(super) fn tick_ppu(&self) -> bool {
         self.tick_ppu_result.get()
     }
 }
@@ -109,7 +109,7 @@ impl MockMcu {
 /// path (`read`/`write`) or one of the four zero-page/stack-page fast
 /// paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GenericAccessKind {
+pub(super) enum GenericAccessKind {
     Read,
     Write,
 }
@@ -121,7 +121,7 @@ pub enum GenericAccessKind {
 /// the fast-path methods never delegate to `read`/`write` here (that would
 /// double-record the call and hide a CPU that used the generic path).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McuCall {
+pub(super) enum McuCall {
     /// Generic `Mcu::read`.
     Read { addr: u16, value: u8 },
     /// Generic `Mcu::write`.
@@ -138,7 +138,7 @@ pub enum McuCall {
 
 impl McuCall {
     /// The access kind when it took the generic `read`/`write` path.
-    pub fn generic(&self) -> Option<GenericAccessKind> {
+    pub(super) fn generic(&self) -> Option<GenericAccessKind> {
         match self {
             McuCall::Read { .. } => Some(GenericAccessKind::Read),
             McuCall::Write { .. } => Some(GenericAccessKind::Write),
@@ -147,7 +147,7 @@ impl McuCall {
     }
 
     /// The absolute address the access touched, whatever the route.
-    pub fn address(&self) -> u16 {
+    pub(super) fn address(&self) -> u16 {
         match *self {
             McuCall::Read { addr, .. } | McuCall::Write { addr, .. } => addr,
             McuCall::ReadZeroPage { addr, .. } | McuCall::WriteZeroPage { addr, .. } => addr as u16,
@@ -157,19 +157,19 @@ impl McuCall {
         }
     }
 
-    pub fn is_read_zero_page(&self) -> bool {
+    pub(super) fn is_read_zero_page(&self) -> bool {
         matches!(self, McuCall::ReadZeroPage { .. })
     }
 
-    pub fn is_write_zero_page(&self) -> bool {
+    pub(super) fn is_write_zero_page(&self) -> bool {
         matches!(self, McuCall::WriteZeroPage { .. })
     }
 
-    pub fn is_read_stack_page(&self) -> bool {
+    pub(super) fn is_read_stack_page(&self) -> bool {
         matches!(self, McuCall::ReadStackPage { .. })
     }
 
-    pub fn is_write_stack_page(&self) -> bool {
+    pub(super) fn is_write_stack_page(&self) -> bool {
         matches!(self, McuCall::WriteStackPage { .. })
     }
 }
@@ -186,7 +186,7 @@ impl McuCall {
 /// let mcu = RecordingMcu::filled(0x10).with_program(0x8000, &[0xA9, 0x42]);
 /// assert!(mcu.calls().is_empty());
 /// ```
-pub struct RecordingMcu {
+pub(super) struct RecordingMcu {
     memory: RefCell<[u8; 0x10000]>,
     calls: RefCell<Vec<McuCall>>,
 }
@@ -197,7 +197,7 @@ impl RecordingMcu {
     /// A uniform filler makes the opcode walk deterministic: operand bytes
     /// and pointer bytes are the same value everywhere, so the address an
     /// instruction computes is a function of the filler alone.
-    pub fn filled(value: u8) -> Self {
+    pub(super) fn filled(value: u8) -> Self {
         RecordingMcu {
             memory: RefCell::new([value; 0x10000]),
             calls: RefCell::new(Vec::new()),
@@ -205,7 +205,7 @@ impl RecordingMcu {
     }
 
     /// Sets program data at the specified address (builder pattern).
-    pub fn with_program(self, addr: u16, program: &[u8]) -> Self {
+    pub(super) fn with_program(self, addr: u16, program: &[u8]) -> Self {
         for (i, &byte) in program.iter().enumerate() {
             self.memory.borrow_mut()[addr as usize + i] = byte;
         }
@@ -213,12 +213,12 @@ impl RecordingMcu {
     }
 
     /// Forgets every call recorded so far, keeping memory intact.
-    pub fn clear_calls(&self) {
+    pub(super) fn clear_calls(&self) {
         self.calls.borrow_mut().clear();
     }
 
     /// Everything recorded so far, in call order.
-    pub fn calls(&self) -> Vec<McuCall> {
+    pub(super) fn calls(&self) -> Vec<McuCall> {
         self.calls.borrow().clone()
     }
 }
@@ -275,7 +275,7 @@ impl Mcu for RecordingMcu {
 }
 
 /// Extension trait adding word read/write operations to any MCU
-pub trait McuUtils: Mcu {
+pub(super) trait McuUtils: Mcu {
     /// Reads a 16-bit little-endian value from addr
     fn read_word_le(&mut self, addr: u16) -> u16 {
         let lo = self.read(addr) as u16;

@@ -128,7 +128,7 @@ impl OutputUnit {
 }
 
 #[derive(Debug)]
-pub struct Dmc {
+pub(super) struct Dmc {
     dma_reader: DmaReader,
     output: OutputUnit,
     timer: DeadlineTimer,
@@ -141,30 +141,30 @@ pub struct Dmc {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DmcDmaRequestState {
     /// `true` = `Load`, `false` = `Reload`.
-    pub is_load: bool,
-    pub addr: u16,
+    pub(crate) is_load: bool,
+    pub(crate) addr: u16,
 }
 
 /// Full [`Dmc`] channel state for save-states (ticket #184).
 #[derive(Debug, Clone)]
 pub(crate) struct DmcState {
-    pub sample_address: u8,
-    pub sample_length: u8,
-    pub enable_loop: bool,
-    pub irq_enabled: bool,
-    pub current_address: u16,
-    pub bytes_remaining: u16,
-    pub request_interrupt: bool,
-    pub dma_pending: bool,
-    pub dma_request: Option<DmcDmaRequestState>,
-    pub shift_register: u8,
-    pub remain_bits: u8,
-    pub silence_flag: bool,
-    pub output: u8,
-    pub sample_buffer: Option<u8>,
-    pub timer_period: u16,
-    pub timer_counter: u16,
-    pub dac_writes: u64,
+    pub(crate) sample_address: u8,
+    pub(crate) sample_length: u8,
+    pub(crate) enable_loop: bool,
+    pub(crate) irq_enabled: bool,
+    pub(crate) current_address: u16,
+    pub(crate) bytes_remaining: u16,
+    pub(crate) request_interrupt: bool,
+    pub(crate) dma_pending: bool,
+    pub(crate) dma_request: Option<DmcDmaRequestState>,
+    pub(crate) shift_register: u8,
+    pub(crate) remain_bits: u8,
+    pub(crate) silence_flag: bool,
+    pub(crate) output: u8,
+    pub(crate) sample_buffer: Option<u8>,
+    pub(crate) timer_period: u16,
+    pub(crate) timer_counter: u16,
+    pub(crate) dac_writes: u64,
 }
 
 impl Dmc {
@@ -240,7 +240,7 @@ impl Default for Dmc {
 }
 
 impl Dmc {
-    pub fn set_enabled(&mut self, enabled: bool) {
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
         // Always clear DMC interrupt on $4015 write
         self.clear_interrupt_flag();
 
@@ -251,7 +251,7 @@ impl Dmc {
         }
     }
 
-    pub fn status_bit(&self) -> bool {
+    pub(super) fn status_bit(&self) -> bool {
         self.dma_reader.enabled()
     }
 
@@ -261,7 +261,7 @@ impl Dmc {
     }
 
     #[inline(always)]
-    pub fn tick_timer(&mut self, now: u64) {
+    pub(super) fn tick_timer(&mut self, now: u64) {
         if self.timer.tick(now) {
             self.output.tick();
             if self.output.is_buffer_empty() {
@@ -270,33 +270,33 @@ impl Dmc {
         }
     }
 
-    pub fn supply_dma_byte(&mut self, byte: u8) {
+    pub(super) fn supply_dma_byte(&mut self, byte: u8) {
         self.output.sample_buffer = Some(byte);
         self.dma_reader.inc_addr();
     }
 
-    pub fn output(&self) -> u8 {
+    pub(crate) fn output(&self) -> u8 {
         self.output.output
     }
 
-    pub fn write_dac(&mut self, value: DmcDacBits) {
+    pub(super) fn write_dac(&mut self, value: DmcDacBits) {
         self.dac_writes += 1;
         self.output.output = value.dac_value();
     }
 
-    pub fn dac_writes(&self) -> u64 {
+    pub(crate) fn dac_writes(&self) -> u64 {
         self.dac_writes
     }
 
-    pub fn write_sample_address(&mut self, value: u8) {
+    pub(super) fn write_sample_address(&mut self, value: u8) {
         self.dma_reader.sample_address = value;
     }
 
-    pub fn write_sample_length(&mut self, value: u8) {
+    pub(super) fn write_sample_length(&mut self, value: u8) {
         self.dma_reader.sample_length = value;
     }
 
-    pub fn take_dma_request(&mut self) -> Option<(DmcDmaType, u16)> {
+    pub(super) fn take_dma_request(&mut self) -> Option<(DmcDmaType, u16)> {
         self.dma_reader.take_dma_request()
     }
 
@@ -307,15 +307,15 @@ impl Dmc {
         self.dma_reader.has_request()
     }
 
-    pub fn interrupt_flag(&self) -> bool {
+    pub(super) fn interrupt_flag(&self) -> bool {
         self.dma_reader.request_interrupt
     }
 
-    pub fn clear_interrupt_flag(&mut self) {
+    pub(super) fn clear_interrupt_flag(&mut self) {
         self.dma_reader.clear_irq();
     }
 
-    pub fn write_dmc_irq_loop_freq(&mut self, value: DmcIRQLoopFreq) {
+    pub(super) fn write_dmc_irq_loop_freq(&mut self, value: DmcIRQLoopFreq) {
         self.dma_reader.config(value);
         self.timer
             .set_period(DMC_RATE_TABLE[value.freq() as usize] - 1);

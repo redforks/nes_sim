@@ -2,12 +2,12 @@ use super::{Mapper, MapperState, SnapshotError, memory::CartridgeMemory};
 use crate::SystemClock;
 
 /// CNROM: 32 KB PRG fixed (16 KB images mirror), CHR banked in 8 KB units.
-pub struct CnRom {
+pub(super) struct CnRom {
     chr_bank_count: usize,
 }
 
 impl CnRom {
-    pub fn new(memory: &mut CartridgeMemory) -> Self {
+    pub(crate) fn new(memory: &mut CartridgeMemory) -> Self {
         memory.map_prg_16k(0, 0);
         let upper = if memory.prg_bank_count_16k() == 1 {
             0
@@ -55,7 +55,7 @@ impl Mapper for CnRom {
 /// `CartridgeMemory` window capture (ticket #186), so the tag check
 /// carries the mapper save.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CnRomState;
+pub(crate) struct CnRomState;
 
 #[cfg(test)]
 mod tests {

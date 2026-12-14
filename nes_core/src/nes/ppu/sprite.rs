@@ -37,7 +37,7 @@ impl SpriteOverflowEval {
     }
 }
 
-pub struct SpriteManager {
+pub(super) struct SpriteManager {
     overflow_pending: bool,
     sprite_overflow_eval: SpriteOverflowEval,
     current_scanline_oam: ArrayVec<[Sprite; 8]>,
@@ -106,35 +106,35 @@ pub(crate) enum SpriteEvalModeTag {
 /// Save-state mirror of [`SpriteOverflowEval`] in core types.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SpriteOverflowEvalState {
-    pub oam_index: u8,
-    pub byte_index: u8,
-    pub start_index: u8,
-    pub mode: SpriteEvalModeTag,
-    pub pending_sprite_bytes: [u8; 4],
+    pub(crate) oam_index: u8,
+    pub(crate) byte_index: u8,
+    pub(crate) start_index: u8,
+    pub(crate) mode: SpriteEvalModeTag,
+    pub(crate) pending_sprite_bytes: [u8; 4],
 }
 
 /// Save-state mirror of one decoded [`SpriteRow`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SpriteRowState {
-    pub x: u8,
-    pub attributes: u8,
-    pub low: u8,
-    pub high: u8,
+    pub(crate) x: u8,
+    pub(crate) attributes: u8,
+    pub(crate) low: u8,
+    pub(crate) high: u8,
 }
 
 /// Full [`SpriteManager`] execution state for save-states (ticket #184).
 #[derive(Debug, Clone)]
 pub(crate) struct SpriteManagerState {
-    pub overflow_pending: bool,
-    pub eval: SpriteOverflowEvalState,
-    pub current_scanline_oam: Vec<Sprite>,
-    pub next_scanline_oam: Vec<Sprite>,
-    pub current_zero_sprite: Option<Sprite>,
-    pub next_zero_sprite: Option<Sprite>,
-    pub rows: Vec<SpriteRowState>,
-    pub rows_scanline: Option<u8>,
-    pub zero_row_idx: Option<usize>,
-    pub oam_copybuffer: u8,
+    pub(crate) overflow_pending: bool,
+    pub(crate) eval: SpriteOverflowEvalState,
+    pub(crate) current_scanline_oam: Vec<Sprite>,
+    pub(crate) next_scanline_oam: Vec<Sprite>,
+    pub(crate) current_zero_sprite: Option<Sprite>,
+    pub(crate) next_zero_sprite: Option<Sprite>,
+    pub(crate) rows: Vec<SpriteRowState>,
+    pub(crate) rows_scanline: Option<u8>,
+    pub(crate) zero_row_idx: Option<usize>,
+    pub(crate) oam_copybuffer: u8,
 }
 
 impl SpriteManager {
@@ -227,7 +227,7 @@ impl SpriteManager {
 }
 
 impl SpriteManager {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             overflow_pending: false,
             sprite_overflow_eval: SpriteOverflowEval::default(),
@@ -244,7 +244,7 @@ impl SpriteManager {
         }
     }
 
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.overflow_pending = false;
         self.sprite_overflow_eval = SpriteOverflowEval::default();
         self.current_scanline_oam.clear();
@@ -277,18 +277,18 @@ impl SpriteManager {
 
     /// Update sprite status to ppu status register
     #[inline]
-    pub fn update_ctrl_status(&mut self, status: &mut PpuStatus) {
+    pub(super) fn update_ctrl_status(&mut self, status: &mut PpuStatus) {
         if self.overflow_pending {
             self.overflow_pending = false;
             status.set_sprite_overflow(true);
         }
     }
 
-    pub fn clear_pending(&mut self) {
+    pub(super) fn clear_pending(&mut self) {
         self.overflow_pending = false;
     }
 
-    pub fn swap_secondary_oam(&mut self) {
+    pub(super) fn swap_secondary_oam(&mut self) {
         self.current_scanline_oam = std::mem::take(&mut self.next_scanline_oam);
         self.current_zero_sprite = self.next_zero_sprite.take();
         // The incoming line has its own pattern rows.
@@ -299,11 +299,11 @@ impl SpriteManager {
     }
 
     #[inline]
-    pub fn is_eval_done(&self) -> bool {
+    pub(super) fn is_eval_done(&self) -> bool {
         matches!(self.sprite_overflow_eval.mode, SpriteOverflowEvalMode::Done)
     }
 
-    pub fn begin_sprite_overflow_eval(&mut self, start_index: u8) {
+    pub(super) fn begin_sprite_overflow_eval(&mut self, start_index: u8) {
         self.sprite_overflow_eval = SpriteOverflowEval {
             oam_index: 0,
             byte_index: 0,
@@ -313,7 +313,7 @@ impl SpriteManager {
         };
     }
 
-    pub fn step_sprite_overflow_eval(&mut self, scanline: u16, ctrl: PpuCtrl, oam: &Oam) {
+    pub(super) fn step_sprite_overflow_eval(&mut self, scanline: u16, ctrl: PpuCtrl, oam: &Oam) {
         fn target_scanline(scanline: u16) -> u16 {
             scanline + 1
         }
@@ -418,14 +418,14 @@ impl SpriteManager {
     /// Read-only projection of the evaluation copy buffer for $2004 reads
     /// on dots 65-256 of visible lines (rendering on). Takes `&self` only:
     /// the register layer observes eval traffic without mutating it.
-    pub fn copy_buffer(&self) -> u8 {
+    pub(super) fn copy_buffer(&self) -> u8 {
         self.oam_copybuffer
     }
 
     /// Read-only projection of secondary OAM (the next-line buffer under
     /// construction) for $2004 reads on dots 257-320. Unwritten slots read
     /// as $FF, matching the hardware clear phase. Takes `&self` only.
-    pub fn secondary_byte(&self, index: usize) -> u8 {
+    pub(super) fn secondary_byte(&self, index: usize) -> u8 {
         let sprite_idx = index / 4;
         let byte = index % 4;
         if sprite_idx < self.next_scanline_oam.len() {
@@ -513,12 +513,12 @@ impl SpriteManager {
     /// covered lines' empty majority: coverage caps at 8 sprites x 8
     /// columns by hardware, so most pixels of every line are empty.
     #[inline]
-    pub fn column_may_hit(&self, screen_x: u8, scanline: u8) -> bool {
+    pub(super) fn column_may_hit(&self, screen_x: u8, scanline: u8) -> bool {
         self.rows_scanline != u16::from(scanline) || self.column_mask[screen_x as usize] != 0
     }
 
     #[inline]
-    pub fn find_sprite_pixel(
+    pub(super) fn find_sprite_pixel(
         &mut self,
         ctrl: PpuCtrl,
         cartridge: &Cartridge,
@@ -548,7 +548,7 @@ impl SpriteManager {
     /// sprite 0 is in range, so this is false for a whole line exactly when
     /// the row lookup would be.
     #[inline]
-    pub fn zero_row_on_scanline(&self, screen_y: u8) -> bool {
+    pub(super) fn zero_row_on_scanline(&self, screen_y: u8) -> bool {
         self.zero_row_scanline == u16::from(screen_y)
     }
 
@@ -558,7 +558,7 @@ impl SpriteManager {
     /// fetches from the cartridge itself. When the row cache has not been
     /// filled for this scanline, no pixel request reached the Sprite path,
     /// and the hit cannot fire in that window, so this reports transparent.
-    pub fn sprite_zero_pixel_opaque(&self, screen_x: u8, screen_y: u8) -> bool {
+    pub(super) fn sprite_zero_pixel_opaque(&self, screen_x: u8, screen_y: u8) -> bool {
         if !self.zero_row_on_scanline(screen_y) {
             return false;
         }
@@ -620,10 +620,10 @@ fn sprite_src_y(sprite: &Sprite, sprite_height: u8, screen_y: u8) -> u8 {
 }
 
 #[derive(Copy, Clone)]
-pub struct SpritePixel {
-    pub palette_idx: u8,
-    pub color_idx: u8,
-    pub behind_bg: bool,
+pub(super) struct SpritePixel {
+    pub(crate) palette_idx: u8,
+    pub(super) color_idx: u8,
+    pub(super) behind_bg: bool,
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ enum IrqRevision {
     Alternate,
 }
 
-pub struct MMC3 {
+pub(super) struct MMC3 {
     mirroring_locked: bool,
     bank_select: u8,
     reg_6: u8,
@@ -36,7 +36,7 @@ pub struct MMC3 {
 }
 
 impl MMC3 {
-    pub fn new(
+    pub(crate) fn new(
         memory: &mut CartridgeMemory,
         mirroring_locked: bool,
         alternate_irq_revision: bool,
@@ -331,7 +331,7 @@ impl Mapper for MMC3 {
 /// the cartridge-level snapshot); `restore` only owns mapper registers, so
 /// callers must resync or restore the memory windows alongside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Mmc3State {
+pub(crate) struct Mmc3State {
     pub(crate) bank_select: u8,
     pub(crate) chr_bank_registers: [u8; 8],
     pub(crate) reg_6: u8,

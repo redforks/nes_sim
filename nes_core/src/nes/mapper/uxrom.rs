@@ -3,13 +3,13 @@ use crate::SystemClock;
 
 /// UxROM: a switchable 16 KB lower PRG bank, the last 16 KB bank fixed at
 /// `$C000`, flat 8 KB CHR.
-pub struct UxRom {
+pub(super) struct UxRom {
     selected_prg_bank: usize,
     prg_bank_count: usize,
 }
 
 impl UxRom {
-    pub fn new(memory: &mut CartridgeMemory) -> Self {
+    pub(crate) fn new(memory: &mut CartridgeMemory) -> Self {
         let prg_bank_count = memory.prg_bank_count_16k();
         let mapper = Self {
             selected_prg_bank: 0,
@@ -63,8 +63,8 @@ impl Mapper for UxRom {
 /// Windows, RAM, and mirroring ride in the shared `CartridgeMemory`
 /// capture (ticket #186).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct UxRomState {
-    pub selected_prg_bank: u16,
+pub(crate) struct UxRomState {
+    pub(crate) selected_prg_bank: u16,
 }
 
 #[cfg(test)]

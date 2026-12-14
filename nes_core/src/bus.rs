@@ -37,13 +37,13 @@ impl<M: Mcu> Bus<M> {
 
     /// Mutable access to the memory map (writes translate reads).
     #[inline]
-    pub fn mcu_mut(&mut self) -> &mut M {
+    pub(crate) fn mcu_mut(&mut self) -> &mut M {
         &mut self.mcu
     }
 
     /// The master clock value for the current dot.
     #[inline]
-    pub fn clock(&self) -> SystemClock {
+    pub(crate) fn clock(&self) -> SystemClock {
         self.clock
     }
 
@@ -54,14 +54,14 @@ impl<M: Mcu> Bus<M> {
     /// `bus.clock()` read or manual `inc()`. The machine loop is the
     /// only caller per dot.
     #[inline]
-    pub fn advance(&mut self) -> SystemClock {
+    pub(super) fn advance(&mut self) -> SystemClock {
         self.clock = self.clock.inc();
         self.clock
     }
 
     /// Stage an arbitrary clock value (test/harness hatch: e.g. DMC
     /// get/put alignment tests need to target a specific phase).
-    pub fn set_clock(&mut self, clock: SystemClock) {
+    pub(super) fn set_clock(&mut self, clock: SystemClock) {
         self.clock = clock;
     }
 }

@@ -28,7 +28,7 @@ impl Default for Shifter {
 }
 
 #[derive(Debug)]
-pub struct Noise {
+pub(super) struct Noise {
     timer: DeadlineTimer,
     length: LengthControl,
     envelope: Envelope,
@@ -55,19 +55,19 @@ impl Default for Noise {
 /// Full [`Noise`] channel state for save-states (ticket #184).
 #[derive(Debug, Clone)]
 pub(crate) struct NoiseState {
-    pub timer_period: u16,
-    pub timer_counter: u16,
-    pub length_counter: u8,
-    pub length_halt: bool,
-    pub length_enabled: bool,
-    pub envelope_period: u8,
-    pub envelope_divider_counter: u8,
-    pub envelope_counter: u8,
-    pub envelope_loop: bool,
-    pub envelope_disabled: bool,
-    pub envelope_reset_pending: bool,
-    pub shifter_short_mode: bool,
-    pub shifter_val: u16,
+    pub(crate) timer_period: u16,
+    pub(crate) timer_counter: u16,
+    pub(crate) length_counter: u8,
+    pub(crate) length_halt: bool,
+    pub(crate) length_enabled: bool,
+    pub(crate) envelope_period: u8,
+    pub(crate) envelope_divider_counter: u8,
+    pub(crate) envelope_counter: u8,
+    pub(crate) envelope_loop: bool,
+    pub(crate) envelope_disabled: bool,
+    pub(crate) envelope_reset_pending: bool,
+    pub(crate) shifter_short_mode: bool,
+    pub(crate) shifter_val: u16,
 }
 
 impl Noise {
@@ -110,17 +110,17 @@ impl Noise {
 }
 
 impl Noise {
-    pub fn set_enabled(&mut self, enabled: bool) {
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
         self.length.set_enabled(enabled);
     }
 
-    pub fn write_envelope(&mut self, value: NoiseControlBits) {
+    pub(super) fn write_envelope(&mut self, value: NoiseControlBits) {
         self.envelope.config(value.into_bytes()[0]);
         self.envelope_output = self.envelope.output();
         self.length.set_halt(value.loop_and_is_halt());
     }
 
-    pub fn write_period(&mut self, value: NoisePeriod) {
+    pub(super) fn write_period(&mut self, value: NoisePeriod) {
         // https://www.nesdev.org/wiki/APU_Noise — "The period determines how
         // many CPU cycles happen between shift register clocks": table entries
         // already are CPU-cycle intervals. The divider fires once per
@@ -131,7 +131,7 @@ impl Noise {
         self.shifter.short_mode = value.is_halt();
     }
 
-    pub fn write_length(&mut self, value: NoiseLength, suppress_length: bool) {
+    pub(super) fn write_length(&mut self, value: NoiseLength, suppress_length: bool) {
         if !suppress_length {
             self.length.load(value.length_idx());
         }
@@ -144,23 +144,23 @@ impl Noise {
     }
 
     #[inline(always)]
-    pub fn tick_timer(&mut self, now: u64) {
+    pub(super) fn tick_timer(&mut self, now: u64) {
         if self.timer.tick(now) {
             self.shifter.tick();
         }
     }
 
     #[inline(always)]
-    pub fn tick_envelope(&mut self) {
+    pub(super) fn tick_envelope(&mut self) {
         self.envelope.tick();
         self.envelope_output = self.envelope.output();
     }
 
-    pub fn tick_length(&mut self) -> bool {
+    pub(super) fn tick_length(&mut self) -> bool {
         self.length.tick()
     }
 
-    pub fn output(&self) -> u8 {
+    pub(crate) fn output(&self) -> u8 {
         // Bit 0 of the shift register drives the DAC to zero; a zero length
         // counter closes the channel gate. Keep this branchless: the LFSR bit
         // changes often enough that a branch here mispredicts constantly.
@@ -168,7 +168,7 @@ impl Noise {
         self.envelope_output * gate
     }
 
-    pub fn status_bit(&self) -> bool {
+    pub(super) fn status_bit(&self) -> bool {
         !self.length.is_zero()
     }
 }

@@ -47,29 +47,29 @@ impl Bk2Header {
     }
 
     /// `Platform` header key (`NES` for the movies we play).
-    pub fn platform(&self) -> Option<&str> {
+    pub(super) fn platform(&self) -> Option<&str> {
         self.get("Platform")
     }
 
     /// `Core` header key (`NesHawk` for the core we emulate).
-    pub fn core(&self) -> Option<&str> {
+    pub(super) fn core(&self) -> Option<&str> {
         self.get("Core")
     }
 
     /// `BoardName` header key (mapper board, informational only).
-    pub fn board_name(&self) -> Option<&str> {
+    pub(super) fn board_name(&self) -> Option<&str> {
         self.get("BoardName")
     }
 
     /// `PAL` header key (`1` when the recording region is PAL).
-    pub fn pal_flag(&self) -> Option<&str> {
+    pub(super) fn pal_flag(&self) -> Option<&str> {
         self.get("PAL")
     }
 
     /// Raw digest candidates: the `SHA1` key (misleading name — it may hold a
     /// CRC32, MD5 or SHA1 hex string) plus any explicit
     /// `SHA256`/`MD5`/`CRC32` keys.
-    pub fn digest_candidates(&self) -> Vec<&str> {
+    pub(super) fn digest_candidates(&self) -> Vec<&str> {
         ["SHA1", "SHA256", "MD5", "CRC32"]
             .into_iter()
             .filter_map(|k| self.get(k))

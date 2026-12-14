@@ -8,16 +8,16 @@ use bxrom::BxRom;
 use cnrom::CnRom;
 use memory::CartridgeMemory;
 
-pub use memory::CartridgeMemorySnapshot;
+pub(crate) use memory::CartridgeMemorySnapshot;
 use mmc1::MMC1;
 use mmc3::MMC3;
 use mmc5::{MMC5, wram_config};
-pub use mmc5_audio::{Mmc5AudioState, Mmc5PcmState, Mmc5PulseState};
+pub(crate) use mmc5_audio::{Mmc5AudioState, Mmc5PcmState, Mmc5PulseState};
 use nina001::Nina001;
 use nrom::NRom;
 use uxrom::UxRom;
 use vrc24::Vrc24;
-pub use vrc24::VrcVariant;
+pub(super) use vrc24::VrcVariant;
 
 /// NES 2.0 submapper marking an early TxROM board carrying the MMC3A
 /// (NEC "old-style") IRQ counter. Per the NESdev iNES-004 submapper
@@ -41,21 +41,21 @@ mod nrom;
 mod uxrom;
 mod vrc24;
 
-pub use action53::Action53State;
-pub use axrom::AxRomState;
-pub use bxrom::BxRomState;
-pub use cnrom::CnRomState;
-pub use j87::J87State;
-pub use mmc1::Mmc1State;
-pub use mmc3::Mmc3State;
-pub use mmc5::Mmc5State;
-pub use nina001::Nina001State;
-pub use nrom::NRomState;
-pub use uxrom::UxRomState;
-pub use vrc24::Vrc24State;
+pub(crate) use action53::Action53State;
+pub(crate) use axrom::AxRomState;
+pub(crate) use bxrom::BxRomState;
+pub(crate) use cnrom::CnRomState;
+pub(crate) use j87::J87State;
+pub(crate) use mmc1::Mmc1State;
+pub(crate) use mmc3::Mmc3State;
+pub(crate) use mmc5::Mmc5State;
+pub(crate) use nina001::Nina001State;
+pub(crate) use nrom::NRomState;
+pub(crate) use uxrom::UxRomState;
+pub(crate) use vrc24::Vrc24State;
 
 #[derive(Debug, Eq, PartialEq, Copy, Clone)]
-pub enum Mirroring {
+pub(crate) enum Mirroring {
     LowerBank, // single screen use lower bank
     UpperBank, // single screen use upper bank
     Horizontal,
@@ -66,7 +66,7 @@ pub enum Mirroring {
 impl Mirroring {
     /// Which physical nametable bank (`$2000`, `$2400`, `$2800`, `$2C00`)
     /// each of the four nametable slots shows.
-    pub fn nt_slots(self) -> [u8; 4] {
+    pub(super) fn nt_slots(self) -> [u8; 4] {
         match self {
             Mirroring::LowerBank => [0, 0, 0, 0],
             Mirroring::UpperBank => [1, 1, 1, 1],
@@ -106,7 +106,7 @@ pub enum Mmc3IrqOverride {
 /// [`Mmc3IrqOverride::ForceAlternate`] forces revision-A (Alternate)
 /// semantics, [`Mmc3IrqOverride::ForceStandard`] forces Standard, and
 /// [`Mmc3IrqOverride::Auto`] falls back to automatic detection.
-pub fn create_cartridge_with_mmc3_irq_override(
+pub(super) fn create_cartridge_with_mmc3_irq_override(
     f: &INesFile,
     irq_override: Mmc3IrqOverride,
 ) -> Cartridge {
@@ -202,7 +202,7 @@ pub fn create_cartridge_with_mmc3_irq_override(
 /// Unit-testable without ROM probing: `prg_rom` is passed as bytes
 /// directly, so an empty slice exercises steps 1, 2 and 4 with no
 /// content scan.
-pub fn mmc3_irq_revision_is_alternate(
+pub(super) fn mmc3_irq_revision_is_alternate(
     irq_override: Mmc3IrqOverride,
     submapper_no: Option<u8>,
     prg_rom: &[u8],
@@ -230,7 +230,7 @@ fn rom_contains_signature_bytes(rom: &[u8], signature: &str) -> bool {
 /// map: the PPU tags each read at the call site instead. MMC5 uses this to
 /// pick the sprite vs background CHR bank set in 8x16 mode (wiki §3.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PpuFetchKind {
+pub(super) enum PpuFetchKind {
     /// Background pattern fetch (`fetch_tile_data`).
     Background,
     /// Sprite pattern fetch (`SpriteManager::ensure_rows`).
@@ -250,24 +250,25 @@ pub enum PpuFetchKind {
 /// registers itself: the PPU owns the render gate and passes down exactly
 /// what the hook may depend on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PpuRenderState {
+pub(crate) struct PpuRenderState {
     /// True when background or sprites are enabled (PPUMASK `$2001`).
-    pub rendering_enabled: bool,
+    pub(crate) rendering_enabled: bool,
     /// True when PPUCTRL `$2000` selects 8x16 sprites.
-    pub sprite_8x16: bool,
+    pub(super) sprite_8x16: bool,
     /// Fetch phase within the 8-dot tile (`ppu dot % 8`). Informational:
     /// this PPU renders per-pixel, not per-dot shifter, so the phase only
     /// documents *when* in the tile fetch the read happens.
-    pub fetch_phase: u8,
+    pub(super) fetch_phase: u8,
     /// What kind of access this read serves (background/sprite pattern
     /// fetch vs CPU `$2007`). See [`PpuFetchKind`].
-    pub fetch: PpuFetchKind,
+    pub(super) fetch: PpuFetchKind,
 }
 
 impl PpuRenderState {
     /// Render state for non-render reads (CPU `$2007` path, tests):
     /// rendering off, 8x8 sprites, phase 0.
-    pub fn disabled() -> Self {
+    #[allow(dead_code)]
+    pub(super) fn disabled() -> Self {
         Self::default()
     }
 }
@@ -277,27 +278,27 @@ impl PpuRenderState {
 /// `on_ppu_tick`/`notify_vram_address`/`irq_pending`/`ppu_read` without
 /// setting the matching flag here means the override is never called.
 #[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
-pub struct CartridgeCaps {
-    pub on_ppu_tick: bool,
-    pub notify_vram_address: bool,
-    pub irq_pending: bool,
+pub(crate) struct CartridgeCaps {
+    pub(super) on_ppu_tick: bool,
+    pub(super) notify_vram_address: bool,
+    pub(crate) irq_pending: bool,
     /// The chip advances expansion audio (MMC5 `$5000-$5015`) once per CPU
     /// cycle; gates [`Mapper::tick_audio`].
-    pub tick_audio: bool,
+    pub(super) tick_audio: bool,
     /// Every `$8000-$FFFF` read is reported to the chip (MMC5 PCM stream
     /// read mode); gates [`Mapper::notify_prg_read`].
-    pub notify_prg_read: bool,
+    pub(super) notify_prg_read: bool,
     /// When set, [`Cartridge::read_vram`] consults [`Mapper::ppu_chr_bank`]
     /// (CHR bank redirect, ticket #78) and then [`Mapper::ppu_read`] before
     /// the bank-window lookup. MMC5 sets this; nothing else does yet, so
     /// other boards behave exactly as before.
-    pub ppu_read: bool,
+    pub(super) ppu_read: bool,
     /// When set, CPU reads from `$5000-$5FFF` consult
     /// [`Mapper::read_expansion`] (and debugger peeks consult
     /// [`Mapper::peek_expansion`]). Only the MMC5 sets this, so every other
     /// board keeps the pre-seam open-bus answer at zero per-read cost
     /// beyond one bool check (ticket #81: `$5204` status reads).
-    pub read_expansion: bool,
+    pub(super) read_expansion: bool,
 }
 
 /// The bank-switching chip on a cartridge board. A mapper owns no cartridge
@@ -335,7 +336,7 @@ impl std::error::Error for SnapshotError {}
 /// payload struct is defined in its mapper's file and filled in by the
 /// migration tickets (#187-#190).
 #[derive(Debug, PartialEq, Eq)]
-pub enum MapperState {
+pub(crate) enum MapperState {
     NRom(NRomState),
     MMC1(Mmc1State),
     UxRom(UxRomState),
@@ -373,7 +374,7 @@ impl MapperState {
     }
 }
 
-pub trait Mapper {
+pub(crate) trait Mapper {
     /// Captures the mapper's mutable state for a save file (ticket #186).
     /// No default body (ticket #191, per the #184 spec decision): every
     /// mapper implements this, so a mapper without an implementation fails
@@ -467,7 +468,7 @@ pub trait Mapper {
 /// The cartridge board: bank-mapped memory, the mapper chip, and the
 /// capability snapshot taken from that chip at construction. The snapshot
 /// gates the board's own forwards, so callers never read capability bits.
-pub struct Cartridge {
+pub(crate) struct Cartridge {
     memory: CartridgeMemory,
     mapper: Box<dyn Mapper>,
     caps: CartridgeCaps,
@@ -476,7 +477,7 @@ pub struct Cartridge {
 }
 
 impl Cartridge {
-    pub fn new(mapper: Box<dyn Mapper>, memory: CartridgeMemory) -> Self {
+    pub(crate) fn new(mapper: Box<dyn Mapper>, memory: CartridgeMemory) -> Self {
         let caps = mapper.caps();
         Self {
             memory,
@@ -550,7 +551,7 @@ impl Cartridge {
     }
 
     /// PRG-ROM write for `$8000-$FFFF`: mapper register writes only.
-    pub fn write(&mut self, address: u16, value: u8, cycle: SystemClock) {
+    pub(super) fn write(&mut self, address: u16, value: u8, cycle: SystemClock) {
         debug_assert!(
             address >= 0x8000,
             "Cartridge::write address {address:#06x} below $8000"
@@ -562,7 +563,7 @@ impl Cartridge {
     /// PRG-RAM write for `$6000-$7FFF` via the mapper's CPU-write path, so
     /// mapper side-effects (NINA-001/J87/VRC2 registers, MMC3 write-protect,
     /// enable gating) stay exactly as on the generic write.
-    pub fn write_prg_ram(&mut self, address: u16, value: u8, cycle: SystemClock) {
+    pub(super) fn write_prg_ram(&mut self, address: u16, value: u8, cycle: SystemClock) {
         debug_assert!(
             (0x6000..=0x7fff).contains(&address),
             "Cartridge::write_prg_ram address {address:#06x} outside $6000-$7FFF"
@@ -575,7 +576,7 @@ impl Cartridge {
     /// registers and the Action 53 register select live here). Forwards to
     /// the mapper chip like the other write windows; chips without expansion
     /// registers ignore it.
-    pub fn write_expansion(&mut self, address: u16, value: u8, cycle: SystemClock) {
+    pub(super) fn write_expansion(&mut self, address: u16, value: u8, cycle: SystemClock) {
         debug_assert!(
             (0x5000..=0x5fff).contains(&address),
             "Cartridge::write_expansion address {address:#06x} outside $5000-$5FFF"
@@ -588,13 +589,13 @@ impl Cartridge {
     /// A12 bookkeeping). Gates the per-cycle quiet-dot fold: boards with
     /// the hook keep the slow path. Mirrors [`Self::wants_vram_notify`].
     #[inline]
-    pub fn wants_ppu_tick(&self) -> bool {
+    pub(crate) fn wants_ppu_tick(&self) -> bool {
         self.caps.on_ppu_tick
     }
 
     /// Forwarded only when the mapper declares [`CartridgeCaps::on_ppu_tick`].
     #[inline]
-    pub fn on_ppu_tick(&mut self, scanline: u16) {
+    pub(super) fn on_ppu_tick(&mut self, scanline: u16) {
         if self.caps.on_ppu_tick {
             self.mapper.on_ppu_tick(scanline);
         }
@@ -603,7 +604,7 @@ impl Cartridge {
     /// Forwarded only when the mapper declares
     /// [`CartridgeCaps::notify_vram_address`].
     #[inline]
-    pub fn notify_vram_address(&mut self, addr: u16) {
+    pub(super) fn notify_vram_address(&mut self, addr: u16) {
         if self.caps.notify_vram_address {
             self.mapper.notify_vram_address(addr);
         }
@@ -614,19 +615,19 @@ impl Cartridge {
     /// computing per-dot pattern-table fetch phases, so boards without
     /// scanline IRQs pay no per-dot cost for that math.
     #[inline]
-    pub fn wants_vram_notify(&self) -> bool {
+    pub(crate) fn wants_vram_notify(&self) -> bool {
         self.caps.notify_vram_address
     }
 
     #[inline(always)]
-    pub fn want_tick_audio(&self) -> bool {
+    pub(super) fn want_tick_audio(&self) -> bool {
         self.caps.tick_audio
     }
 
     /// Advance expansion audio one CPU cycle, returning current channel
     /// levels for the APU mixer (silence when the chip declares no audio,
     /// so boards without expansion audio pay one branch and nothing more).
-    pub fn tick_audio(&mut self) -> ExpansionMix {
+    pub(super) fn tick_audio(&mut self) -> ExpansionMix {
         self.mapper.tick_audio()
     }
 
@@ -634,7 +635,7 @@ impl Cartridge {
     /// mode). Gated by capability, so instruction fetches on other boards
     /// pay one branch and nothing more.
     #[inline(always)]
-    pub fn notify_prg_read(&mut self, address: u16, value: u8) {
+    pub(super) fn notify_prg_read(&mut self, address: u16, value: u8) {
         if self.caps.notify_prg_read {
             self.mapper.notify_prg_read(address, value);
         }
@@ -643,7 +644,7 @@ impl Cartridge {
     /// Expansion-area (`$5000-$5FFF`) read for the MCU: `None` means the
     /// caller substitutes open bus. Gated by [`CartridgeCaps::read_expansion`]
     /// so non-MMC5 boards pay one branch and never enter the vtable.
-    pub fn read_expansion(&mut self, address: u16) -> Option<u8> {
+    pub(super) fn read_expansion(&mut self, address: u16) -> Option<u8> {
         debug_assert!(
             (0x5000..=0x5fff).contains(&address),
             "Cartridge::read_expansion address {address:#06x} outside $5000-$5FFF"
@@ -658,7 +659,7 @@ impl Cartridge {
     /// Side-effect-free expansion-area read (debugger peek): never
     /// acknowledges, so the debugger can inspect `$5204`/`$5010` without
     /// clearing a pending IRQ.
-    pub fn peek_expansion(&self, address: u16) -> Option<u8> {
+    pub(super) fn peek_expansion(&self, address: u16) -> Option<u8> {
         debug_assert!(
             (0x5000..=0x5fff).contains(&address),
             "Cartridge::peek_expansion address {address:#06x} outside $5000-$5FFF"
@@ -673,14 +674,15 @@ impl Cartridge {
     /// The mapper's IRQ line, held low for a board that declares no IRQ
     /// hardware, so the per-CPU-cycle poll never enters the vtable.
     #[inline(always)]
-    pub fn irq_pending(&self) -> bool {
+    pub(crate) fn irq_pending(&self) -> bool {
         self.caps.irq_pending && self.mapper.irq_pending()
     }
 
     /// True when the mapper chip implements `ppu_read` (MMC5 per-fetch
     /// overrides). Only render-path callers pay the vtable cost, and only
     /// when this is set — mirroring [`Self::wants_vram_notify`].
-    pub fn wants_ppu_read(&self) -> bool {
+    #[allow(dead_code)]
+    pub(super) fn wants_ppu_read(&self) -> bool {
         self.caps.ppu_read
     }
 
@@ -695,7 +697,7 @@ impl Cartridge {
     /// plane below `$2000`, i.e. it comes from
     /// [`TilePosition::resolve_pixel_addr`].
     #[inline]
-    pub fn read_tile_low_high(&self, base_addr: u16, render: PpuRenderState) -> (u8, u8) {
+    pub(super) fn read_tile_low_high(&self, base_addr: u16, render: PpuRenderState) -> (u8, u8) {
         debug_assert!(base_addr < (0x2000 - 8));
         #[cfg(test)]
         if let Some(log) = &self.vram_read_log {
@@ -722,7 +724,7 @@ impl Cartridge {
     /// [`PpuRenderState`]; `None` at each step falls through to the 1 KB
     /// bank-window lookup below. `$2000+` consults `ppu_read` only.
     #[inline]
-    pub fn read_vram(&self, address: u16, render: PpuRenderState) -> u8 {
+    pub(crate) fn read_vram(&self, address: u16, render: PpuRenderState) -> u8 {
         #[cfg(test)]
         if let Some(log) = &self.vram_read_log {
             log.record(address);
@@ -748,7 +750,7 @@ impl Cartridge {
     /// `ppu_read` keep the per-address hook calls, in the same
     /// order, via [`Self::read_vram`].
     #[inline]
-    pub fn read_nt_attr_bytes(
+    pub(super) fn read_nt_attr_bytes(
         &self,
         nt_addr: u16,
         attr_addr: u16,
@@ -767,11 +769,11 @@ impl Cartridge {
         self.memory.read_nt_attr_bytes(nt_addr, attr_addr)
     }
 
-    pub fn write_vram(&mut self, address: u16, value: u8) {
+    pub(super) fn write_vram(&mut self, address: u16, value: u8) {
         self.memory.write_vram(address, value);
     }
 
-    pub fn prg_ram_enabled(&self) -> bool {
+    pub(crate) fn prg_ram_enabled(&self) -> bool {
         self.memory.prg_ram_enabled()
     }
 }
@@ -782,24 +784,24 @@ impl Cartridge {
 /// pattern-table reads are the entries below `$2000`.
 #[cfg(test)]
 #[derive(Clone, Default)]
-pub struct VramReadLog {
+pub(super) struct VramReadLog {
     addresses: std::rc::Rc<std::cell::RefCell<Vec<u16>>>,
 }
 
 #[cfg(test)]
 impl VramReadLog {
     /// Every recorded address, in the order the cartridge was read.
-    pub fn addresses(&self) -> Vec<u16> {
+    pub(super) fn addresses(&self) -> Vec<u16> {
         self.addresses.borrow().clone()
     }
 
     /// Number of reads recorded so far.
-    pub fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.addresses.borrow().len()
     }
 
     /// Drops every recorded read, so a later [`Self::addresses`] starts empty.
-    pub fn clear(&self) {
+    pub(super) fn clear(&self) {
         self.addresses.borrow_mut().clear();
     }
 
@@ -813,11 +815,11 @@ impl VramReadLog {
 /// Obtained from [`Cartridge::test_recording_all`].
 #[cfg(test)]
 #[derive(Clone, Default)]
-pub struct TestRecorder {
+pub(super) struct TestRecorder {
     /// Mapper VRAM-address notifications (the log `test_recording` returns).
-    pub notified: std::rc::Rc<std::cell::RefCell<Vec<u16>>>,
+    pub(super) notified: std::rc::Rc<std::cell::RefCell<Vec<u16>>>,
     /// Cartridge VRAM reads, in read order.
-    pub vram_reads: VramReadLog,
+    pub(super) vram_reads: VramReadLog,
 }
 
 /// Test mapper: no banking, no IRQ. It always records the VRAM-address
@@ -825,9 +827,9 @@ pub struct TestRecorder {
 /// capabilities, so `new()` (none declared) probes the capability gate and
 /// `recording()` (notification declared) is the one the PPU tests use.
 #[cfg(test)]
-pub struct TestMapper {
+pub(super) struct TestMapper {
     caps: CartridgeCaps,
-    pub notified: std::rc::Rc<std::cell::RefCell<Vec<u16>>>,
+    pub(super) notified: std::rc::Rc<std::cell::RefCell<Vec<u16>>>,
 }
 
 #[cfg(test)]
@@ -884,21 +886,21 @@ impl Mapper for TestMapper {
 impl Cartridge {
     /// A cartridge carrying the test mapper: 32 KB zeroed PRG ROM, 8 KB CHR
     /// RAM, horizontal mirroring.
-    pub fn test() -> Self {
+    pub(super) fn test() -> Self {
         Self::new(Box::new(TestMapper::new()), CartridgeMemory::test(&[], &[]))
     }
 
     /// Same board, with VRAM-address notifications recorded; the second value
     /// is the observable log. For both logs (notifications and cartridge VRAM
     /// reads), see [`Self::test_recording_all`].
-    pub fn test_recording() -> (Self, std::rc::Rc<std::cell::RefCell<Vec<u16>>>) {
+    pub(super) fn test_recording() -> (Self, std::rc::Rc<std::cell::RefCell<Vec<u16>>>) {
         let (cartridge, recorder) = Self::test_recording_all();
         (cartridge, recorder.notified)
     }
 
     /// Same board, with both observable logs: mapper VRAM-address
     /// notifications and every cartridge VRAM read, in read order.
-    pub fn test_recording_all() -> (Self, TestRecorder) {
+    pub(super) fn test_recording_all() -> (Self, TestRecorder) {
         let mapper = TestMapper::recording();
         let notified = mapper.notified.clone();
         let vram_reads = VramReadLog::default();

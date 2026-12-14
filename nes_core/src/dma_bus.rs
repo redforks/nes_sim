@@ -15,7 +15,7 @@ use crate::{Cpu, mcu::Mcu, nes::NesMcu};
 
 /// Per-dot holder of the bus returned by [`DmaBus::tick`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BusOwner {
+pub(super) enum BusOwner {
     /// CPU owns the bus this dot (no OAM DMA held it). DMC DMA alone is
     /// signalled via `cpu.frozen_reason`, not via this enum — see ADR-0009 §2
     /// "Halt unification left explicit".
@@ -62,7 +62,7 @@ impl OamDmaMcu for NesMcu {
 ///
 /// Deletion test: removing this module scatters arbitration, `is_busy`
 /// aggregation, and reset quiescence across `NesMachine` + `NesMcu`.
-pub struct DmaBus {
+pub(super) struct DmaBus {
     dmc: DmcDma,
     oam: Option<OamActive>,
 }
@@ -77,8 +77,8 @@ impl Default for DmaBus {
 /// in-flight DMC DMA phase plus the active OAM transfer, if any.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DmaBusState {
-    pub dmc: DmcDmaState,
-    pub oam: Option<OamActive>,
+    pub(crate) dmc: DmcDmaState,
+    pub(super) oam: Option<OamActive>,
 }
 
 impl DmaBus {
@@ -98,7 +98,7 @@ impl DmaBus {
 }
 
 impl DmaBus {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             dmc: DmcDma::default(),
             oam: None,
@@ -110,13 +110,13 @@ impl DmaBus {
     /// Includes the OAM request queue still queued in the producer (`NesMcu`
     /// `oam_dma_pending`) that has not yet been drained on the next APU tick.
     /// Callers do not query `dmc_dma` or `mcu.oam_dma_active()` separately.
-    pub fn is_busy(&self, mcu: &NesMcu) -> bool {
+    pub(crate) fn is_busy(&self, mcu: &NesMcu) -> bool {
         self.dmc.is_busy() || self.oam.is_some() || mcu.has_oam_dma_pending()
     }
 
     /// Single suppression path for reset drain: discard freshly generated DMC
     /// fetch requests so the drain terminates even with DMC still playing.
-    pub fn suppress_new_dmc_requests(&mut self, mcu: &mut NesMcu) {
+    pub(super) fn suppress_new_dmc_requests(&mut self, mcu: &mut NesMcu) {
         // `NesMcu::suppress_new_dmc_dma_requests` drains `Apu::take_dmc_dma_request`
         // in a loop. Keep the loop here so Bus is the single suppression seam.
         mcu.suppress_new_dmc_dma_requests();
@@ -125,7 +125,7 @@ impl DmaBus {
     /// Single reset path: `dmc.reset()` + `oam = None`.
     /// Time keeps running on the master `SystemClock` (caller re-anchors its
     /// time-relative state before calling this).
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.dmc.reset();
         self.oam = None;
     }
@@ -138,7 +138,7 @@ impl DmaBus {
     /// master clock (ADR-0018). Internally `let dmc_drove = dmc.tick(cpu,bus);`
     /// then `oam_tick(bus, dmc_drove)` — the bool never leaves this method,
     /// and the `NesMcu` predicate becomes a private branch.
-    pub fn tick(&mut self, cpu: &mut Cpu, bus: &mut Bus<NesMcu>) -> BusOwner {
+    pub(crate) fn tick(&mut self, cpu: &mut Cpu, bus: &mut Bus<NesMcu>) -> BusOwner {
         // DMC tick first — it may freeze the CPU and it decides `dmc_drove`
         // (true only on the read cycle that actually transfers a byte).
         let dmc_drove = self.dmc.tick(cpu, bus);

@@ -34,13 +34,13 @@ use triangle::Triangle;
 /// board), so the mix stays bit-identical to the APU alone. Produced by
 /// [`crate::nes::mapper::Cartridge::tick_audio`] once per CPU cycle.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct ExpansionMix {
+pub(crate) struct ExpansionMix {
     /// First MMC5 pulse channel output (0-15).
-    pub pulse1: u8,
+    pub(crate) pulse1: u8,
     /// Second MMC5 pulse channel output (0-15).
-    pub pulse2: u8,
+    pub(crate) pulse2: u8,
     /// MMC5 PCM DAC latch (0-255, 8-bit unlike the 7-bit APU DMC DAC).
-    pub pcm: u8,
+    pub(crate) pcm: u8,
 }
 use registers::{
     APUStatus, ControlFlags, DmcDacBits, DmcIRQLoopFreq, FrameSequencerBits, FrameSequencerMode,
@@ -100,15 +100,15 @@ impl Default for Apu {
 /// sample rate is a fixed construction constant, never saved.
 #[derive(Debug, Clone)]
 pub(crate) struct ApuState {
-    pub pulse1: PulseState,
-    pub pulse2: PulseState,
-    pub triangle: TriangleState,
-    pub noise: NoiseState,
-    pub dmc: DmcState,
-    pub frame_counter: FrameCounterState,
-    pub mixer: MixerState,
-    pub expansion: ExpansionMix,
-    pub length_race_clobber: [bool; 4],
+    pub(crate) pulse1: PulseState,
+    pub(crate) pulse2: PulseState,
+    pub(crate) triangle: TriangleState,
+    pub(crate) noise: NoiseState,
+    pub(crate) dmc: DmcState,
+    pub(crate) frame_counter: FrameCounterState,
+    pub(crate) mixer: MixerState,
+    pub(crate) expansion: ExpansionMix,
+    pub(crate) length_race_clobber: [bool; 4],
 }
 
 impl Apu {
@@ -169,7 +169,7 @@ impl Apu {
     /// the value never changes.
     pub const SAMPLE_RATE: u32 = 44_100;
 
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut apu = Self {
             pulse1: Pulse::new(false),
             pulse2: Pulse::new(true),
@@ -191,7 +191,7 @@ impl Apu {
     /// Soft reset (front-panel RESET button): channels fall silent while
     /// the frame-counter mode survives — the behavior blargg's test ROMs
     /// pin. RAM-less channel state (period, envelope) is preserved with it.
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         // https://www.nesdev.org/wiki/CPU_power_up_state
         //
         // At reset, the APU behaves as if:
@@ -219,7 +219,7 @@ impl Apu {
     /// Hard reset (power cycle): every channel returns to its power-up
     /// state — the same contents [`Self::new`] builds — instead of the
     /// soft-reset silence-and-preserve. The buffered samples are dropped.
-    pub fn reset_hard(&mut self) {
+    pub(super) fn reset_hard(&mut self) {
         // https://www.nesdev.org/wiki/APU_power_up_state
         self.pulse1 = Pulse::new(false);
         self.pulse2 = Pulse::new(true);
@@ -237,7 +237,7 @@ impl Apu {
     }
 
     #[inline(always)]
-    pub fn tick(&mut self) {
+    pub(crate) fn tick(&mut self) {
         self.length_race_clobber = [false; 4];
         self.tick_count = self.tick_count.wrapping_add(1);
         let now = self.tick_count;
@@ -261,7 +261,7 @@ impl Apu {
         self.emit_samples();
     }
 
-    pub fn request_irq(&self) -> bool {
+    pub(crate) fn request_irq(&self) -> bool {
         self.frame_sequencer.request_irq() || self.dmc.interrupt_flag()
     }
 
@@ -271,7 +271,7 @@ impl Apu {
     }
 
     /// Take the pending DMC DMA request, if any.
-    pub fn take_dmc_dma_request(&mut self) -> Option<(DmcDmaType, u16)> {
+    pub(crate) fn take_dmc_dma_request(&mut self) -> Option<(DmcDmaType, u16)> {
         self.dmc.take_dma_request()
     }
 
@@ -281,26 +281,27 @@ impl Apu {
     }
 
     /// Supply a byte fetched by DMC DMA. May set the DMC interrupt flag.
-    pub fn supply_dmc_byte(&mut self, byte: u8) {
+    pub(super) fn supply_dmc_byte(&mut self, byte: u8) {
         self.dmc.supply_dma_byte(byte);
     }
 
     /// Mixed samples for the current frame (`f32` mono, 44.1 kHz).
-    pub fn audio_samples(&self) -> &[f32] {
+    pub(crate) fn audio_samples(&self) -> &[f32] {
         &self.audio_buffer
     }
 
     /// Byte view of [`Self::audio_samples`] (little-endian `f32` bytes).
-    pub fn audio_bytes(&self) -> &[u8] {
+    #[allow(dead_code)]
+    pub(super) fn audio_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&self.audio_buffer)
     }
 
     /// Drop buffered samples at the start of the next frame.
-    pub fn clear_audio_buffer(&mut self) {
+    pub(super) fn clear_audio_buffer(&mut self) {
         self.audio_buffer.clear();
     }
 
-    pub fn read(&mut self, address: u16) -> u8 {
+    pub(super) fn read(&mut self, address: u16) -> u8 {
         let value = self.peek(address);
         if address == 0x4015 {
             self.frame_sequencer.clear_interrupt();
@@ -308,7 +309,7 @@ impl Apu {
         value
     }
 
-    pub fn peek(&self, address: u16) -> u8 {
+    pub(crate) fn peek(&self, address: u16) -> u8 {
         match address {
             0x4015 => self.status_byte(),
             _ => 0,
@@ -317,7 +318,7 @@ impl Apu {
 
     /// Register write at machine time `clock`: the $4017 frame-counter
     /// reset delay keys off the CPU-cycle parity of the write.
-    pub fn write(&mut self, address: u16, value: u8, clock: SystemClock) {
+    pub(super) fn write(&mut self, address: u16, value: u8, clock: SystemClock) {
         match address {
             0x4000 => self
                 .pulse1
@@ -429,7 +430,7 @@ impl Apu {
 
     /// Latch expansion-audio levels for the next `tick`. Called once per
     /// CPU cycle by the MCU ahead of `tick`; defaults to silence.
-    pub fn set_expansion_mix(&mut self, mix: ExpansionMix) {
+    pub(super) fn set_expansion_mix(&mut self, mix: ExpansionMix) {
         self.expansion = mix;
     }
 

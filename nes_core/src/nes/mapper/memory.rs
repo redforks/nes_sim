@@ -5,7 +5,7 @@
 use super::Mirroring;
 
 /// The unit of switchable cartridge memory.
-pub const BANK_SIZE: usize = 0x400;
+pub(super) const BANK_SIZE: usize = 0x400;
 /// Physical nametable banks (CIRAM): `$2000`, `$2400`, `$2800`, `$2C00`.
 const NAMETABLE_BANK_COUNT: usize = 4;
 /// PRG-RAM banks: 8 × 1 KB, always at `$6000-$7FFF` when present.
@@ -25,7 +25,7 @@ const NAMETABLE_SLOT_BASE: usize = 8;
 const NAMETABLE_ALIAS_SLOT_BASE: usize = 12;
 
 /// 1 KB of cartridge memory.
-pub struct Bank([u8; BANK_SIZE]);
+pub(super) struct Bank([u8; BANK_SIZE]);
 
 impl Bank {
     fn empty() -> Self {
@@ -69,7 +69,7 @@ fn bank_count(len_bytes: usize) -> usize {
 /// The cartridge's memory: one pool of banks, laid out as
 /// `[4 nametables][N CHR][M PRG-ROM]`, plus the two bank windows, and a
 /// separate PRG-RAM bank array (8 × 1 KB) for `$6000-$7FFF`.
-pub struct CartridgeMemory {
+pub(crate) struct CartridgeMemory {
     pool: Box<[Bank]>,
     prg_ram: Box<[Bank; PRG_RAM_BANK_COUNT]>,
     /// MMC5 WRAM extension: first pool bank of the WRAM area appended after
@@ -99,7 +99,7 @@ pub struct CartridgeMemory {
 impl CartridgeMemory {
     /// Builds the pool from ROM images. An empty `chr_rom` means CHR RAM of
     /// `chr_ram_size` bytes (8 KB when the header does not say).
-    pub fn from_rom(
+    pub(super) fn from_rom(
         prg_rom: &[u8],
         chr_rom: &[u8],
         chr_ram_size: Option<usize>,
@@ -153,7 +153,7 @@ impl CartridgeMemory {
 
     /// Zeroed 32 KB PRG ROM, 8 KB CHR RAM, horizontal mirroring.
     #[cfg(test)]
-    pub fn test(prg_rom: &[u8], chr_rom: &[u8]) -> Self {
+    pub(super) fn test(prg_rom: &[u8], chr_rom: &[u8]) -> Self {
         let prg = if prg_rom.is_empty() {
             vec![0; 0x8000]
         } else {
@@ -167,7 +167,7 @@ impl CartridgeMemory {
     /// (which `Cartridge::read` never passes) and the mask maps the result
     /// into the window.
     #[inline]
-    pub fn read_prg(&self, address: u16) -> u8 {
+    pub(super) fn read_prg(&self, address: u16) -> u8 {
         let slot = (address.wrapping_sub(0x8000) >> 10) as usize & (PRG_WINDOW_SLOTS - 1);
         let bank = self.prg_window[slot] as usize;
         debug_assert!(bank < self.pool.len(), "PRG slot {slot} escapes the pool");
@@ -181,7 +181,7 @@ impl CartridgeMemory {
     ///
     /// Boards with MMC5 WRAM (see [`Self::add_wram_banks`]) instead read the
     /// 8 KB WRAM bank selected by `$5113` (via [`Self::set_wram_6000_bank`]).
-    pub fn read_prg_ram(&self, address: u16) -> u8 {
+    pub(super) fn read_prg_ram(&self, address: u16) -> u8 {
         let bank =
             ((address.wrapping_sub(0x6000) & 0x1fff) >> 10) as usize & (PRG_RAM_BANK_COUNT - 1);
         if self.wram_bank_count > 0 {
@@ -202,7 +202,7 @@ impl CartridgeMemory {
 
     /// PRG-RAM writes for `$6000-$7FFF`: direct bank hit, no window lookup.
     /// Boards with MMC5 WRAM write the `$5113`-selected WRAM bank instead.
-    pub fn write_prg_ram(&mut self, address: u16, value: u8) {
+    pub(super) fn write_prg_ram(&mut self, address: u16, value: u8) {
         let bank =
             ((address.wrapping_sub(0x6000) & 0x1fff) >> 10) as usize & (PRG_RAM_BANK_COUNT - 1);
         if self.wram_bank_count > 0 {
@@ -223,7 +223,7 @@ impl CartridgeMemory {
     /// Appends MMC5 WRAM to the pool (called once by `MMC5::new`):
     /// `size_bytes` rounds up to whole 1 KB banks. Boards without MMC5 WRAM
     /// never call this, so every other mapper keeps its existing layout.
-    pub fn add_wram_banks(&mut self, size_bytes: usize) {
+    pub(super) fn add_wram_banks(&mut self, size_bytes: usize) {
         let banks = size_bytes.div_ceil(BANK_SIZE);
         if banks == 0 {
             return;
@@ -241,7 +241,7 @@ impl CartridgeMemory {
     /// register is the caller's to mask: `$5113` always selects RAM.
     /// No-op without WRAM (ELROM): `$6000` stays disabled via
     /// [`Self::set_prg_ram_enabled`].
-    pub fn set_wram_6000_run(&mut self, run_8k: u16) {
+    pub(super) fn set_wram_6000_run(&mut self, run_8k: u16) {
         if self.wram_bank_count == 0 {
             return;
         }
@@ -251,7 +251,7 @@ impl CartridgeMemory {
     /// Points an 8 KB `$8000`-window slot (0 at `$8000` .. 3 at `$E000`) at an
     /// 8 KB WRAM run: the MMC5 ROM/RAM-select bit cleared on `$5114-$5116`.
     /// No-op without WRAM: the window keeps its previous mapping.
-    pub fn map_prg_wram_run(&mut self, slot: u16, run_8k: u16) {
+    pub(super) fn map_prg_wram_run(&mut self, slot: u16, run_8k: u16) {
         if self.wram_bank_count == 0 {
             return;
         }
@@ -261,7 +261,7 @@ impl CartridgeMemory {
     /// Data write through the `$8000-$FFFF` bank window: only affects windows
     /// currently mapped at MMC5 WRAM (Bandit Kings writes back through
     /// `$8000+`). ROM-mapped windows ignore the write.
-    pub fn write_prg(&mut self, address: u16, value: u8) {
+    pub(super) fn write_prg(&mut self, address: u16, value: u8) {
         let slot = (address.wrapping_sub(0x8000) >> 10) as usize & (PRG_WINDOW_SLOTS - 1);
         let bank = self.prg_window[slot] as usize;
         if bank < self.wram_base || bank >= self.wram_base + self.wram_bank_count {
@@ -287,7 +287,7 @@ impl CartridgeMemory {
     /// 8 bytes apart and never straddle a slot boundary. Mirrors
     /// [`Self::read_vram`]'s masked slot lookup, without the per-byte dispatch.
     #[inline]
-    pub fn read_tile_low_high(&self, base_addr: u16) -> (u8, u8) {
+    pub(super) fn read_tile_low_high(&self, base_addr: u16) -> (u8, u8) {
         let slot = ((base_addr & 0x3fff) >> 10) as usize;
         let bank = self.ppu_window[slot] as usize;
         debug_assert!(bank < self.pool.len(), "PPU slot {slot} escapes the pool");
@@ -305,7 +305,7 @@ impl CartridgeMemory {
     /// tile byte, so one window lookup serves both reads. Callers
     /// must pass an `attr_addr` in the same bank as `nt_addr`.
     #[inline]
-    pub fn read_nt_attr_bytes(&self, nt_addr: u16, attr_addr: u16) -> (u8, u8) {
+    pub(super) fn read_nt_attr_bytes(&self, nt_addr: u16, attr_addr: u16) -> (u8, u8) {
         let slot = ((nt_addr & 0x3fff) >> 10) as usize;
         let bank = self.ppu_window[slot] as usize;
         debug_assert!(bank < self.pool.len(), "PPU slot {slot} escapes the pool");
@@ -323,7 +323,7 @@ impl CartridgeMemory {
     /// bounds-checked: `& 0x3fff` drops the $4000 wrap and lands inside the
     /// 16-slot window, so the window lookup needs no `unsafe` at all.
     #[inline]
-    pub fn read_vram(&self, address: u16) -> u8 {
+    pub(crate) fn read_vram(&self, address: u16) -> u8 {
         let slot = ((address & 0x3fff) >> 10) as usize;
         let bank = self.ppu_window[slot] as usize;
         debug_assert!(bank < self.pool.len(), "PPU slot {slot} escapes the pool");
@@ -339,7 +339,7 @@ impl CartridgeMemory {
     /// The low 10 bits select the byte, so this shares pool banks with the
     /// window reads/writes — CHR-RAM writes via windows stay visible here.
     #[inline]
-    pub fn read_chr_bank(&self, bank_1k: u16, address: u16) -> u8 {
+    pub(super) fn read_chr_bank(&self, bank_1k: u16, address: u16) -> u8 {
         let bank = bank_1k as usize % self.chr_bank_count;
         // SAFETY: as in `read_vram` — the modulo keeps the pool index inside
         // the CHR area.
@@ -348,7 +348,7 @@ impl CartridgeMemory {
 
     /// Pattern-table writes are dropped when the banks hold CHR ROM; the
     /// nametable banks are always writable.
-    pub fn write_vram(&mut self, address: u16, value: u8) {
+    pub(super) fn write_vram(&mut self, address: u16, value: u8) {
         if address < 0x2000 && !self.chr_is_ram {
             return;
         }
@@ -361,7 +361,7 @@ impl CartridgeMemory {
         }
     }
 
-    pub fn apply_mirroring(&mut self, mirroring: Mirroring) {
+    pub(super) fn apply_mirroring(&mut self, mirroring: Mirroring) {
         self.mirroring = mirroring;
         for (i, bank) in mirroring.nt_slots().iter().enumerate() {
             self.ppu_window[NAMETABLE_SLOT_BASE + i] = *bank as u16;
@@ -370,32 +370,32 @@ impl CartridgeMemory {
     }
 
     /// Points one 1 KB pattern-table slot at a 1 KB CHR bank.
-    pub fn map_chr_1k(&mut self, slot: u16, bank: u16) {
+    pub(super) fn map_chr_1k(&mut self, slot: u16, bank: u16) {
         self.map_chr_run(slot as usize, bank as usize, 1);
     }
 
     /// Points a 4 KB pattern-table half (slot 0 or 1) at a 4 KB CHR bank.
-    pub fn map_chr_4k(&mut self, slot: u16, bank: u16) {
+    pub(super) fn map_chr_4k(&mut self, slot: u16, bank: u16) {
         self.map_chr_run(slot as usize * 4, bank as usize * 4, 4);
     }
 
     /// Points the whole 8 KB pattern table at an 8 KB CHR bank.
-    pub fn map_chr_8k(&mut self, bank: u16) {
+    pub(super) fn map_chr_8k(&mut self, bank: u16) {
         self.map_chr_run(0, bank as usize * 8, 8);
     }
 
     /// Points an 8 KB PRG slot (0..=3 from `$8000`) at an 8 KB PRG bank.
-    pub fn map_prg_8k(&mut self, slot: u16, bank: u16) {
+    pub(super) fn map_prg_8k(&mut self, slot: u16, bank: u16) {
         self.map_prg_run(slot as usize * 8, bank as usize * 8, 8);
     }
 
     /// Points a 16 KB PRG slot (0 at `$8000`, 1 at `$C000`) at a 16 KB bank.
-    pub fn map_prg_16k(&mut self, slot: u16, bank: u16) {
+    pub(super) fn map_prg_16k(&mut self, slot: u16, bank: u16) {
         self.map_prg_run(slot as usize * 16, bank as usize * 16, 16);
     }
 
     /// Points the whole 32 KB PRG window at a 32 KB bank.
-    pub fn map_prg_32k(&mut self, bank: u16) {
+    pub(super) fn map_prg_32k(&mut self, bank: u16) {
         self.map_prg_run(0, bank as usize * 32, 32);
     }
 
@@ -413,63 +413,65 @@ impl CartridgeMemory {
         }
     }
 
-    pub fn mirroring(&self) -> Mirroring {
+    pub(crate) fn mirroring(&self) -> Mirroring {
         self.mirroring
     }
 
-    pub fn chr_is_ram(&self) -> bool {
+    #[allow(dead_code)]
+    pub(super) fn chr_is_ram(&self) -> bool {
         self.chr_is_ram
     }
 
-    pub fn prg_ram_enabled(&self) -> bool {
+    pub(crate) fn prg_ram_enabled(&self) -> bool {
         self.prg_ram_enabled
     }
 
-    pub fn set_prg_ram_enabled(&mut self, enabled: bool) {
+    pub(super) fn set_prg_ram_enabled(&mut self, enabled: bool) {
         self.prg_ram_enabled = enabled;
     }
 
-    pub fn chr_len_bytes(&self) -> usize {
+    pub(super) fn chr_len_bytes(&self) -> usize {
         self.chr_len_bytes
     }
 
-    pub fn prg_len_bytes(&self) -> usize {
+    pub(super) fn prg_len_bytes(&self) -> usize {
         self.prg_len_bytes
     }
 
     /// CHR banks in 1 KB units (never zero).
-    pub fn chr_bank_count(&self) -> usize {
+    pub(super) fn chr_bank_count(&self) -> usize {
         self.chr_bank_count
     }
 
     /// PRG banks in 1 KB units (never zero).
-    pub fn prg_bank_count(&self) -> usize {
+    #[allow(dead_code)]
+    pub(super) fn prg_bank_count(&self) -> usize {
         self.prg_bank_count
     }
 
-    pub fn chr_bank_count_4k(&self) -> usize {
+    pub(super) fn chr_bank_count_4k(&self) -> usize {
         (self.chr_len_bytes / 0x1000).max(1)
     }
 
-    pub fn chr_bank_count_8k(&self) -> usize {
+    pub(super) fn chr_bank_count_8k(&self) -> usize {
         (self.chr_len_bytes / 0x2000).max(1)
     }
 
-    pub fn prg_bank_count_8k(&self) -> usize {
+    pub(super) fn prg_bank_count_8k(&self) -> usize {
         (self.prg_len_bytes / 0x2000).max(1)
     }
 
-    pub fn prg_bank_count_16k(&self) -> usize {
+    pub(super) fn prg_bank_count_16k(&self) -> usize {
         (self.prg_len_bytes / 0x4000).max(1)
     }
 
-    pub fn prg_bank_count_32k(&self) -> usize {
+    pub(super) fn prg_bank_count_32k(&self) -> usize {
         (self.prg_len_bytes / 0x8000).max(1)
     }
 
     /// MMC5 WRAM size in 8 KB runs (a run is 8 consecutive 1 KB banks;
     /// zero for every board without MMC5 WRAM).
-    pub fn wram_8k_run_count(&self) -> usize {
+    pub(super) fn wram_8k_run_count(&self) -> usize {
         self.wram_bank_count / 8
     }
 
@@ -480,7 +482,7 @@ impl CartridgeMemory {
     /// base, and both bank windows as raw slot values. PRG-ROM and CHR-ROM
     /// copies are excluded (rebuilt from the ROM on load). Not called yet;
     /// the migration tickets wire it into each mapper's snapshot.
-    pub fn capture_snapshot(&self) -> CartridgeMemorySnapshot {
+    pub(crate) fn capture_snapshot(&self) -> CartridgeMemorySnapshot {
         let mut nametables = [[0u8; BANK_SIZE]; NAMETABLE_BANK_COUNT];
         for (slot, bank) in nametables.iter_mut().enumerate() {
             bank.copy_from_slice(self.pool[slot].bytes());
@@ -517,7 +519,7 @@ impl CartridgeMemory {
     /// The pool layout (bank counts, WRAM size, CHR-is-RAM) comes from the
     /// ROM rebuild, so sections whose saved length disagrees are skipped
     /// rather than applied. Not called yet.
-    pub fn restore_snapshot(&mut self, snap: &CartridgeMemorySnapshot) {
+    pub(crate) fn restore_snapshot(&mut self, snap: &CartridgeMemorySnapshot) {
         for (slot, bank) in snap.nametables.iter().enumerate() {
             if slot < NAMETABLE_BANK_COUNT && slot < self.pool.len() {
                 self.pool[slot].set_bytes(bank);
@@ -559,23 +561,23 @@ impl CartridgeMemory {
 /// Config (pool sizes, bank counts, CHR-is-RAM, WRAM size) is rebuilt from
 /// the ROM on load and never stored here; see `CartridgeMemorySnapshot`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CartridgeMemorySnapshot {
+pub(crate) struct CartridgeMemorySnapshot {
     /// The four physical nametable banks verbatim.
-    pub nametables: [[u8; BANK_SIZE]; NAMETABLE_BANK_COUNT],
+    pub(crate) nametables: [[u8; BANK_SIZE]; NAMETABLE_BANK_COUNT],
     /// CHR-RAM bytes (`chr_bank_count` KB) when CHR is RAM, else `None`.
-    pub chr_ram: Option<Vec<u8>>,
+    pub(crate) chr_ram: Option<Vec<u8>>,
     /// The eight 1 KB PRG-RAM banks for `$6000-$7FFF`.
-    pub prg_ram: [[u8; BANK_SIZE]; PRG_RAM_BANK_COUNT],
+    pub(crate) prg_ram: [[u8; BANK_SIZE]; PRG_RAM_BANK_COUNT],
     /// MMC5 WRAM extension banks (`wram_bank_count` KB), empty otherwise.
-    pub wram_ext: Vec<u8>,
+    pub(crate) wram_ext: Vec<u8>,
     /// PRG-RAM enable flag.
-    pub prg_ram_enabled: bool,
+    pub(crate) prg_ram_enabled: bool,
     /// Current nametable mirroring.
-    pub mirroring: Mirroring,
+    pub(crate) mirroring: Mirroring,
     /// MMC5 `$6000` WRAM bank offset (in 1 KB banks).
-    pub wram_6000_base: usize,
+    pub(crate) wram_6000_base: usize,
     /// PPU bank window as raw slot values.
-    pub ppu_window: [u16; PPU_WINDOW_SLOTS],
+    pub(crate) ppu_window: [u16; PPU_WINDOW_SLOTS],
     /// PRG bank window as raw slot values.
-    pub prg_window: [u16; PRG_WINDOW_SLOTS],
+    pub(crate) prg_window: [u16; PRG_WINDOW_SLOTS],
 }

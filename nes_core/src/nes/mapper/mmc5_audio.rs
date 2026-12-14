@@ -41,7 +41,7 @@ const PULSE_DUTY_TABLE: [[u8; 8]; 4] = [
 /// One MMC5 pulse channel: an APU pulse without the sweep unit and without
 /// the sub-8 period silence rule.
 #[derive(Debug)]
-pub struct Mmc5Pulse {
+pub(super) struct Mmc5Pulse {
     timer: Divider<u16>,
     divider_2: Divider<u8>,
     length: LengthControl,
@@ -50,7 +50,7 @@ pub struct Mmc5Pulse {
 }
 
 impl Mmc5Pulse {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             timer: Divider::new(u16::MAX),
             divider_2: Divider::new(1),
@@ -60,12 +60,12 @@ impl Mmc5Pulse {
         }
     }
 
-    pub fn set_enabled(&mut self, enabled: bool) {
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
         self.length.set_enabled(enabled);
     }
 
     /// `$5000/$5004`: duty, length-halt/loop, envelope mode/volume.
-    pub fn write_control(&mut self, value: u8) {
+    pub(super) fn write_control(&mut self, value: u8) {
         let bits = PulseControlBits::from_bytes([value]);
         self.envelope.config(value);
         self.length.set_halt(bits.loop_and_is_halt());
@@ -74,13 +74,13 @@ impl Mmc5Pulse {
     }
 
     /// `$5002/$5006`: timer low byte.
-    pub fn write_timer_low(&mut self, value: u8) {
+    pub(super) fn write_timer_low(&mut self, value: u8) {
         self.timer.set_period_low(value);
     }
 
     /// `$5003/$5007`: timer high 3 bits + length load; restarts the
     /// envelope and the duty phase like the APU counterpart.
-    pub fn write_timer_high(&mut self, value: u8) {
+    pub(super) fn write_timer_high(&mut self, value: u8) {
         let bits = LengthTimerHigh3Bits::from_bytes([value]);
         self.timer.set_period_high(bits.high3());
         self.length.load(bits.length_idx());
@@ -89,7 +89,7 @@ impl Mmc5Pulse {
     }
 
     /// Advance the timer one CPU cycle (same divide-by-2 cadence as APU).
-    pub fn tick_timer(&mut self) {
+    pub(super) fn tick_timer(&mut self) {
         if self.timer.tick() && self.divider_2.tick() {
             self.sequencer.tick();
         }
@@ -97,12 +97,12 @@ impl Mmc5Pulse {
 
     /// Fixed-240 Hz frame tick: envelope **and** length together, so the
     /// length counter runs at twice the APU length rate.
-    pub fn tick_frame(&mut self) {
+    pub(super) fn tick_frame(&mut self) {
         self.envelope.tick();
         self.length.tick();
     }
 
-    pub fn output(&self) -> u8 {
+    pub(crate) fn output(&self) -> u8 {
         // No sweep mute and no sub-8 silence: only the duty step and the
         // length counter gate the output.
         let gate = (self.sequencer.output() != 0) && !self.length.is_zero();
@@ -110,12 +110,12 @@ impl Mmc5Pulse {
     }
 
     /// Length-counter status for `$5015` reads.
-    pub fn length_active(&self) -> bool {
+    pub(super) fn length_active(&self) -> bool {
         !self.length.is_zero()
     }
 
     /// Captures the full pulse voice for a save file (ticket #190).
-    pub fn capture_state(&self) -> Mmc5PulseState {
+    pub(super) fn capture_state(&self) -> Mmc5PulseState {
         let duty = PULSE_DUTY_TABLE
             .iter()
             .position(|row| core::ptr::eq(row.as_slice(), self.sequencer.items()))
@@ -140,7 +140,7 @@ impl Mmc5Pulse {
     }
 
     /// Restores a captured pulse voice verbatim (ticket #190).
-    pub fn restore_state(&mut self, state: &Mmc5PulseState) {
+    pub(super) fn restore_state(&mut self, state: &Mmc5PulseState) {
         self.timer.restore(state.timer_period, state.timer_counter);
         self.divider_2
             .restore(state.divider_period, state.divider_counter);
@@ -171,7 +171,7 @@ impl Default for Mmc5Pulse {
 
 /// MMC5 PCM channel: `$5010` mode/IRQ register plus the `$5011` 8-bit DAC.
 #[derive(Debug)]
-pub struct Mmc5Pcm {
+pub(super) struct Mmc5Pcm {
     /// `$5010` bit 0: false = write mode (`$5011` DAC), true = read mode
     /// (`$8000-$BFFF` reads feed the DAC). Power-on default is read mode.
     read_mode: bool,
@@ -185,7 +185,7 @@ pub struct Mmc5Pcm {
 }
 
 impl Mmc5Pcm {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             read_mode: true,
             irq_enabled: false,
@@ -194,33 +194,33 @@ impl Mmc5Pcm {
         }
     }
 
-    pub fn read_mode(&self) -> bool {
+    pub(crate) fn read_mode(&self) -> bool {
         self.read_mode
     }
 
     /// `$5010` write: bit 7 = IRQ enable, bit 0 = read/write mode select.
     /// The trip latch is untouched (a nonzero DAC write clears it instead).
-    pub fn write_mode(&mut self, value: u8) {
+    pub(super) fn write_mode(&mut self, value: u8) {
         self.irq_enabled = value & 0x80 != 0;
         self.read_mode = value & 0x01 != 0;
     }
 
     /// `$5010` read: bit 7 = `trip AND enable`, bit 0 = mode readback.
     /// Acknowledges (clears) the trip.
-    pub fn read_mode_status(&mut self) -> u8 {
+    pub(super) fn read_mode_status(&mut self) -> u8 {
         let status = self.peek_mode_status();
         self.irq_trip = false;
         status
     }
 
     /// Side-effect-free `$5010` read (debugger peek).
-    pub fn peek_mode_status(&self) -> u8 {
+    pub(super) fn peek_mode_status(&self) -> u8 {
         ((self.irq_trip && self.irq_enabled) as u8) << 7 | self.read_mode as u8
     }
 
     /// `$5011` CPU write: ignored entirely in read mode, otherwise a DAC
     /// assignment (`$00` trips the IRQ instead of landing).
-    pub fn write_dac(&mut self, value: u8) {
+    pub(super) fn write_dac(&mut self, value: u8) {
         if !self.read_mode {
             self.assign_dac(value);
         }
@@ -228,7 +228,7 @@ impl Mmc5Pcm {
 
     /// Stream "write-by-read": a `$8000-$BFFF` read in read mode assigns
     /// its byte to the DAC (`$00` trips the IRQ instead).
-    pub fn feed_read(&mut self, value: u8) {
+    pub(super) fn feed_read(&mut self, value: u8) {
         self.assign_dac(value);
     }
 
@@ -241,11 +241,11 @@ impl Mmc5Pcm {
         }
     }
 
-    pub fn output(&self) -> u8 {
+    pub(crate) fn output(&self) -> u8 {
         self.dac
     }
 
-    pub fn irq_pending(&self) -> bool {
+    pub(crate) fn irq_pending(&self) -> bool {
         self.irq_trip && self.irq_enabled
     }
 }
@@ -259,7 +259,7 @@ impl Default for Mmc5Pcm {
 /// The dedicated MMC5 audio unit: both pulses plus PCM, fed by mapper
 /// register writes and ticked once per CPU cycle.
 #[derive(Debug, Default)]
-pub struct Mmc5Audio {
+pub(super) struct Mmc5Audio {
     pulse1: Mmc5Pulse,
     pulse2: Mmc5Pulse,
     pcm: Mmc5Pcm,
@@ -269,14 +269,14 @@ pub struct Mmc5Audio {
 }
 
 impl Mmc5Audio {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Route a `$5000-$5015` mapper register write to the audio unit.
     /// `$5001/$5005` (no sweep unit) and the unused `$5008-$500F` /
     /// `$5012-$5014` slots are accepted and ignored.
-    pub fn write(&mut self, address: u16, value: u8) {
+    pub(super) fn write(&mut self, address: u16, value: u8) {
         match address {
             0x5000 => self.pulse1.write_control(value),
             0x5002 => self.pulse1.write_timer_low(value),
@@ -296,7 +296,7 @@ impl Mmc5Audio {
 
     /// `$5010` (PCM mode/IRQ, acknowledges the IRQ) and `$5015` (pulse
     /// length status) reads; `None` for every other address (open bus).
-    pub fn read(&mut self, address: u16) -> Option<u8> {
+    pub(super) fn read(&mut self, address: u16) -> Option<u8> {
         match address {
             0x5010 => Some(self.pcm.read_mode_status()),
             0x5015 => Some(self.status()),
@@ -305,7 +305,7 @@ impl Mmc5Audio {
     }
 
     /// Side-effect-free `$5010`/`$5015` read (debugger peek: no IRQ ack).
-    pub fn peek(&self, address: u16) -> Option<u8> {
+    pub(crate) fn peek(&self, address: u16) -> Option<u8> {
         match address {
             0x5010 => Some(self.pcm.peek_mode_status()),
             0x5015 => Some(self.status()),
@@ -321,14 +321,14 @@ impl Mmc5Audio {
     /// pulses). The production path reaches this through `tick`'s
     /// accumulator; test-only exact-rate seam.
     #[cfg(test)]
-    pub fn tick_frame(&mut self) {
+    pub(super) fn tick_frame(&mut self) {
         self.pulse1.tick_frame();
         self.pulse2.tick_frame();
     }
 
     /// Advance one CPU cycle: both pulse timers plus the shared 240 Hz
     /// envelope/length accumulator.
-    pub fn tick(&mut self) {
+    pub(crate) fn tick(&mut self) {
         self.pulse1.tick_timer();
         self.pulse2.tick_timer();
         self.frame_acc = self.frame_acc.wrapping_add(FRAME_HZ);
@@ -341,14 +341,14 @@ impl Mmc5Audio {
 
     /// Report a `$8000-$FFFF` byte read for PCM stream read mode: only
     /// `$8000-$BFFF` reads while read mode is selected feed the DAC.
-    pub fn notify_prg_read(&mut self, address: u16, value: u8) {
+    pub(super) fn notify_prg_read(&mut self, address: u16, value: u8) {
         if self.pcm.read_mode() && (0x8000..=0xbfff).contains(&address) {
             self.pcm.feed_read(value);
         }
     }
 
     /// Current channel levels for the APU mixer.
-    pub fn expansion_mix(&self) -> ExpansionMix {
+    pub(super) fn expansion_mix(&self) -> ExpansionMix {
         ExpansionMix {
             pulse1: self.pulse1.output(),
             pulse2: self.pulse2.output(),
@@ -357,12 +357,12 @@ impl Mmc5Audio {
     }
 
     /// PCM cart IRQ line: `trip AND enable`.
-    pub fn irq_pending(&self) -> bool {
+    pub(crate) fn irq_pending(&self) -> bool {
         self.pcm.irq_pending()
     }
 
     /// Captures the full audio unit for a save file (ticket #190).
-    pub fn capture_state(&self) -> Mmc5AudioState {
+    pub(super) fn capture_state(&self) -> Mmc5AudioState {
         Mmc5AudioState {
             pulse1: self.pulse1.capture_state(),
             pulse2: self.pulse2.capture_state(),
@@ -372,7 +372,7 @@ impl Mmc5Audio {
     }
 
     /// Restores a captured audio unit verbatim (ticket #190).
-    pub fn restore_state(&mut self, state: &Mmc5AudioState) {
+    pub(super) fn restore_state(&mut self, state: &Mmc5AudioState) {
         self.pulse1.restore_state(&state.pulse1);
         self.pulse2.restore_state(&state.pulse2);
         self.pcm.restore_state(&state.pcm);
@@ -384,47 +384,47 @@ impl Mmc5Audio {
 /// [`Mmc5Pulse`]'s divider, envelope, length, duty-table and sequencer
 /// progress. Lives under the cartridge section of the save file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Mmc5PulseState {
-    pub timer_period: u16,
-    pub timer_counter: u16,
-    pub divider_period: u8,
-    pub divider_counter: u8,
-    pub length_counter: u8,
-    pub length_halt: bool,
-    pub length_enabled: bool,
-    pub envelope_period: u8,
-    pub envelope_divider_counter: u8,
-    pub envelope_counter: u8,
-    pub envelope_loop: bool,
-    pub envelope_disabled: bool,
-    pub envelope_reset_pending: bool,
-    pub duty: u8,
-    pub sequencer_position: u8,
+pub(crate) struct Mmc5PulseState {
+    pub(crate) timer_period: u16,
+    pub(crate) timer_counter: u16,
+    pub(crate) divider_period: u8,
+    pub(crate) divider_counter: u8,
+    pub(crate) length_counter: u8,
+    pub(crate) length_halt: bool,
+    pub(crate) length_enabled: bool,
+    pub(crate) envelope_period: u8,
+    pub(crate) envelope_divider_counter: u8,
+    pub(crate) envelope_counter: u8,
+    pub(crate) envelope_loop: bool,
+    pub(crate) envelope_disabled: bool,
+    pub(crate) envelope_reset_pending: bool,
+    pub(crate) duty: u8,
+    pub(crate) sequencer_position: u8,
 }
 
 /// Saved MMC5 PCM channel (ticket #190): plain-data mirror of [`Mmc5Pcm`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Mmc5PcmState {
-    pub read_mode: bool,
-    pub irq_enabled: bool,
-    pub irq_trip: bool,
-    pub dac: u8,
+pub(crate) struct Mmc5PcmState {
+    pub(crate) read_mode: bool,
+    pub(crate) irq_enabled: bool,
+    pub(crate) irq_trip: bool,
+    pub(crate) dac: u8,
 }
 
 /// Saved MMC5 audio unit (ticket #190): both pulses, PCM, and the 240 Hz
 /// frame accumulator. Stored under the cartridge section; the APU keeps
 /// only its latched expansion-mix copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Mmc5AudioState {
-    pub pulse1: Mmc5PulseState,
-    pub pulse2: Mmc5PulseState,
-    pub pcm: Mmc5PcmState,
-    pub frame_acc: u32,
+pub(crate) struct Mmc5AudioState {
+    pub(crate) pulse1: Mmc5PulseState,
+    pub(crate) pulse2: Mmc5PulseState,
+    pub(crate) pcm: Mmc5PcmState,
+    pub(crate) frame_acc: u32,
 }
 
 impl Mmc5Pcm {
     /// Captures the PCM channel for a save file (ticket #190).
-    pub fn capture_state(&self) -> Mmc5PcmState {
+    pub(super) fn capture_state(&self) -> Mmc5PcmState {
         Mmc5PcmState {
             read_mode: self.read_mode,
             irq_enabled: self.irq_enabled,
@@ -434,7 +434,7 @@ impl Mmc5Pcm {
     }
 
     /// Restores a captured PCM channel verbatim (ticket #190).
-    pub fn restore_state(&mut self, state: &Mmc5PcmState) {
+    pub(super) fn restore_state(&mut self, state: &Mmc5PcmState) {
         self.read_mode = state.read_mode;
         self.irq_enabled = state.irq_enabled;
         self.irq_trip = state.irq_trip;

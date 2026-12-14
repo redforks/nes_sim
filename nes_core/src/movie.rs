@@ -16,7 +16,7 @@ use winnow::{
 use crate::ines::INesFile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum InputDevice {
+pub(super) enum InputDevice {
     #[default]
     None,
     Gamepad,
@@ -24,45 +24,45 @@ pub enum InputDevice {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ExpPortDevice {
+pub(super) enum ExpPortDevice {
     #[default]
     None,
 }
 
 #[derive(Debug, PartialEq, Eq, Default)]
-pub struct Fm2Header {
+pub(crate) struct Fm2Header {
     /// the version of the movie file format; for now it is always 3
-    pub version: i32,
+    pub(super) version: i32,
     /// the version of the emulator used to produce the movie
-    pub emu_version: i32,
+    pub(super) emu_version: i32,
     /// the rerecord count
-    pub rerecord_count: Option<i32>,
+    pub(super) rerecord_count: Option<i32>,
     /// true if the movie uses PAL timing
-    pub pal_flag: Option<bool>,
+    pub(super) pal_flag: Option<bool>,
     /// true if the movie uses New PPU
-    pub new_ppu: Option<bool>,
+    pub(super) new_ppu: Option<bool>,
     /// true if the movie was recorded on a Famicom Disk System (FDS) game
-    pub fds: Option<bool>,
+    pub(super) fds: Option<bool>,
     /// true if a fourscore was used. If fourscore is not used, then port0 and port1 are required
-    pub fourscore: bool,
+    pub(super) fourscore: bool,
     /// whether microphone is enabled, this field not defined in document, see fceux/src/movic.h
-    pub microphone: Option<bool>,
+    pub(super) microphone: Option<bool>,
     /// indicates the type of input device attached to the port 0. Supported values are:
-    pub port0: InputDevice,
+    pub(crate) port0: InputDevice,
     /// indicates the type of input device attached to the port 1. Supported values are:
-    pub port1: InputDevice,
+    pub(crate) port1: InputDevice,
     /// indicates the type of the FCExp port device which was attached. Supported values are:
-    pub port2: ExpPortDevice,
+    pub(super) port2: ExpPortDevice,
     /// true if input log is stored in binary format
-    pub binary: Option<bool>,
+    pub(super) binary: Option<bool>,
     /// movie size (number of frames in the input log). If this key is specified
     /// and the number is >= 0, the input log ends after specified number of
     /// records, and any remaining data should not be parsed. This key is used
     /// in fm3 format to allow storing extra data after the end of input log
-    pub length: Option<i32>,
+    pub(super) length: Option<i32>,
 
     /// romFilename (required) - the name of the file used to record the movie
-    pub rom_filename: String,
+    pub(super) rom_filename: String,
     /// simply a memo
     ///     by convention, the first token in the comment value is the subject of the comment
     ///     by convention, subsequent comments with the same subject should have their ordering preserved and may be used to approximate multi-line comments
@@ -71,7 +71,7 @@ pub struct Fm2Header {
     ///         comment author adelikat
     ///
     /// The key may repeat; values keep their file order.
-    pub comment: Vec<String>,
+    pub(super) comment: Vec<String>,
     /// a message that will be displayed on screen when movie is played back
     /// (unless Subtitles are turned off, see Movie options)
     ///     by convention, subtitles begin with the word "subtitle"
@@ -82,18 +82,18 @@ pub struct Fm2Header {
     ///      At frame 1000 the words "Level Two" will be displayed on the screen
     ///
     /// The key may repeat; values keep their file order.
-    pub subtitle: Vec<String>,
+    pub(super) subtitle: Vec<String>,
     /// a unique identifier for a movie, generated when the
     /// movie is created, which is used when loading a savestate to make sure it
     /// belongs to the current movie.
     /// GUID keys have a value which is in the
     /// standard GUID format: 452DE2C3-EF43-2FA9-77AC-0677FC51543B
-    pub guid: String,
+    pub(super) guid: String,
     /// the base64 of the hexified MD5 hash of the ROM which was used to record the movie (don't ask)
-    pub rom_checksum: String,
+    pub(super) rom_checksum: String,
     /// a fcs savestate blob, in case a movie was recorded from savestate
     /// Hex string keys (used for binary blobs) will have a value that is like 0x0123456789ABCDEF...
-    pub save_state: Option<String>,
+    pub(super) save_state: Option<String>,
 }
 
 #[bitfield]
@@ -101,9 +101,9 @@ pub struct Fm2Header {
 pub struct Command {
     pub soft_reset: bool,
     pub hard_reset: bool,
-    pub fds_disk_insert: bool,
-    pub fds_disk_select: bool,
-    pub vs_insert_coin: bool,
+    pub(crate) fds_disk_insert: bool,
+    pub(crate) fds_disk_select: bool,
+    pub(crate) vs_insert_coin: bool,
     #[skip]
     __: B3,
 }
@@ -128,12 +128,13 @@ impl GamepadInput {
     }
 }
 
-pub struct ZapperInput {
-    pub z: i32,
-    pub q: u8,
-    pub b: u8,
-    pub y: u16,
-    pub x: u16,
+#[allow(dead_code)]
+pub(crate) struct ZapperInput {
+    pub(super) z: i32,
+    pub(super) q: u8,
+    pub(crate) b: u8,
+    pub(crate) y: u16,
+    pub(crate) x: u16,
 }
 
 #[derive(Debug, PartialEq)]
@@ -155,7 +156,7 @@ impl InputLog {
 
 #[derive(Debug)]
 pub struct Fm2File {
-    pub header: Fm2Header,
+    pub(crate) header: Fm2Header,
     pub input_logs: Box<[InputLog]>,
 }
 

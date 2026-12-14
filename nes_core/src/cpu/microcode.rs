@@ -219,9 +219,9 @@ const fn indirect_indexed_store_a() -> ArrayVec<[Microcode; 7]> {
 /// index that performs the check and the Hijack deadline — an /NMI rise at
 /// or before `sequence_start + deadline_dots` is eligible there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HijackSite {
-    pub op_index: u8,
-    pub deadline_dots: u8,
+pub(super) struct HijackSite {
+    pub(super) op_index: u8,
+    pub(super) deadline_dots: u8,
 }
 
 /// The interrupt recognition window of one interrupt sequence, declared
@@ -230,13 +230,13 @@ pub struct HijackSite {
 /// poll, and its NMI-hijack sites with deadlines in dots from sequence
 /// start (the cycle executing micro-op 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InterruptWindow {
+pub(super) struct InterruptWindow {
     #[cfg(any(debug_assertions, test))]
-    pub sequence_cycles: u8,
-    pub hijack_sites: &'static [HijackSite],
+    pub(super) sequence_cycles: u8,
+    pub(super) hijack_sites: &'static [HijackSite],
 }
 
-pub struct InterruptSequences;
+pub(super) struct InterruptSequences;
 
 impl InterruptSequences {
     /// Reset entry, one cycle longer than the generic 6502's seven-cycle
@@ -246,7 +246,7 @@ impl InterruptSequences {
     /// phase are measured from; without it `$4017` effects land on the wrong
     /// cycle and the non-`sync_apu` length-counter probes (imported forum
     /// tests, test_apu_2) disagree with cpu_interrupts_v2 `sync_apu`.
-    pub const RESET: [Microcode; 8] = [
+    pub(super) const RESET: [Microcode; 8] = [
         Microcode::Nop,
         Microcode::Nop,
         Microcode::Nop,
@@ -263,7 +263,7 @@ impl InterruptSequences {
     /// stack pushes and the two vector fetches. Both dead cycles belong
     /// to the sequence itself; the dispatcher only hands back the
     /// sequence's head (T1).
-    pub const NMI: [Microcode; 7] = [
+    pub(super) const NMI: [Microcode; 7] = [
         Microcode::FetchOnly, // T1: dead read of PC
         Microcode::FetchOnly, // T2: dead read of PC
         Microcode::PushStack(PushTarget::Pch),
@@ -273,7 +273,7 @@ impl InterruptSequences {
         Microcode::LoadNmiPcH,
     ];
 
-    pub const IRQ: [Microcode; 7] = [
+    pub(super) const IRQ: [Microcode; 7] = [
         Microcode::FetchOnly, // T1: dead read of PC
         Microcode::FetchOnly, // T2: dead read of PC
         Microcode::PushStack(PushTarget::Pch),
@@ -283,7 +283,7 @@ impl InterruptSequences {
         Microcode::LoadIrqPcH,
     ];
 
-    pub const BRK: ArrayVec<[Microcode; 7]> = microcode_arr![
+    pub(crate) const BRK: ArrayVec<[Microcode; 7]> = microcode_arr![
         Microcode::SkipImmediate,
         Microcode::PushStack(PushTarget::Pch),
         Microcode::PushStack(PushTarget::Pcl),
@@ -302,12 +302,12 @@ impl InterruptSequences {
     ///   is latched strictly before the take tick iff it rose by
     ///   `site_tick − 5` (2-dot sample lag plus one full cycle, see
     ///   `NmiDetector` sampling).
-    pub const NMI_WINDOW: InterruptWindow = InterruptWindow {
+    pub(super) const NMI_WINDOW: InterruptWindow = InterruptWindow {
         #[cfg(any(debug_assertions, test))]
         sequence_cycles: 7,
         hijack_sites: &[],
     };
-    pub const IRQ_WINDOW: InterruptWindow = InterruptWindow {
+    pub(super) const IRQ_WINDOW: InterruptWindow = InterruptWindow {
         #[cfg(any(debug_assertions, test))]
         sequence_cycles: 7,
         hijack_sites: &[
@@ -321,7 +321,7 @@ impl InterruptSequences {
             },
         ],
     };
-    pub const BRK_WINDOW: InterruptWindow = InterruptWindow {
+    pub(super) const BRK_WINDOW: InterruptWindow = InterruptWindow {
         #[cfg(any(debug_assertions, test))]
         sequence_cycles: 6,
         hijack_sites: &[
@@ -335,7 +335,7 @@ impl InterruptSequences {
             },
         ],
     };
-    pub const RESET_WINDOW: InterruptWindow = InterruptWindow {
+    pub(super) const RESET_WINDOW: InterruptWindow = InterruptWindow {
         #[cfg(any(debug_assertions, test))]
         sequence_cycles: 8,
         hijack_sites: &[],
@@ -343,7 +343,7 @@ impl InterruptSequences {
 
     /// The recognition window declared for a fetched opcode's sequence —
     /// only BRK is an interrupt sequence in the opcode table.
-    pub const fn window_for_opcode(op: u8) -> Option<&'static InterruptWindow> {
+    pub(super) const fn window_for_opcode(op: u8) -> Option<&'static InterruptWindow> {
         if op == opcode::BRK {
             Some(&Self::BRK_WINDOW)
         } else {
@@ -832,7 +832,7 @@ pub(crate) const fn build_opcode_table() -> [ArrayVec<[Microcode; 7]>; 256] {
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum OpAfterAddressing {
+pub(crate) enum OpAfterAddressing {
     And(ValueSource),
     /// Read byte from address_latch into register A,
     LoadIntoA,
@@ -882,7 +882,7 @@ impl OpAfterAddressing {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImmediateOp {
+pub(crate) enum ImmediateOp {
     Adc,
     And,
     Sbc,
@@ -894,7 +894,7 @@ pub enum ImmediateOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransferDirection {
+pub(crate) enum TransferDirection {
     AtoX,
     XtoA,
     AtoY,
@@ -904,19 +904,19 @@ pub enum TransferDirection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IncDecDirection {
+pub(crate) enum IncDecDirection {
     Increment,
     Decrement,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AOrMemory {
+pub(crate) enum AOrMemory {
     Accumulator,
     Memory,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum ShiftRotateOp {
+pub(super) enum ShiftRotateOp {
     Asl,
     Lsr,
     Rol,
@@ -924,7 +924,7 @@ pub enum ShiftRotateOp {
 }
 
 impl ImmediateOp {
-    pub fn exec<M: Mcu>(self, cpu: &mut Cpu, bus: &mut Bus<M>) {
+    pub(super) fn exec<M: Mcu>(self, cpu: &mut Cpu, bus: &mut Bus<M>) {
         match self {
             ImmediateOp::Adc => cpu.adc::<Alu, _>(bus),
             ImmediateOp::And => cpu.and::<Alu, _>(bus),
@@ -939,7 +939,7 @@ impl ImmediateOp {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum CrossPageBehavior {
+pub(crate) enum CrossPageBehavior {
     /// If not cross paged, will not push the op microcode into cpu
     FirstClock,
     /// No matter cross paged or not, always execute the first clock dummy read
@@ -950,7 +950,7 @@ pub enum CrossPageBehavior {
 /// SAX, RMW combos, immediate combos). Boxed behind `Microcode::Cold`
 /// so the hot `Microcode` match stays small.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, strum_macros::Display)]
-pub enum ColdMicrocode {
+pub(crate) enum ColdMicrocode {
     /// Store SHX result at memory ab
     Shx,
     /// Store SHY result at memory ab
@@ -994,7 +994,7 @@ pub enum ColdMicrocode {
 
 /// Each Microcode instruction executed by the CPU in a single cycle
 #[derive(Debug, Clone, Copy, strum_macros::Display)]
-pub enum Microcode {
+pub(crate) enum Microcode {
     /// Take a byte from instruction data stream, set cpu abl field
     AbsoluteL,
     /// Set pc to address_latch | absolute << 8
@@ -1161,7 +1161,7 @@ impl Microcode {
     /// Wrap a rarely-used micro-op. Lowercase to match the requested
     /// `Microcode::cold(ColdMicrocode)` construction site.
     #[inline]
-    pub const fn cold(c: ColdMicrocode) -> Self {
+    pub(super) const fn cold(c: ColdMicrocode) -> Self {
         Self::Cold(c)
     }
 }
@@ -1182,7 +1182,7 @@ impl From<ColdMicrocode> for Microcode {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 #[allow(clippy::enum_variant_names)]
-pub enum BranchTest {
+pub(crate) enum BranchTest {
     IfCarryClear,
     IfCarrySet,
     IfZeroSet,
@@ -1215,329 +1215,329 @@ impl BranchTest {
 pub(crate) mod opcode {
     // Load and Save instructions
 
-    pub const LDA_IMMEDIATE: u8 = 0xA9;
-    pub const LDA_ZERO_PAGE: u8 = 0xA5;
-    pub const LDA_ZERO_PAGE_X: u8 = 0xB5;
-    pub const LDA_ABSOLUTE: u8 = 0xAD;
-    pub const LDA_ABSOLUTE_INDEXED_X: u8 = 0xBD;
-    pub const LDA_ABSOLUTE_INDEXED_Y: u8 = 0xB9;
-    pub const LDA_INDIRECT_INDEXED: u8 = 0xA1;
-    pub const LDA_INDIRECT_INDEXED_Y: u8 = 0xB1;
+    pub(super) const LDA_IMMEDIATE: u8 = 0xA9;
+    pub(crate) const LDA_ZERO_PAGE: u8 = 0xA5;
+    pub(crate) const LDA_ZERO_PAGE_X: u8 = 0xB5;
+    pub(crate) const LDA_ABSOLUTE: u8 = 0xAD;
+    pub(crate) const LDA_ABSOLUTE_INDEXED_X: u8 = 0xBD;
+    pub(crate) const LDA_ABSOLUTE_INDEXED_Y: u8 = 0xB9;
+    pub(crate) const LDA_INDIRECT_INDEXED: u8 = 0xA1;
+    pub(crate) const LDA_INDIRECT_INDEXED_Y: u8 = 0xB1;
 
-    pub const LDX_IMMEDIATE: u8 = 0xA2;
-    pub const LDX_ZERO_PAGE: u8 = 0xA6;
-    pub const LDX_ZERO_PAGE_Y: u8 = 0xB6;
-    pub const LDX_ABSOLUTE: u8 = 0xAE;
-    pub const LDX_ABSOLUTE_INDEXED_Y: u8 = 0xBE;
+    pub(super) const LDX_IMMEDIATE: u8 = 0xA2;
+    pub(crate) const LDX_ZERO_PAGE: u8 = 0xA6;
+    pub(crate) const LDX_ZERO_PAGE_Y: u8 = 0xB6;
+    pub(crate) const LDX_ABSOLUTE: u8 = 0xAE;
+    pub(super) const LDX_ABSOLUTE_INDEXED_Y: u8 = 0xBE;
 
-    pub const LDY_IMMEDIATE: u8 = 0xA0;
-    pub const LDY_ZERO_PAGE: u8 = 0xA4;
-    pub const LDY_ZERO_PAGE_X: u8 = 0xB4;
-    pub const LDY_ABSOLUTE: u8 = 0xAC;
-    pub const LDY_ABSOLUTE_INDEXED_X: u8 = 0xBC;
+    pub(super) const LDY_IMMEDIATE: u8 = 0xA0;
+    pub(crate) const LDY_ZERO_PAGE: u8 = 0xA4;
+    pub(crate) const LDY_ZERO_PAGE_X: u8 = 0xB4;
+    pub(crate) const LDY_ABSOLUTE: u8 = 0xAC;
+    pub(super) const LDY_ABSOLUTE_INDEXED_X: u8 = 0xBC;
 
-    pub const STA_ZERO_PAGE: u8 = 0x85;
-    pub const STA_ZERO_PAGE_X: u8 = 0x95;
-    pub const STA_ABSOLUTE: u8 = 0x8D;
-    pub const STA_ABSOLUTE_INDEXED_X: u8 = 0x9D;
-    pub const STA_ABSOLUTE_INDEXED_Y: u8 = 0x99;
-    pub const STA_INDEXED_INDIRECT: u8 = 0x81;
-    pub const STA_INDIRECT_INDEXED_Y: u8 = 0x91;
+    pub(crate) const STA_ZERO_PAGE: u8 = 0x85;
+    pub(crate) const STA_ZERO_PAGE_X: u8 = 0x95;
+    pub(crate) const STA_ABSOLUTE: u8 = 0x8D;
+    pub(crate) const STA_ABSOLUTE_INDEXED_X: u8 = 0x9D;
+    pub(crate) const STA_ABSOLUTE_INDEXED_Y: u8 = 0x99;
+    pub(crate) const STA_INDEXED_INDIRECT: u8 = 0x81;
+    pub(crate) const STA_INDIRECT_INDEXED_Y: u8 = 0x91;
 
-    pub const STX_ZERO_PAGE: u8 = 0x86;
-    pub const STX_ZERO_PAGE_Y: u8 = 0x96;
-    pub const STX_ABSOLUTE: u8 = 0x8E;
+    pub(crate) const STX_ZERO_PAGE: u8 = 0x86;
+    pub(crate) const STX_ZERO_PAGE_Y: u8 = 0x96;
+    pub(super) const STX_ABSOLUTE: u8 = 0x8E;
 
-    pub const STY_ZERO_PAGE: u8 = 0x84;
-    pub const STY_ZERO_PAGE_X: u8 = 0x94;
-    pub const STY_ABSOLUTE: u8 = 0x8C;
+    pub(crate) const STY_ZERO_PAGE: u8 = 0x84;
+    pub(crate) const STY_ZERO_PAGE_X: u8 = 0x94;
+    pub(super) const STY_ABSOLUTE: u8 = 0x8C;
 
     // Arithmetic instructions
 
-    pub const ADC_IMMEDIATE: u8 = 0x69;
-    pub const ADC_ZERO_PAGE: u8 = 0x65;
-    pub const ADC_ZERO_PAGE_X: u8 = 0x75;
-    pub const ADC_ABSOLUTE: u8 = 0x6D;
-    pub const ADC_ABSOLUTE_INDEXED_X: u8 = 0x7D;
-    pub const ADC_ABSOLUTE_INDEXED_Y: u8 = 0x79;
-    pub const ADC_INDEXED_INDIRECT: u8 = 0x61;
-    pub const ADC_INDIRECT_INDEXED: u8 = 0x71;
+    pub(super) const ADC_IMMEDIATE: u8 = 0x69;
+    pub(crate) const ADC_ZERO_PAGE: u8 = 0x65;
+    pub(crate) const ADC_ZERO_PAGE_X: u8 = 0x75;
+    pub(crate) const ADC_ABSOLUTE: u8 = 0x6D;
+    pub(super) const ADC_ABSOLUTE_INDEXED_X: u8 = 0x7D;
+    pub(super) const ADC_ABSOLUTE_INDEXED_Y: u8 = 0x79;
+    pub(crate) const ADC_INDEXED_INDIRECT: u8 = 0x61;
+    pub(crate) const ADC_INDIRECT_INDEXED: u8 = 0x71;
 
-    pub const SBC_IMMEDIATE: u8 = 0xE9;
-    pub const SBC_ZERO_PAGE: u8 = 0xE5;
-    pub const SBC_ZERO_PAGE_X: u8 = 0xF5;
-    pub const SBC_ABSOLUTE: u8 = 0xED;
-    pub const SBC_ABSOLUTE_INDEXED_X: u8 = 0xFD;
-    pub const SBC_ABSOLUTE_INDEXED_Y: u8 = 0xF9;
-    pub const SBC_INDEXED_INDIRECT: u8 = 0xE1;
-    pub const SBC_INDIRECT_INDEXED: u8 = 0xF1;
+    pub(super) const SBC_IMMEDIATE: u8 = 0xE9;
+    pub(crate) const SBC_ZERO_PAGE: u8 = 0xE5;
+    pub(crate) const SBC_ZERO_PAGE_X: u8 = 0xF5;
+    pub(super) const SBC_ABSOLUTE: u8 = 0xED;
+    pub(super) const SBC_ABSOLUTE_INDEXED_X: u8 = 0xFD;
+    pub(super) const SBC_ABSOLUTE_INDEXED_Y: u8 = 0xF9;
+    pub(crate) const SBC_INDEXED_INDIRECT: u8 = 0xE1;
+    pub(crate) const SBC_INDIRECT_INDEXED: u8 = 0xF1;
 
-    pub const CMP_IMMEDIATE: u8 = 0xC9;
-    pub const CMP_ZERO_PAGE: u8 = 0xC5;
-    pub const CMP_ZERO_PAGE_X: u8 = 0xD5;
-    pub const CMP_ABSOLUTE: u8 = 0xCD;
-    pub const CMP_ABSOLUTE_INDEXED_X: u8 = 0xDD;
-    pub const CMP_ABSOLUTE_INDEXED_Y: u8 = 0xD9;
-    pub const CMP_INDEXED_INDIRECT: u8 = 0xC1;
-    pub const CMP_INDIRECT_INDEXED: u8 = 0xD1;
+    pub(super) const CMP_IMMEDIATE: u8 = 0xC9;
+    pub(crate) const CMP_ZERO_PAGE: u8 = 0xC5;
+    pub(crate) const CMP_ZERO_PAGE_X: u8 = 0xD5;
+    pub(crate) const CMP_ABSOLUTE: u8 = 0xCD;
+    pub(super) const CMP_ABSOLUTE_INDEXED_X: u8 = 0xDD;
+    pub(super) const CMP_ABSOLUTE_INDEXED_Y: u8 = 0xD9;
+    pub(crate) const CMP_INDEXED_INDIRECT: u8 = 0xC1;
+    pub(crate) const CMP_INDIRECT_INDEXED: u8 = 0xD1;
 
-    pub const CPX_IMMEDIATE: u8 = 0xE0;
-    pub const CPX_ZERO_PAGE: u8 = 0xE4;
-    pub const CPX_ABSOLUTE: u8 = 0xEC;
+    pub(super) const CPX_IMMEDIATE: u8 = 0xE0;
+    pub(crate) const CPX_ZERO_PAGE: u8 = 0xE4;
+    pub(super) const CPX_ABSOLUTE: u8 = 0xEC;
 
-    pub const CPY_IMMEDIATE: u8 = 0xC0;
-    pub const CPY_ZERO_PAGE: u8 = 0xC4;
-    pub const CPY_ABSOLUTE: u8 = 0xCC;
+    pub(super) const CPY_IMMEDIATE: u8 = 0xC0;
+    pub(crate) const CPY_ZERO_PAGE: u8 = 0xC4;
+    pub(super) const CPY_ABSOLUTE: u8 = 0xCC;
 
     // Shift and Rotate instructions
 
-    pub const ASL_ACCUMULATOR: u8 = 0x0A;
-    pub const ASL_ZERO_PAGE: u8 = 0x06;
-    pub const ASL_ZERO_PAGE_X: u8 = 0x16;
-    pub const ASL_ABSOLUTE: u8 = 0x0E;
-    pub const ASL_ABSOLUTE_INDEXED_X: u8 = 0x1E;
+    pub(super) const ASL_ACCUMULATOR: u8 = 0x0A;
+    pub(crate) const ASL_ZERO_PAGE: u8 = 0x06;
+    pub(crate) const ASL_ZERO_PAGE_X: u8 = 0x16;
+    pub(crate) const ASL_ABSOLUTE: u8 = 0x0E;
+    pub(super) const ASL_ABSOLUTE_INDEXED_X: u8 = 0x1E;
 
-    pub const LSR_ACCUMULATOR: u8 = 0x4A;
-    pub const LSR_ZERO_PAGE: u8 = 0x46;
-    pub const LSR_ZERO_PAGE_X: u8 = 0x56;
-    pub const LSR_ABSOLUTE: u8 = 0x4E;
-    pub const LSR_ABSOLUTE_INDEXED_X: u8 = 0x5E;
+    pub(super) const LSR_ACCUMULATOR: u8 = 0x4A;
+    pub(crate) const LSR_ZERO_PAGE: u8 = 0x46;
+    pub(crate) const LSR_ZERO_PAGE_X: u8 = 0x56;
+    pub(crate) const LSR_ABSOLUTE: u8 = 0x4E;
+    pub(super) const LSR_ABSOLUTE_INDEXED_X: u8 = 0x5E;
 
-    pub const ROL_ACCUMULATOR: u8 = 0x2A;
-    pub const ROL_ZERO_PAGE: u8 = 0x26;
-    pub const ROL_ZERO_PAGE_X: u8 = 0x36;
-    pub const ROL_ABSOLUTE: u8 = 0x2E;
-    pub const ROL_ABSOLUTE_INDEXED_X: u8 = 0x3E;
+    pub(super) const ROL_ACCUMULATOR: u8 = 0x2A;
+    pub(crate) const ROL_ZERO_PAGE: u8 = 0x26;
+    pub(crate) const ROL_ZERO_PAGE_X: u8 = 0x36;
+    pub(crate) const ROL_ABSOLUTE: u8 = 0x2E;
+    pub(super) const ROL_ABSOLUTE_INDEXED_X: u8 = 0x3E;
 
-    pub const ROR_ACCUMULATOR: u8 = 0x6A;
-    pub const ROR_ZERO_PAGE: u8 = 0x66;
-    pub const ROR_ZERO_PAGE_X: u8 = 0x76;
-    pub const ROR_ABSOLUTE: u8 = 0x6E;
-    pub const ROR_ABSOLUTE_INDEXED_X: u8 = 0x7E;
+    pub(super) const ROR_ACCUMULATOR: u8 = 0x6A;
+    pub(crate) const ROR_ZERO_PAGE: u8 = 0x66;
+    pub(crate) const ROR_ZERO_PAGE_X: u8 = 0x76;
+    pub(crate) const ROR_ABSOLUTE: u8 = 0x6E;
+    pub(super) const ROR_ABSOLUTE_INDEXED_X: u8 = 0x7E;
 
     // Logic instructions
 
-    pub const AND_IMMEDIATE: u8 = 0x29;
-    pub const AND_ZERO_PAGE: u8 = 0x25;
-    pub const AND_ZERO_PAGE_X: u8 = 0x35;
-    pub const AND_ABSOLUTE: u8 = 0x2D;
-    pub const AND_ABSOLUTE_INDEXED_X: u8 = 0x3D;
-    pub const AND_ABSOLUTE_INDEXED_Y: u8 = 0x39;
-    pub const AND_INDEXED_INDIRECT: u8 = 0x21;
-    pub const AND_INDIRECT_INDEXED: u8 = 0x31;
+    pub(super) const AND_IMMEDIATE: u8 = 0x29;
+    pub(crate) const AND_ZERO_PAGE: u8 = 0x25;
+    pub(crate) const AND_ZERO_PAGE_X: u8 = 0x35;
+    pub(super) const AND_ABSOLUTE: u8 = 0x2D;
+    pub(super) const AND_ABSOLUTE_INDEXED_X: u8 = 0x3D;
+    pub(super) const AND_ABSOLUTE_INDEXED_Y: u8 = 0x39;
+    pub(crate) const AND_INDEXED_INDIRECT: u8 = 0x21;
+    pub(crate) const AND_INDIRECT_INDEXED: u8 = 0x31;
 
-    pub const ORA_IMMEDIATE: u8 = 0x09;
-    pub const ORA_ZERO_PAGE: u8 = 0x05;
-    pub const ORA_ZERO_PAGE_X: u8 = 0x15;
-    pub const ORA_ABSOLUTE: u8 = 0x0D;
-    pub const ORA_ABSOLUTE_INDEXED_X: u8 = 0x1D;
-    pub const ORA_ABSOLUTE_INDEXED_Y: u8 = 0x19;
-    pub const ORA_INDEXED_INDIRECT: u8 = 0x01;
-    pub const ORA_INDIRECT_INDEXED: u8 = 0x11;
+    pub(super) const ORA_IMMEDIATE: u8 = 0x09;
+    pub(crate) const ORA_ZERO_PAGE: u8 = 0x05;
+    pub(crate) const ORA_ZERO_PAGE_X: u8 = 0x15;
+    pub(super) const ORA_ABSOLUTE: u8 = 0x0D;
+    pub(super) const ORA_ABSOLUTE_INDEXED_X: u8 = 0x1D;
+    pub(super) const ORA_ABSOLUTE_INDEXED_Y: u8 = 0x19;
+    pub(crate) const ORA_INDEXED_INDIRECT: u8 = 0x01;
+    pub(crate) const ORA_INDIRECT_INDEXED: u8 = 0x11;
 
-    pub const EOR_IMMEDIATE: u8 = 0x49;
-    pub const EOR_ZERO_PAGE: u8 = 0x45;
-    pub const EOR_ZERO_PAGE_X: u8 = 0x55;
-    pub const EOR_ABSOLUTE: u8 = 0x4D;
-    pub const EOR_ABSOLUTE_INDEXED_X: u8 = 0x5D;
-    pub const EOR_ABSOLUTE_INDEXED_Y: u8 = 0x59;
-    pub const EOR_INDEXED_INDIRECT: u8 = 0x41;
-    pub const EOR_INDIRECT_INDEXED: u8 = 0x51;
+    pub(super) const EOR_IMMEDIATE: u8 = 0x49;
+    pub(crate) const EOR_ZERO_PAGE: u8 = 0x45;
+    pub(crate) const EOR_ZERO_PAGE_X: u8 = 0x55;
+    pub(super) const EOR_ABSOLUTE: u8 = 0x4D;
+    pub(super) const EOR_ABSOLUTE_INDEXED_X: u8 = 0x5D;
+    pub(super) const EOR_ABSOLUTE_INDEXED_Y: u8 = 0x59;
+    pub(crate) const EOR_INDEXED_INDIRECT: u8 = 0x41;
+    pub(crate) const EOR_INDIRECT_INDEXED: u8 = 0x51;
 
-    pub const BIT_ZERO_PAGE: u8 = 0x24;
-    pub const BIT_ABSOLUTE: u8 = 0x2C;
+    pub(crate) const BIT_ZERO_PAGE: u8 = 0x24;
+    pub(super) const BIT_ABSOLUTE: u8 = 0x2C;
 
     // Branch instructions
 
-    pub const BCC: u8 = 0x90;
-    pub const BCS: u8 = 0xB0;
-    pub const BNE: u8 = 0xD0;
-    pub const BEQ: u8 = 0xF0;
-    pub const BPL: u8 = 0x10;
-    pub const BMI: u8 = 0x30;
-    pub const BVC: u8 = 0x50;
-    pub const BVS: u8 = 0x70;
+    pub(super) const BCC: u8 = 0x90;
+    pub(super) const BCS: u8 = 0xB0;
+    pub(super) const BNE: u8 = 0xD0;
+    pub(super) const BEQ: u8 = 0xF0;
+    pub(super) const BPL: u8 = 0x10;
+    pub(super) const BMI: u8 = 0x30;
+    pub(super) const BVC: u8 = 0x50;
+    pub(super) const BVS: u8 = 0x70;
 
     // Transfer Instructions
 
-    pub const TAX: u8 = 0xAA;
-    pub const TXA: u8 = 0x8A;
-    pub const TAY: u8 = 0xA8;
-    pub const TYA: u8 = 0x98;
-    pub const TSX: u8 = 0xBA;
-    pub const TXS: u8 = 0x9A;
-    pub const INX: u8 = 0xE8;
-    pub const INY: u8 = 0xC8;
-    pub const DEX: u8 = 0xCA;
-    pub const DEY: u8 = 0x88;
+    pub(super) const TAX: u8 = 0xAA;
+    pub(super) const TXA: u8 = 0x8A;
+    pub(super) const TAY: u8 = 0xA8;
+    pub(super) const TYA: u8 = 0x98;
+    pub(super) const TSX: u8 = 0xBA;
+    pub(super) const TXS: u8 = 0x9A;
+    pub(super) const INX: u8 = 0xE8;
+    pub(super) const INY: u8 = 0xC8;
+    pub(super) const DEX: u8 = 0xCA;
+    pub(super) const DEY: u8 = 0x88;
 
     // Stack Instructions
 
-    pub const PHA: u8 = 0x48;
-    pub const PLA: u8 = 0x68;
-    pub const PHP: u8 = 0x08;
-    pub const PLP: u8 = 0x28;
+    pub(crate) const PHA: u8 = 0x48;
+    pub(crate) const PLA: u8 = 0x68;
+    pub(crate) const PHP: u8 = 0x08;
+    pub(crate) const PLP: u8 = 0x28;
 
     // Subroutine and Jump Instructions
 
-    pub const JMP_ABSOLUTE: u8 = 0x4C;
-    pub const JMP_INDIRECT: u8 = 0x6C;
-    pub const JSR: u8 = 0x20;
-    pub const RTS: u8 = 0x60;
-    pub const RTI: u8 = 0x40;
+    pub(super) const JMP_ABSOLUTE: u8 = 0x4C;
+    pub(crate) const JMP_INDIRECT: u8 = 0x6C;
+    pub(crate) const JSR: u8 = 0x20;
+    pub(crate) const RTS: u8 = 0x60;
+    pub(crate) const RTI: u8 = 0x40;
 
     // Set and Clear Instructions
-    pub const CLC: u8 = 0x18;
-    pub const SEC: u8 = 0x38;
-    pub const CLD: u8 = 0xD8;
-    pub const SED: u8 = 0xF8;
-    pub const CLI: u8 = 0x58;
-    pub const SEI: u8 = 0x78;
-    pub const CLV: u8 = 0xB8;
+    pub(super) const CLC: u8 = 0x18;
+    pub(super) const SEC: u8 = 0x38;
+    pub(super) const CLD: u8 = 0xD8;
+    pub(super) const SED: u8 = 0xF8;
+    pub(super) const CLI: u8 = 0x58;
+    pub(super) const SEI: u8 = 0x78;
+    pub(super) const CLV: u8 = 0xB8;
 
     // Miscellaneous Instructions
-    pub const NOP: u8 = 0xEA;
-    pub const BRK: u8 = 0x00;
+    pub(crate) const NOP: u8 = 0xEA;
+    pub(crate) const BRK: u8 = 0x00;
 
     // Undocumented/Illegal Instructions
 
     //   Combined instructions
 
-    pub const ALR: u8 = 0x4B;
+    pub(super) const ALR: u8 = 0x4B;
     /// Undocumented ANE / XAA immediate
-    pub const ANE: u8 = 0x8B;
-    pub const ANC1: u8 = 0x0B;
-    pub const ANC: u8 = 0x2B;
-    pub const ANC2: u8 = 0x2B;
-    pub const ARR: u8 = 0x6B;
-    pub const AXS: u8 = 0xCB;
-    pub const LAX_IMMEDIATE: u8 = 0xAB;
+    pub(super) const ANE: u8 = 0x8B;
+    pub(super) const ANC1: u8 = 0x0B;
+    pub(super) const ANC: u8 = 0x2B;
+    pub(super) const ANC2: u8 = 0x2B;
+    pub(super) const ARR: u8 = 0x6B;
+    pub(super) const AXS: u8 = 0xCB;
+    pub(super) const LAX_IMMEDIATE: u8 = 0xAB;
 
-    pub const LAX_ZERO_PAGE: u8 = 0xA7;
-    pub const LAX_ZERO_PAGE_Y: u8 = 0xB7;
-    pub const LAX_ABSOLUTE: u8 = 0xAF;
-    pub const LAX_ABSOLUTE_INDEXED_Y: u8 = 0xBF;
-    pub const LAX_INDEXED_INDIRECT: u8 = 0xA3;
-    pub const LAX_INDIRECT_INDEXED: u8 = 0xB3;
+    pub(crate) const LAX_ZERO_PAGE: u8 = 0xA7;
+    pub(crate) const LAX_ZERO_PAGE_Y: u8 = 0xB7;
+    pub(crate) const LAX_ABSOLUTE: u8 = 0xAF;
+    pub(crate) const LAX_ABSOLUTE_INDEXED_Y: u8 = 0xBF;
+    pub(crate) const LAX_INDEXED_INDIRECT: u8 = 0xA3;
+    pub(crate) const LAX_INDIRECT_INDEXED: u8 = 0xB3;
 
-    pub const LAS_ABSOLUTE_INDEXED_Y: u8 = 0xBB;
+    pub(super) const LAS_ABSOLUTE_INDEXED_Y: u8 = 0xBB;
 
-    pub const SAX_ZERO_PAGE: u8 = 0x87;
-    pub const SAX_ZERO_PAGE_Y: u8 = 0x97;
-    pub const SAX_ABSOLUTE: u8 = 0x8F;
-    pub const SAX_INDEXED_INDIRECT: u8 = 0x83;
+    pub(crate) const SAX_ZERO_PAGE: u8 = 0x87;
+    pub(crate) const SAX_ZERO_PAGE_Y: u8 = 0x97;
+    pub(crate) const SAX_ABSOLUTE: u8 = 0x8F;
+    pub(crate) const SAX_INDEXED_INDIRECT: u8 = 0x83;
 
     //   Read-modify-write instructions
-    pub const DCP_ZERO_PAGE: u8 = 0xC7;
-    pub const DCP_ZERO_PAGE_X: u8 = 0xD7;
-    pub const DCP_ABSOLUTE: u8 = 0xCF;
-    pub const DCP_ABSOLUTE_INDEXED_X: u8 = 0xDF;
-    pub const DCP_ABSOLUTE_INDEXED_Y: u8 = 0xDB;
-    pub const DCP_INDEXED_INDIRECT: u8 = 0xC3;
-    pub const DCP_INDIRECT_INDEXED: u8 = 0xD3;
+    pub(crate) const DCP_ZERO_PAGE: u8 = 0xC7;
+    pub(crate) const DCP_ZERO_PAGE_X: u8 = 0xD7;
+    pub(crate) const DCP_ABSOLUTE: u8 = 0xCF;
+    pub(super) const DCP_ABSOLUTE_INDEXED_X: u8 = 0xDF;
+    pub(super) const DCP_ABSOLUTE_INDEXED_Y: u8 = 0xDB;
+    pub(crate) const DCP_INDEXED_INDIRECT: u8 = 0xC3;
+    pub(crate) const DCP_INDIRECT_INDEXED: u8 = 0xD3;
 
-    pub const DEC_ZERO_PAGE: u8 = 0xC6;
-    pub const DEC_ZERO_PAGE_X: u8 = 0xD6;
-    pub const DEC_ABSOLUTE: u8 = 0xCE;
-    pub const DEC_ABSOLUTE_INDEXED_X: u8 = 0xDE;
+    pub(crate) const DEC_ZERO_PAGE: u8 = 0xC6;
+    pub(crate) const DEC_ZERO_PAGE_X: u8 = 0xD6;
+    pub(crate) const DEC_ABSOLUTE: u8 = 0xCE;
+    pub(super) const DEC_ABSOLUTE_INDEXED_X: u8 = 0xDE;
 
-    pub const INC_ZERO_PAGE: u8 = 0xE6;
-    pub const INC_ZERO_PAGE_X: u8 = 0xF6;
-    pub const INC_ABSOLUTE: u8 = 0xEE;
-    pub const INC_ABSOLUTE_INDEXED_X: u8 = 0xFE;
+    pub(crate) const INC_ZERO_PAGE: u8 = 0xE6;
+    pub(crate) const INC_ZERO_PAGE_X: u8 = 0xF6;
+    pub(crate) const INC_ABSOLUTE: u8 = 0xEE;
+    pub(super) const INC_ABSOLUTE_INDEXED_X: u8 = 0xFE;
 
-    pub const ISC_ZERO_PAGE: u8 = 0xE7;
-    pub const ISC_ZERO_PAGE_X: u8 = 0xF7;
-    pub const ISC_ABSOLUTE: u8 = 0xEF;
-    pub const ISC_ABSOLUTE_INDEXED_X: u8 = 0xFF;
-    pub const ISC_ABSOLUTE_INDEXED_Y: u8 = 0xFB;
-    pub const ISC_INDEXED_INDIRECT: u8 = 0xE3;
-    pub const ISC_INDIRECT_INDEXED: u8 = 0xF3;
+    pub(crate) const ISC_ZERO_PAGE: u8 = 0xE7;
+    pub(crate) const ISC_ZERO_PAGE_X: u8 = 0xF7;
+    pub(crate) const ISC_ABSOLUTE: u8 = 0xEF;
+    pub(super) const ISC_ABSOLUTE_INDEXED_X: u8 = 0xFF;
+    pub(super) const ISC_ABSOLUTE_INDEXED_Y: u8 = 0xFB;
+    pub(crate) const ISC_INDEXED_INDIRECT: u8 = 0xE3;
+    pub(crate) const ISC_INDIRECT_INDEXED: u8 = 0xF3;
 
-    pub const RRA_ZERO_PAGE: u8 = 0x67;
-    pub const RRA_ZERO_PAGE_X: u8 = 0x77;
-    pub const RRA_ABSOLUTE: u8 = 0x6F;
-    pub const RRA_ABSOLUTE_INDEXED_X: u8 = 0x7F;
-    pub const RRA_ABSOLUTE_INDEXED_Y: u8 = 0x7B;
-    pub const RRA_INDEXED_INDIRECT: u8 = 0x63;
-    pub const RRA_INDIRECT_INDEXED: u8 = 0x73;
+    pub(crate) const RRA_ZERO_PAGE: u8 = 0x67;
+    pub(crate) const RRA_ZERO_PAGE_X: u8 = 0x77;
+    pub(crate) const RRA_ABSOLUTE: u8 = 0x6F;
+    pub(super) const RRA_ABSOLUTE_INDEXED_X: u8 = 0x7F;
+    pub(super) const RRA_ABSOLUTE_INDEXED_Y: u8 = 0x7B;
+    pub(crate) const RRA_INDEXED_INDIRECT: u8 = 0x63;
+    pub(crate) const RRA_INDIRECT_INDEXED: u8 = 0x73;
 
-    pub const RLA_ZERO_PAGE: u8 = 0x27;
-    pub const RLA_ZERO_PAGE_X: u8 = 0x37;
-    pub const RLA_ABSOLUTE: u8 = 0x2F;
-    pub const RLA_ABSOLUTE_INDEXED_X: u8 = 0x3F;
-    pub const RLA_ABSOLUTE_INDEXED_Y: u8 = 0x3B;
-    pub const RLA_INDEXED_INDIRECT: u8 = 0x23;
-    pub const RLA_INDIRECT_INDEXED: u8 = 0x33;
+    pub(crate) const RLA_ZERO_PAGE: u8 = 0x27;
+    pub(crate) const RLA_ZERO_PAGE_X: u8 = 0x37;
+    pub(crate) const RLA_ABSOLUTE: u8 = 0x2F;
+    pub(super) const RLA_ABSOLUTE_INDEXED_X: u8 = 0x3F;
+    pub(super) const RLA_ABSOLUTE_INDEXED_Y: u8 = 0x3B;
+    pub(crate) const RLA_INDEXED_INDIRECT: u8 = 0x23;
+    pub(crate) const RLA_INDIRECT_INDEXED: u8 = 0x33;
 
-    pub const SLO_ZERO_PAGE: u8 = 0x07;
-    pub const SLO_ZERO_PAGE_X: u8 = 0x17;
-    pub const SLO_ABSOLUTE: u8 = 0x0F;
-    pub const SLO_ABSOLUTE_INDEXED_X: u8 = 0x1F;
-    pub const SLO_ABSOLUTE_INDEXED_Y: u8 = 0x1B;
-    pub const SLO_INDEXED_INDIRECT: u8 = 0x03;
-    pub const SLO_INDIRECT_INDEXED: u8 = 0x13;
+    pub(crate) const SLO_ZERO_PAGE: u8 = 0x07;
+    pub(crate) const SLO_ZERO_PAGE_X: u8 = 0x17;
+    pub(crate) const SLO_ABSOLUTE: u8 = 0x0F;
+    pub(super) const SLO_ABSOLUTE_INDEXED_X: u8 = 0x1F;
+    pub(super) const SLO_ABSOLUTE_INDEXED_Y: u8 = 0x1B;
+    pub(crate) const SLO_INDEXED_INDIRECT: u8 = 0x03;
+    pub(crate) const SLO_INDIRECT_INDEXED: u8 = 0x13;
 
-    pub const SRE_ZERO_PAGE: u8 = 0x47;
-    pub const SRE_ZERO_PAGE_X: u8 = 0x57;
-    pub const SRE_ABSOLUTE: u8 = 0x4F;
-    pub const SRE_ABSOLUTE_INDEXED_X: u8 = 0x5F;
-    pub const SRE_ABSOLUTE_INDEXED_Y: u8 = 0x5B;
-    pub const SRE_INDEXED_INDIRECT: u8 = 0x43;
-    pub const SRE_INDIRECT_INDEXED: u8 = 0x53;
+    pub(crate) const SRE_ZERO_PAGE: u8 = 0x47;
+    pub(crate) const SRE_ZERO_PAGE_X: u8 = 0x57;
+    pub(crate) const SRE_ABSOLUTE: u8 = 0x4F;
+    pub(super) const SRE_ABSOLUTE_INDEXED_X: u8 = 0x5F;
+    pub(super) const SRE_ABSOLUTE_INDEXED_Y: u8 = 0x5B;
+    pub(crate) const SRE_INDEXED_INDIRECT: u8 = 0x43;
+    pub(crate) const SRE_INDIRECT_INDEXED: u8 = 0x53;
 
-    pub const SHX_ABSOLUTE_INDEXED_Y: u8 = 0x9E;
-    pub const SHA_ABSOLUTE_INDEXED_Y: u8 = 0x9F;
-    pub const SHY_ABSOLUTE_INDEXED_X: u8 = 0x9C;
-    pub const SHA_INDIRECT_INDEXED_Y: u8 = 0x93;
-    pub const TAS_ABSOLUTE_INDEXED_Y: u8 = 0x9B;
+    pub(super) const SHX_ABSOLUTE_INDEXED_Y: u8 = 0x9E;
+    pub(super) const SHA_ABSOLUTE_INDEXED_Y: u8 = 0x9F;
+    pub(super) const SHY_ABSOLUTE_INDEXED_X: u8 = 0x9C;
+    pub(crate) const SHA_INDIRECT_INDEXED_Y: u8 = 0x93;
+    pub(super) const TAS_ABSOLUTE_INDEXED_Y: u8 = 0x9B;
 
     // duplicated opcodes
-    pub const USBC: u8 = 0xEB;
-    pub const NOP1: u8 = 0x1A;
-    pub const NOP2: u8 = 0x3A;
-    pub const NOP3: u8 = 0x5A;
-    pub const NOP4: u8 = 0x7A;
-    pub const NOP5: u8 = 0xDA;
-    pub const NOP6: u8 = 0xFA;
-    pub const NOP_IMMEDIATE1: u8 = 0x80;
-    pub const NOP_IMMEDIATE2: u8 = 0x82;
-    pub const NOP_IMMEDIATE3: u8 = 0x89;
-    pub const NOP_IMMEDIATE4: u8 = 0xC2;
-    pub const NOP_IMMEDIATE5: u8 = 0xE2;
-    pub const NOP_ZERO_PAGE1: u8 = 0x04;
-    pub const NOP_ZERO_PAGE2: u8 = 0x44;
-    pub const NOP_ZERO_PAGE3: u8 = 0x64;
-    pub const NOP_ZERO_PAGE_X1: u8 = 0x14;
-    pub const NOP_ZERO_PAGE_X2: u8 = 0x34;
-    pub const NOP_ZERO_PAGE_X3: u8 = 0x54;
-    pub const NOP_ZERO_PAGE_X4: u8 = 0x74;
-    pub const NOP_ZERO_PAGE_X5: u8 = 0xD4;
-    pub const NOP_ZERO_PAGE_X6: u8 = 0xF4;
-    pub const NOP_ABSOLUTE: u8 = 0x0C;
-    pub const NOP_ABSOLUTE_INDEXED_X1: u8 = 0x1C;
-    pub const NOP_ABSOLUTE_INDEXED_X2: u8 = 0x3C;
-    pub const NOP_ABSOLUTE_INDEXED_X3: u8 = 0x5C;
-    pub const NOP_ABSOLUTE_INDEXED_X4: u8 = 0x7C;
-    pub const NOP_ABSOLUTE_INDEXED_X5: u8 = 0xDC;
-    pub const NOP_ABSOLUTE_INDEXED_X6: u8 = 0xFC;
+    pub(super) const USBC: u8 = 0xEB;
+    pub(super) const NOP1: u8 = 0x1A;
+    pub(super) const NOP2: u8 = 0x3A;
+    pub(super) const NOP3: u8 = 0x5A;
+    pub(super) const NOP4: u8 = 0x7A;
+    pub(super) const NOP5: u8 = 0xDA;
+    pub(super) const NOP6: u8 = 0xFA;
+    pub(super) const NOP_IMMEDIATE1: u8 = 0x80;
+    pub(super) const NOP_IMMEDIATE2: u8 = 0x82;
+    pub(super) const NOP_IMMEDIATE3: u8 = 0x89;
+    pub(super) const NOP_IMMEDIATE4: u8 = 0xC2;
+    pub(super) const NOP_IMMEDIATE5: u8 = 0xE2;
+    pub(crate) const NOP_ZERO_PAGE1: u8 = 0x04;
+    pub(crate) const NOP_ZERO_PAGE2: u8 = 0x44;
+    pub(crate) const NOP_ZERO_PAGE3: u8 = 0x64;
+    pub(crate) const NOP_ZERO_PAGE_X1: u8 = 0x14;
+    pub(crate) const NOP_ZERO_PAGE_X2: u8 = 0x34;
+    pub(crate) const NOP_ZERO_PAGE_X3: u8 = 0x54;
+    pub(crate) const NOP_ZERO_PAGE_X4: u8 = 0x74;
+    pub(crate) const NOP_ZERO_PAGE_X5: u8 = 0xD4;
+    pub(crate) const NOP_ZERO_PAGE_X6: u8 = 0xF4;
+    pub(super) const NOP_ABSOLUTE: u8 = 0x0C;
+    pub(super) const NOP_ABSOLUTE_INDEXED_X1: u8 = 0x1C;
+    pub(super) const NOP_ABSOLUTE_INDEXED_X2: u8 = 0x3C;
+    pub(super) const NOP_ABSOLUTE_INDEXED_X3: u8 = 0x5C;
+    pub(super) const NOP_ABSOLUTE_INDEXED_X4: u8 = 0x7C;
+    pub(super) const NOP_ABSOLUTE_INDEXED_X5: u8 = 0xDC;
+    pub(super) const NOP_ABSOLUTE_INDEXED_X6: u8 = 0xFC;
 
-    pub const KIL1: u8 = 0x02;
-    pub const KIL2: u8 = 0x12;
-    pub const KIL3: u8 = 0x22;
-    pub const KIL4: u8 = 0x32;
-    pub const KIL5: u8 = 0x42;
-    pub const KIL6: u8 = 0x52;
-    pub const KIL7: u8 = 0x62;
-    pub const KIL8: u8 = 0x72;
-    pub const KIL9: u8 = 0x92;
-    pub const KIL10: u8 = 0xB2;
-    pub const KIL11: u8 = 0xD2;
-    pub const KIL12: u8 = 0xF2;
+    pub(super) const KIL1: u8 = 0x02;
+    pub(super) const KIL2: u8 = 0x12;
+    pub(super) const KIL3: u8 = 0x22;
+    pub(super) const KIL4: u8 = 0x32;
+    pub(super) const KIL5: u8 = 0x42;
+    pub(super) const KIL6: u8 = 0x52;
+    pub(super) const KIL7: u8 = 0x62;
+    pub(super) const KIL8: u8 = 0x72;
+    pub(super) const KIL9: u8 = 0x92;
+    pub(super) const KIL10: u8 = 0xB2;
+    pub(super) const KIL11: u8 = 0xD2;
+    pub(super) const KIL12: u8 = 0xF2;
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum PushTarget {
+pub(crate) enum PushTarget {
     A,
     Pcl,
     Pch,
@@ -1557,7 +1557,7 @@ pub(super) fn fetch_and_decode<M: Mcu>(cpu: &mut Cpu, bus: &mut Bus<M>) {
 impl ColdMicrocode {
     /// Second phase for rarely-used micro-ops.
     #[cold]
-    pub fn exec<M: Mcu>(self, cpu: &mut Cpu, bus: &mut Bus<M>) {
+    pub(super) fn exec<M: Mcu>(self, cpu: &mut Cpu, bus: &mut Bus<M>) {
         match self {
             Self::Shx => cpu.shx(bus),
             Self::Shy => cpu.shy(bus),
@@ -1616,7 +1616,7 @@ impl Microcode {
     /// perform second phase of this Microcode
     /// Inlined: the single hottest call in the frame loop (one per CPU tick).
     #[inline(always)]
-    pub fn exec<M: Mcu>(self, cpu: &mut Cpu, bus: &mut Bus<M>) {
+    pub(super) fn exec<M: Mcu>(self, cpu: &mut Cpu, bus: &mut Bus<M>) {
         // Hot path: top-2 `exec` variants on the busy-frame fixtures
         // cover ~32% of execs combined. Hoist before `match` to skip dispatch.
         if matches!(self, Self::AbsoluteL) {

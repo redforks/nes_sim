@@ -3,7 +3,7 @@ use crate::mcu::Mcu;
 use crate::{Cpu, SystemClock, nes::NesMcu};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DmcDmaType {
+pub(crate) enum DmcDmaType {
     // Load DMAs occur after $4015 D4 is set, but only if the sample buffer is
     // empty. They are scheduled to halt the CPU on a get cycle during the 2nd
     // APU cycle after the write (that is, the 3rd or 4th CPU cycle).
@@ -66,7 +66,7 @@ enum State {
 
 /// Dma controller for apu dmc channel
 #[derive(Debug, Default)]
-pub struct DmcDma {
+pub(crate) struct DmcDma {
     /// true after `.request()` method, and before dma finished
     state: State,
     addr: u16,
@@ -80,14 +80,14 @@ impl DmcDma {
     /// Cancel all DMA work: the next `tick` is a no-op. Callers dropping
     /// pending CPU activity (machine reset) must clear this state, or a
     /// mid-transfer machine would resume post-reset with a stale address.
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         *self = DmcDma::default();
     }
 
     /// True while a transfer is in flight (or waiting to halt the bus).
     /// When the CPU is frozen by DMA-halt semantics this stays true until
     /// the read cycle completes and the CPU is unfrozen.
-    pub fn is_busy(&self) -> bool {
+    pub(crate) fn is_busy(&self) -> bool {
         !matches!(self.state, State::Inactive)
     }
 }
@@ -110,9 +110,9 @@ pub(crate) enum DmcDmaPhase {
 /// Full [`DmcDma`] state for save-states (ticket #184).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DmcDmaState {
-    pub phase: DmcDmaPhase,
-    pub addr: u16,
-    pub halt_bus_addr: u16,
+    pub(crate) phase: DmcDmaPhase,
+    pub(crate) addr: u16,
+    pub(crate) halt_bus_addr: u16,
 }
 
 impl DmcDma {
@@ -177,7 +177,7 @@ impl DmcDma {
     /// phase decisions) is read off the bus's master clock (ADR-0018).
     /// Returns true if the DMA performed its memory read this cycle (it
     /// drove the bus).
-    pub fn tick<M: Mcu + DmcDmaMem>(&mut self, cpu: &mut Cpu, bus: &mut Bus<M>) -> bool {
+    pub(crate) fn tick<M: Mcu + DmcDmaMem>(&mut self, cpu: &mut Cpu, bus: &mut Bus<M>) -> bool {
         let clock = bus.clock();
         self.tick_mem(cpu, bus.mcu_mut(), clock)
     }

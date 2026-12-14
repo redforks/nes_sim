@@ -36,7 +36,7 @@ impl Linear {
 }
 
 #[derive(Debug)]
-pub struct Triangle {
+pub(super) struct Triangle {
     timer: DeadlineTimer,
     length: LengthControl,
     sequencer: SequencerN<u8, 32>,
@@ -57,15 +57,15 @@ impl Default for Triangle {
 /// Full [`Triangle`] channel state for save-states (ticket #184).
 #[derive(Debug, Clone)]
 pub(crate) struct TriangleState {
-    pub timer_period: u16,
-    pub timer_counter: u16,
-    pub length_counter: u8,
-    pub length_halt: bool,
-    pub length_enabled: bool,
-    pub linear_counter: u8,
-    pub linear_halt: bool,
-    pub linear_reload_value: u8,
-    pub sequencer_position: usize,
+    pub(crate) timer_period: u16,
+    pub(crate) timer_counter: u16,
+    pub(crate) length_counter: u8,
+    pub(crate) length_halt: bool,
+    pub(crate) length_enabled: bool,
+    pub(crate) linear_counter: u8,
+    pub(crate) linear_halt: bool,
+    pub(crate) linear_reload_value: u8,
+    pub(crate) sequencer_position: usize,
 }
 
 impl Triangle {
@@ -98,28 +98,28 @@ impl Triangle {
 }
 
 impl Triangle {
-    pub fn set_enabled(&mut self, enabled: bool) {
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
         self.length.set_enabled(enabled);
     }
 
-    pub fn write_control(&mut self, value: TriangleControlBits) {
+    pub(super) fn write_control(&mut self, value: TriangleControlBits) {
         self.length.set_halt(value.loop_and_is_halt());
         self.linear.reload_value = value.counter();
     }
 
     /// Reset the channel while preserving the length-counter halt flag,
     /// which survives an APU reset.
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         let length_counter_halt = self.length.is_halt();
         *self = Self::default();
         self.length.set_halt_flag(length_counter_halt);
     }
 
-    pub fn write_timer_low(&mut self, value: u8) {
+    pub(super) fn write_timer_low(&mut self, value: u8) {
         self.timer.set_period_low(value);
     }
 
-    pub fn write_timer_high(&mut self, load: LengthTimerHigh3Bits, suppress_length: bool) {
+    pub(super) fn write_timer_high(&mut self, load: LengthTimerHigh3Bits, suppress_length: bool) {
         self.timer.set_period_high(load.high3());
         if !suppress_length {
             self.length.load(load.length_idx());
@@ -135,21 +135,21 @@ impl Triangle {
     }
 
     #[inline(always)]
-    pub fn tick_timer(&mut self, now: u64) {
+    pub(super) fn tick_timer(&mut self, now: u64) {
         if self.timer.tick(now) && !self.length.is_zero() && self.linear.counter > 0 {
             self.sequencer.tick();
         }
     }
 
-    pub fn tick_linear(&mut self) {
+    pub(super) fn tick_linear(&mut self) {
         self.linear.tick(self.length.is_halt());
     }
 
-    pub fn tick_length(&mut self) -> bool {
+    pub(super) fn tick_length(&mut self) -> bool {
         self.length.tick()
     }
 
-    pub fn output(&self) -> u8 {
+    pub(crate) fn output(&self) -> u8 {
         if self.length.is_zero() {
             0
         } else {
@@ -157,7 +157,7 @@ impl Triangle {
         }
     }
 
-    pub fn status_bit(&self) -> bool {
+    pub(super) fn status_bit(&self) -> bool {
         !self.length.is_zero()
     }
 }

@@ -22,7 +22,7 @@ pub struct CpuSnapshot {
     pub sp: u8,
     pub status: u8,
     pub pc: u16,
-    pub halt: bool,
+    pub(super) halt: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,27 +464,27 @@ pub(crate) enum InterruptWindowTag {
 /// [`Cpu`] in core types. The snapshot DTO mirrors this struct 1:1.
 #[derive(Debug, Clone)]
 pub(crate) struct CpuState {
-    pub a: u8,
-    pub x: u8,
-    pub y: u8,
-    pub pc: u16,
-    pub sp: u8,
-    pub status: u8,
-    pub ab: u16,
-    pub db: u8,
-    pub alu: u8,
+    pub(crate) a: u8,
+    pub(crate) x: u8,
+    pub(crate) y: u8,
+    pub(crate) pc: u16,
+    pub(crate) sp: u8,
+    pub(crate) status: u8,
+    pub(super) ab: u16,
+    pub(super) db: u8,
+    pub(super) alu: u8,
     /// Ordered pending micro-ops, front (next to execute) first.
-    pub microcode_queue: Vec<Microcode>,
-    pub active_interrupt_window: Option<(InterruptWindowTag, Option<u64>)>,
-    pub nmi_last_lagged_sample: u64,
-    pub nmi_lagged_sample: u64,
-    pub nmi_asserted_since: u64,
-    pub nmi_pending_asserted_since: u64,
-    pub nmi_consumed_through: u64,
-    pub interrupt_detected: InterruptType,
-    pub irq_input: bool,
-    pub request_detect_interrupt: Option<bool>,
-    pub frozen_reason: Option<(bool, bool)>,
+    pub(super) microcode_queue: Vec<Microcode>,
+    pub(super) active_interrupt_window: Option<(InterruptWindowTag, Option<u64>)>,
+    pub(super) nmi_last_lagged_sample: u64,
+    pub(super) nmi_lagged_sample: u64,
+    pub(super) nmi_asserted_since: u64,
+    pub(super) nmi_pending_asserted_since: u64,
+    pub(super) nmi_consumed_through: u64,
+    pub(super) interrupt_detected: InterruptType,
+    pub(super) irq_input: bool,
+    pub(super) request_detect_interrupt: Option<bool>,
+    pub(super) frozen_reason: Option<(bool, bool)>,
 }
 
 impl Cpu {
@@ -595,25 +595,30 @@ impl Cpu {
         self.pc.set(pc);
     }
 
-    pub fn pc(&self) -> u16 {
+    pub(crate) fn pc(&self) -> u16 {
         self.pc.get()
     }
 
     /// Read-only accessors for the register file — the per-dot contract (ADR-0010).
     /// Fields are private; writes go via internal methods or test helpers.
-    pub fn a(&self) -> u8 {
+    #[allow(dead_code)]
+    pub(crate) fn a(&self) -> u8 {
         self.a
     }
-    pub fn x(&self) -> u8 {
+    #[allow(dead_code)]
+    pub(crate) fn x(&self) -> u8 {
         self.x
     }
-    pub fn y(&self) -> u8 {
+    #[allow(dead_code)]
+    pub(crate) fn y(&self) -> u8 {
         self.y
     }
-    pub fn sp(&self) -> u8 {
+    #[allow(dead_code)]
+    pub(crate) fn sp(&self) -> u8 {
         self.sp
     }
-    pub fn status(&self) -> u8 {
+    #[allow(dead_code)]
+    pub(crate) fn status(&self) -> u8 {
         self.status
     }
     /// Owned snapshot of the register file for plugins/tools.
@@ -632,27 +637,27 @@ impl Cpu {
 
     /// Test-only helpers to set registers without exposing `pub` writes.
     #[cfg(test)]
-    pub fn set_a(&mut self, v: u8) {
+    pub(super) fn set_a(&mut self, v: u8) {
         self.a = v;
     }
     #[cfg(test)]
-    pub fn set_x(&mut self, v: u8) {
+    pub(super) fn set_x(&mut self, v: u8) {
         self.x = v;
     }
     #[cfg(test)]
-    pub fn set_y(&mut self, v: u8) {
+    pub(super) fn set_y(&mut self, v: u8) {
         self.y = v;
     }
     #[cfg(test)]
-    pub fn set_sp(&mut self, v: u8) {
+    pub(super) fn set_sp(&mut self, v: u8) {
         self.sp = v;
     }
     #[cfg(test)]
-    pub fn set_status(&mut self, v: u8) {
+    pub(super) fn set_status(&mut self, v: u8) {
         self.status = v;
     }
 
-    pub fn microcodes_empty(&self) -> bool {
+    pub(super) fn microcodes_empty(&self) -> bool {
         self.microcode_queue.is_empty()
     }
 
@@ -941,7 +946,7 @@ impl Cpu {
     /// Soft reset (front-panel RESET button): registers survive, the stack
     /// pointer drops three (the pushed PC + status the reset sequence
     /// discards), and execution restarts at the reset vector.
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.set_flag(Flag::InterruptDisabled, true);
         self.set_flag(Flag::NotUsed, true);
         self.interrupt_detected = InterruptType::None;
@@ -962,7 +967,7 @@ impl Cpu {
     /// Hard reset (power cycle): the register file returns to its power-up
     /// contract — `A = X = Y = 0`, `SP = $FD`, `P = $24` (matching
     /// [`Self::new`]) — instead of the soft-reset decrement-and-preserve.
-    pub fn reset_hard(&mut self) {
+    pub(super) fn reset_hard(&mut self) {
         self.a = 0;
         self.x = 0;
         self.y = 0;
@@ -977,7 +982,7 @@ impl Cpu {
     }
 
     #[inline]
-    pub fn is_halted(&self) -> bool {
+    pub(crate) fn is_halted(&self) -> bool {
         self.frozen_reason.is_some_and(|r| r.halt)
     }
 
@@ -991,7 +996,7 @@ impl Cpu {
         ),
         hotpath::measure(impl_type = "Cpu")
     )]
-    pub fn tick<P: Plugin<M>, M: Mcu>(
+    pub(crate) fn tick<P: Plugin<M>, M: Mcu>(
         &mut self,
         bus: &mut Bus<M>,
         plugin: &mut P,
@@ -1124,7 +1129,7 @@ impl Cpu {
     }
 
     #[inline]
-    pub fn flag(&self, flag: Flag) -> bool {
+    pub(super) fn flag(&self, flag: Flag) -> bool {
         (self.status & flag as u8) != 0
     }
 
@@ -1148,7 +1153,8 @@ impl Cpu {
         bus.mcu_mut().read(addr)
     }
 
-    pub fn peek_byte<M: Mcu>(&self, bus: &Bus<M>, addr: u16) -> u8 {
+    #[allow(dead_code)]
+    pub(super) fn peek_byte<M: Mcu>(&self, bus: &Bus<M>, addr: u16) -> u8 {
         bus.mcu().peek(addr)
     }
 

@@ -11,7 +11,8 @@ pub struct Machine<P, M: Mcu> {
 }
 
 impl<M: Mcu> Machine<EmptyPlugin<M>, M> {
-    pub fn new(mcu: M) -> Self {
+    #[allow(dead_code)]
+    pub(crate) fn new(mcu: M) -> Self {
         Self::with_plugin(EmptyPlugin::new(), mcu)
     }
 }
@@ -47,7 +48,8 @@ impl<P: Plugin<M>, M: Mcu> Machine<P, M> {
     /// Advances the bus's master clock by `queue.len()` dots (one per
     /// microcode) without ticking PPU/APU/DMA. For full interleaving on a
     /// `NesMachine`, use `NesMachine::run_to_instruction_boundary`.
-    pub fn run_to_instruction_boundary(&mut self) {
+    #[allow(dead_code)]
+    pub(crate) fn run_to_instruction_boundary(&mut self) {
         self.cpu
             .run_to_instruction_boundary(&mut self.bus, &mut self.p);
     }
@@ -62,23 +64,28 @@ impl<P: Plugin<M>, M: Mcu> Machine<P, M> {
         self.cpu.run_to_instruction_boundary(&mut self.bus, plugin);
     }
 
-    pub fn mcu(&self) -> &M {
+    #[allow(dead_code)]
+    pub(crate) fn mcu(&self) -> &M {
         self.bus.mcu()
     }
 
-    pub fn mcu_mut(&mut self) -> &mut M {
+    #[allow(dead_code)]
+    pub(crate) fn mcu_mut(&mut self) -> &mut M {
         self.bus.mcu_mut()
     }
 
-    pub fn cpu(&self) -> &Cpu {
+    #[allow(dead_code)]
+    pub(crate) fn cpu(&self) -> &Cpu {
         &self.cpu
     }
 
-    pub fn cpu_mut(&mut self) -> &mut Cpu {
+    #[allow(dead_code)]
+    pub(super) fn cpu_mut(&mut self) -> &mut Cpu {
         &mut self.cpu
     }
 
-    pub fn microcodes_empty(&self) -> bool {
+    #[allow(dead_code)]
+    pub(super) fn microcodes_empty(&self) -> bool {
         self.cpu.microcodes_empty()
     }
 }

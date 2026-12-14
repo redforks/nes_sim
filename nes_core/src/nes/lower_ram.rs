@@ -2,7 +2,7 @@ use crate::SystemClock;
 use crate::mcu::Mcu;
 
 /// Lower nes RAM (0x0000-0x07FF) and remap to 0x0800-0x1FFF
-pub struct LowerRam {
+pub(super) struct LowerRam {
     ram: Box<[u8; 0xf00]>,
 }
 
@@ -16,7 +16,7 @@ fn power_up_pattern(ram: &mut [u8]) {
 }
 
 impl LowerRam {
-    pub fn new() -> LowerRam {
+    pub(crate) fn new() -> LowerRam {
         let mut ram = Box::new([0; 0xf00]);
         power_up_pattern(&mut ram[..]);
         LowerRam { ram }
@@ -24,7 +24,7 @@ impl LowerRam {
 
     /// Hard reset (power cycle): RAM returns to its power-up contents.
     /// Soft reset leaves RAM untouched, so this is hard-only.
-    pub fn reset_hard(&mut self) {
+    pub(super) fn reset_hard(&mut self) {
         power_up_pattern(&mut self.ram[..]);
     }
 

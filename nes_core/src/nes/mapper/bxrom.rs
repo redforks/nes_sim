@@ -3,13 +3,13 @@ use crate::SystemClock;
 
 /// BxROM (mapper 34, BNROM): one 32 KB PRG bank over the whole window,
 /// flat 8 KB CHR.
-pub struct BxRom {
+pub(super) struct BxRom {
     selected_prg_bank: usize,
     prg_bank_count: usize,
 }
 
 impl BxRom {
-    pub fn new(memory: &mut CartridgeMemory) -> Self {
+    pub(crate) fn new(memory: &mut CartridgeMemory) -> Self {
         let prg_bank_count = memory.prg_bank_count_32k();
         let mut mapper = Self {
             selected_prg_bank: 0,
@@ -60,8 +60,8 @@ impl Mapper for BxRom {
 /// Windows, RAM, and mirroring ride in the shared `CartridgeMemory`
 /// capture (ticket #186).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct BxRomState {
-    pub selected_prg_bank: u16,
+pub(crate) struct BxRomState {
+    pub(crate) selected_prg_bank: u16,
 }
 
 #[cfg(test)]

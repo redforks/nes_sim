@@ -50,7 +50,8 @@ impl ChunkedAudioPush {
     }
 
     /// Staged-but-unemitted sample count (for tests and debugging).
-    pub fn pending(&self) -> usize {
+    #[allow(dead_code)]
+    pub(super) fn pending(&self) -> usize {
         self.staging.len()
     }
 }
