@@ -1185,28 +1185,29 @@ impl Ppu {
     }
 
     /// Three dots in one call: the CPU cycle's worth of PPU dots on the
-    /// slow path. Same per-dot body as [`Self::tick_one`], but the call
+    /// slow path. Same per-dot body as [`Self::tick_dot`], but the call
     /// prologue/epilogue is paid once instead of three times, and the
     /// /NMI level after each dot is sampled in place. Value-exact with
-    /// three `tick_one` calls plus three `nmi_line` reads.
+    /// three `tick_dot` calls plus three `nmi_line` reads.
     pub(crate) fn tick_3(&mut self, cartridge: &mut Cartridge) -> [bool; 3] {
         let mut levels = [false; 3];
         for level in &mut levels {
-            self.tick_one(cartridge);
+            self.tick_dot(cartridge);
             *level = self.nmi_line();
         }
         levels
     }
 
+    /// One PPU dot. The frame loop batches three through [`Self::tick_3`];
+    /// tests and step-stepped capture call it directly.
     #[inline]
-    pub(crate) fn tick_one(&mut self, cartridge: &mut Cartridge) {
+    pub(crate) fn tick_dot(&mut self, cartridge: &mut Cartridge) {
+        self.cycle += 1;
         crate::hotpath_cpu::hotpath_cpu_alias!(
             Self,
             concat!(module_path!(), "::Ppu::tick"),
             "tick"
         );
-        self.cycle += 1;
-
         self.sprite.update_ctrl_status(&mut self.registers.status);
 
         // Fast-path dispatch: visible lines are 240 of 262 scanlines, so
@@ -1763,12 +1764,12 @@ impl Ppu {
         // hardware) skip the render-state build, the row-ensure check,
         // and the candidate loop. A line-emptiness gate would lose on
         // sprite-dense lines; the column test wins on every line.
-        let sprite_pixel = if mask_bits & PpuMask::SPRITE_ENABLED != 0
+        let column_may_hit = mask_bits & PpuMask::SPRITE_ENABLED != 0
             // Left-clip flag first: games almost always show the left
             // column, so the `x` compare short-circuits away per pixel.
             && (mask_bits & PpuMask::SPRITE_LEFT_ENABLED != 0 || x >= 8)
-            && self.sprite.column_may_hit(x, scanline)
-        {
+            && self.sprite.column_may_hit(x, scanline);
+        let sprite_pixel = if column_may_hit {
             let render = self.render_state_from(mask_bits);
             self.sprite
                 .find_sprite_pixel(ctrl, cartridge, x, scanline, render)
@@ -1777,32 +1778,32 @@ impl Ppu {
         };
 
         // All pure reads, so the cheapest discriminators go first: a
-        // scanline whose cached rows carry no sprite 0 skips the rest of the
-        // conjunction, and a transparent background pixel or the rightmost
-        // column can never set the hit.
+        // column with no sprite coverage, a scanline whose cached rows
+        // carry no sprite 0, a transparent background pixel, or the
+        // rightmost column skips the rest of the conjunction.
         //
         // The row-cache predicate cannot be hoisted to the line start: the
         // rows are filled lazily by the sprite fetch above, so before the
         // first pixel of a line `rows_scanline` is still `None`. It is
-        // therefore evaluated here, after that fetch, in front of the other
-        // terms — the same truth value, one load cheaper for the lines that
-        // never had sprite 0 in range.
+        // therefore evaluated here, after that fetch, behind the column
+        // gate that the same fetch already computed.
         //
         // The flag is written on the dot that outputs the hit pixel, not
         // queued: a $2002 read on the following dot must already observe it
         // (blargg's ppu_sprite_hit 09-timing pins the boundary to one PPU
         // clock). Queuing it for the next dot's latch made the hit one dot
         // late, which is exactly what sub-test 4 caught.
-        if self.sprite.zero_row_on_scanline(scanline)
-            && !self.registers.status.sprite_zero_hit()
+        if column_may_hit
             && bg_color_idx != 0
             && x != 255
+            && !self.registers.status.sprite_zero_hit()
             && mask_bits & PpuMask::BACKGROUND_ENABLED != 0
             && mask_bits & PpuMask::SPRITE_ENABLED != 0
             // Clip flags before the `x` compare (see the fetch gate above).
             && ((mask_bits & PpuMask::BACKGROUND_LEFT_ENABLED != 0
                 && mask_bits & PpuMask::SPRITE_LEFT_ENABLED != 0)
                 || x >= 8)
+            && self.sprite.zero_row_on_scanline(scanline)
             && self.sprite.sprite_zero_pixel_opaque(x, scanline)
         {
             self.registers.status.set_sprite_zero_hit(true);
