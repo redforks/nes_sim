@@ -162,8 +162,8 @@ impl Ppu {
             tile_cache: TileCacheState {
                 bitplane_low: self.tile_cache.bitplane_low,
                 bitplane_high: self.tile_cache.bitplane_high,
-                palette_idx: self.tile_cache.palette_idx,
-                remaining: self.tile_cache.remaining,
+                palette_idx: self.tile_cache.palette_base >> 2,
+                remaining: 8 - self.tile_cache.col,
             },
             background_anchor: self
                 .background_anchor
@@ -210,8 +210,8 @@ impl Ppu {
         self.sprite.restore_sprite_state(&s.sprite);
         self.tile_cache.bitplane_low = s.tile_cache.bitplane_low;
         self.tile_cache.bitplane_high = s.tile_cache.bitplane_high;
-        self.tile_cache.palette_idx = s.tile_cache.palette_idx;
-        self.tile_cache.remaining = s.tile_cache.remaining;
+        self.tile_cache.palette_base = s.tile_cache.palette_idx << 2;
+        self.tile_cache.col = 8 - s.tile_cache.remaining;
         // Derived, never serialized: re-expand from the restored planes.
         self.tile_cache.pat = expand_pat(s.tile_cache.bitplane_low, s.tile_cache.bitplane_high);
         self.background_anchor = s.background_anchor.map(|a| BackgroundActivation {
@@ -255,37 +255,62 @@ const EXPAND_PLANE: [u64; 256] = {
     t
 };
 
-/// Expand both pattern planes into sixteen byte slots (low in `[0..8]`,
-/// high in `[8..16]`). Fill-time cost is two table loads plus two 8-byte
-/// stores; the per-pixel path becomes two loads and an OR.
-fn expand_pat(low: u8, high: u8) -> [u8; 16] {
-    let mut pat = [0u8; 16];
-    pat[..8].copy_from_slice(&EXPAND_PLANE[low as usize].to_le_bytes());
-    pat[8..].copy_from_slice(&EXPAND_PLANE[high as usize].to_le_bytes());
-    pat
+/// Expand both pattern planes into eight combined color slots: slot
+/// `i` holds `low_bit | high_bit << 1` for column `i`. Combining once
+/// at fill time makes the per-pixel path a single load.
+fn expand_pat(low: u8, high: u8) -> [u8; 8] {
+    // Each expanded byte is 0 or 1, so shifting the high plane's
+    // packed word left by one bit cannot carry across a byte
+    // boundary: the bit shifted into byte `i` from byte `i - 1` is
+    // that byte's `>> 7` term, always zero for a 0/1 byte. One OR
+    // therefore combines both planes for all eight columns.
+    let combined = EXPAND_PLANE[low as usize] | (EXPAND_PLANE[high as usize] << 1);
+    combined.to_le_bytes()
 }
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone)]
 struct TileCache {
     bitplane_low: u8,
     bitplane_high: u8,
-    palette_idx: u8,
-    remaining: u8,
-    /// Per-column color bits, expanded at fill time (see `expand_pat`).
-    /// Derived, never serialized: rebuilt from the planes on restore.
-    pat: [u8; 16],
+    /// Background palette index pre-shifted (`palette_idx << 2`): the
+    /// `bg_lut` slot base, so the per-pixel path pays one OR instead
+    /// of a shift plus an OR. Captured back to the unshifted index in
+    /// the save-state mirror.
+    palette_base: u8,
+    /// Next sub-tile column to consume: `0..=7` while live, `8` when
+    /// the cache is exhausted. The saved mirror stores the inverse
+    /// (`remaining = 8 - col`), so a saved exhausted cache restores
+    /// exhausted.
+    col: u8,
+    /// Per-column combined color indices, expanded at fill time
+    /// (see `expand_pat`). Derived, never serialized: rebuilt from
+    /// the planes on restore.
+    pat: [u8; 8],
+}
+
+impl Default for TileCache {
+    fn default() -> Self {
+        // Starts exhausted (`col == 8`, the old `remaining == 0`) so
+        // the first pixel fetch fills before consuming, exactly as
+        // the zeroed cache did.
+        Self {
+            bitplane_low: 0,
+            bitplane_high: 0,
+            palette_base: 0,
+            col: 8,
+            pat: [0; 8],
+        }
+    }
 }
 
 impl TileCache {
     fn consume(&mut self) -> (u8, u8) {
-        let sub_tile_x = 8 - self.remaining;
-        self.remaining -= 1;
-        // `sub_tile_x` is `0..=7` by construction (`consume` only runs
-        // with `remaining in 1..=8`); masking keeps the index in range
-        // without a panic branch on the per-pixel path.
-        let s = (sub_tile_x & 7) as usize;
-        let color_idx = self.pat[s] | (self.pat[s + 8] << 1);
-        (self.palette_idx, color_idx)
+        // `col` is `0..=7` by construction (`consume` only runs with
+        // `col < 8`); masking keeps the index in range without a
+        // panic branch on the per-pixel path.
+        let s = (self.col & 7) as usize;
+        self.col += 1;
+        (self.palette_base, self.pat[s])
     }
 }
 
@@ -1491,7 +1516,7 @@ impl Ppu {
         }
 
         // Refill cache when empty or exhausted
-        if self.tile_cache.remaining == 0 {
+        if self.tile_cache.col >= 8 {
             self.fill_tile_cache(screen_x, cartridge, mask_bits);
         }
 
@@ -1656,7 +1681,7 @@ impl Ppu {
             return self.palette.disabled_color_index(self.registers.vram_addr);
         }
 
-        let (bg_palette_idx, bg_color_idx) = if mask_bits & PpuMask::BACKGROUND_ENABLED != 0 {
+        let (bg_palette_base, bg_color_idx) = if mask_bits & PpuMask::BACKGROUND_ENABLED != 0 {
             self.get_background_pixel(x, cartridge, mask_bits)
         } else {
             (0, 0)
@@ -1720,7 +1745,7 @@ impl Ppu {
                 .get_sprite_color_index(sprite_pixel.palette_idx, sprite_pixel.color_idx),
             _ => self
                 .palette
-                .get_background_color_index(bg_palette_idx, bg_color_idx),
+                .get_background_color_index_base(bg_palette_base, bg_color_idx),
         }
     }
 }
@@ -1733,8 +1758,8 @@ impl Default for Ppu {
 
 /// Fetch all four tile bytes for background rendering at a given screen pixel position.
 ///
-/// Returns the populated [`TileCache`]: the tile's palette index, its two
-/// pattern bitplanes, and the number of pixels left in the 8-pixel column.
+/// Returns the populated [`TileCache`]: the tile's palette index, its
+/// two pattern bitplanes, and the first sub-tile column to consume.
 ///
 /// The divisions are written as shifts, masks and one range fold: `world_x`
 /// stays below 512 so `/ 256` is the top bit and `% 256` the low byte, and
@@ -1774,9 +1799,10 @@ fn fetch_tile_data(
 
     let nt_base = 0x2000 + nt_idx as u16 * 0x0400;
     let nt_addr = nt_base + nt_y as u16 * 32 + nt_x as u16;
-    let nt_byte = cartridge.read_vram(nt_addr, render);
     let attr_addr = nt_base + 0x03c0 + (nt_y as u16 >> 2) * 8 + (nt_x as u16 >> 2);
-    let attr_byte = cartridge.read_vram(attr_addr, render);
+    // Nametable and attribute bytes share one 1 KB bank, so the
+    // cartridge serves both under one window lookup.
+    let (nt_byte, attr_byte) = cartridge.read_nt_attr_bytes(nt_addr, attr_addr, render);
 
     let shift = (((nt_y >> 1) & 0x01) << 2) | (((nt_x >> 1) & 0x01) << 1);
     let palette_idx = (attr_byte >> shift) & 0x03;
@@ -1789,8 +1815,8 @@ fn fetch_tile_data(
     TileCache {
         bitplane_low,
         bitplane_high,
-        palette_idx,
-        remaining: 8 - (world_x & 7) as u8,
+        palette_base: palette_idx << 2,
+        col: (world_x & 7) as u8,
         pat: expand_pat(bitplane_low, bitplane_high),
     }
 }

@@ -145,6 +145,18 @@ impl Palette {
         }
     }
 
+    /// Same `bg_lut` read with the palette index already shifted
+    /// (`palette_idx << 2`, as cached in the tile cache at fill
+    /// time): the renderer pays one OR per pixel instead of a
+    /// shift plus an OR.
+    #[inline(always)]
+    pub fn get_background_color_index_base(&self, palette_base: u8, idx: u8) -> u8 {
+        // SAFETY: `palette_base` is a 2-bit palette index shifted
+        // left by two and `idx` is a 2-bit color index by
+        // construction, so the OR-index lands in range.
+        unsafe { *self.bg_lut.get_unchecked(((palette_base) | idx) as usize) }
+    }
+
     #[inline(always)]
     pub fn get_sprite_color_index(&self, palette_idx: u8, idx: u8) -> u8 {
         // SAFETY: as above.

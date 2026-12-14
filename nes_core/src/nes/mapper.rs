@@ -740,6 +740,33 @@ impl Cartridge {
         self.memory.read_vram(address)
     }
 
+    /// Read one background tile's nametable byte at `nt_addr` and
+    /// attribute byte at `attr_addr` under a single mapper-dispatch
+    /// check. The two addresses share one 1 KB nametable bank, so
+    /// the direct path is one window lookup for both bytes (see
+    /// [`CartridgeMemory::read_nt_attr_bytes`]). Boards declaring
+    /// `ppu_read` keep the per-address hook calls, in the same
+    /// order, via [`Self::read_vram`].
+    #[inline]
+    pub fn read_nt_attr_bytes(
+        &self,
+        nt_addr: u16,
+        attr_addr: u16,
+        render: PpuRenderState,
+    ) -> (u8, u8) {
+        if self.caps.ppu_read {
+            let nt_byte = self.read_vram(nt_addr, render);
+            let attr_byte = self.read_vram(attr_addr, render);
+            return (nt_byte, attr_byte);
+        }
+        #[cfg(test)]
+        if let Some(log) = &self.vram_read_log {
+            log.record(nt_addr);
+            log.record(attr_addr);
+        }
+        self.memory.read_nt_attr_bytes(nt_addr, attr_addr)
+    }
+
     pub fn write_vram(&mut self, address: u16, value: u8) {
         self.memory.write_vram(address, value);
     }
