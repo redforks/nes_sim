@@ -69,7 +69,7 @@ nes_core = { path = "nes_core" }
 
 [profile.dev]
 split-debuginfo = "unpacked"
-# opt-level = 1
+opt-level = 1
 
 [profile.release]
 # uncomment below to enable profile release build
