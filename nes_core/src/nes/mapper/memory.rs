@@ -297,6 +297,28 @@ impl CartridgeMemory {
         (bank.read(base_addr), bank.read(base_addr + 8))
     }
 
+    /// Pool read of one background tile's nametable and attribute
+    /// bytes: `nt_addr` and `attr_addr`.
+    ///
+    /// Both addresses share one 1 KB window slot, because the
+    /// attribute table lives inside the same nametable bank as the
+    /// tile byte, so one window lookup serves both reads. Callers
+    /// must pass an `attr_addr` in the same bank as `nt_addr`.
+    #[inline]
+    pub fn read_nt_attr_bytes(&self, nt_addr: u16, attr_addr: u16) -> (u8, u8) {
+        let slot = ((nt_addr & 0x3fff) >> 10) as usize;
+        let bank = self.ppu_window[slot] as usize;
+        debug_assert!(bank < self.pool.len(), "PPU slot {slot} escapes the pool");
+        debug_assert_eq!(slot, ((attr_addr & 0x3fff) >> 10) as usize);
+        // SAFETY: as in `read_vram` — `ppu_window` entries always
+        // index a pool bank. The attribute byte reads through the
+        // nametable bank: the caller guarantees both addresses
+        // share one 1 KB slot (asserted above), and `Bank::read`
+        // masks the address into the bank.
+        let bank = unsafe { self.pool.get_unchecked(bank) };
+        (bank.read(nt_addr), bank.read(attr_addr))
+    }
+
     /// Cartridge PPU space for `$0000-$3EFF`. The slot index is masked, not
     /// bounds-checked: `& 0x3fff` drops the $4000 wrap and lands inside the
     /// 16-slot window, so the window lookup needs no `unsafe` at all.
