@@ -171,9 +171,10 @@ vram_access: build_nes_cpu_test
 # nametable text ending in "All tests complete" plus an "Errors: <n>" count;
 # NametableConsole waits for that word and fails fast on any failure marker
 # (guarded magic-success-word variant, see nes_cpu_test/src/image.rs). The
-# inner Timeout(15 s) matches the outer `timeout 15`.
+# inner Timeout(45 s) matches the outer `timeout 45` (debug-profile harness
+# under the full parallel gate runs slower than release).
 blargg_nes_cpu_test5_cpu: build_nes_cpu_test
-    timeout 15 {{ nes_cpu_test }} --quiet -f ../nes-test-roms/blargg_nes_cpu_test5/cpu.nes
+    timeout 45 {{ nes_cpu_test }} --quiet -f ../nes-test-roms/blargg_nes_cpu_test5/cpu.nes
 
 blargg_nes_cpu_test5_official: build_nes_cpu_test
     timeout 15 {{ nes_cpu_test }} --quiet -f ../nes-test-roms/blargg_nes_cpu_test5/official.nes

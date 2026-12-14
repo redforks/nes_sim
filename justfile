@@ -1,9 +1,9 @@
-nes_cpu_test := "/tmp/nes-sim-target/release/nes_cpu_test"
+nes_cpu_test := "/tmp/nes-sim-target/debug/nes_cpu_test"
 
 import "just/rom-tests.just"
 
 build_nes_cpu_test:
-    cargo build -p nes_cpu_test --release
+    cargo build -p nes_cpu_test
 
 # Cross-compile nescli for Raspberry Pi 3B (ARMv8 Cortex-A53, 64-bit glibc Linux).
 # Requires 64-bit Pi OS, aarch64 linker, aarch64 SDL2 libs.

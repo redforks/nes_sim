@@ -1078,10 +1078,17 @@ impl Cpu {
             self.nmi_detecteor.mark_consumed();
             self.interrupt_detected = InterruptType::Nmi;
         } else if irq_pending {
+            debug_assert_ne!(
+                self.interrupt_detected,
+                InterruptType::Nmi,
+                "IRQ poll must not overwrite a latched NMI"
+            );
             self.interrupt_detected = InterruptType::Irq;
-        } else {
-            debug_assert_eq!(self.interrupt_detected, InterruptType::None);
         }
+        // No source at this poll does not mean nothing is latched: a taken
+        // page-crossing branch polls on its branch cycle (ADR-0006) and
+        // again on its final cycle (required by cpu_interrupts_v2), so the
+        // earlier result stays pending until dispatch.
     }
 
     #[inline]

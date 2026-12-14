@@ -1826,7 +1826,10 @@ impl Microcode {
             if old_pch != cpu.pch() {
                 // Taken with page cross: cycle 3 re-reads PC (already final
                 // in this model), cycle 4 drives the page-fault emulation
-                // address (old PCH | new PBL) while PCH is fixed.
+                // address (old PCH | new PBL) while PCH is fixed. The final
+                // poll on cycle 4 is required by cpu_interrupts_v2
+                // (5-branch_delays_irq), even though the branch cycle
+                // already polled (ADR-0006).
                 cpu.retain_cycle();
                 cpu.push_microcode(Microcode::DummyReadAt(
                     ((old_pch as u16) << 8) | cpu.pc.low() as u16,

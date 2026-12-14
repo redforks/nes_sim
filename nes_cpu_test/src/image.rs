@@ -525,8 +525,9 @@ impl Image {
     /// address space (`with_full_nametable_scan`). The machines run on
     /// Like the scanline machine, where this family's end-to-end
     /// completion is verified. Timeout turns a hang (word never printed) into
-    /// a structured failure; the justfile wraps the same 15 s budget with an
-    /// outer `timeout 15`.
+    /// a structured failure; the justfile wraps the same 45 s budget with an
+    /// outer `timeout 45` (the debug-profile harness runs slower under the
+    /// full parallel gate).
     fn create_blargg_cpu_test5_machine(
         &self,
         ines: &INesFile,
@@ -541,7 +542,7 @@ impl Image {
                     .sampling_without_rendering()
                     .with_full_nametable_scan(),
             ),
-            Box::new(Timeout::new(Duration::from_secs(15))),
+            Box::new(Timeout::new(Duration::from_secs(45))),
         ];
         if max_instructions > 0 {
             plugins.push(Box::new(MaxInstructions::new(max_instructions)));
