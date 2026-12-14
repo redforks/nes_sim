@@ -1107,18 +1107,34 @@ impl Ppu {
         // in `write_ppureg` and applied per segment by the flush below;
         // enable bits, by contrast, take effect here immediately.
         if dot.wrapping_sub(1) < 256 {
-            let scanline_u8 = scanline as u8;
-            let pixel_idx = self.render_pixel(
+            self.render_and_store_pixel(
                 cartridge,
                 mask_bits,
-                (dot - 1) as u8,
-                scanline_u8,
                 self.registers.ctrl,
+                (dot - 1) as u8,
+                scanline,
+                dot,
             );
-            let index = scanline * VISIBLE_WIDTH + (dot - 1);
-            unsafe {
-                *self.palette_index_buffer.get_unchecked_mut(index as usize) = pixel_idx;
-            }
+        }
+    }
+
+    /// One visible-line pixel: resolve the palette index and store it at the
+    /// beam position. Shared by the per-dot path and the 3-dot fast path so
+    /// the two cannot drift apart.
+    #[inline(always)]
+    fn render_and_store_pixel(
+        &mut self,
+        cartridge: &mut Cartridge,
+        mask_bits: u8,
+        ctrl: PpuCtrl,
+        x: u8,
+        scanline: u16,
+        dot: u16,
+    ) {
+        let pixel_idx = self.render_pixel(cartridge, mask_bits, x, scanline as u8, ctrl);
+        let index = scanline * VISIBLE_WIDTH + (dot - 1);
+        unsafe {
+            *self.palette_index_buffer.get_unchecked_mut(index as usize) = pixel_idx;
         }
     }
 
@@ -1230,6 +1246,9 @@ impl Ppu {
     /// /NMI level after each dot is sampled in place. Value-exact with
     /// three `tick_dot` calls plus three `nmi_line` reads.
     pub(crate) fn tick_3(&mut self, cartridge: &mut Cartridge) -> u8 {
+        if let Some(levels) = self.tick_3_visible_pixels(cartridge) {
+            return levels;
+        }
         // Bitmask instead of `[bool; 3]`: the levels stay in one register
         // instead of a stack slot written and reloaded around the loop.
         let mut levels = 0u8;
@@ -1238,6 +1257,61 @@ impl Ppu {
             levels |= u8::from(self.nmi_line()) << bit;
         }
         levels
+    }
+
+    /// Three pixel-output dots of a visible scanline in one batch.
+    ///
+    /// A CPU cycle's three PPU dots run before the CPU that could write a
+    /// register, so `PPUMASK`, `PPUCTRL`, the scanline and the mapper hooks
+    /// cannot change inside the group: each is read once here instead of
+    /// per dot. The batch stays clear of the dots with their own side
+    /// effects (0/1, the sprite-eval begin at 65, `increment_vram_y` at 256,
+    /// the hblank reload at 257), so the per-dot body reduces to the eval
+    /// step on odd dots plus one rendered pixel.
+    ///
+    /// The /NMI line only moves at the vblank set/clear, which lie outside
+    /// dots 2-253 of a visible scanline, so all three levels are equal.
+    /// Returns `None` when the group is not a plain pixel group; the caller
+    /// then runs the exact per-dot path.
+    #[inline]
+    fn tick_3_visible_pixels(&mut self, cartridge: &mut Cartridge) -> Option<u8> {
+        let dot = self.timing.dot;
+        let scanline = self.timing.scanline;
+        if scanline >= 240 || !(2..=253).contains(&dot) {
+            return None;
+        }
+        // Groups 63-65 contain dot 65 (sprite-eval begin).
+        if dot <= 65 && dot + 2 >= 65 {
+            return None;
+        }
+        let mask_bits = self.registers.mask.bits();
+        if mask_bits & PpuMask::RENDERING_ENABLED == 0
+            || self.ppu_tick_hook
+            || self.vram_notify_hook
+        {
+            return None;
+        }
+
+        let ctrl = self.registers.ctrl;
+        // Dots below 65 never reach the eval window, and the group cannot
+        // cross 256, so the region is decided once. `is_eval_done` is
+        // monotonic; a later no-op step after it flips is value-identical.
+        let eval_region = dot >= 65;
+        let eval_active = eval_region && !self.sprite.is_eval_done();
+        for offset in 0..3u16 {
+            let d = dot + offset;
+            if eval_active && d & 1 == 1 {
+                self.sprite
+                    .step_sprite_overflow_eval(scanline, ctrl, &self.oam);
+            }
+            self.render_and_store_pixel(cartridge, mask_bits, ctrl, (d - 1) as u8, scanline, d);
+        }
+        self.timing.dot = dot + 3;
+        self.cycle += 3;
+        // Applied once: only the eval step above can raise it, and no $2002
+        // read can run before the group returns.
+        self.sprite.update_ctrl_status(&mut self.registers.status);
+        Some(if self.nmi_line() { 0b111 } else { 0 })
     }
 
     /// One PPU dot. The frame loop batches three through [`Self::tick_3`];
