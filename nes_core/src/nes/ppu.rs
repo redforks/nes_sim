@@ -1184,7 +1184,22 @@ impl Ppu {
         debug_assert!(self.timing.dot <= 340);
     }
 
-    pub(crate) fn tick(&mut self, cartridge: &mut Cartridge) {
+    /// Three dots in one call: the CPU cycle's worth of PPU dots on the
+    /// slow path. Same per-dot body as [`Self::tick_one`], but the call
+    /// prologue/epilogue is paid once instead of three times, and the
+    /// /NMI level after each dot is sampled in place. Value-exact with
+    /// three `tick_one` calls plus three `nmi_line` reads.
+    pub(crate) fn tick_3(&mut self, cartridge: &mut Cartridge) -> [bool; 3] {
+        let mut levels = [false; 3];
+        for level in &mut levels {
+            self.tick_one(cartridge);
+            *level = self.nmi_line();
+        }
+        levels
+    }
+
+    #[inline]
+    pub(crate) fn tick_one(&mut self, cartridge: &mut Cartridge) {
         crate::hotpath_cpu::hotpath_cpu_alias!(
             Self,
             concat!(module_path!(), "::Ppu::tick"),
