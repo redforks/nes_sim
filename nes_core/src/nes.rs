@@ -85,7 +85,8 @@ impl NesMcu {
         irq_override: Mmc3IrqOverride,
     ) -> Self {
         let cartridge = mapper::create_cartridge_with_mmc3_irq_override(file, irq_override);
-        let ppu = Ppu::new();
+        let mut ppu = Ppu::new();
+        ppu.set_cartridge_hooks(cartridge.wants_ppu_tick(), cartridge.wants_vram_notify());
 
         Self {
             lower_ram: LowerRam::new(),
@@ -180,7 +181,7 @@ impl NesMcu {
     /// loop's per-dot NMI publishes see the same values in the same order
     /// as three single-dot ticks; folding the flag take into the same call
     /// only merges three identical reads.
-    pub(super) fn tick_ppu_3(&mut self) -> ([bool; 3], bool) {
+    pub(super) fn tick_ppu_3(&mut self) -> (u8, bool) {
         let levels = self.ppu.tick_3(&mut self.cartridge);
         let moved = self.ppu.take_nmi_dirty();
         (levels, moved)

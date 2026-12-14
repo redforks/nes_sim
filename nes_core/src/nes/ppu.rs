@@ -604,6 +604,14 @@ pub struct Ppu {
     /// moves when the level does, and the dot-0 lagged sample then equals
     /// the already-stored one).
     nmi_dirty: bool,
+    /// Cartridge capability cache: the board's mapper observes PPU dots
+    /// (`on_ppu_tick`). Set once from the cartridge when the machine is
+    /// built; defaults to true so a PPU paired with a cartridge directly
+    /// (tests) keeps the hook.
+    ppu_tick_hook: bool,
+    /// Cartridge capability cache for `notify_vram_address` (A12-filtering
+    /// scanline-IRQ boards). Same lifetime as `ppu_tick_hook`.
+    vram_notify_hook: bool,
 }
 
 /// PPU registers are mirrored every 8 bytes in range $2000-$3FFF;
@@ -648,7 +656,16 @@ impl Ppu {
             vblank_entered: false,
             nmi_level: false,
             nmi_dirty: false,
+            ppu_tick_hook: true,
+            vram_notify_hook: true,
         }
+    }
+
+    /// Cache the cartridge's PPU-observation capabilities, so the per-dot
+    /// path tests a PPU-local bool instead of reloading cartridge caps.
+    pub(super) fn set_cartridge_hooks(&mut self, ppu_tick: bool, vram_notify: bool) {
+        self.ppu_tick_hook = ppu_tick;
+        self.vram_notify_hook = vram_notify;
     }
 
     pub(crate) fn set_color_theme(&mut self, theme: ColorTheme) {
@@ -922,7 +939,7 @@ impl Ppu {
     /// on visible scanlines and the pre-render line when rendering is
     /// enabled — the `in_ppu_active_line()` half of the old `tick()` body,
     /// moved verbatim.
-    #[inline]
+    #[inline(never)]
     fn tick_fetch_notify(&mut self, cartridge: &mut Cartridge) {
         // MMC3 scanline IRQs are driven by filtered PPU A12 rises.
         //
@@ -945,24 +962,12 @@ impl Ppu {
         //
         // Manual $2006/$2007 writes still reach the mapper directly.
         let dot = self.timing.dot;
-        // Horizontal bits reload from temp at dot 257
-        // (visible scanlines and pre-render scanline)
-        if dot == 257 {
-            // During sprite tile loading (dots 257-320 of visible scanlines and
-            // the pre-render line) hardware drives OAMADDR to 0; software
-            // polling $2003 mid-frame observes that.
-            self.oam_addr = 0;
-            self.reload_horizontal_from_temp();
-        }
-
         // Pattern-table notifications only happen on odd dots (the match
         // arms below all require odd dots), so gate on the dot phase first:
-        // even dots skip the capability load and the phase match entirely.
-        // `wants_vram_notify` first: the caps flag is constant per cartridge
-        // (always false for boards without scanline-IRQ A12 filtering), so
-        // the common path is a single never-taken branch; the alternating
-        // dot test only executes for notifying mappers.
-        if cartridge.wants_vram_notify() && (dot & 1) == 1 {
+        // even dots skip the phase match entirely. Both call sites already
+        // gate on the `vram_notify` hook, so no cartridge capability is
+        // re-read here.
+        if (dot & 1) == 1 {
             match dot {
                 3..=256 | 323..=336 => {
                     // Notifications are shifted +2 dots (base 3/323 instead of 1/321)
@@ -1005,6 +1010,18 @@ impl Ppu {
         }
     }
 
+    /// Dot-257 horizontal reload, shared by the visible and pre-render lines
+    /// (ADR-0019). Kept out of the out-of-line notify body so boards without
+    /// A12 filtering never pay a call per dot for it.
+    #[inline]
+    fn reload_horizontal_at_dot_257(&mut self) {
+        // During sprite tile loading (dots 257-320 of visible scanlines and
+        // the pre-render line) hardware drives OAMADDR to 0; software
+        // polling $2003 mid-frame observes that.
+        self.oam_addr = 0;
+        self.reload_horizontal_from_temp();
+    }
+
     /// Visible scanlines (0-239, ADR-0019): background anchor at dot 0,
     /// shared fetches, sprite-overflow evaluation, fine-Y increment, and
     /// pixel output. Moved verbatim out of `tick()`.
@@ -1038,10 +1055,28 @@ impl Ppu {
             self.background_anchor = Some(BackgroundActivation::snapshot(self, 0));
             self.pending_background_activation = None;
             self.fill_tile_cache(0, cartridge, mask_bits);
+            // Resolve the sprite rows (and X-coverage mask) once at the start
+            // of the line, so a line with no covered pixel never rebuilds them
+            // at its first pixel. This pins the CHR bank and cartridge read
+            // side effects seen at dot 0 for the whole line: `$2000` and
+            // pattern-table writes still invalidate the rows, but a mid-line
+            // bank switch no longer changes them. Hardware fetches sprite
+            // patterns during the previous line's dots 257-320, so dot 0 is
+            // earlier, not later, than the hardware fetch point.
+            if mask_bits & PpuMask::SPRITE_ENABLED != 0 {
+                let render = self.render_state_from(mask_bits);
+                self.sprite
+                    .ensure_rows(self.registers.ctrl, cartridge, scanline as u8, render);
+            }
         }
 
         if mask_bits & PpuMask::RENDERING_ENABLED != 0 {
-            self.tick_fetch_notify(cartridge);
+            if dot == 257 {
+                self.reload_horizontal_at_dot_257();
+            }
+            if self.vram_notify_hook {
+                self.tick_fetch_notify(cartridge);
+            }
 
             if self.timing.in_sprite_eval_dots() {
                 if dot == 65 {
@@ -1129,7 +1164,12 @@ impl Ppu {
         }
 
         if self.rendering_enabled() {
-            self.tick_fetch_notify(cartridge);
+            if self.timing.dot == 257 {
+                self.reload_horizontal_at_dot_257();
+            }
+            if self.vram_notify_hook {
+                self.tick_fetch_notify(cartridge);
+            }
         }
     }
 
@@ -1189,11 +1229,13 @@ impl Ppu {
     /// prologue/epilogue is paid once instead of three times, and the
     /// /NMI level after each dot is sampled in place. Value-exact with
     /// three `tick_dot` calls plus three `nmi_line` reads.
-    pub(crate) fn tick_3(&mut self, cartridge: &mut Cartridge) -> [bool; 3] {
-        let mut levels = [false; 3];
-        for level in &mut levels {
+    pub(crate) fn tick_3(&mut self, cartridge: &mut Cartridge) -> u8 {
+        // Bitmask instead of `[bool; 3]`: the levels stay in one register
+        // instead of a stack slot written and reloaded around the loop.
+        let mut levels = 0u8;
+        for bit in 0..3 {
             self.tick_dot(cartridge);
-            *level = self.nmi_line();
+            levels |= u8::from(self.nmi_line()) << bit;
         }
         levels
     }
@@ -1255,7 +1297,9 @@ impl Ppu {
             }
         }
 
-        cartridge.on_ppu_tick(self.timing.scanline);
+        if self.ppu_tick_hook {
+            cartridge.on_ppu_tick(self.timing.scanline);
+        }
     }
 
     /// Beam index of the next visible pixel to be buffered, for recording
@@ -1571,9 +1615,9 @@ impl Ppu {
         cartridge: &Cartridge,
         mask_bits: u8,
     ) -> (u8, u8) {
-        self.apply_pending_background_activation(screen_x);
-
-        if mask_bits & PpuMask::BACKGROUND_LEFT_ENABLED == 0 && screen_x < 8 {
+        // `screen_x < 8` first: only the leftmost 8 pixels can be clipped,
+        // so the mask test drops out for the other 248.
+        if screen_x < 8 && mask_bits & PpuMask::BACKGROUND_LEFT_ENABLED == 0 {
             return (0, 0);
         }
 
@@ -1587,6 +1631,10 @@ impl Ppu {
 
     #[inline]
     fn fill_tile_cache(&mut self, screen_x: u8, cartridge: &Cartridge, mask_bits: u8) {
+        // A pending activation only changes which anchor later fetches use,
+        // so it is applied once per fill instead of once per pixel.
+        self.apply_pending_background_activation(screen_x);
+
         // Borrow the anchor in place instead of copying it out per fill;
         // the snapshot fallback only materializes before the first dot-0
         // anchor of a frame.
@@ -1793,16 +1841,17 @@ impl Ppu {
         // (blargg's ppu_sprite_hit 09-timing pins the boundary to one PPU
         // clock). Queuing it for the next dot's latch made the hit one dot
         // late, which is exactly what sub-test 4 caught.
+        // `column_may_hit` already implies sprites are enabled and a
+        // nonzero `bg_color_idx` implies background is enabled, so the two
+        // mask tests are dropped. `x >= 8` short-circuits the clip flags
+        // for all but the leftmost 8 pixels.
         if column_may_hit
             && bg_color_idx != 0
             && x != 255
             && !self.registers.status.sprite_zero_hit()
-            && mask_bits & PpuMask::BACKGROUND_ENABLED != 0
-            && mask_bits & PpuMask::SPRITE_ENABLED != 0
-            // Clip flags before the `x` compare (see the fetch gate above).
-            && ((mask_bits & PpuMask::BACKGROUND_LEFT_ENABLED != 0
-                && mask_bits & PpuMask::SPRITE_LEFT_ENABLED != 0)
-                || x >= 8)
+            && (x >= 8
+                || (mask_bits & PpuMask::BACKGROUND_LEFT_ENABLED != 0
+                    && mask_bits & PpuMask::SPRITE_LEFT_ENABLED != 0))
             && self.sprite.zero_row_on_scanline(scanline)
             && self.sprite.sprite_zero_pixel_opaque(x, scanline)
         {

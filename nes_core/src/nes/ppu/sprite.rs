@@ -440,8 +440,14 @@ impl SpriteManager {
     /// request. One fill per evaluated Sprite resolves its vertical position
     /// (vertical flip and 8x16 height applied here) and reads the two pattern
     /// planes; afterwards the per-pixel path decodes from the cached planes.
+    ///
+    /// Contract: `render` is the mapper-visible state for the current dot;
+    /// only `fetch` is overridden here (to [`PpuFetchKind::Sprite`]), so the
+    /// caller need not pre-set it. Rows are invalidated by `$2000` and
+    /// pattern-table writes (`SpriteManager::invalidate_rows`), not by a
+    /// scanline change alone.
     #[inline]
-    fn ensure_rows(
+    pub(super) fn ensure_rows(
         &mut self,
         ctrl: PpuCtrl,
         cartridge: &Cartridge,
