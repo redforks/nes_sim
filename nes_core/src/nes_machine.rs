@@ -164,7 +164,9 @@ where
         // the per-dot publishes below see the same values in the same
         // order as three single-dot ticks — at one third of the call cost.
         let base = self.bus.clock();
-        let ([nmi0, nmi1, nmi2], nmi_moved) = self.bus.mcu_mut().tick_ppu_3();
+        let (nmi_levels, nmi_moved) = self.bus.mcu_mut().tick_ppu_3();
+        // Bit `i` is the /NMI level after dot `i`.
+        let nmi0 = nmi_levels & 1 != 0;
         // Dot 0 is the sampling phase: always publish (refreshes the
         // detector's lagged sample and the cycle-0 stamp quirk).
         self.cpu.update_nmi_line(nmi0, base, true);
@@ -180,8 +182,8 @@ where
         // the three per-tick flags — a refresh on a later tick only adds
         // a value-identical republish.
         if nmi_moved {
-            self.cpu.update_nmi_line(nmi1, clock1, false);
-            self.cpu.update_nmi_line(nmi2, clock2, false);
+            self.cpu.update_nmi_line(nmi_levels & 2 != 0, clock1, false);
+            self.cpu.update_nmi_line(nmi_levels & 4 != 0, clock2, false);
         }
         let control = self.tick_tail(clock2);
         self.bus.advance();
