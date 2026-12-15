@@ -257,6 +257,20 @@ const EXPAND_PLANE: [u64; 256] = {
     t
 };
 
+/// Dots of a visible scanline that belong to a plain pixel group of
+/// [`Ppu::tick_3_visible_pixels`]: `2..=253` minus `63..=65` (the group
+/// holding the sprite-eval begin). 512 entries so any `u16` dot masks into
+/// range with no bounds check; only the first 341 are ever addressed.
+const FAST_PIXEL_DOT: [bool; 512] = {
+    let mut table = [false; 512];
+    let mut dot = 2usize;
+    while dot <= 253 {
+        table[dot] = !(dot >= 63 && dot <= 65);
+        dot += 1;
+    }
+    table
+};
+
 /// Expand both pattern planes into eight combined color slots: slot
 /// `i` holds `low_bit | high_bit << 1` for column `i`. Combining once
 /// at fill time makes the per-pixel path a single load.
@@ -632,6 +646,9 @@ pub struct Ppu {
     /// Cartridge capability cache for `notify_vram_address` (A12-filtering
     /// scanline-IRQ boards). Same lifetime as `ppu_tick_hook`.
     vram_notify_hook: bool,
+    /// `ppu_tick_hook || vram_notify_hook`, cached so the per-group fast-path
+    /// gate spends one load instead of two plus an OR.
+    ppu_hooks: bool,
 }
 
 /// PPU registers are mirrored every 8 bytes in range $2000-$3FFF;
@@ -678,6 +695,7 @@ impl Ppu {
             nmi_dirty: false,
             ppu_tick_hook: true,
             vram_notify_hook: true,
+            ppu_hooks: true,
         }
     }
 
@@ -686,6 +704,15 @@ impl Ppu {
     pub(super) fn set_cartridge_hooks(&mut self, ppu_tick: bool, vram_notify: bool) {
         self.ppu_tick_hook = ppu_tick;
         self.vram_notify_hook = vram_notify;
+        self.ppu_hooks = ppu_tick || vram_notify;
+    }
+
+    /// Whether the cartridge observes PPU dots (either hook). Cached at
+    /// construction, so the machine loop's quiet-path gate reads one PPU
+    /// field instead of walking into the cartridge.
+    #[inline]
+    pub(crate) fn has_ppu_hooks(&self) -> bool {
+        self.ppu_hooks
     }
 
     pub(crate) fn set_color_theme(&mut self, theme: ColorTheme) {
@@ -1277,6 +1304,7 @@ impl Ppu {
     /// every call (including the common pixel group) through its
     /// callee-saved prologue.
     #[inline(never)]
+    #[cold]
     fn tick_3_slow(&mut self, cartridge: &mut Cartridge) -> u8 {
         // Bitmask instead of `[bool; 3]`: the levels stay in one register
         // instead of a stack slot written and reloaded around the loop.
@@ -1306,21 +1334,16 @@ impl Ppu {
     fn tick_3_visible_pixels(&mut self, cartridge: &mut Cartridge) -> Option<u8> {
         let dot = self.timing.dot;
         let scanline = self.timing.scanline;
-        // Ordered so the common case is two predictable compares: visible
-        // scanline first, then the pixel-output dot window `2..=253`. One
-        // wrapping range test covers both dot bounds (dot is 0..=340).
-        if scanline >= 240 || dot.wrapping_sub(2) > 251 {
-            return None;
-        }
-        // Groups 63-65 contain dot 65 (sprite-eval begin).
-        if dot.wrapping_sub(63) <= 2 {
+        // Ordered so the common case is two predictable tests: visible
+        // scanline first, then one table lookup covering the pixel-output
+        // dot window `2..=253` and the excluded groups 63-65 (sprite-eval
+        // begin). The mask makes the index provably in range, so the
+        // lookup needs no bounds check.
+        if scanline >= 240 || !FAST_PIXEL_DOT[(dot & 511) as usize] {
             return None;
         }
         let mask_bits = self.registers.mask.bits();
-        if mask_bits & PpuMask::RENDERING_ENABLED == 0
-            || self.ppu_tick_hook
-            || self.vram_notify_hook
-        {
+        if mask_bits & PpuMask::RENDERING_ENABLED == 0 || self.ppu_hooks {
             return None;
         }
 
@@ -1421,6 +1444,7 @@ impl Ppu {
     /// the leftmost eight pixels). Outlined out of the fast path so its
     /// inlined pixel machinery does not inflate the fast path's frame.
     #[inline(never)]
+    #[cold]
     fn render_3_exact(
         &mut self,
         cartridge: &mut Cartridge,
