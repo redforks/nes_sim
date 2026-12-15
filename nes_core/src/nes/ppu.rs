@@ -1328,8 +1328,22 @@ impl Ppu {
         // Dots below 65 never reach the eval window, and the group cannot
         // cross 256, so the region is decided once. `is_eval_done` is
         // monotonic; a later no-op step after it flips is value-identical.
-        let eval_region = dot >= 65;
-        let eval_active = eval_region && !self.sprite.is_eval_done();
+        // The eval steps run before the pixels below: eval only mutates the
+        // next-line buffers and the $2004 copy latch, which no pixel work
+        // reads, and no CPU access can land inside the group, so the
+        // intermediate states are unobservable and the end state is
+        // identical to the interleaved order.
+        if dot >= 65 && !self.sprite.is_eval_done() {
+            self.sprite
+                .step_sprite_overflow_eval(scanline, ctrl, &self.oam);
+            // A 3-dot group holds two odd dots when it starts on an odd
+            // one, one otherwise: pay the parity branch once instead of
+            // one per pixel.
+            if dot & 1 == 1 {
+                self.sprite
+                    .step_sprite_overflow_eval(scanline, ctrl, &self.oam);
+            }
+        }
         // Batched background output: when background is enabled and no
         // sprite column can reach these three pixels, the whole per-pixel
         // sprite/zero-hit/left-clip machinery is provably skipped by
@@ -1338,8 +1352,16 @@ impl Ppu {
         // index instead of three. The leftmost eight pixels keep the exact
         // path for the left-clip flags.
         let x0 = (dot - 1) as u8;
+        // The leftmost eight pixels need the exact path only for the
+        // left-clip flags: with both left columns enabled (the usual
+        // PPUMASK $1E) the batched background body is value-identical
+        // there too, and a sprite column would have disqualified the
+        // group anyway (the zero-hit test needs a covered column).
+        let left_clip_equal = x0 >= 8
+            || (mask_bits & PpuMask::BACKGROUND_LEFT_ENABLED != 0
+                && mask_bits & PpuMask::SPRITE_LEFT_ENABLED != 0);
         let batch = mask_bits & PpuMask::BACKGROUND_ENABLED != 0
-            && x0 >= 8
+            && left_clip_equal
             && (mask_bits & PpuMask::SPRITE_ENABLED == 0
                 || !self.sprite.columns_3_may_hit(x0, scanline as u8));
         // `batch` is invariant across the group, so hoist it out of the loop:
@@ -1358,18 +1380,16 @@ impl Ppu {
             };
             for offset in 0..3u16 {
                 let d = dot + offset;
-                if eval_active && d & 1 == 1 {
-                    self.sprite
-                        .step_sprite_overflow_eval(scanline, ctrl, &self.oam);
-                }
                 if col >= 8 {
-                    self.tile_cache.col = col;
+                    // No write-back needed: `fill_tile_cache` replaces the
+                    // whole cache, including `col`.
                     self.fill_tile_cache((d - 1) as u8, cartridge, mask_bits);
                     col = self.tile_cache.col;
                     pat = self.tile_cache.pat;
                     palette_base = self.tile_cache.palette_base;
                 }
-                let color_idx = pat[(col & 7) as usize];
+                // SAFETY: `col & 7` is always below the 8-slot pattern row.
+                let color_idx = unsafe { *pat.get_unchecked((col & 7) as usize) };
                 col += 1;
                 let color = self
                     .palette
@@ -1383,14 +1403,18 @@ impl Ppu {
             }
             self.tile_cache.col = col;
         } else {
-            self.render_3_exact(cartridge, mask_bits, ctrl, dot, scanline, eval_active);
+            self.render_3_exact(cartridge, mask_bits, ctrl, dot, scanline);
         }
         self.timing.dot = dot + 3;
         self.cycle += 3;
         // Applied once: only the eval step above can raise it, and no $2002
         // read can run before the group returns.
         self.sprite.update_ctrl_status(&mut self.registers.status);
-        Some(if self.nmi_line() { 0b111 } else { 0 })
+        // /NMI cannot be asserted on visible scanlines: the vblank flag only
+        // sets on scanline 241 dot 1 and clears on pre-render dot 1, so the
+        // level is low for every dot this path accepts.
+        debug_assert!(!self.nmi_line());
+        Some(0)
     }
 
     /// Exact per-pixel fallback of the 3-dot group (sprite-covered columns,
@@ -1404,14 +1428,9 @@ impl Ppu {
         ctrl: PpuCtrl,
         dot: u16,
         scanline: u16,
-        eval_active: bool,
     ) {
         for offset in 0..3u16 {
             let d = dot + offset;
-            if eval_active && d & 1 == 1 {
-                self.sprite
-                    .step_sprite_overflow_eval(scanline, ctrl, &self.oam);
-            }
             self.render_and_store_pixel(cartridge, mask_bits, ctrl, (d - 1) as u8, scanline, d);
         }
     }
@@ -1956,7 +1975,7 @@ impl Ppu {
         r
     }
 
-    #[inline]
+    #[inline(always)]
     /// Beam position is passed in: `dot - 1` for dots 1-256 (the only
     /// caller), so the pixel path does not reload the dot half-word.
     /// `scanline`/`ctrl` are likewise line-stable for the rows/prefetch
