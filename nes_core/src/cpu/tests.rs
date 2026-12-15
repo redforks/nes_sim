@@ -5125,7 +5125,7 @@ const GOLDEN_INTERRUPT_BUS_CYCLE: [&[BusCycle]; 4] = [
 fn per_opcode_bus_cycle_matches_golden() {
     let cpu = classification_cpu();
     for (op, seq) in build_opcode_table().iter().enumerate() {
-        for (cycle, mc) in seq.iter().enumerate() {
+        for (cycle, mc) in seq.as_slice().iter().enumerate() {
             assert_eq!(
                 cpu.bus_cycle(*mc),
                 GOLDEN_BUS_CYCLE[op][cycle],
@@ -5202,7 +5202,7 @@ fn bus_cycle_invariants() {
     // like the NMI/IRQ sequences in GOLDEN_INTERRUPT_BUS_CYCLE.
     for (op, seq) in table.iter().enumerate() {
         let mut run = 0;
-        for mc in seq {
+        for mc in seq.as_slice() {
             run = match cpu.bus_cycle(*mc) {
                 BusCycle::Write => run + 1,
                 _ => 0,

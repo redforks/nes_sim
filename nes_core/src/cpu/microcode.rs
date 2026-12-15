@@ -2,20 +2,36 @@ use super::{Cpu, Flag, Register, ValueSource};
 use crate::bus::Bus;
 use crate::cpu::{Alu, Immediate, Mem, ValueSourceTrait, ValueTargetTrait, ZeroPage};
 use crate::mcu::Mcu;
-use tinyvec::ArrayVec;
 
-/// Pad a micro-op list to the seven-slot sequence buffer.
-const fn seq<const N: usize>(items: [Microcode; N]) -> ArrayVec<[Microcode; 7]> {
-    let mut buf = [Microcode::Nop; 7];
+/// A micro-op sequence padded to eight slots: `ops[len..]` stays `Nop`.
+///
+/// Fixed-size so loading an opcode's sequence into the CPU queue is one
+/// 32-byte move instead of a length-dispatched `memcpy` call on the
+/// per-instruction fetch path.
+#[derive(Clone, Copy)]
+pub(crate) struct MicrocodeSeq {
+    pub(crate) ops: [Microcode; 8],
+    pub(crate) len: u8,
+}
+
+impl MicrocodeSeq {
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[Microcode] {
+        &self.ops[..self.len as usize]
+    }
+}
+
+/// Pad a micro-op list to the eight-slot sequence buffer.
+const fn seq<const N: usize>(items: [Microcode; N]) -> MicrocodeSeq {
+    assert!(N <= 8, "micro-op sequence exceeds the eight-slot queue");
+    let mut ops = [Microcode::Nop; 8];
     let mut i = 0;
     while i < N {
-        buf[i] = items[i];
+        ops[i] = items[i];
         i += 1;
     }
-    match ArrayVec::try_from_array_len(buf, N) {
-        Ok(v) => v,
-        Err(_) => panic!(),
-    }
+    MicrocodeSeq { ops, len: N as u8 }
 }
 
 macro_rules! microcode_arr {
@@ -24,26 +40,26 @@ macro_rules! microcode_arr {
     };
 }
 
-const fn zero_page_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
+const fn zero_page_op(op: Microcode) -> MicrocodeSeq {
     microcode_arr!(Microcode::ZeroPage, op)
 }
 
-const fn zero_page_x_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
+const fn zero_page_x_op(op: Microcode) -> MicrocodeSeq {
     microcode_arr!(Microcode::ZeroPage, Microcode::ZeroPageIndexedX, op)
 }
 
-const fn zero_page_y_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
+const fn zero_page_y_op(op: Microcode) -> MicrocodeSeq {
     microcode_arr!(Microcode::ZeroPage, Microcode::ZeroPageIndexedY, op)
 }
 
-const fn absolute_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
+const fn absolute_op(op: Microcode) -> MicrocodeSeq {
     microcode_arr!(Microcode::AbsoluteL, Microcode::AbsoluteH, op)
 }
 
 const fn absolute_indexed_x_op(
     op: OpAfterAddressing,
     first_clock: CrossPageBehavior,
-) -> ArrayVec<[Microcode; 7]> {
+) -> MicrocodeSeq {
     microcode_arr!(
         Microcode::AbsoluteL,
         Microcode::AbsoluteH,
@@ -54,7 +70,7 @@ const fn absolute_indexed_x_op(
 const fn absolute_indexed_y_op(
     op: OpAfterAddressing,
     first_clock: CrossPageBehavior,
-) -> ArrayVec<[Microcode; 7]> {
+) -> MicrocodeSeq {
     microcode_arr!(
         Microcode::AbsoluteL,
         Microcode::AbsoluteH,
@@ -62,7 +78,7 @@ const fn absolute_indexed_y_op(
     )
 }
 
-const fn indexed_indirect_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
+const fn indexed_indirect_op(op: Microcode) -> MicrocodeSeq {
     microcode_arr!(
         Microcode::ZeroPage,
         Microcode::ZeroPageIndexedX,
@@ -75,7 +91,7 @@ const fn indexed_indirect_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
 const fn indirect_indexed_op(
     op: OpAfterAddressing,
     first_clock: CrossPageBehavior,
-) -> ArrayVec<[Microcode; 7]> {
+) -> MicrocodeSeq {
     microcode_arr!(
         Microcode::ZeroPage,
         Microcode::IndexedL(ValueSource::ZeroPage),
@@ -84,7 +100,7 @@ const fn indirect_indexed_op(
     )
 }
 
-const fn zero_page_rmw_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
+const fn zero_page_rmw_op(op: Microcode) -> MicrocodeSeq {
     microcode_arr!(
         Microcode::ZeroPage,
         Microcode::LoadIntoAlu(ValueSource::ZeroPage),
@@ -93,7 +109,7 @@ const fn zero_page_rmw_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
     )
 }
 
-const fn zero_page_x_rmw_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
+const fn zero_page_x_rmw_op(op: Microcode) -> MicrocodeSeq {
     microcode_arr!(
         Microcode::ZeroPage,
         Microcode::ZeroPageIndexedX,
@@ -103,7 +119,7 @@ const fn zero_page_x_rmw_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
     )
 }
 
-const fn absolute_rmw_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
+const fn absolute_rmw_op(op: Microcode) -> MicrocodeSeq {
     microcode_arr!(
         Microcode::AbsoluteL,
         Microcode::AbsoluteH,
@@ -113,7 +129,7 @@ const fn absolute_rmw_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
     )
 }
 
-const fn absolute_indexed_x_rmw_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
+const fn absolute_indexed_x_rmw_op(op: Microcode) -> MicrocodeSeq {
     microcode_arr!(
         Microcode::AbsoluteL,
         Microcode::AbsoluteH,
@@ -127,7 +143,7 @@ const fn absolute_indexed_x_rmw_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
     )
 }
 
-const fn absolute_indexed_y_rmw_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
+const fn absolute_indexed_y_rmw_op(op: Microcode) -> MicrocodeSeq {
     microcode_arr!(
         Microcode::AbsoluteL,
         Microcode::AbsoluteH,
@@ -141,7 +157,7 @@ const fn absolute_indexed_y_rmw_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
     )
 }
 
-const fn indexed_indirect_rmw_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
+const fn indexed_indirect_rmw_op(op: Microcode) -> MicrocodeSeq {
     microcode_arr!(
         Microcode::ZeroPage,
         Microcode::ZeroPageIndexedX,
@@ -153,7 +169,7 @@ const fn indexed_indirect_rmw_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
     )
 }
 
-const fn indirect_indexed_rmw_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
+const fn indirect_indexed_rmw_op(op: Microcode) -> MicrocodeSeq {
     microcode_arr!(
         Microcode::ZeroPage,
         Microcode::IndexedL(ValueSource::ZeroPage),
@@ -168,7 +184,7 @@ const fn indirect_indexed_rmw_op(op: Microcode) -> ArrayVec<[Microcode; 7]> {
     )
 }
 
-const fn absolute_indexed_x_store_a() -> ArrayVec<[Microcode; 7]> {
+const fn absolute_indexed_x_store_a() -> MicrocodeSeq {
     microcode_arr!(
         Microcode::AbsoluteL,
         Microcode::AbsoluteH,
@@ -180,7 +196,7 @@ const fn absolute_indexed_x_store_a() -> ArrayVec<[Microcode; 7]> {
     )
 }
 
-const fn absolute_indexed_y_store_a() -> ArrayVec<[Microcode; 7]> {
+const fn absolute_indexed_y_store_a() -> MicrocodeSeq {
     microcode_arr!(
         Microcode::AbsoluteL,
         Microcode::AbsoluteH,
@@ -192,7 +208,7 @@ const fn absolute_indexed_y_store_a() -> ArrayVec<[Microcode; 7]> {
     )
 }
 
-const fn indirect_indexed_store_a() -> ArrayVec<[Microcode; 7]> {
+const fn indirect_indexed_store_a() -> MicrocodeSeq {
     microcode_arr!(
         Microcode::ZeroPage,
         Microcode::IndexedL(ValueSource::ZeroPage),
@@ -283,7 +299,7 @@ impl InterruptSequences {
         Microcode::LoadIrqPcH,
     ];
 
-    pub(crate) const BRK: ArrayVec<[Microcode; 7]> = microcode_arr![
+    pub(crate) const BRK: MicrocodeSeq = microcode_arr![
         Microcode::SkipImmediate,
         Microcode::PushStack(PushTarget::Pch),
         Microcode::PushStack(PushTarget::Pcl),
@@ -352,14 +368,17 @@ impl InterruptSequences {
     }
 }
 
-pub(crate) const fn build_opcode_table() -> [ArrayVec<[Microcode; 7]>; 256] {
+pub(crate) const fn build_opcode_table() -> [MicrocodeSeq; 256] {
     use super::Flag::*;
     use AOrMemory::*;
     use Microcode::*;
     use Register::*;
     use opcode::*;
 
-    let mut r = [ArrayVec::from_array_empty([Microcode::Cold(ColdMicrocode::Kill); 7]); 256];
+    let mut r = [MicrocodeSeq {
+        ops: [Microcode::Cold(ColdMicrocode::Kill); 8],
+        len: 0,
+    }; 256];
     r[AND_IMMEDIATE as usize] = microcode_arr!(ImmediateWithOp(ImmediateOp::And));
     r[AND_ZERO_PAGE as usize] = zero_page_op(And(ValueSource::ZeroPage));
     r[AND_ZERO_PAGE_X as usize] = zero_page_x_op(And(ValueSource::ZeroPage));
@@ -1545,10 +1564,11 @@ pub(crate) enum PushTarget {
 
 #[inline]
 pub(super) fn fetch_and_decode<M: Mcu>(cpu: &mut Cpu, bus: &mut Bus<M>) {
-    const OPCODE_TABLE: [ArrayVec<[Microcode; 7]>; 256] = build_opcode_table();
+    const OPCODE_TABLE: [MicrocodeSeq; 256] = build_opcode_table();
 
     let opcode = cpu.inc_read_byte(bus);
-    cpu.load_microcodes(&OPCODE_TABLE[opcode as usize]);
+    let sequence = OPCODE_TABLE[opcode as usize];
+    cpu.load_microcodes_padded(sequence.ops, sequence.len);
     if let Some(window) = InterruptSequences::window_for_opcode(opcode) {
         cpu.arm_interrupt_window(window, super::InterruptWindowTag::Brk, None);
     }
@@ -2023,11 +2043,7 @@ mod tests {
         let table = build_opcode_table();
         for (op, &expected) in GOLDEN_POLL_CYCLE.iter().enumerate() {
             let suppressed = InterruptSequences::window_for_opcode(op as u8).is_some();
-            let actual = if suppressed {
-                0
-            } else {
-                table[op].len() as u8 + 1
-            };
+            let actual = if suppressed { 0 } else { table[op].len + 1 };
             assert_eq!(actual, expected, "opcode {op:#04x} poll cycle drifted");
         }
     }
@@ -2044,13 +2060,13 @@ mod tests {
         let table = build_opcode_table();
         for op in BRANCHES {
             assert!(
-                matches!(table[op as usize][0], Microcode::BranchRelative(_)),
+                matches!(table[op as usize].ops[0], Microcode::BranchRelative(_)),
                 "{op:#04x} must open with the branch micro-op"
             );
             assert_eq!(GOLDEN_POLL_CYCLE[op as usize], 2, "{op:#04x}");
         }
         for (op, seq) in table.iter().enumerate() {
-            let is_branch = matches!(seq[0], Microcode::BranchRelative(_));
+            let is_branch = matches!(seq.ops[0], Microcode::BranchRelative(_));
             assert_eq!(
                 is_branch,
                 BRANCHES.contains(&(op as u8)),
