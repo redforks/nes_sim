@@ -1,7 +1,5 @@
 const CPU_CLOCK_HZ: u32 = 1_789_773;
 
-use super::ExpansionMix;
-
 /// Sampled nonlinear-mix curves: the per-entry scalar expressions below are
 /// exactly the `mix()` formulas, evaluated once at build time, so each table
 /// load is bit-identical to the division it replaces (pinned by
@@ -106,31 +104,31 @@ impl Mixer {
         }
     }
 
-    /// Mix one APU tick, adding `expansion` (MMC5 pulse1/pulse2/PCM) levels.
+    /// Advance the sample-phase accumulator by one CPU cycle. The caller
+    /// runs this every tick, so a sample crossing is detected on the exact
+    /// cycle it happens even when the rest of the APU body is skipped.
+    #[inline(always)]
+    pub(super) fn advance_one(&mut self) {
+        self.sample_accumulator = self.sample_accumulator.wrapping_add(self.sample_rate);
+    }
+
+    /// True once the accumulator has crossed a sample boundary.
+    #[inline(always)]
+    pub(super) fn sample_due(&self) -> bool {
+        self.sample_accumulator >= CPU_CLOCK_HZ
+    }
+
+    /// Consume one sample crossing.
+    #[inline(always)]
+    pub(super) fn take_sample(&mut self) {
+        self.sample_accumulator -= CPU_CLOCK_HZ;
+    }
+
+    /// Mix one APU sample, adding `expansion` (MMC5 pulse1/pulse2/PCM) levels.
     /// All-zero expansion — every non-MMC5 board — is bit-identical to the
     /// APU-alone mix (`x + 0.0 == x`, and the zero-sum branch is unchanged).
     #[inline]
-    pub(super) fn emit_samples(
-        &mut self,
-        get_channel_samples: impl Fn() -> (u8, u8, u8, u8, u8, ExpansionMix),
-        mut receive_output: impl FnMut(f32),
-    ) {
-        self.sample_accumulator = self.sample_accumulator.wrapping_add(self.sample_rate);
-        while self.sample_accumulator >= CPU_CLOCK_HZ {
-            self.sample_accumulator -= CPU_CLOCK_HZ;
-            let (p1, p2, t, n, d, expansion) = get_channel_samples();
-            let sample = self.mix_sample(
-                p1 as u16 + p2 as u16 + expansion.pulse1 as u16 + expansion.pulse2 as u16,
-                t,
-                n,
-                d,
-                expansion.pcm,
-            );
-            receive_output(sample);
-        }
-    }
-
-    fn mix_sample(
+    pub(super) fn mix_sample(
         &mut self,
         pulse: u16,
         triangle: u8,

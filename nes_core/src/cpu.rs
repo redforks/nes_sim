@@ -130,6 +130,12 @@ impl NmiDetector {
         // sampler would hide newer edges (and leave a stale last sample
         // behind once the pending edge is taken).
         let sampled = self.lagged_sample;
+        // Fast path: the lagged sample is unchanged on almost every CPU dot
+        // (the /NMI line is stable), and then there is no edge to classify
+        // and nothing to store.
+        if sampled == self.last_lagged_sample {
+            return;
+        }
         let rising_edge = sampled != 0 && self.last_lagged_sample == 0;
         self.last_lagged_sample = sampled;
         if rising_edge && !self.edge_consumed(sampled) {
