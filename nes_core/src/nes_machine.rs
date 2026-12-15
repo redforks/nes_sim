@@ -174,7 +174,6 @@ where
         // intermediate stamps are locals. One store stages base+2 for
         // the tail (dot C reads `bus.clock()`), replacing two RMW
         // advances whose stored values nothing else observes.
-        let clock1 = SystemClock::from_cycles(base.cycles().wrapping_add(1));
         let clock2 = SystemClock::from_cycles(base.cycles().wrapping_add(2));
         self.bus.set_clock(clock2);
         // Dots 1–2 only maintain the assertion stamp: skip while the line
@@ -182,6 +181,9 @@ where
         // the three per-tick flags — a refresh on a later tick only adds
         // a value-identical republish.
         if nmi_moved {
+            // Only built when actually published: on the ~always-unchanged
+            // line this add would be dead work.
+            let clock1 = SystemClock::from_cycles(base.cycles().wrapping_add(1));
             self.cpu.update_nmi_line(nmi_levels & 2 != 0, clock1, false);
             self.cpu.update_nmi_line(nmi_levels & 4 != 0, clock2, false);
         }

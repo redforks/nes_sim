@@ -67,14 +67,13 @@ pub(super) struct SpriteManager {
     /// exactly where `rows_scanline`/`zero_row_idx` are (fill, invalidate,
     /// restore).
     zero_row_scanline: u16,
-    /// Per-column bitmask of the rows whose 8-pixel span covers that column:
-    /// bit `i` set means `rows[i]` reaches column `x`. Rebuilt whenever the
-    /// rows are (one scanline at a time), so `find_sprite_pixel` loads one
-    /// byte and visits only the rows that can draw at `screen_x` instead of
-    /// range-checking all eight. Geometric only: transparency is still
-    /// decided by [`SpriteRow::pixel`], the single place that also applies
-    /// the horizontal flip.
-    column_mask: [u8; 256],
+    /// Per-column winning sprite pixel: `color_idx` in bits 0-1, palette in
+    /// bits 2-3, behind-BG in bit 4; zero means no opaque sprite pixel. Built
+    /// from the rows in OAM priority order (highest priority wins), so the
+    /// per-pixel path is one load instead of a candidate walk over
+    /// [`SpriteRow::pixel`]. Rebuilt whenever the rows are (one scanline at
+    /// a time).
+    column_color: [u8; 256],
     /// Internal OAM bus latch exposed by $2004 reads mid-render (Mesen
     /// `_oamCopybuffer`): $FF during the 1-64 clear phase, the last primary
     /// OAM byte read on odd eval dots during 65-256. Written only by the
@@ -212,10 +211,10 @@ impl SpriteManager {
             high: r.high,
         }));
         // Derived, never serialized: rebuild from the restored rows
-        // (the mask may hold a stale line's bits — zero it first, since
+        // (the array may hold a stale line's entries — zero it first, since
         // rebuild no longer fills).
-        self.column_mask.fill(0);
-        self.rebuild_column_mask();
+        self.column_color.fill(0);
+        self.rebuild_column_color();
         self.rows_scanline = s.rows_scanline.map_or(u16::MAX, u16::from);
         self.zero_row_idx = s.zero_row_idx.map_or(u8::MAX, |i| i as u8);
         self.zero_row_scanline = match (s.rows_scanline, s.zero_row_idx) {
@@ -239,7 +238,7 @@ impl SpriteManager {
             rows_scanline: u16::MAX,
             zero_row_idx: u8::MAX,
             zero_row_scanline: u16::MAX,
-            column_mask: [0; 256],
+            column_color: [0; 256],
             oam_copybuffer: 0xFF,
         }
     }
@@ -272,7 +271,7 @@ impl SpriteManager {
         self.rows_scanline = u16::MAX;
         self.zero_row_idx = u8::MAX;
         self.zero_row_scanline = u16::MAX;
-        self.column_mask.fill(0);
+        self.column_color.fill(0);
     }
 
     /// Update sprite status to ppu status register
@@ -313,6 +312,7 @@ impl SpriteManager {
         };
     }
 
+    #[inline]
     pub(super) fn step_sprite_overflow_eval(&mut self, scanline: u16, ctrl: PpuCtrl, oam: &Oam) {
         fn target_scanline(scanline: u16) -> u16 {
             scanline + 1
@@ -486,28 +486,30 @@ impl SpriteManager {
             }
         }
 
-        self.rebuild_column_mask();
+        self.rebuild_column_color();
     }
 
-    /// Rebuild [`Self::column_mask`] from the current `rows`. Called after
+    /// Rebuild [`Self::column_color`] from the current `rows`. Called after
     /// `ensure_rows` fills them and after a save-state restore puts them back.
     ///
-    /// A bit means the row has an *opaque* pixel at that column, not merely
-    /// that its 8-pixel window covers it: a transparent sprite edge would
-    /// otherwise force the per-pixel path (and its sprite-zero test) for
-    /// columns where no sprite can possibly output anything. Bit order is
-    /// OAM order, so the lowest set bit is the highest-priority opaque row.
-    fn rebuild_column_mask(&mut self) {
-        // No fill: the mask is zero on entry (dot-0/`$2000`/pattern-write
+    /// Only *opaque* pixels are recorded, not mere 8-pixel coverage: a
+    /// transparent sprite edge must not force the per-pixel path (and its
+    /// sprite-zero test) for columns where no sprite can output anything.
+    /// Rows are written lowest-priority first so the highest-priority row
+    /// overwrites last, which is exactly the OAM order the old candidate
+    /// walk applied per pixel.
+    fn rebuild_column_color(&mut self) {
+        // No fill: the array is zero on entry (dot-0/`$2000`/pattern-write
         // invalidations zero it with the rows; restore zeroes it before
-        // calling). Re-ORing the same rows is idempotent either way.
-        debug_assert!(self.column_mask.iter().all(|&m| m == 0));
-        for i in 0..self.rows.len() {
+        // calling). Overwriting the same columns is idempotent either way.
+        debug_assert!(self.column_color.iter().all(|&m| m == 0));
+        for i in (0..self.rows.len()).rev() {
             let row = self.rows[i];
-            let bit = 1u8 << i;
             let flip = row.attributes.flip_horizontally();
+            let packed = (row.attributes.palette() << 2)
+                | (u8::from(row.attributes.behind_background()) << 4);
             // A row at x=250 spans columns 250..=257; the last two fall off
-            // the screen and get no bits.
+            // the screen and get no entries.
             for dx in 0..8u8 {
                 let x = row.x as u16 + dx as u16;
                 if x >= 256 {
@@ -517,7 +519,7 @@ impl SpriteManager {
                 let color_idx =
                     ((row.low >> (7 - src_x)) & 1) | (((row.high >> (7 - src_x)) & 1) << 1);
                 if color_idx != 0 {
-                    self.column_mask[x as usize] |= bit;
+                    self.column_color[x as usize] = packed | color_idx;
                 }
             }
         }
@@ -535,7 +537,7 @@ impl SpriteManager {
     /// columns by hardware, so most pixels of every line are empty.
     #[inline]
     pub(super) fn column_may_hit(&self, screen_x: u8, scanline: u8) -> bool {
-        self.rows_scanline != u16::from(scanline) || self.column_mask[screen_x as usize] != 0
+        self.rows_scanline != u16::from(scanline) || self.column_color[screen_x as usize] != 0
     }
 
     /// Block form of [`Self::column_may_hit`] for a run of three pixels:
@@ -555,9 +557,9 @@ impl SpriteManager {
         // SAFETY: the only caller passes the first pixel of a 3-dot group
         // (dot 2..=253 -> screen_x 1..=252), so start + 2 stays in 0..256.
         unsafe {
-            (*self.column_mask.get_unchecked(start)
-                | *self.column_mask.get_unchecked(start + 1)
-                | *self.column_mask.get_unchecked(start + 2))
+            (*self.column_color.get_unchecked(start)
+                | *self.column_color.get_unchecked(start + 1)
+                | *self.column_color.get_unchecked(start + 2))
                 != 0
         }
     }
@@ -572,17 +574,15 @@ impl SpriteManager {
         render: PpuRenderState,
     ) -> Option<SpritePixel> {
         self.ensure_rows(ctrl, cartridge, screen_y, render);
-        let mut candidates = self.column_mask[screen_x as usize];
-        while candidates != 0 {
-            let idx = candidates.trailing_zeros() as usize;
-            if let Some(pixel) = self.rows[idx].pixel(screen_x) {
-                return Some(pixel);
-            }
-            // Geometric coverage only: this row spans the column but its
-            // pixel is transparent, so try the next covering row in OAM order.
-            candidates &= candidates - 1;
+        let packed = self.column_color[screen_x as usize];
+        if packed == 0 {
+            return None;
         }
-        None
+        Some(SpritePixel {
+            palette_idx: (packed >> 2) & 0x03,
+            color_idx: packed & 0x03,
+            behind_bg: packed & 0x10 != 0,
+        })
     }
 
     /// Whether the cached rows carry sprite 0 for `screen_y` at all: the
@@ -689,8 +689,8 @@ impl SpriteManager {
         self.rows_scanline = u16::from(scanline);
         self.zero_row_idx = u8::MAX;
         self.zero_row_scanline = u16::MAX;
-        self.column_mask.fill(0);
-        self.rebuild_column_mask();
+        self.column_color.fill(0);
+        self.rebuild_column_color();
     }
 
     /// The pre-mask lookup: linear scan over every cached row.

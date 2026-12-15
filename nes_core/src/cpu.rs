@@ -1012,6 +1012,7 @@ impl Cpu {
         ),
         hotpath::measure(impl_type = "Cpu")
     )]
+    #[inline]
     pub(crate) fn tick<P: Plugin<M>, M: Mcu>(
         &mut self,
         bus: &mut Bus<M>,
