@@ -491,18 +491,33 @@ impl SpriteManager {
 
     /// Rebuild [`Self::column_mask`] from the current `rows`. Called after
     /// `ensure_rows` fills them and after a save-state restore puts them back.
+    ///
+    /// A bit means the row has an *opaque* pixel at that column, not merely
+    /// that its 8-pixel window covers it: a transparent sprite edge would
+    /// otherwise force the per-pixel path (and its sprite-zero test) for
+    /// columns where no sprite can possibly output anything. Bit order is
+    /// OAM order, so the lowest set bit is the highest-priority opaque row.
     fn rebuild_column_mask(&mut self) {
         // No fill: the mask is zero on entry (dot-0/`$2000`/pattern-write
         // invalidations zero it with the rows; restore zeroes it before
         // calling). Re-ORing the same rows is idempotent either way.
         debug_assert!(self.column_mask.iter().all(|&m| m == 0));
-        for (i, row) in self.rows.iter().enumerate() {
+        for i in 0..self.rows.len() {
+            let row = self.rows[i];
+            let bit = 1u8 << i;
+            let flip = row.attributes.flip_horizontally();
             // A row at x=250 spans columns 250..=257; the last two fall off
             // the screen and get no bits.
-            for dx in 0..8u16 {
-                let x = row.x as u16 + dx;
-                if x < 256 {
-                    self.column_mask[x as usize] |= 1 << i;
+            for dx in 0..8u8 {
+                let x = row.x as u16 + dx as u16;
+                if x >= 256 {
+                    break;
+                }
+                let src_x = if flip { 7 - dx } else { dx };
+                let color_idx =
+                    ((row.low >> (7 - src_x)) & 1) | (((row.high >> (7 - src_x)) & 1) << 1);
+                if color_idx != 0 {
+                    self.column_mask[x as usize] |= bit;
                 }
             }
         }
@@ -523,19 +538,28 @@ impl SpriteManager {
         self.rows_scanline != u16::from(scanline) || self.column_mask[screen_x as usize] != 0
     }
 
-    /// Block form of [`Self::column_may_hit`] for a run of pixels: true when
-    /// any column in `screen_x..screen_x + len` may be covered (or the rows
-    /// are not resolved for `scanline`, the conservative answer). Callers
-    /// use it to prove the per-pixel sprite path is skippable for the run.
+    /// Block form of [`Self::column_may_hit`] for a run of three pixels:
+    /// true when any column in `screen_x..screen_x + 3` may be covered (or
+    /// the rows are not resolved for `scanline`, the conservative answer).
+    /// Callers use it to prove the per-pixel sprite path is skippable for
+    /// the run.
     #[inline]
-    pub(super) fn columns_may_hit(&self, screen_x: u8, len: u8, scanline: u8) -> bool {
+    pub(super) fn columns_3_may_hit(&self, screen_x: u8, scanline: u8) -> bool {
         if self.rows_scanline != u16::from(scanline) {
             return true;
         }
         let start = screen_x as usize;
-        self.column_mask[start..start + len as usize]
-            .iter()
-            .any(|&mask| mask != 0)
+        // Branchless OR instead of `iter().any()`: the masks are
+        // data-dependent, so the short-circuit branch mispredicts on most
+        // calls, while three loads and two ORs have no branch to miss.
+        // SAFETY: the only caller passes the first pixel of a 3-dot group
+        // (dot 2..=253 -> screen_x 1..=252), so start + 2 stays in 0..256.
+        unsafe {
+            (*self.column_mask.get_unchecked(start)
+                | *self.column_mask.get_unchecked(start + 1)
+                | *self.column_mask.get_unchecked(start + 2))
+                != 0
+        }
     }
 
     #[inline]

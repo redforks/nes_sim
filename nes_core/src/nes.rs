@@ -253,13 +253,7 @@ impl NesMcu {
     }
 
     pub(crate) fn trigger_zapper(&mut self) {
-        self.controller.zapper.trigger();
-    }
-
-    /// Advance the Zapper by one CPU cycle.
-    #[inline]
-    pub(super) fn tick_zapper(&mut self) {
-        self.controller.zapper.clock();
+        self.controller.zapper.trigger(self.ppu.cycle());
     }
 
     #[allow(dead_code)]
@@ -281,7 +275,7 @@ impl NesMcu {
         let timing = self.ppu.timing();
         self.controller
             .zapper
-            .read(timing.scanline(), timing.dot(), |x, y| {
+            .read(self.ppu.cycle(), timing.scanline(), timing.dot(), |x, y| {
                 self.ppu.pixel_brightness(x, y)
             })
     }
@@ -317,7 +311,7 @@ impl NesMcu {
             ram: self.lower_ram.snapshot_ram(),
             ppu: self.ppu.capture_ppu_state(),
             apu: self.apu.capture_apu_state(),
-            controller: self.controller.capture_controller_state(),
+            controller: self.controller.capture_controller_state(self.ppu.cycle()),
             oam_dma_pending: self.oam_dma_pending,
             open_bus: self.open_bus,
             deferred_apu_writes: self.deferred_apu_writes.iter().copied().collect(),
@@ -329,7 +323,8 @@ impl NesMcu {
         self.lower_ram.restore_ram(&s.ram);
         self.ppu.restore_ppu_state(&s.ppu);
         self.apu.restore_apu_state(&s.apu);
-        self.controller.restore_controller_state(&s.controller);
+        self.controller
+            .restore_controller_state(&s.controller, self.ppu.cycle());
         self.oam_dma_pending = s.oam_dma_pending;
         self.open_bus = s.open_bus;
         self.deferred_apu_writes.clear();

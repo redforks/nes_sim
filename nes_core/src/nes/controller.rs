@@ -99,8 +99,14 @@ pub(crate) struct Zapper {
     x: u16,
     y: u16,
     radius: u16,
-    /// Remaining CPU cycles until a pulled trigger reads released.
+    /// Remaining CPU cycles until a pulled trigger reads released, as of
+    /// [`Self::sampled_ppu_cycle`].
     trigger_cycles: u32,
+    /// PPU dot count when `trigger_cycles` was anchored. The hold is only
+    /// observable through `$4017`, so it counts down lazily on read (one
+    /// PPU group is one CPU cycle = three dots) instead of decrementing on
+    /// every CPU cycle.
+    sampled_ppu_cycle: u64,
 }
 
 /// A pulled trigger reads held for ~100 ms after the pull (NTSC CPU clock /
@@ -119,6 +125,7 @@ impl Zapper {
             y: 0,
             radius: 3,
             trigger_cycles: 0,
+            sampled_ppu_cycle: 0,
         }
     }
 
@@ -137,30 +144,41 @@ impl Zapper {
         self.trigger_cycles = 0;
     }
 
+    /// Remaining trigger hold at `now` (PPU dots), without mutating: the
+    /// CPU-cycle countdown restarted at `sampled_ppu_cycle` and one CPU
+    /// cycle is exactly three PPU dots.
+    fn remaining_at(&self, now: u64) -> u32 {
+        let elapsed = (now.wrapping_sub(self.sampled_ppu_cycle) / 3) as u32;
+        self.trigger_cycles.saturating_sub(elapsed)
+    }
+
     /// Pull the trigger. A no-op while a previous hold is still in flight:
     /// hardware releases on a fixed timer, not when the button comes up.
-    pub(super) fn trigger(&mut self) {
-        if self.trigger_cycles == 0 {
+    pub(super) fn trigger(&mut self, now: u64) {
+        if self.remaining_at(now) == 0 {
             self.trigger_cycles = ZAPPER_TRIGGER_RELEASE_DELAY;
+            self.sampled_ppu_cycle = now;
         }
     }
 
-    /// Advance one CPU cycle.
-    pub(crate) fn clock(&mut self) {
-        // Idle almost every cycle (no trigger in flight); skip the store
-        // when already zero (idempotent, saves ~30k stores/frame).
-        if self.trigger_cycles != 0 {
-            self.trigger_cycles -= 1;
-        }
-    }
-
-    /// Port-2 bits at the given beam position. `brightness(x, y)` reports
-    /// the R+G+B luminance of the rendered pixel there.
-    pub(super) fn read(&self, scanline: u16, dot: u16, brightness: impl Fn(u16, u16) -> u32) -> u8 {
+    /// Port-2 bits at the given beam position (`now` in PPU dots).
+    /// `brightness(x, y)` reports the R+G+B luminance of the rendered pixel
+    /// there.
+    pub(super) fn read(
+        &self,
+        now: u64,
+        scanline: u16,
+        dot: u16,
+        brightness: impl Fn(u16, u16) -> u32,
+    ) -> u8 {
         if !self.connected {
             return 0x00;
         }
-        let trigger_bit = if self.trigger_cycles > 0 { 0x10 } else { 0x00 };
+        let trigger_bit = if self.remaining_at(now) > 0 {
+            0x10
+        } else {
+            0x00
+        };
         trigger_bit | self.light_sense(scanline, dot, brightness)
     }
 
@@ -253,7 +271,7 @@ pub(crate) struct ControllerState {
 
 impl Controller {
     /// Capture the controller sampling state.
-    pub(crate) fn capture_controller_state(&self) -> ControllerState {
+    pub(crate) fn capture_controller_state(&self, now: u64) -> ControllerState {
         ControllerState {
             a: PadState {
                 strobe: self.a.strobe,
@@ -267,14 +285,14 @@ impl Controller {
                 bit_position: self.b.bit_position,
                 oe: self.b.oe,
             },
-            zapper_trigger_cycles: self.zapper.trigger_cycles,
+            zapper_trigger_cycles: self.zapper.remaining_at(now),
         }
     }
 
     /// Restore a state previously produced by
     /// [`Self::capture_controller_state`]. Held buttons and Zapper
     /// aim/connection are left untouched (excluded from the save format).
-    pub(crate) fn restore_controller_state(&mut self, s: &ControllerState) {
+    pub(crate) fn restore_controller_state(&mut self, s: &ControllerState, now: u64) {
         self.a.strobe = s.a.strobe;
         self.a.locked_bits = s.a.locked_bits;
         self.a.bit_position = s.a.bit_position;
@@ -284,6 +302,7 @@ impl Controller {
         self.b.bit_position = s.b.bit_position;
         self.b.oe = s.b.oe;
         self.zapper.trigger_cycles = s.zapper_trigger_cycles;
+        self.zapper.sampled_ppu_cycle = now;
     }
 }
 
