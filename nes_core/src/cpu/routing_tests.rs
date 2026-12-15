@@ -793,7 +793,7 @@ fn generic_only_groups_stay_off_the_fast_path() {
             // in the table, so a renamed or invented constant cannot make the
             // group pass vacuously.
             assert!(
-                !table[op as usize].is_empty(),
+                table[op as usize].len != 0,
                 "group \"{}\" names {op:#04X}, which has no opcode-table sequence",
                 group.group,
             );

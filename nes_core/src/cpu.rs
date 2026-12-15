@@ -395,6 +395,16 @@ impl MicrocodeQueue {
         self.pos = 0;
     }
 
+    /// Replace the queue with an already `Nop`-padded sequence: a fixed
+    /// 32-byte copy with no length dispatch, unlike [`Self::load`]'s
+    /// variable-length `memcpy` (this runs once per fetched opcode).
+    #[inline]
+    fn load_padded(&mut self, ops: [Microcode; 8], len: u8) {
+        self.buf = ops;
+        self.len = len;
+        self.pos = 0;
+    }
+
     #[inline]
     fn pop(&mut self) -> Option<Microcode> {
         if self.len > 0 {
@@ -1475,6 +1485,13 @@ impl Cpu {
     #[inline]
     fn load_microcodes(&mut self, microcodes: &[Microcode]) {
         self.microcode_queue.load(microcodes);
+    }
+
+    /// Load an opcode's fixed-size, `Nop`-padded micro-op sequence: the
+    /// queue copy is a straight 32-byte move (see [`MicrocodeSeq`]).
+    #[inline]
+    fn load_microcodes_padded(&mut self, ops: [Microcode; 8], len: u8) {
+        self.microcode_queue.load_padded(ops, len);
     }
 
     /// Arm the recognition window of an interrupt sequence about to run.
