@@ -267,13 +267,11 @@ where
         control
     }
 
-    /// Post-dot work of the third CPU dot (zapper sample, IRQ sample,
-    /// APU tick, DMA service, CPU tick). Shared by the slow path and the
-    /// quiet-folded path; `clock` is the pre-dot-C bus clock in both.
+    /// Post-dot work of the third CPU dot (IRQ sample, APU tick, DMA
+    /// service, CPU tick). Shared by the slow path and the quiet-folded
+    /// path; `clock` is the pre-dot-C bus clock in both.
     #[inline]
     fn tick_tail(&mut self, clock: SystemClock) -> ExecuteResult {
-        self.bus.mcu_mut().tick_zapper();
-
         // No reset-drain freeze gate is needed on this path. The only
         // states `reset()` drains in are already CPU-stalling: an in-flight
         // OAM DMA returns a non-`Idle` `BusOwner` (early return below) and

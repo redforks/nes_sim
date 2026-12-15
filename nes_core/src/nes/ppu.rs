@@ -339,15 +339,19 @@ struct BackgroundActivation {
     // fetch (`fetch_tile_data`, ~7680/frame) pays only the world_x add.
     // World X of the anchor tile's first column (`coarse_x * 8 + fine_x`).
     world_x_base: u16,
-    /// Coarse tile row after the 240-fold (`wrapped_y >> 3`).
-    nt_y: u8,
     /// Nametable X select bit of the anchor (`nt_select & 1`).
     nt_select_x_base: u8,
-    /// Nametable Y select bit, including the 240-fold toggle.
-    nt_select_y: u8,
-    /// Fine Y row within the tile (`world_y & 7`; the fold at 240, a
-    /// multiple of 8, leaves it untouched).
-    fine_y: u8,
+    /// `$2000 + nt_idx * $400 + nt_y * 32` for nametable-X select 0 and 1:
+    /// the nametable byte address is one indexed load plus `nt_x`.
+    nt_row_bases: [u16; 2],
+    /// `$2000 + nt_idx * $400 + $3C0 + (nt_y >> 2) * 8` for nametable-X
+    /// select 0 and 1: the attribute address adds only `nt_x >> 2`.
+    attr_row_bases: [u16; 2],
+    /// `((nt_y >> 1) & 1) << 2`: the scanline-fixed half of the attribute
+    /// shift; the fetch adds the `nt_x` half.
+    attr_shift_base: u8,
+    /// `pattern_table_base + fine_y`: the tile fetch adds `nt_byte * 16`.
+    pattern_base: u16,
 }
 
 impl BackgroundActivation {
@@ -371,16 +375,32 @@ impl BackgroundActivation {
         } else {
             world_y
         };
+        let nt_y = (wrapped_y >> 3) as u8;
+        let nt_select_x_base = nt_select & 0x01;
+        let nt_select_y = ((nt_select >> 1) + u8::from(world_y >= 240)) & 0x01;
+        let mut nt_row_bases = [0u16; 2];
+        let mut attr_row_bases = [0u16; 2];
+        for select_x in 0..2usize {
+            let nt_base = 0x2000 + ((nt_select_y as usize) << 1 | select_x) as u16 * 0x0400;
+            nt_row_bases[select_x] = nt_base + u16::from(nt_y) * 32;
+            attr_row_bases[select_x] = nt_base + 0x03c0 + u16::from(nt_y >> 2) * 8;
+        }
+        let pattern_base = if ctrl.background_pattern_table() {
+            0x1000
+        } else {
+            0
+        } + u16::from(fine_y);
         Self {
             screen_x,
             vram_addr,
             fine_x,
             ctrl,
             world_x_base: coarse_x * 8 + u16::from(fine_x),
-            nt_y: (wrapped_y >> 3) as u8,
-            nt_select_x_base: nt_select & 0x01,
-            nt_select_y: ((nt_select >> 1) + u8::from(world_y >= 240)) & 0x01,
-            fine_y,
+            nt_select_x_base,
+            nt_row_bases,
+            attr_row_bases,
+            attr_shift_base: ((nt_y >> 1) & 0x01) << 2,
+            pattern_base,
         }
     }
 }
@@ -1287,10 +1307,9 @@ impl Ppu {
         let dot = self.timing.dot;
         let scanline = self.timing.scanline;
         // Ordered so the common case is two predictable compares: visible
-        // scanline first, then the pixel-output dot window `2..=253`. The old
-        // branchless `wrapping_sub` form compiled to a setcc chain whose
-        // guard cost showed up as ~10% of `tick_3` samples.
-        if scanline >= 240 || dot < 2 || dot > 253 {
+        // scanline first, then the pixel-output dot window `2..=253`. One
+        // wrapping range test covers both dot bounds (dot is 0..=340).
+        if scanline >= 240 || dot.wrapping_sub(2) > 251 {
             return None;
         }
         // Groups 63-65 contain dot 65 (sprite-eval begin).
@@ -1322,7 +1341,7 @@ impl Ppu {
         let batch = mask_bits & PpuMask::BACKGROUND_ENABLED != 0
             && x0 >= 8
             && (mask_bits & PpuMask::SPRITE_ENABLED == 0
-                || !self.sprite.columns_may_hit(x0, 3, scanline as u8));
+                || !self.sprite.columns_3_may_hit(x0, scanline as u8));
         // `batch` is invariant across the group, so hoist it out of the loop:
         // the background-only body runs without a per-dot branch. The tile
         // cache fields live in locals across the three dots and are written
@@ -2058,25 +2077,21 @@ fn fetch_tile_data(
     // the screen_x-dependent world X is computed here.
     let world_x = background.world_x_base + screen_x as u16;
 
-    let nt_select_x = ((u16::from(background.nt_select_x_base) + (world_x >> 8)) & 0x01) as u8;
-    let nt_idx = (background.nt_select_y << 1) | nt_select_x;
+    let nt_select_x = ((u16::from(background.nt_select_x_base) + (world_x >> 8)) & 0x01) as usize;
 
     let nt_x = ((world_x & 0xFF) >> 3) as u8;
-    let nt_y = background.nt_y;
 
-    let nt_base = 0x2000 + nt_idx as u16 * 0x0400;
-    let nt_addr = nt_base + nt_y as u16 * 32 + nt_x as u16;
-    let attr_addr = nt_base + 0x03c0 + (nt_y as u16 >> 2) * 8 + (nt_x as u16 >> 2);
+    let nt_addr = background.nt_row_bases[nt_select_x] + u16::from(nt_x);
+    let attr_addr = background.attr_row_bases[nt_select_x] + u16::from(nt_x >> 2);
     // Nametable and attribute bytes share one 1 KB bank, so the
     // cartridge serves both under one window lookup.
     let (nt_byte, attr_byte) = cartridge.read_nt_attr_bytes(nt_addr, attr_addr, render);
 
-    let shift = (((nt_y >> 1) & 0x01) << 2) | (((nt_x >> 1) & 0x01) << 1);
+    let shift = background.attr_shift_base | ((nt_x >> 1) & 0x01) << 1;
     let palette_idx = (attr_byte >> shift) & 0x03;
 
-    let tile_position = background.ctrl.background_tile_position(nt_byte);
-    let low_addr = tile_position.resolve_pixel_addr(background.fine_y);
-    let (bitplane_low, bitplane_high) = cartridge.read_tile_low_high(low_addr.0, render);
+    let low_addr = background.pattern_base + u16::from(nt_byte) * 16;
+    let (bitplane_low, bitplane_high) = cartridge.read_tile_low_high(low_addr, render);
 
     TileCache {
         bitplane_low,
