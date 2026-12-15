@@ -87,6 +87,15 @@ pub struct Apu {
     /// `now < min` proves every compare false. `set_period*` writes need
     /// no hook — they change the period, never the deadline.
     timer_min_deadline: u64,
+    /// Absolute APU tick at which the next frame-sequencer event is due:
+    /// a divider trigger or one-cycle bookkeeping (pending $4017 landing,
+    /// block countdown, latched step, length-race flags). [`Self::tick`]
+    /// returns after two compares while the tick count is below it; every
+    /// state change that can move an event earlier recomputes it via
+    /// [`Self::refresh_next_event`]. Channel timers keep their own
+    /// [`Self::timer_min_deadline`] gate, and samples are tracked by the
+    /// mixer accumulator, which advances every tick, so neither is skipped.
+    next_event: u64,
 }
 
 impl Default for Apu {
@@ -146,6 +155,7 @@ impl Apu {
         self.expansion = s.expansion;
         self.length_race_clobber = s.length_race_clobber;
         self.refresh_timer_min();
+        self.refresh_next_event();
     }
 
     /// Recompute [`Self::timer_min_deadline`] from the channel timers.
@@ -183,8 +193,10 @@ impl Apu {
             tick_count: 0,
             length_race_clobber: [false; 4],
             timer_min_deadline: 0,
+            next_event: 0,
         };
         apu.refresh_timer_min();
+        apu.refresh_next_event();
         apu
     }
 
@@ -214,6 +226,7 @@ impl Apu {
         // and IRQ inhibit bit rather than synthesizing a new value here.
         self.frame_sequencer.reset();
         self.refresh_timer_min();
+        self.refresh_next_event();
     }
 
     /// Hard reset (power cycle): every channel returns to its power-up
@@ -234,12 +247,30 @@ impl Apu {
         self.tick_count = 0;
         self.length_race_clobber = [false; 4];
         self.refresh_timer_min();
+        self.refresh_next_event();
     }
 
     #[inline(always)]
     pub(crate) fn tick(&mut self) {
-        self.length_race_clobber = [false; 4];
         self.tick_count = self.tick_count.wrapping_add(1);
+        // The sample phase advances every cycle (two compares), so a
+        // crossing is caught on its exact cycle; the rest of the APU body
+        // only runs when an event is due.
+        self.mixer.advance_one();
+        if self.mixer.sample_due() || self.tick_count >= self.next_event {
+            self.tick_event();
+        } else if self.tick_count >= self.timer_min_deadline {
+            // Channel timers stay on their own gate: their deadlines are
+            // the dense events (high-pitch channels), so running them here
+            // keeps the event path out of that common case entirely.
+            self.tick_channels();
+        }
+    }
+
+    /// One APU tick at an event: the full per-cycle body, unchanged from
+    /// the always-on version, then the next-event recompute.
+    fn tick_event(&mut self) {
+        self.length_race_clobber = [false; 4];
         let now = self.tick_count;
         self.frame_sequencer.tick_timer(now);
         self.frame_sequencer.tick(now);
@@ -247,18 +278,57 @@ impl Apu {
         // deadline lies ahead (see `timer_min_deadline`). Firing ticks
         // recompute the min inline, so the gate stays exact.
         if now >= self.timer_min_deadline {
-            self.triangle.tick_timer(now);
-            self.pulse1.tick_timer(now);
-            self.pulse2.tick_timer(now);
-            self.noise.tick_timer(now);
-            self.dmc.tick_timer(now);
-            self.refresh_timer_min();
+            self.tick_channels();
         }
 
         if let Some(step) = self.frame_sequencer.output_latch {
             self.service_latched_step(step);
         }
-        self.emit_samples();
+        while self.mixer.sample_due() {
+            self.mixer.take_sample();
+            let (p1, p2, t, n, d, expansion) = (
+                self.pulse1.output(),
+                self.pulse2.output(),
+                self.triangle.output(),
+                self.noise.output(),
+                self.dmc.output(),
+                self.expansion,
+            );
+            let sample = self.mixer.mix_sample(
+                p1 as u16 + p2 as u16 + expansion.pulse1 as u16 + expansion.pulse2 as u16,
+                t,
+                n,
+                d,
+                expansion.pcm,
+            );
+            self.audio_buffer.push(sample);
+        }
+        self.refresh_next_event();
+    }
+
+    /// The five channel rate timers plus the min recompute.
+    #[inline(always)]
+    fn tick_channels(&mut self) {
+        let now = self.tick_count;
+        self.triangle.tick_timer(now);
+        self.pulse1.tick_timer(now);
+        self.pulse2.tick_timer(now);
+        self.noise.tick_timer(now);
+        self.dmc.tick_timer(now);
+        self.refresh_timer_min();
+    }
+
+    /// Recompute [`Self::next_event`] from the frame-sequencer trigger (and
+    /// any live one-cycle bookkeeping).
+    fn refresh_next_event(&mut self) {
+        let mut next = self.frame_sequencer.next_trigger_at();
+        // These are short countdowns (or one-cycle flags) consumed one tick
+        // at a time: force a full tick per cycle while any is live so their
+        // per-cycle decrements stay exact.
+        if self.frame_sequencer.has_urgent_work() || self.length_race_clobber != [false; 4] {
+            next = next.min(self.tick_count.wrapping_add(1));
+        }
+        self.next_event = next;
     }
 
     pub(crate) fn request_irq(&self) -> bool {
@@ -372,6 +442,9 @@ impl Apu {
             }
             _ => {}
         }
+        // A write can move a deadline earlier (pending $4017 landing, length
+        // race flags, channel periods), so reschedule before the next tick.
+        self.refresh_next_event();
     }
 
     fn status_byte(&self) -> u8 {
@@ -432,23 +505,6 @@ impl Apu {
     /// CPU cycle by the MCU ahead of `tick`; defaults to silence.
     pub(super) fn set_expansion_mix(&mut self, mix: ExpansionMix) {
         self.expansion = mix;
-    }
-
-    #[inline]
-    fn emit_samples(&mut self) {
-        self.mixer.emit_samples(
-            || {
-                (
-                    self.pulse1.output(),
-                    self.pulse2.output(),
-                    self.triangle.output(),
-                    self.noise.output(),
-                    self.dmc.output(),
-                    self.expansion,
-                )
-            },
-            |sample| self.audio_buffer.push(sample),
-        );
     }
 }
 

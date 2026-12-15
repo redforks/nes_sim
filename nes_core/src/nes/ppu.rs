@@ -1249,6 +1249,15 @@ impl Ppu {
         if let Some(levels) = self.tick_3_visible_pixels(cartridge) {
             return levels;
         }
+        self.tick_3_slow(cartridge)
+    }
+
+    /// Per-dot fallback of [`Self::tick_3`], outlined so the fast path keeps
+    /// a small frame: inlining the whole per-dot body into `tick_3` forced
+    /// every call (including the common pixel group) through its
+    /// callee-saved prologue.
+    #[inline(never)]
+    fn tick_3_slow(&mut self, cartridge: &mut Cartridge) -> u8 {
         // Bitmask instead of `[bool; 3]`: the levels stay in one register
         // instead of a stack slot written and reloaded around the loop.
         let mut levels = 0u8;
@@ -1277,12 +1286,15 @@ impl Ppu {
     fn tick_3_visible_pixels(&mut self, cartridge: &mut Cartridge) -> Option<u8> {
         let dot = self.timing.dot;
         let scanline = self.timing.scanline;
-        // `2..=253` as one unsigned compare instead of a range check.
-        if scanline >= 240 || dot.wrapping_sub(2) > 251 {
+        // Ordered so the common case is two predictable compares: visible
+        // scanline first, then the pixel-output dot window `2..=253`. The old
+        // branchless `wrapping_sub` form compiled to a setcc chain whose
+        // guard cost showed up as ~10% of `tick_3` samples.
+        if scanline >= 240 || dot < 2 || dot > 253 {
             return None;
         }
         // Groups 63-65 contain dot 65 (sprite-eval begin).
-        if dot <= 65 && dot + 2 >= 65 {
+        if dot.wrapping_sub(63) <= 2 {
             return None;
         }
         let mask_bits = self.registers.mask.bits();
@@ -1311,31 +1323,48 @@ impl Ppu {
             && x0 >= 8
             && (mask_bits & PpuMask::SPRITE_ENABLED == 0
                 || !self.sprite.columns_may_hit(x0, 3, scanline as u8));
-        let mut index = scanline * VISIBLE_WIDTH + (dot - 1);
-        for offset in 0..3u16 {
-            let d = dot + offset;
-            if eval_active && d & 1 == 1 {
-                self.sprite
-                    .step_sprite_overflow_eval(scanline, ctrl, &self.oam);
-            }
-            if batch {
-                let x = (d - 1) as u8;
-                if self.tile_cache.col >= 8 {
-                    self.fill_tile_cache(x, cartridge, mask_bits);
+        // `batch` is invariant across the group, so hoist it out of the loop:
+        // the background-only body runs without a per-dot branch. The tile
+        // cache fields live in locals across the three dots and are written
+        // back once (or on a refill), so each pixel costs register ops
+        // instead of three loads plus three stores of the same fields.
+        if batch {
+            let mut col = self.tile_cache.col;
+            let mut pat = self.tile_cache.pat;
+            let mut palette_base = self.tile_cache.palette_base;
+            let mut dst = unsafe {
+                self.palette_index_buffer
+                    .as_mut_ptr()
+                    .add((scanline * VISIBLE_WIDTH + (dot - 1)) as usize)
+            };
+            for offset in 0..3u16 {
+                let d = dot + offset;
+                if eval_active && d & 1 == 1 {
+                    self.sprite
+                        .step_sprite_overflow_eval(scanline, ctrl, &self.oam);
                 }
-                let (palette_base, color_idx) = self.tile_cache.consume();
+                if col >= 8 {
+                    self.tile_cache.col = col;
+                    self.fill_tile_cache((d - 1) as u8, cartridge, mask_bits);
+                    col = self.tile_cache.col;
+                    pat = self.tile_cache.pat;
+                    palette_base = self.tile_cache.palette_base;
+                }
+                let color_idx = pat[(col & 7) as usize];
+                col += 1;
                 let color = self
                     .palette
                     .get_background_color_index_base(palette_base, color_idx);
-                // SAFETY: `index` walks the same three slots as the
-                // per-pixel store, all inside the 256x240 buffer.
+                // SAFETY: `dst` walks the same three slots as the per-pixel
+                // store, all inside the 256x240 buffer.
                 unsafe {
-                    *self.palette_index_buffer.get_unchecked_mut(index as usize) = color;
+                    *dst = color;
+                    dst = dst.add(1);
                 }
-                index += 1;
-            } else {
-                self.render_and_store_pixel(cartridge, mask_bits, ctrl, (d - 1) as u8, scanline, d);
             }
+            self.tile_cache.col = col;
+        } else {
+            self.render_3_exact(cartridge, mask_bits, ctrl, dot, scanline, eval_active);
         }
         self.timing.dot = dot + 3;
         self.cycle += 3;
@@ -1343,6 +1372,29 @@ impl Ppu {
         // read can run before the group returns.
         self.sprite.update_ctrl_status(&mut self.registers.status);
         Some(if self.nmi_line() { 0b111 } else { 0 })
+    }
+
+    /// Exact per-pixel fallback of the 3-dot group (sprite-covered columns,
+    /// the leftmost eight pixels). Outlined out of the fast path so its
+    /// inlined pixel machinery does not inflate the fast path's frame.
+    #[inline(never)]
+    fn render_3_exact(
+        &mut self,
+        cartridge: &mut Cartridge,
+        mask_bits: u8,
+        ctrl: PpuCtrl,
+        dot: u16,
+        scanline: u16,
+        eval_active: bool,
+    ) {
+        for offset in 0..3u16 {
+            let d = dot + offset;
+            if eval_active && d & 1 == 1 {
+                self.sprite
+                    .step_sprite_overflow_eval(scanline, ctrl, &self.oam);
+            }
+            self.render_and_store_pixel(cartridge, mask_bits, ctrl, (d - 1) as u8, scanline, d);
+        }
     }
 
     /// One PPU dot. The frame loop batches three through [`Self::tick_3`];

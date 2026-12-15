@@ -82,8 +82,12 @@ pub(super) struct FrameSequencer {
     /// the mode's schedule table. Lets [`Self::tick_timer`] pay one compare
     /// per cycle instead of two nested matches; derived from `(mode,
     /// cpu_cycles)`, never serialized (recomputed on restore/mode change).
-    next_trigger: u32,
     next_idx: u8,
+    /// `divider_epoch + next schedule entry`: the absolute APU tick count at
+    /// which the next scheduled step fires. Derived from the divider, epoch,
+    /// mode and index (kept in sync by every write to them); the per-cycle
+    /// compare is one load and one compare instead of a subtract plus compare.
+    next_trigger_at: u64,
     frame_interrupt_inhibit: bool,
     /// A buffered `$4017` write and the CPU cycles left before it lands.
     pending_mode: Option<(FrameSequencerBits, u8)>,
@@ -202,8 +206,8 @@ impl Default for FrameSequencer {
             frame_interrupt: false,
             block: 0,
             divider_epoch: 0,
-            next_trigger: FOUR_SCHEDULE[0],
             next_idx: 0,
+            next_trigger_at: FOUR_SCHEDULE[0] as u64,
             output_latch: Default::default(),
             frame_interrupt_inhibit: false,
             pending_mode: None,
@@ -255,8 +259,8 @@ impl FrameSequencer {
     #[cold]
     fn resync_after(&mut self, divider: u32) {
         let (at, idx) = Self::schedule_after(self.mode, divider);
-        self.next_trigger = at;
         self.next_idx = idx;
+        self.next_trigger_at = self.divider_epoch.wrapping_add(at as u64);
     }
 
     /// [`Self::resync_after`] at the current divider value.
@@ -304,7 +308,9 @@ impl FrameSequencer {
             FrameSequencerMode::FourStep => &FOUR_SCHEDULE,
             FrameSequencerMode::FiveStep => &FIVE_SCHEDULE,
         };
-        self.next_trigger = table[self.next_idx as usize];
+        self.next_trigger_at = self
+            .divider_epoch
+            .wrapping_add(table[self.next_idx as usize] as u64);
     }
 
     /// Advance the frame-counter divider by one CPU cycle. Called once per
@@ -315,9 +321,23 @@ impl FrameSequencer {
     /// only the trigger compare remains on the hot path.
     #[inline(always)]
     pub(super) fn tick_timer(&mut self, now: u64) {
-        if now.wrapping_sub(self.divider_epoch) as u32 == self.next_trigger {
+        if now == self.next_trigger_at {
             self.fire_scheduled(now);
         }
+    }
+
+    /// Absolute APU tick of the next scheduled frame-counter step.
+    #[inline(always)]
+    pub(super) fn next_trigger_at(&self) -> u64 {
+        self.next_trigger_at
+    }
+
+    /// True while a short per-cycle countdown or a latched step is live;
+    /// the APU then runs its full body every tick so the decrements and the
+    /// latch service keep their one-per-cycle timing.
+    #[inline(always)]
+    pub(super) fn has_urgent_work(&self) -> bool {
+        self.block > 0 || self.pending_mode.is_some() || self.output_latch.is_some()
     }
 
     /// Applies a scheduled step: raises the IRQ flag, then clocks the units
