@@ -207,35 +207,46 @@ where
             let timing = self.bus.mcu().ppu_timing();
             (timing.scanline(), timing.dot())
         };
-        // No dot-0 work and no scanline wrap inside the 3-dot group.
-        if dot == 0 || dot > 337 {
-            return false;
-        }
         // Visible lines (the common case) fail fast unless in hblank
         // (257–340); idle lines (240, 242–260) qualify anywhere.
         // Pre-render stays slow (304/338 reloads + odd skip); lines
         // 241/261 carry the vblank transitions.
+        // Ordering matters: the pixel dots below 257 are the bulk of the
+        // frame, so their rejection is the first test. The wrap/odd-start
+        // guard only follows on bands that can actually fold.
         if scanline < 240 {
             if dot < 257 {
                 return false;
             }
-        } else if scanline != 240 && scanline.wrapping_sub(242) > 18 {
-            return false;
+            // hblank fold: dot 257..=337. 338–340 would wrap inside the
+            // group, and dot 0 is already excluded above.
+            if dot > 337 {
+                return false;
+            }
+        } else {
+            if scanline != 240 && scanline.wrapping_sub(242) > 18 {
+                return false;
+            }
+            // No dot-0 work and no scanline wrap inside the 3-dot group.
+            // One wrapping range test covers both bounds (`dot` is 0..=340).
+            if dot.wrapping_sub(1) > 336 {
+                return false;
+            }
         }
         // Mapper dot-hooks (A12 filtering, scanline bookkeeping) make
         // every dot observable: only fold for boards without them. All
-        // bench ROMs (NROM/UxROM) qualify.
-        {
-            let cartridge = self.bus.mcu().cartridge();
-            if cartridge.wants_vram_notify() || cartridge.wants_ppu_tick() {
-                return false;
-            }
+        // bench ROMs (NROM/UxROM) qualify. The PPU caches both cartridge
+        // capabilities at construction, so this is one field read.
+        if self.bus.mcu().ppu().has_ppu_hooks() {
+            return false;
         }
         // Hblank dot-257 side effects (OAMADDR clear + horizontal reload)
         // only exist when rendering is on (`tick_fetch_notify` is gated
         // on it); idle lines never run the fetch path. Rendering-off
         // hblank dots advance only.
-        let hblank_257 = scanline < 240 && dot == 257 && self.bus.mcu().ppu().rendering_enabled();
+        // Dot 257 first: it is the rare case, so the common quiet dot
+        // never pays the scanline/mask reads.
+        let hblank_257 = dot == 257 && scanline < 240 && self.bus.mcu().ppu().rendering_enabled();
         let (nmi, nmi_moved) = {
             let mcu = self.bus.mcu_mut();
             mcu.ppu_mut().tick_quiet_3(hblank_257);
