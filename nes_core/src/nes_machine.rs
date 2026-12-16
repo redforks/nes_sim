@@ -156,14 +156,30 @@ where
         // Quiet path: three PPU dots with no per-dot work (idle lines,
         // visible hblank on hook-free boards) fold into one PPU call; the
         // tail below is shared with the slow path.
-        if self.tick_quiet_cycle() {
-            return self.tick_quiet_tail();
+        let base = self.bus.clock();
+        if !self.tick_quiet_cycle() {
+            self.tick_ppu_slow(base);
         }
+        // Both PPU paths leave the bus clock at `base`: stage base+2 for
+        // the tail in one store (dot C reads `bus.clock()`), then advance
+        // past dot C.
+        let clock = SystemClock::from_cycles(base.cycles().wrapping_add(2));
+        self.bus.set_clock(clock);
+        let control = self.tick_tail(clock);
+        self.bus.advance();
+        control
+    }
+
+    /// Slow PPU path of [`Self::tick`]: batch all three PPU dots into one
+    /// cross-object call (`tick_ppu_3` returns the /NMI level after each
+    /// tick), so the per-dot publishes see the same values in the same
+    /// order as three single-dot ticks — at one third of the call cost.
+    #[inline]
+    fn tick_ppu_slow(&mut self, base: SystemClock) {
         // Slow cycle: batch all three PPU dots into one cross-object
         // call (`tick_ppu_3` returns the /NMI level after each tick), so
         // the per-dot publishes below see the same values in the same
         // order as three single-dot ticks — at one third of the call cost.
-        let base = self.bus.clock();
         let (nmi_levels, nmi_moved) = self.bus.mcu_mut().tick_ppu_3();
         // Bit `i` is the /NMI level after dot `i`.
         let nmi0 = nmi_levels & 1 != 0;
@@ -175,7 +191,6 @@ where
         // the tail (dot C reads `bus.clock()`), replacing two RMW
         // advances whose stored values nothing else observes.
         let clock2 = SystemClock::from_cycles(base.cycles().wrapping_add(2));
-        self.bus.set_clock(clock2);
         // Dots 1–2 only maintain the assertion stamp: skip while the line
         // is unchanged (see `Ppu::nmi_dirty`). The batch returns the OR of
         // the three per-tick flags — a refresh on a later tick only adds
@@ -187,9 +202,6 @@ where
             self.cpu.update_nmi_line(nmi_levels & 2 != 0, clock1, false);
             self.cpu.update_nmi_line(nmi_levels & 4 != 0, clock2, false);
         }
-        let control = self.tick_tail(clock2);
-        self.bus.advance();
-        control
     }
 
     /// Folded 3-dot PPU advance for stretches with no per-dot work.
@@ -267,23 +279,10 @@ where
         true
     }
 
-    /// Tail shared by the quiet path: third-dot clock, zapper/IRQ/APU/
-    /// DMA/CPU, final advance. Mirrors the slow path after its dot-C lines.
-    #[inline]
-    fn tick_quiet_tail(&mut self) -> ExecuteResult {
-        // `tick_quiet_cycle` left the bus clock at base; stage base+2
-        // for the tail in one store (see the slow path in `tick`).
-        let clock = SystemClock::from_cycles(self.bus.clock().cycles().wrapping_add(2));
-        self.bus.set_clock(clock);
-        let control = self.tick_tail(clock);
-        self.bus.advance();
-        control
-    }
-
     /// Post-dot work of the third CPU dot (IRQ sample, APU tick, DMA
     /// service, CPU tick). Shared by the slow path and the quiet-folded
     /// path; `clock` is the pre-dot-C bus clock in both.
-    #[inline]
+    #[inline(always)]
     fn tick_tail(&mut self, clock: SystemClock) -> ExecuteResult {
         // No reset-drain freeze gate is needed on this path. The only
         // states `reset()` drains in are already CPU-stalling: an in-flight
