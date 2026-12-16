@@ -213,7 +213,11 @@ impl Ppu {
         self.tile_cache.palette_base = s.tile_cache.palette_idx << 2;
         self.tile_cache.col = 8 - s.tile_cache.remaining;
         // Derived, never serialized: re-expand from the restored planes.
-        self.tile_cache.pat = expand_pat(s.tile_cache.bitplane_low, s.tile_cache.bitplane_high);
+        self.tile_cache.row = expand_row(
+            s.tile_cache.bitplane_low,
+            s.tile_cache.bitplane_high,
+            s.tile_cache.palette_idx << 2,
+        );
         self.background_anchor = s.background_anchor.map(|a| {
             BackgroundActivation::from_parts(
                 a.screen_x,
@@ -271,17 +275,20 @@ const FAST_PIXEL_DOT: [bool; 512] = {
     table
 };
 
-/// Expand both pattern planes into eight combined color slots: slot
-/// `i` holds `low_bit | high_bit << 1` for column `i`. Combining once
-/// at fill time makes the per-pixel path a single load.
-fn expand_pat(low: u8, high: u8) -> [u8; 8] {
+/// Expand both pattern planes into eight combined color slots packed as
+/// one `u64` (slot `i` in byte `i`), with the tile's palette base OR'd into
+/// every column byte: no byte exceeds 15, so the OR cannot carry across a
+/// byte boundary. The pixel path consumes one byte per shift (`row as u8`,
+/// `row >>= 8`) instead of indexing a pattern array and OR-ing the base per
+/// pixel.
+fn expand_row(low: u8, high: u8, palette_base: u8) -> u64 {
     // Each expanded byte is 0 or 1, so shifting the high plane's
     // packed word left by one bit cannot carry across a byte
     // boundary: the bit shifted into byte `i` from byte `i - 1` is
     // that byte's `>> 7` term, always zero for a 0/1 byte. One OR
     // therefore combines both planes for all eight columns.
     let combined = EXPAND_PLANE[low as usize] | (EXPAND_PLANE[high as usize] << 1);
-    combined.to_le_bytes()
+    combined | (0x0101_0101_0101_0101 * u64::from(palette_base))
 }
 
 #[derive(Copy, Clone)]
@@ -298,10 +305,12 @@ struct TileCache {
     /// (`remaining = 8 - col`), so a saved exhausted cache restores
     /// exhausted.
     col: u8,
-    /// Per-column combined color indices, expanded at fill time
-    /// (see `expand_pat`). Derived, never serialized: rebuilt from
+    /// Per-column combined color indices with the palette base already
+    /// OR'd in, packed one column per byte (see `expand_row`): the pixel
+    /// path consumes it by shift instead of indexing a pattern array and
+    /// OR-ing the base per pixel. Derived, never serialized: rebuilt from
     /// the planes on restore.
-    pat: [u8; 8],
+    row: u64,
 }
 
 impl Default for TileCache {
@@ -314,7 +323,7 @@ impl Default for TileCache {
             bitplane_high: 0,
             palette_base: 0,
             col: 8,
-            pat: [0; 8],
+            row: 0,
         }
     }
 }
@@ -323,11 +332,12 @@ impl TileCache {
     #[inline]
     fn consume(&mut self) -> (u8, u8) {
         // `col` is `0..=7` by construction (`consume` only runs with
-        // `col < 8`); masking keeps the index in range without a
-        // panic branch on the per-pixel path.
-        let s = (self.col & 7) as usize;
+        // `col < 8`); masking keeps the shift in range without a panic
+        // branch on the per-pixel path. The row byte carries the palette
+        // base, so only the raw 2-bit color index is returned alongside.
+        let s = (self.col & 7) * 8;
         self.col += 1;
-        (self.palette_base, self.pat[s])
+        (self.palette_base, ((self.row >> s) as u8) & 0x03)
     }
 }
 
@@ -1268,6 +1278,7 @@ impl Ppu {
     /// guarantees all three dots avoid dot-0, scanline wrap, vblank
     /// events, and mapper dot-hooks, and replays the /NMI samples and bus
     /// advances itself — end state matches three `tick()` calls dot for dot.
+    #[inline]
     pub(crate) fn tick_quiet_3(&mut self, hblank_257: bool) {
         self.cycle += 3;
         // The overflow latch only moves one way here (sprite eval never
@@ -1388,41 +1399,59 @@ impl Ppu {
             && (mask_bits & PpuMask::SPRITE_ENABLED == 0
                 || !self.sprite.columns_3_may_hit(x0, scanline as u8));
         // `batch` is invariant across the group, so hoist it out of the loop:
-        // the background-only body runs without a per-dot branch. The tile
-        // cache fields live in locals across the three dots and are written
-        // back once (or on a refill), so each pixel costs register ops
-        // instead of three loads plus three stores of the same fields.
+        // the background-only body runs without a per-dot branch. The row and
+        // column live in locals across the three dots and are written back
+        // once (or on a refill), so each pixel costs register ops instead of
+        // three loads plus three stores of the same fields.
         if batch {
-            let mut col = self.tile_cache.col;
-            let mut pat = self.tile_cache.pat;
-            let mut palette_base = self.tile_cache.palette_base;
             let mut dst = unsafe {
                 self.palette_index_buffer
                     .as_mut_ptr()
                     .add((scanline * VISIBLE_WIDTH + (dot - 1)) as usize)
             };
-            for offset in 0..3u16 {
-                let d = dot + offset;
-                if col >= 8 {
-                    // No write-back needed: `fill_tile_cache` replaces the
-                    // whole cache, including `col`.
-                    self.fill_tile_cache((d - 1) as u8, cartridge, mask_bits);
-                    col = self.tile_cache.col;
-                    pat = self.tile_cache.pat;
-                    palette_base = self.tile_cache.palette_base;
+            let mut col = self.tile_cache.col;
+            if col >= 8 {
+                self.fill_tile_cache((dot - 1) as u8, cartridge, mask_bits);
+                col = self.tile_cache.col;
+            }
+            // Columns still live in `row`, shifted down to the next column
+            // to consume: one register each, no per-pixel index.
+            let mut row = self.tile_cache.row >> (col * 8);
+            if col + 3 <= 8 {
+                // Straight-line arm: the whole group stays inside one tile,
+                // so the usual five-of-eight columns pay no refill test at
+                // all. The row byte already carries the palette base, so the
+                // lookup is the bare `bg_lut` slot.
+                for _ in 0..3 {
+                    let color = self.palette.get_background_color_index_base(0, row as u8);
+                    row >>= 8;
+                    // SAFETY: `dst` walks the same three slots as the
+                    // per-pixel store, all inside the 256x240 buffer.
+                    unsafe {
+                        *dst = color;
+                        dst = dst.add(1);
+                    }
                 }
-                // SAFETY: `col & 7` is always below the 8-slot pattern row.
-                let color_idx = unsafe { *pat.get_unchecked((col & 7) as usize) };
-                col += 1;
-                let color = self
-                    .palette
-                    .get_background_color_index_base(palette_base, color_idx);
-                // SAFETY: `dst` walks the same three slots as the per-pixel
-                // store, all inside the 256x240 buffer.
-                unsafe {
-                    *dst = color;
-                    dst = dst.add(1);
+                col += 3;
+            } else {
+                // Boundary-crossing arm: at most one refill, then continue.
+                let mut remaining = 8 - col;
+                for offset in 0..3u16 {
+                    if remaining == 0 {
+                        self.fill_tile_cache((dot + offset - 1) as u8, cartridge, mask_bits);
+                        row = self.tile_cache.row >> (self.tile_cache.col * 8);
+                        remaining = 8 - self.tile_cache.col;
+                    }
+                    let color = self.palette.get_background_color_index_base(0, row as u8);
+                    row >>= 8;
+                    remaining -= 1;
+                    // SAFETY: as above.
+                    unsafe {
+                        *dst = color;
+                        dst = dst.add(1);
+                    }
                 }
+                col = 8 - remaining;
             }
             self.tile_cache.col = col;
         } else {
@@ -2136,12 +2165,13 @@ fn fetch_tile_data(
     let low_addr = background.pattern_base + u16::from(nt_byte) * 16;
     let (bitplane_low, bitplane_high) = cartridge.read_tile_low_high(low_addr, render);
 
+    let palette_base = palette_idx << 2;
     TileCache {
         bitplane_low,
         bitplane_high,
-        palette_base: palette_idx << 2,
+        palette_base,
         col: (world_x & 7) as u8,
-        pat: expand_pat(bitplane_low, bitplane_high),
+        row: expand_row(bitplane_low, bitplane_high, palette_base),
     }
 }
 
