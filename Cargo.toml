@@ -74,6 +74,8 @@ opt-level = 1
 [profile.release]
 # uncomment below to enable profile release build
 debug = 1
+lto = "fat"
+codegen-units = 1
 
 [profile.release-lto]
 inherits = "release"
