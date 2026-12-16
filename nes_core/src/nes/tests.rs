@@ -22,6 +22,7 @@ fn test_mcu_with(cartridge: Cartridge) -> NesMcu {
         apu: Apu::new(),
         oam_dma_pending: None,
         deferred_apu_writes: ArrayDeque::new(),
+        deferred_apu_due: u64::MAX,
         open_bus: 0,
     }
 }

@@ -1122,10 +1122,14 @@ impl Cpu {
         // instruction's final cycle (or a forced `request_detect_interrupt`
         // dot), so skip the `Microcode` discriminant match and flag loads
         // here where IPC matters most.
-        let need_detect = if let Some(v) = self.request_detect_interrupt.take() {
-            v
-        } else {
-            is_last_op
+        // Read without `Option::take`: taking stores `None` on every dot,
+        // but the request is rare, so only the `Some` arm writes back.
+        let need_detect = match self.request_detect_interrupt {
+            Some(v) => {
+                self.request_detect_interrupt = None;
+                v
+            }
+            None => is_last_op,
         };
         if !need_detect {
             return;

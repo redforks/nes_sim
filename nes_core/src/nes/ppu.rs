@@ -1354,7 +1354,31 @@ impl Ppu {
             return None;
         }
         let mask_bits = self.registers.mask.bits();
-        if mask_bits & PpuMask::RENDERING_ENABLED == 0 || self.ppu_hooks {
+        if mask_bits & PpuMask::RENDERING_ENABLED == 0 {
+            // Rendering off: every pixel is the disabled color, and no CPU
+            // write can land inside the group, so `vram_addr` cannot change
+            // between these three dots. Emit them in one go instead of
+            // three full per-dot dispatches. Boards with PPU dot hooks
+            // still need every dot observable.
+            if self.ppu_hooks {
+                return None;
+            }
+            let color = self.palette.disabled_color_index(self.registers.vram_addr);
+            let index = (scanline * VISIBLE_WIDTH + (dot - 1)) as usize;
+            // SAFETY: the group is dots 2..=253 of a visible scanline, so
+            // index..index+3 lies inside the 256x240 buffer.
+            unsafe {
+                let dst = self.palette_index_buffer.as_mut_ptr().add(index);
+                *dst = color;
+                *dst.add(1) = color;
+                *dst.add(2) = color;
+            }
+            self.timing.dot = dot + 3;
+            self.cycle += 3;
+            self.sprite.update_ctrl_status(&mut self.registers.status);
+            return Some(0);
+        }
+        if self.ppu_hooks {
             return None;
         }
 
