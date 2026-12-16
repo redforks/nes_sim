@@ -69,6 +69,9 @@ enum State {
 pub(crate) struct DmcDma {
     /// true after `.request()` method, and before dma finished
     state: State,
+    /// Derived mirror of `state != State::Inactive`: the per-CPU-cycle
+    /// `is_busy` probe reads one bool instead of matching the enum.
+    busy: bool,
     addr: u16,
     /// Address the halted CPU repeats on the bus during the halt/dummy
     /// cycles: the pending read's address, or the next fetch address when
@@ -88,7 +91,7 @@ impl DmcDma {
     /// When the CPU is frozen by DMA-halt semantics this stays true until
     /// the read cycle completes and the CPU is unfrozen.
     pub(crate) fn is_busy(&self) -> bool {
-        !matches!(self.state, State::Inactive)
+        self.busy
     }
 }
 /// Save-state mirror of [`State`]: the DMC DMA transfer phase plus the
@@ -159,6 +162,7 @@ impl DmcDma {
         };
         self.addr = s.addr;
         self.halt_bus_addr = s.halt_bus_addr;
+        self.busy = !matches!(self.state, State::Inactive);
     }
 }
 
@@ -187,6 +191,7 @@ impl DmcDma {
             State::Inactive => {
                 if let Some((dmc_dma_type, addr)) = mem.take_dmc_dma_request() {
                     self.addr = addr;
+                    self.busy = true;
                     if dmc_dma_type == DmcDmaType::Load {
                         self.state = State::DelayForLoad(1);
                     } else {
@@ -260,6 +265,7 @@ impl DmcDma {
             State::Unfreeze => {
                 cpu.unfreeze();
                 self.state = State::Inactive;
+                self.busy = false;
             }
         }
         false

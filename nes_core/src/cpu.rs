@@ -342,6 +342,11 @@ pub struct Cpu {
     irq_detector: IrqDetector,
     request_detect_interrupt: Option<bool>,
 
+    /// Status byte captured by the micro-ops that can rewrite the I flag
+    /// (CLI/SEI/PLP), consumed by the final-cycle IRQ poll. Kept only for
+    /// those ops so the common dot does not copy the status every cycle.
+    pre_irq_status: Option<u8>,
+
     /// `None` = normal; `Some` = frozen and/or halted (see [`FrozenReason`]).
     frozen_reason: Option<FrozenReason>,
 
@@ -571,6 +576,7 @@ impl Cpu {
         self.interrupt_detected = s.interrupt_detected;
         self.irq_detector.irq_input = s.irq_input;
         self.request_detect_interrupt = s.request_detect_interrupt;
+        self.pre_irq_status = None;
         self.frozen_reason = s
             .frozen_reason
             .and_then(|(frozen, halt)| FrozenReason::new(frozen, halt));
@@ -591,6 +597,7 @@ impl Cpu {
             nmi_detecteor: Default::default(),
             irq_detector: Default::default(),
             request_detect_interrupt: None,
+            pre_irq_status: None,
             ab: Register16::default(),
             db: 0,
             alu: 0,
@@ -971,6 +978,7 @@ impl Cpu {
         self.nmi_detecteor = Default::default();
         self.irq_detector = Default::default();
         self.request_detect_interrupt = None;
+        self.pre_irq_status = None;
 
         self.load_microcodes(&InterruptSequences::RESET);
         self.arm_interrupt_window(
@@ -1060,14 +1068,11 @@ impl Cpu {
             }
         };
 
-        let last_status = self.status;
-        let code = if let Some(code) = code {
+        if let Some(code) = code {
             code.exec(self, bus);
-            code
         } else {
             fetch_and_decode(self, bus);
-            Microcode::FetchAndDecode
-        };
+        }
         let instruction_complete = self.microcodes_empty();
         // Suppression applies while an interrupt window is armed:
         // owns the final-cycle poll. The queue drains exactly on the final
@@ -1077,7 +1082,7 @@ impl Cpu {
         if instruction_complete {
             self.active_interrupt_window = None;
         }
-        self.detect_interrupt(clock, is_last_op, last_status, code);
+        self.detect_interrupt(clock, is_last_op);
 
         if instruction_complete {
             let view = MachineView::new(self.snapshot(), bus.mcu(), clock);
@@ -1109,13 +1114,7 @@ impl Cpu {
     }
 
     #[inline]
-    fn detect_interrupt(
-        &mut self,
-        clock: SystemClock,
-        is_last_op: bool,
-        last_status: u8,
-        last_op: Microcode,
-    ) {
+    fn detect_interrupt(&mut self, clock: SystemClock, is_last_op: bool) {
         self.nmi_detecteor.detect_nmi();
         // Fast path: mid-instruction dots (the common case) only advance
         // the NMI sampler above. The IRQ line + I-flag poll runs on the
@@ -1124,6 +1123,12 @@ impl Cpu {
         // here where IPC matters most.
         // Read without `Option::take`: taking stores `None` on every dot,
         // but the request is rare, so only the `Some` arm writes back.
+        // CLI/SEI/PLP stash the pre-op status themselves (see
+        // `pre_irq_status`): their own write to the I flag must not enable
+        // or disable the IRQ taken at their final cycle (blargg
+        // cpu_interrupts_v2 1-cli_latency). Taking it here also clears it
+        // on every poll, so it never goes stale.
+        let pre_irq_status = self.pre_irq_status.take();
         let need_detect = match self.request_detect_interrupt {
             Some(v) => {
                 self.request_detect_interrupt = None;
@@ -1134,21 +1139,7 @@ impl Cpu {
         if !need_detect {
             return;
         }
-        // CLI/SEI/PLP are polled against the pre-cycle status: their own
-        // write to the I flag must not enable or disable the IRQ taken at
-        // their final cycle (blargg cpu_interrupts_v2 1-cli_latency).
-        let writes_interrupt_disable = matches!(
-            last_op,
-            Microcode::ClearFlag(Flag::InterruptDisabled)
-                | Microcode::SetFlag(Flag::InterruptDisabled)
-                | Microcode::Plp
-        );
-        let disabled = ((if writes_interrupt_disable {
-            last_status
-        } else {
-            self.status
-        }) & Flag::InterruptDisabled as u8)
-            != 0;
+        let disabled = (pre_irq_status.unwrap_or(self.status) & Flag::InterruptDisabled as u8) != 0;
         let irq_pending = self.irq_detector.detect_irq(disabled);
         // The standard poll fires on the instruction's final cycle —
         // suppressed on the final cycle of an interrupt sequence, whose

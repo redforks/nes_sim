@@ -265,8 +265,7 @@ fn nmi_pulse_dispatch_latency_runs_from_rising_edge() {
         }
         cpu.update_nmi_line((10..15).contains(&t), SystemClock(t), t % 3 == 0);
         if t % 3 == 2 {
-            let status = cpu.status();
-            cpu.detect_interrupt(SystemClock(t), true, status, Microcode::Nop);
+            cpu.detect_interrupt(SystemClock(t), true);
             if cpu.interrupt_detected != InterruptType::None {
                 latched_at = Some(t);
             }

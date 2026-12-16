@@ -1736,9 +1736,11 @@ impl Microcode {
             }
 
             Self::SetFlag(flag) => {
+                cpu.pre_irq_status = Some(cpu.status);
                 cpu.set_flag(flag, true);
             }
             Self::ClearFlag(flag) => {
+                cpu.pre_irq_status = Some(cpu.status);
                 cpu.set_flag(flag, false);
             }
 
@@ -1786,7 +1788,10 @@ impl Microcode {
             Self::LoadIrqPcL => cpu.load_irq_pcl(bus),
             Self::PushStatus { break_flag: true } => cpu.push_status(bus, true),
             Self::PushStatus { break_flag: false } => cpu.push_status(bus, false),
-            Self::Plp => cpu.plp(bus),
+            Self::Plp => {
+                cpu.pre_irq_status = Some(cpu.status);
+                cpu.plp(bus);
+            }
             Self::PopPcL => {
                 let low = cpu.pop_stack(bus);
                 cpu.pc.set_low(low);
