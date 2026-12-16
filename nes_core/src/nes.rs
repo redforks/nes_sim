@@ -38,6 +38,10 @@ pub struct NesMcu {
     /// per cycle max) and the tightest direct-API sequence queues 2, so
     /// the buffer never fills; the push site debug-asserts this.
     deferred_apu_writes: ArrayDeque<(u64, u16, u8), 2>,
+    /// Due cycle of the oldest deferred write (`u64::MAX` when none):
+    /// one load-and-compare per CPU cycle instead of probing the deque.
+    /// Derived from `deferred_apu_writes`, never serialized.
+    deferred_apu_due: u64,
 }
 
 /// Full [`NesMcu`] state for save-states (ticket #184) in core types.
@@ -97,6 +101,7 @@ impl NesMcu {
             oam_dma_pending: None,
             open_bus: 0,
             deferred_apu_writes: ArrayDeque::new(),
+            deferred_apu_due: u64::MAX,
         }
     }
 
@@ -113,6 +118,7 @@ impl NesMcu {
     pub(crate) fn reset(&mut self) {
         debug_assert!(self.oam_dma_pending.is_none());
         self.deferred_apu_writes.clear();
+        self.deferred_apu_due = u64::MAX;
         self.ppu.reset();
         self.apu.reset();
     }
@@ -133,6 +139,7 @@ impl NesMcu {
         self.controller.reset_hard();
         self.oam_dma_pending = None;
         self.deferred_apu_writes.clear();
+        self.deferred_apu_due = u64::MAX;
         self.open_bus = 0;
     }
 
@@ -206,11 +213,17 @@ impl NesMcu {
             self.apu.set_expansion_mix(expansion);
         }
         self.apu.tick();
-        if let Some(&(at, address, value)) = self.deferred_apu_writes.front()
-            && at <= clock.cycles()
-        {
-            self.deferred_apu_writes.pop_front();
-            self.apu.write(address, value, clock);
+        if clock.cycles() >= self.deferred_apu_due {
+            if let Some(&(at, address, value)) = self.deferred_apu_writes.front()
+                && at <= clock.cycles()
+            {
+                self.deferred_apu_writes.pop_front();
+                self.apu.write(address, value, clock);
+                self.deferred_apu_due = self
+                    .deferred_apu_writes
+                    .front()
+                    .map_or(u64::MAX, |write| write.0);
+            }
         }
     }
 
@@ -331,6 +344,10 @@ impl NesMcu {
         for w in &s.deferred_apu_writes {
             let _ = self.deferred_apu_writes.push_back(*w);
         }
+        self.deferred_apu_due = self
+            .deferred_apu_writes
+            .front()
+            .map_or(u64::MAX, |write| write.0);
     }
 
     pub fn apu(&self) -> &Apu {
@@ -408,9 +425,11 @@ impl NesMcu {
                     // tightest direct-API sequence queues 2. Louder than a
                     // silent `.ok()` drop if that ever stops holding.
                     debug_assert!(self.deferred_apu_writes.len() < 2);
+                    let at = clock.cycles() + 3;
                     self.deferred_apu_writes
-                        .push_back((clock.cycles() + 3, address, value))
+                        .push_back((at, address, value))
                         .ok();
+                    self.deferred_apu_due = self.deferred_apu_due.min(at);
                 }
                 _ => self.apu.write(address, value, clock),
             },
