@@ -42,6 +42,10 @@ pub struct NesMcu {
     /// one load-and-compare per CPU cycle instead of probing the deque.
     /// Derived from `deferred_apu_writes`, never serialized.
     deferred_apu_due: u64,
+    /// Cached `cartridge.want_tick_audio()`: the cartridge only changes on a
+    /// hard reset, so the per-CPU-cycle APU tick reads one bool instead of
+    /// chasing cartridge capabilities.
+    tick_audio: bool,
 }
 
 /// Full [`NesMcu`] state for save-states (ticket #184) in core types.
@@ -89,6 +93,7 @@ impl NesMcu {
         irq_override: Mmc3IrqOverride,
     ) -> Self {
         let cartridge = mapper::create_cartridge_with_mmc3_irq_override(file, irq_override);
+        let tick_audio = cartridge.want_tick_audio();
         let mut ppu = Ppu::new();
         ppu.set_cartridge_hooks(cartridge.wants_ppu_tick(), cartridge.wants_vram_notify());
 
@@ -102,6 +107,7 @@ impl NesMcu {
             open_bus: 0,
             deferred_apu_writes: ArrayDeque::new(),
             deferred_apu_due: u64::MAX,
+            tick_audio,
         }
     }
 
@@ -133,6 +139,7 @@ impl NesMcu {
     /// `DmaBus` without ticking. OAM pending is cleared, not asserted on.
     pub(super) fn reset_hard(&mut self, file: &INesFile, irq_override: Mmc3IrqOverride) {
         self.cartridge = mapper::create_cartridge_with_mmc3_irq_override(file, irq_override);
+        self.tick_audio = self.cartridge.want_tick_audio();
         self.lower_ram.reset_hard();
         self.ppu.reset_hard();
         self.apu.reset_hard();
@@ -208,7 +215,7 @@ impl NesMcu {
         // Expansion audio (MMC5 `$5000-$5015`) advances on the same CPU
         // cycle and its levels reach the APU mixer before the tick emits:
         // silence (zeros) for boards without expansion audio.
-        if self.cartridge.want_tick_audio() {
+        if self.tick_audio {
             let expansion = self.cartridge.tick_audio();
             self.apu.set_expansion_mix(expansion);
         }

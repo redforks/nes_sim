@@ -14,6 +14,7 @@ fn test_mcu() -> NesMcu {
 }
 
 fn test_mcu_with(cartridge: Cartridge) -> NesMcu {
+    let tick_audio = cartridge.want_tick_audio();
     NesMcu {
         lower_ram: LowerRam::new(),
         ppu: Ppu::new(),
@@ -23,6 +24,7 @@ fn test_mcu_with(cartridge: Cartridge) -> NesMcu {
         oam_dma_pending: None,
         deferred_apu_writes: ArrayDeque::new(),
         deferred_apu_due: u64::MAX,
+        tick_audio,
         open_bus: 0,
     }
 }
