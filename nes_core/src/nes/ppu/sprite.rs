@@ -82,12 +82,12 @@ pub(super) struct SpriteManager {
     oam_copybuffer: u8,
 }
 
-fn sprite_in_range(y: u8, target_scanline: u16, sprite_height: u8) -> bool {
-    // sprite_y = target_scanline - (y + 1) as an integer in [-256, 261]:
-    // in range iff it lands in [0, sprite_height). The wrapping u16
-    // subtraction maps every negative value to >= 65280, above any sprite
-    // height (8 or 16), so one unsigned compare replaces the i16 casts.
-    target_scanline.wrapping_sub(1).wrapping_sub(u16::from(y)) < u16::from(sprite_height)
+fn sprite_in_range(y: u8, scanline: u16, sprite_height: u8) -> bool {
+    // sprite_y = (scanline + 1) - (y + 1) = scanline - y as an integer in
+    // [-256, 261]: in range iff it lands in [0, sprite_height). The wrapping
+    // u16 subtraction maps every negative value to >= 65280, above any
+    // sprite height (8 or 16), so one unsigned compare replaces the i16 casts.
+    scanline.wrapping_sub(u16::from(y)) < u16::from(sprite_height)
 }
 
 /// Save-state mirror of [`SpriteOverflowEvalMode`]: the tag plus the
@@ -312,38 +312,44 @@ impl SpriteManager {
         };
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn step_sprite_overflow_eval(&mut self, scanline: u16, ctrl: PpuCtrl, oam: &Oam) {
-        fn target_scanline(scanline: u16) -> u16 {
-            scanline + 1
-        }
+        self.step_sprite_overflow_eval_steps(scanline, ctrl.sprite_height(), oam, 1);
+    }
 
-        match self.sprite_overflow_eval.mode {
-            SpriteOverflowEvalMode::Idle | SpriteOverflowEvalMode::Done => {}
-            SpriteOverflowEvalMode::ScanY => {
+    /// Advance sprite evaluation by `steps` odd PPU dots (at most 2). The
+    /// common ScanY/CopySprite states are dispatched with direct branches;
+    /// the remaining modes are outlined so the hot path carries no jump
+    /// table on the mode enum.
+    #[inline(always)]
+    pub(super) fn step_sprite_overflow_eval_steps(
+        &mut self,
+        scanline: u16,
+        sprite_height: u8,
+        oam: &Oam,
+        steps: u8,
+    ) {
+        debug_assert!(steps <= 2);
+        let mut remaining = steps;
+        while remaining > 0 {
+            remaining -= 1;
+            let mode = self.sprite_overflow_eval.mode;
+            if matches!(mode, SpriteOverflowEvalMode::ScanY) {
                 if self.sprite_overflow_eval.oam_index >= 64 {
                     self.sprite_overflow_eval.mode = SpriteOverflowEvalMode::Done;
-                    return;
+                    continue;
                 }
 
                 let y = oam.sprites[self.sprite_overflow_eval.effective_index() as usize].y;
                 // Odd-cycle primary-OAM read lands on the internal bus: a $2004
                 // read during dots 65-256 observes this copy buffer.
                 self.oam_copybuffer = y;
-                if sprite_in_range(y, target_scanline(scanline), ctrl.sprite_height()) {
-                    if self.next_scanline_oam.len() >= 8 {
-                        self.overflow_pending = true;
-                        self.sprite_overflow_eval.mode = SpriteOverflowEvalMode::Done;
-                    } else {
-                        self.sprite_overflow_eval.pending_sprite_bytes[0] = y;
-                        self.sprite_overflow_eval.mode =
-                            SpriteOverflowEvalMode::CopySprite { remaining_bytes: 3 };
-                    }
+                if sprite_in_range(y, scanline, sprite_height) {
+                    self.start_copy_sprite(y);
                 } else {
                     self.sprite_overflow_eval.oam_index += 1;
                 }
-            }
-            SpriteOverflowEvalMode::CopySprite { remaining_bytes } => {
+            } else if let SpriteOverflowEvalMode::CopySprite { remaining_bytes } = mode {
                 let oam_index = self.sprite_overflow_eval.effective_index();
                 let byte_offset = 4 - remaining_bytes;
                 let oam_byte = oam.get_byte(oam_index * 4 + byte_offset);
@@ -356,22 +362,50 @@ impl SpriteManager {
                         remaining_bytes: remaining_bytes - 1,
                     };
                 } else {
-                    let sprite = bytemuck::cast::<[u8; 4], Sprite>(
-                        self.sprite_overflow_eval.pending_sprite_bytes,
-                    );
-                    self.next_scanline_oam.push(sprite);
-                    if self.sprite_overflow_eval.effective_index() == 0 {
-                        self.next_zero_sprite = Some(sprite);
-                    }
-                    self.sprite_overflow_eval.oam_index += 1;
-                    self.sprite_overflow_eval.byte_index = 0;
-                    self.sprite_overflow_eval.mode = if self.next_scanline_oam.len() >= 8 {
-                        SpriteOverflowEvalMode::OverflowSearchDelay
-                    } else {
-                        SpriteOverflowEvalMode::ScanY
-                    };
+                    self.finish_copied_sprite(oam_index);
                 }
+            } else {
+                self.step_sprite_overflow_eval_rare(scanline, sprite_height, oam);
             }
+        }
+    }
+
+    #[inline]
+    fn start_copy_sprite(&mut self, y: u8) {
+        if self.next_scanline_oam.len() >= 8 {
+            self.overflow_pending = true;
+            self.sprite_overflow_eval.mode = SpriteOverflowEvalMode::Done;
+        } else {
+            self.sprite_overflow_eval.pending_sprite_bytes[0] = y;
+            self.sprite_overflow_eval.mode =
+                SpriteOverflowEvalMode::CopySprite { remaining_bytes: 3 };
+        }
+    }
+
+    #[inline]
+    fn finish_copied_sprite(&mut self, oam_index: u8) {
+        let sprite =
+            bytemuck::cast::<[u8; 4], Sprite>(self.sprite_overflow_eval.pending_sprite_bytes);
+        self.next_scanline_oam.push(sprite);
+        if oam_index == 0 {
+            self.next_zero_sprite = Some(sprite);
+        }
+        self.sprite_overflow_eval.oam_index += 1;
+        self.sprite_overflow_eval.byte_index = 0;
+        self.sprite_overflow_eval.mode = if self.next_scanline_oam.len() >= 8 {
+            SpriteOverflowEvalMode::OverflowSearchDelay
+        } else {
+            SpriteOverflowEvalMode::ScanY
+        };
+    }
+
+    /// Idle/Done/overflow-search arms of the sprite-eval state machine.
+    /// Outlined so the hot ScanY/CopySprite path carries no jump table.
+    #[cold]
+    #[inline(never)]
+    fn step_sprite_overflow_eval_rare(&mut self, scanline: u16, sprite_height: u8, oam: &Oam) {
+        match self.sprite_overflow_eval.mode {
+            SpriteOverflowEvalMode::Idle | SpriteOverflowEvalMode::Done => {}
             SpriteOverflowEvalMode::OverflowSearchDelay => {
                 self.sprite_overflow_eval.mode = SpriteOverflowEvalMode::OverflowSearch;
             }
@@ -385,7 +419,7 @@ impl SpriteManager {
                     + self.sprite_overflow_eval.byte_index;
                 let y_byte = oam.get_byte(byte_idx);
                 self.oam_copybuffer = y_byte;
-                if sprite_in_range(y_byte, target_scanline(scanline), ctrl.sprite_height()) {
+                if sprite_in_range(y_byte, scanline, sprite_height) {
                     self.overflow_pending = true;
                     self.sprite_overflow_eval.mode = SpriteOverflowEvalMode::Done;
                 } else {
@@ -393,6 +427,9 @@ impl SpriteManager {
                     self.sprite_overflow_eval.byte_index =
                         (self.sprite_overflow_eval.byte_index + 1) & 0x03;
                 }
+            }
+            SpriteOverflowEvalMode::ScanY | SpriteOverflowEvalMode::CopySprite { .. } => {
+                unreachable!("hot sprite-eval modes are handled inline")
             }
         }
     }
