@@ -100,6 +100,14 @@ where
             .with_inner_size(PhysicalSize::new(
                 self.window_spec.width,
                 self.window_spec.height,
+            ))
+            .with_min_inner_size(PhysicalSize::new(
+                self.window_spec.width,
+                self.window_spec.height,
+            ))
+            .with_max_inner_size(PhysicalSize::new(
+                self.window_spec.width,
+                self.window_spec.height,
             ));
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
