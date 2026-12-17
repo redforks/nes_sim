@@ -342,6 +342,14 @@ impl NesRender {
         self.wgpu_frame = Some(sink);
     }
 
+    /// Whether a host-side consumer needs the flushed RGBA framebuffer:
+    /// recording or terminal output. The wgpu window alone does not, so it
+    /// can resolve the PPU's palette indices in its shader instead.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn needs_host_frame(&self) -> bool {
+        self.video_tx.is_some() || self.terminal.is_some()
+    }
+
     pub(crate) fn set_terminal(&mut self, mode: TerminalVideo) {
         if mode == TerminalVideo::Kitty
             && self.zoom > 1
@@ -502,6 +510,18 @@ pub(crate) fn load_overlay_icons_scaled(zoom: u8) -> Vec<OverlayIcon> {
 mod tests {
     use super::*;
     use crate::presentation::blank_frame;
+
+    /// Only host-side consumers need the flushed RGBA frame: the wgpu window
+    /// can resolve palette indices in its shader instead.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn only_recording_and_terminal_need_a_host_frame() {
+        let quiet = NesRender::new(None, 0, 4);
+        assert!(!quiet.needs_host_frame());
+        let (tx, _rx) = mpsc::channel();
+        let recording = NesRender::new(Some(tx), 0, 4);
+        assert!(recording.needs_host_frame());
+    }
 
     /// Interactive shape: no canvas, no recording sender. `finish` must
     /// present nothing and send nothing without panicking.

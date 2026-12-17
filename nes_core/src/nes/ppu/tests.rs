@@ -2817,6 +2817,71 @@ fn nmi_line_cache_follows_ctrl_write_and_status_read() {
     assert!(!ppu.nmi_line(), "$2002 read cleared vblank");
 }
 
+/// GPU palette conversion uses the same final-color table as the host flush:
+/// for every PPUMASK configuration and every palette index, the uploaded LUT
+/// entry equals the per-pixel resolution.
+#[test]
+fn final_color_lut_matches_the_per_pixel_resolution() {
+    let ppu = Ppu::new();
+    for mask in 0..=255u8 {
+        let config = PpuMask::from_bytes([mask]);
+        let lut = ppu.final_color_lut(mask);
+        for index in 0..64u8 {
+            assert_eq!(
+                lut[index as usize],
+                ppu.resolve_pixel(index, config).0,
+                "mask {mask:#04x} index {index}"
+            );
+        }
+    }
+}
+
+/// With GPU conversion selected the VBL set dot leaves the RGBA framebuffer
+/// untouched and keeps the palette indices and color splits readable for the
+/// front end.
+#[test]
+fn gpu_palette_conversion_skips_the_vblank_flush_and_keeps_splits() {
+    let mut ppu = Ppu::new();
+    let mut cart = Cartridge::test();
+    ppu.palette_index_buffer[3] = 0x15;
+    ppu.framebuffer[3] = Pixel::new(1, 2, 3);
+    ppu.color_splits.push(ColorSplit {
+        index: 3,
+        prior: PpuMask::from_bytes([0x30]),
+    });
+    ppu.registers.mask = PpuMask::from_bytes([0x1e]);
+    ppu.set_palette_convert_on_gpu(true);
+
+    flush_frame_at_vblank(&mut ppu, &mut cart);
+
+    assert_eq!(
+        ppu.framebuffer[3],
+        Pixel::new(1, 2, 3),
+        "GPU conversion must skip the host flush"
+    );
+    assert_eq!(ppu.palette_indices()[3], 0x15);
+    assert_eq!(ppu.color_splits().collect::<Vec<_>>(), vec![(3, 0x30)]);
+    // The final segment's mask is latched at the VBL set dot: a later $2001
+    // write (a split at the frame end) must not recolor the whole frame.
+    assert_eq!(ppu.final_segment_mask(), 0x1e);
+    ppu.registers.mask = PpuMask::from_bytes([0x00]);
+    assert_eq!(ppu.final_segment_mask(), 0x1e);
+}
+
+/// Without GPU conversion the same setup flushes normally: the framebuffer
+/// receives the resolved color and the splits are consumed.
+#[test]
+fn host_flush_still_runs_without_gpu_conversion() {
+    let mut ppu = Ppu::new();
+    let mut cart = Cartridge::test();
+    ppu.palette_index_buffer[0] = 0x0f;
+    let expected = ppu.resolve_pixel(0x0f, ppu.registers.mask).0;
+
+    flush_frame_at_vblank(&mut ppu, &mut cart);
+
+    assert_eq!(ppu.framebuffer[0].0, expected);
+}
+
 /// The column mask must pick the same pixel as the plain row scan for every
 /// column, including overlapping, flipped, transparent and screen-edge rows.
 #[test]

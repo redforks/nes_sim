@@ -623,7 +623,22 @@ pub struct Ppu {
     /// [`Self::flush_palette_index_buffer`]; splits recorded after the
     /// flush (during vblank/pre-render) are discarded at the next frame
     /// start, since the live mask already carries them into that frame.
+    /// With [`Self::set_palette_convert_on_gpu`] the VBL flush is skipped
+    /// and the splits stay readable through [`Self::color_splits`] until
+    /// the front end has converted the frame.
     color_splits: Vec<ColorSplit>,
+    /// When set, the host front end converts [`Self::palette_indices`] on
+    /// the GPU: the VBL set dot skips [`Self::flush_palette_index_buffer`]
+    /// and leaves the palette index buffer and color splits intact for the
+    /// front end to read. Host-only consumers (recording, terminal) need
+    /// the flushed RGBA framebuffer, so only the wgpu-only path sets this.
+    palette_convert_on_gpu: bool,
+    /// PPUMASK captured at the VBL set dot, i.e. the color configuration of
+    /// the final flush segment. A CPU write later in the same tick records a
+    /// split at the frame end (index 61,440) and changes the live mask, so a
+    /// GPU front end reading the live mask after `process_frame` would apply
+    /// the new mask to the whole frame; this latch keeps the frame's mask.
+    final_segment_mask: u8,
     /// Set when the PPU timing enters vblank (scanline 241, dot 1).
     /// This is a pure timing event, independent of the $2002 VBL flag
     /// (which `$2002` reads clear and the dot-0 race can suppress).
@@ -700,6 +715,8 @@ impl Ppu {
             ppudata_last_read: None,
             palette_index_buffer: Box::new([0; VISIBLE_WIDTH as usize * VISIBLE_HEIGHT as usize]),
             color_splits: Vec::new(),
+            palette_convert_on_gpu: false,
+            final_segment_mask: 0,
             vblank_entered: false,
             nmi_level: false,
             nmi_dirty: false,
@@ -727,6 +744,15 @@ impl Ppu {
 
     pub(crate) fn set_color_theme(&mut self, theme: ColorTheme) {
         self.color_theme = theme;
+    }
+
+    /// Select GPU palette conversion (host configuration, set before
+    /// running): when enabled, the VBL set dot keeps the palette index
+    /// buffer and color splits instead of flushing them into the RGBA
+    /// framebuffer. The wgpu front end converts them in its fragment shader;
+    /// every host-side consumer keeps the default flush.
+    pub fn set_palette_convert_on_gpu(&mut self, enabled: bool) {
+        self.palette_convert_on_gpu = enabled;
     }
 
     /// Soft reset (front-panel RESET button): the PPU keeps running
@@ -824,6 +850,43 @@ impl Ppu {
     #[inline]
     pub fn frame_pixels(&self) -> &[[u8; 4]] {
         bytemuck::cast_slice(&*self.framebuffer)
+    }
+
+    /// Flat palette-index buffer for the current frame: one 6-bit palette
+    /// entry per visible beam position, indexed by `y * 256 + x`. Valid at the
+    /// VBL boundary even when [`Self::set_palette_convert_on_gpu`] skipped the
+    /// RGBA flush; the GPU front end resolves these through
+    /// [`Self::final_color_lut`] and [`Self::color_splits`].
+    pub fn palette_indices(&self) -> &[u8] {
+        &self.palette_index_buffer[..]
+    }
+
+    /// PPUMASK latched at the VBL set dot: the color configuration of the
+    /// final flush segment. Use this (not [`Self::mask_bits`]) with
+    /// [`Self::color_splits`] when the host flush was skipped.
+    pub fn final_segment_mask(&self) -> u8 {
+        self.final_segment_mask
+    }
+
+    /// Mid-frame color changes in beam order as `(linear index, prior mask)`:
+    /// below `index` the frame uses `prior`, at/after it the next split's
+    /// `prior` (or [`Self::final_segment_mask`] for the final segment). Pair
+    /// with [`Self::final_color_lut`] to resolve a frame without the host flush.
+    pub fn color_splits(&self) -> impl Iterator<Item = (u16, u8)> + '_ {
+        self.color_splits
+            .iter()
+            .map(|split| (split.index, split.prior.bits()))
+    }
+
+    /// 64-entry RGBA final-color table for one PPUMASK configuration: exactly
+    /// the per-segment LUT the batch flush uses (grayscale, palette lookup and
+    /// emphasis folded together), for GPU palette conversion.
+    pub fn final_color_lut(&self, mask_bits: u8) -> [[u8; 4]; 64] {
+        let lut = batch_convert::build_final_color_lut(
+            &self.color_theme,
+            PpuMask::from_bytes([mask_bits]),
+        );
+        std::array::from_fn(|index| lut.words[index].0)
     }
 
     /// Read a single output pixel (for tests). Caller must guarantee bounds.
@@ -1252,8 +1315,12 @@ impl Ppu {
     fn tick_vertical_blank_dot_1(&mut self) {
         // Flush the whole frame's buffered palette indices into the
         // owned framebuffer (raster order), exactly once per frame,
-        // at the VBL set dot.
-        self.flush_palette_index_buffer();
+        // at the VBL set dot. The GPU front end resolves the indices in
+        // its shader instead, keeping the buffer and splits readable.
+        if !self.palette_convert_on_gpu {
+            self.flush_palette_index_buffer();
+        }
+        self.final_segment_mask = self.registers.mask.bits();
         self.vblank_entered = true;
         if !self.suppress_vblank_pending {
             self.registers.status.set_v_blank(true);
