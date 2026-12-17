@@ -5,20 +5,27 @@
 //! Pure translation is unit-testable without opening a window.
 
 use crate::frame_driver::Action;
+use crate::pad_key::PadKey;
 use nes_core::nes::controller::Button;
 use winit::keyboard::KeyCode;
 
 /// Physical key to NES pad button, matching [`crate::sdl::map_keycode_to_button`].
 pub fn button_for_key(code: KeyCode) -> Option<Button> {
+    pad_key_for_key(code).map(PadKey::button)
+}
+
+/// winit key names to the shared pad keys; the button table lives in
+/// [`crate::pad_key`] so this mapping cannot drift from the SDL one.
+fn pad_key_for_key(code: KeyCode) -> Option<PadKey> {
     match code {
-        KeyCode::KeyZ | KeyCode::KeyM => Some(Button::A),
-        KeyCode::KeyX | KeyCode::KeyW => Some(Button::B),
-        KeyCode::Space => Some(Button::Select),
-        KeyCode::Enter => Some(Button::Start),
-        KeyCode::ArrowUp | KeyCode::KeyE => Some(Button::Up),
-        KeyCode::ArrowDown | KeyCode::KeyJ => Some(Button::Down),
-        KeyCode::ArrowLeft | KeyCode::KeyQ => Some(Button::Left),
-        KeyCode::ArrowRight | KeyCode::KeyK => Some(Button::Right),
+        KeyCode::KeyZ | KeyCode::KeyM => Some(PadKey::A),
+        KeyCode::KeyX | KeyCode::KeyW => Some(PadKey::B),
+        KeyCode::Space => Some(PadKey::Select),
+        KeyCode::Enter => Some(PadKey::Start),
+        KeyCode::ArrowUp | KeyCode::KeyE => Some(PadKey::Up),
+        KeyCode::ArrowDown | KeyCode::KeyJ => Some(PadKey::Down),
+        KeyCode::ArrowLeft | KeyCode::KeyQ => Some(PadKey::Left),
+        KeyCode::ArrowRight | KeyCode::KeyK => Some(PadKey::Right),
         _ => None,
     }
 }
@@ -27,18 +34,17 @@ pub fn button_for_key(code: KeyCode) -> Option<Button> {
 /// them once; controller keys only act on the first press.
 pub fn keydown(code: KeyCode, repeat: bool) -> Option<Action> {
     match code {
-        KeyCode::Escape => (!repeat).then_some(Action::Quit),
+        KeyCode::Escape => Some(Action::KeyboardQuit {
+            repeat,
+            announce: false,
+        }),
         KeyCode::F2 => Some(Action::SoftReset { repeat }),
         KeyCode::F5 => Some(Action::SaveState { repeat }),
         KeyCode::F7 => Some(Action::LoadState { repeat }),
-        KeyCode::F4 => {
-            if repeat {
-                None
-            } else {
-                eprintln!(">> Quitting application");
-                Some(Action::Quit)
-            }
-        }
+        KeyCode::F4 => Some(Action::KeyboardQuit {
+            repeat,
+            announce: true,
+        }),
         _ => {
             if repeat {
                 return None;
@@ -57,12 +63,17 @@ pub fn keyup(code: KeyCode) -> Option<Action> {
 mod tests {
     use super::{keydown, keyup};
     use crate::frame_driver::{Action, InputSource, action_allowed, state_hotkey_arms_action};
-    use nes_core::nes::controller::Button;
     use winit::keyboard::KeyCode;
 
     #[test]
     fn hotkeys_translate_to_shared_actions() {
-        assert_eq!(keydown(KeyCode::Escape, false), Some(Action::Quit));
+        assert_eq!(
+            keydown(KeyCode::Escape, false),
+            Some(Action::KeyboardQuit {
+                repeat: false,
+                announce: false,
+            })
+        );
         assert_eq!(
             keydown(KeyCode::F2, false),
             Some(Action::SoftReset { repeat: false })
@@ -75,30 +86,49 @@ mod tests {
             keydown(KeyCode::F7, false),
             Some(Action::LoadState { repeat: false })
         );
-        assert_eq!(keydown(KeyCode::F4, false), Some(Action::Quit));
+        assert_eq!(
+            keydown(KeyCode::F4, false),
+            Some(Action::KeyboardQuit {
+                repeat: false,
+                announce: true,
+            })
+        );
     }
 
+    /// Both native translators go through the shared [`crate::pad_key`]
+    /// table, so equivalent SDL and winit key codes must agree.
+    #[cfg(feature = "sdl")]
     #[test]
     fn controller_keys_match_the_sdl_mapping() {
-        let expected = [
-            (KeyCode::KeyZ, Button::A),
-            (KeyCode::KeyM, Button::A),
-            (KeyCode::KeyX, Button::B),
-            (KeyCode::KeyW, Button::B),
-            (KeyCode::Space, Button::Select),
-            (KeyCode::Enter, Button::Start),
-            (KeyCode::ArrowUp, Button::Up),
-            (KeyCode::KeyE, Button::Up),
-            (KeyCode::ArrowDown, Button::Down),
-            (KeyCode::KeyJ, Button::Down),
-            (KeyCode::ArrowLeft, Button::Left),
-            (KeyCode::KeyQ, Button::Left),
-            (KeyCode::ArrowRight, Button::Right),
-            (KeyCode::KeyK, Button::Right),
+        use crate::sdl::map_keycode_to_button;
+        use sdl2::keyboard::Keycode;
+        let pairs = [
+            (KeyCode::KeyZ, Keycode::Z),
+            (KeyCode::KeyM, Keycode::M),
+            (KeyCode::KeyX, Keycode::X),
+            (KeyCode::KeyW, Keycode::W),
+            (KeyCode::Space, Keycode::Space),
+            (KeyCode::Enter, Keycode::Return),
+            (KeyCode::ArrowUp, Keycode::Up),
+            (KeyCode::KeyE, Keycode::E),
+            (KeyCode::ArrowDown, Keycode::Down),
+            (KeyCode::KeyJ, Keycode::J),
+            (KeyCode::ArrowLeft, Keycode::Left),
+            (KeyCode::KeyQ, Keycode::Q),
+            (KeyCode::ArrowRight, Keycode::Right),
+            (KeyCode::KeyK, Keycode::K),
         ];
-        for (code, button) in expected {
-            assert_eq!(keydown(code, false), Some(Action::PressButton(button)));
-            assert_eq!(keyup(code), Some(Action::ReleaseButton(button)));
+        for (winit_code, sdl_code) in pairs {
+            assert_eq!(
+                keydown(winit_code, false),
+                map_keycode_to_button(sdl_code).map(Action::PressButton),
+                "press {winit_code:?} vs {sdl_code:?}"
+            );
+            assert_eq!(
+                keyup(winit_code),
+                map_keycode_to_button(sdl_code).map(Action::ReleaseButton),
+                "release {winit_code:?} vs {sdl_code:?}"
+            );
         }
         assert_eq!(keydown(KeyCode::KeyA, false), None);
         assert_eq!(keyup(KeyCode::KeyA), None);
@@ -118,8 +148,20 @@ mod tests {
             keydown(KeyCode::F2, true),
             Some(Action::SoftReset { repeat: true })
         );
-        assert_eq!(keydown(KeyCode::Escape, true), None);
-        assert_eq!(keydown(KeyCode::F4, true), None);
+        assert_eq!(
+            keydown(KeyCode::Escape, true),
+            Some(Action::KeyboardQuit {
+                repeat: true,
+                announce: false,
+            })
+        );
+        assert_eq!(
+            keydown(KeyCode::F4, true),
+            Some(Action::KeyboardQuit {
+                repeat: true,
+                announce: true,
+            })
+        );
         assert_eq!(keydown(KeyCode::KeyZ, true), None);
     }
 
@@ -162,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn movie_mode_filters_every_translated_action_except_quit() {
+    fn movie_mode_filters_every_translated_action_except_window_close() {
         let interactive = InputSource::Interactive;
         let movie = InputSource::Movie {
             logs: Vec::new().into_boxed_slice(),

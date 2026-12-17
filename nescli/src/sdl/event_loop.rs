@@ -122,18 +122,17 @@ fn translate_event(event: Event) -> Option<Action> {
 #[cfg(feature = "sdl")]
 fn translate_keydown(keycode: Keycode, repeat: bool) -> Option<Action> {
     match keycode {
-        Keycode::Escape => (!repeat).then_some(Action::Quit),
+        Keycode::Escape => Some(Action::KeyboardQuit {
+            repeat,
+            announce: false,
+        }),
         Keycode::F2 => Some(Action::SoftReset { repeat }),
         Keycode::F5 => Some(Action::SaveState { repeat }),
         Keycode::F7 => Some(Action::LoadState { repeat }),
-        Keycode::F4 => {
-            if !repeat {
-                eprintln!(">> Quitting application");
-                Some(Action::Quit)
-            } else {
-                None
-            }
-        }
+        Keycode::F4 => Some(Action::KeyboardQuit {
+            repeat,
+            announce: true,
+        }),
         _ => {
             if repeat {
                 return None;
@@ -153,7 +152,10 @@ mod tests {
     fn hotkeys_translate_to_shared_actions() {
         assert_eq!(
             translate_keydown(Keycode::Escape, false),
-            Some(Action::Quit)
+            Some(Action::KeyboardQuit {
+                repeat: false,
+                announce: false,
+            })
         );
         assert_eq!(
             translate_keydown(Keycode::F2, false),
@@ -167,7 +169,13 @@ mod tests {
             translate_keydown(Keycode::F7, false),
             Some(Action::LoadState { repeat: false })
         );
-        assert_eq!(translate_keydown(Keycode::F4, false), Some(Action::Quit));
+        assert_eq!(
+            translate_keydown(Keycode::F4, false),
+            Some(Action::KeyboardQuit {
+                repeat: false,
+                announce: true,
+            })
+        );
     }
 
     #[test]
@@ -197,7 +205,7 @@ mod tests {
 
     #[test]
     fn repeats_are_carried_only_for_hotkeys_the_driver_gates() {
-        // State hotkeys carry repeat so the driver can gate them; quit and
+        // State and quit hotkeys carry repeat so the driver can gate them;
         // controller keys never repeat.
         assert_eq!(
             translate_keydown(Keycode::F5, true),
@@ -211,8 +219,20 @@ mod tests {
             translate_keydown(Keycode::F2, true),
             Some(Action::SoftReset { repeat: true })
         );
-        assert_eq!(translate_keydown(Keycode::Escape, true), None);
-        assert_eq!(translate_keydown(Keycode::F4, true), None);
+        assert_eq!(
+            translate_keydown(Keycode::Escape, true),
+            Some(Action::KeyboardQuit {
+                repeat: true,
+                announce: false,
+            })
+        );
+        assert_eq!(
+            translate_keydown(Keycode::F4, true),
+            Some(Action::KeyboardQuit {
+                repeat: true,
+                announce: true,
+            })
+        );
         assert_eq!(translate_keydown(Keycode::Z, true), None);
     }
 }

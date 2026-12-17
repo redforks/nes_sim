@@ -6,11 +6,11 @@
 //! here it maps to `ControlFlow::WaitUntil` (throttled) or `ControlFlow::Poll`
 //! (unthrottled) instead of a sleeper.
 
-use super::{input, presenter::Presenter};
+use super::{FrameMailbox, input, presenter::Presenter};
 use crate::frame_driver::{Action, FrameDriver, FrameOutcome};
 use crate::sdl::{NesAudioDriver, WindowSpec, render::NesRender};
 use nes_core::{Plugin, nes::NesMcu, nes_machine::NesMachine};
-use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc, time::Instant};
+use std::{path::Path, sync::Arc, time::Instant};
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
@@ -34,7 +34,7 @@ where
     P: Plugin<NesMcu>,
 {
     let event_loop = EventLoop::new()?;
-    let frame_slot = Rc::new(RefCell::new(None));
+    let frame_slot = FrameMailbox::default();
     render.set_wgpu_frame_sink(frame_slot.clone());
     let mut app = WgpuApp {
         window: None,
@@ -66,7 +66,7 @@ where
     state_path: Option<&'a Path>,
     window_spec: WindowSpec,
     /// Filled by `NesRender` each frame and consumed here after the tick.
-    frame_slot: Rc<RefCell<Option<Vec<u8>>>>,
+    frame_slot: FrameMailbox,
     next_frame_at: Option<Instant>,
     finished: bool,
 }
