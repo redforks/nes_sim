@@ -233,9 +233,8 @@ fn emit_chunk(queue: &AudioQueueHandle, chunk: &[f32]) {
 impl NesAudioDriver {
     pub fn push_samples(&mut self, samples: &[f32]) {
         #[cfg(feature = "sdl")]
-        if self.queue.is_some() {
+        if let Some(queue) = self.queue.as_ref() {
             // Borrow once: queue outlives the closure call.
-            let queue = self.queue.as_ref().expect("checked above");
             self.chunker.push(samples, |chunk| emit_chunk(queue, chunk));
         }
         if self.audio_tx.is_some() {
@@ -245,8 +244,7 @@ impl NesAudioDriver {
 
     pub fn flush_frame(&mut self) {
         #[cfg(feature = "sdl")]
-        if self.queue.is_some() {
-            let queue = self.queue.as_ref().expect("checked above");
+        if let Some(queue) = self.queue.as_ref() {
             self.chunker.flush(|chunk| emit_chunk(queue, chunk));
         }
         let send_audio = self.send_policy.should_send(self.ff_skip.get());

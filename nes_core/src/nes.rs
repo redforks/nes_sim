@@ -220,17 +220,16 @@ impl NesMcu {
             self.apu.set_expansion_mix(expansion);
         }
         self.apu.tick();
-        if clock.cycles() >= self.deferred_apu_due {
-            if let Some(&(at, address, value)) = self.deferred_apu_writes.front()
-                && at <= clock.cycles()
-            {
-                self.deferred_apu_writes.pop_front();
-                self.apu.write(address, value, clock);
-                self.deferred_apu_due = self
-                    .deferred_apu_writes
-                    .front()
-                    .map_or(u64::MAX, |write| write.0);
-            }
+        if clock.cycles() >= self.deferred_apu_due
+            && let Some(&(at, address, value)) = self.deferred_apu_writes.front()
+            && at <= clock.cycles()
+        {
+            self.deferred_apu_writes.pop_front();
+            self.apu.write(address, value, clock);
+            self.deferred_apu_due = self
+                .deferred_apu_writes
+                .front()
+                .map_or(u64::MAX, |write| write.0);
         }
     }
 

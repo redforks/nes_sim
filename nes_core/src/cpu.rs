@@ -392,9 +392,9 @@ impl MicrocodeQueue {
         // matches the old `extend_back` overflow path (unreachable:
         // sequences fit the capacity-8 window).
         debug_assert!(microcodes.len() <= MICROCODE_SLOTS as usize);
-        self.buf[..]
+        self.buf
             .iter_mut()
-            .zip(&microcodes[..])
+            .zip(microcodes)
             .for_each(|(slot, &microcode)| *slot = microcode);
         self.len = microcodes.len() as u8;
         self.pos = 0;

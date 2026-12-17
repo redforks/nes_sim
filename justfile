@@ -24,8 +24,28 @@ build-nescli-pi3 features="":
 unit-test:
     cargo test --lib --workspace
 
+# Integration tests (`*/tests/`), which `unit-test`'s --lib skips.
+integration-test:
+    cargo test --workspace --test '*'
+
+# Lint every workspace crate and target; warnings are failures.
+clippy:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+# The windowed-sink feature matrix: no window, wgpu only, SDL only.
+check-features:
+    cargo check -p nescli --all-targets --no-default-features
+    cargo check -p nescli --all-targets --no-default-features --features wgpu
+    cargo check -p nescli --all-targets --no-default-features --features sdl
+
+fmt-check:
+    cargo fmt --all -- --check
+
+# Every local check: format, lint, unit + integration tests, feature matrix.
+check: fmt-check clippy unit-test integration-test check-features
+
 [parallel]
-passed: unit-test passed_rom_tests
+passed: check passed_rom_tests
 
 wasm-debug-build:
     cd nes_web && wasm-pack build --release

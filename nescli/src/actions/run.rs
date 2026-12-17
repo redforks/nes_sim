@@ -214,6 +214,8 @@ fn compute_fast_forward_ranges(
 /// senders and the overlay disabled, `NesRender` presents exactly what the old
 /// interactive renderer presented.
 #[cfg(feature = "sdl")]
+// A wiring constructor: each argument is one independent CLI/driver input.
+#[allow(clippy::too_many_arguments)]
 fn init_sdl_drivers(
     sdl_context: Option<&crate::sdl::SdlContext>,
     window: &WindowSpec,
@@ -273,6 +275,8 @@ fn ensure_headless(video_out: VideoOut, audio_out: AudioOut) -> Result<()> {
 }
 
 #[cfg(not(feature = "sdl"))]
+// Same signature as the SDL variant so both modes wire the driver alike.
+#[allow(clippy::too_many_arguments)]
 fn init_sdl_drivers(
     sdl_context: Option<&SdlContext>,
     window: &WindowSpec,
