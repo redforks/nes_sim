@@ -2,11 +2,15 @@ use crate::actions::{ConvertAction, InfoAction, RunAction};
 use clap::Parser;
 
 mod actions;
+mod frame_driver;
+#[cfg_attr(not(any(feature = "sdl", feature = "wgpu")), allow(dead_code))]
+mod pad_key;
 mod recording_send;
 mod save_state;
 mod sdl;
 mod shutdown;
 mod terminal;
+mod wgpu;
 
 /// NES emulator cli tools
 #[derive(clap::Parser)]

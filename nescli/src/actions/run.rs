@@ -1,11 +1,12 @@
 use crate::actions::{load_palette, read_ines_file};
+use crate::frame_driver::{DriverOptions, FastForwardState, FrameDriver, InputSource};
 #[cfg(not(feature = "sdl"))]
 use crate::sdl::SdlContext;
 #[cfg(feature = "sdl")]
 use crate::sdl::create_sdl_drivers;
 use crate::sdl::{
-    AudioOut, FastForwardState, InputSource, LoopInputs, LoopOptions, NesAudioDriver, NesRender,
-    VideoOut, WindowSpec, interactive_window, playback_window, run_event_loop,
+    AudioOut, LoopInputs, NesAudioDriver, NesRender, SdlSubsystems, VideoOut, WindowSpec,
+    interactive_window, playback_window, run_event_loop,
 };
 use anyhow::{Context as _, Result};
 use nes_core::{
@@ -27,6 +28,32 @@ fn parse_zoom(s: &str) -> Result<u8, String> {
     } else {
         Err(format!("zoom must be 1-8, got `{s}`"))
     }
+}
+
+/// Reject `--video-out wgpu` at runtime when the feature is not compiled in,
+/// in the style of the headless check. The clap variant always exists.
+fn ensure_wgpu(video_out: VideoOut) -> Result<()> {
+    #[cfg(not(feature = "wgpu"))]
+    if matches!(video_out, VideoOut::Wgpu) {
+        anyhow::bail!(
+            "built without wgpu feature (video_out={video_out:?}); rebuild with --features wgpu to use --video-out wgpu"
+        );
+    }
+    let _ = video_out;
+    Ok(())
+}
+
+/// Reject unavailable windowed sinks in precedence order. A build without
+/// SDL keeps its existing SDL/headless rejection for any run that needs SDL
+/// (plain `--no-default-features`, or `--audio-out sdl`), so that message wins
+/// over the wgpu feature hint; a wgpu window that needs no SDL then hits the
+/// wgpu check.
+fn ensure_video_sinks(video_out: VideoOut, audio_out: AudioOut) -> Result<()> {
+    #[cfg(not(feature = "sdl"))]
+    ensure_headless(video_out, audio_out)?;
+    #[cfg(feature = "sdl")]
+    let _ = audio_out;
+    ensure_wgpu(video_out)
 }
 
 #[derive(clap::Args)]
@@ -198,13 +225,13 @@ fn init_sdl_drivers(
     trim_frames: u32,
     zoom: u8,
 ) -> Result<(NesRender, NesAudioDriver)> {
-    let no_window = !matches!(video_out, VideoOut::Sdl);
+    let sdl_needs = SdlSubsystems::for_sinks(video_out, audio_out);
     let (canvas, audio_driver) = match sdl_context {
         Some(ctx) => create_sdl_drivers(
             ctx,
             window,
-            no_window,
-            matches!(audio_out, AudioOut::Sdl),
+            !sdl_needs.video,
+            sdl_needs.audio,
             audio_tx,
             ff_skip,
             trim_frames,
@@ -223,14 +250,26 @@ fn init_sdl_drivers(
     Ok((render, audio_driver))
 }
 
+/// Rejection text for sinks a build without the SDL feature cannot honor, if
+/// any. Feature-independent so the headless matrix is unit-testable in every
+/// build; only [`ensure_headless`] (no-SDL builds) acts on it.
+#[cfg(any(not(feature = "sdl"), test))]
+fn headless_rejection(video_out: VideoOut, audio_out: AudioOut) -> Option<String> {
+    SdlSubsystems::for_sinks(video_out, audio_out)
+        .any()
+        .then(|| {
+            format!(
+                "built without sdl feature (video_out={video_out:?}, audio_out={audio_out:?}); pass --video-out none/sixel/kitty plus --audio-out none, or rebuild with --features sdl"
+            )
+        })
+}
+
 #[cfg(not(feature = "sdl"))]
 fn ensure_headless(video_out: VideoOut, audio_out: AudioOut) -> Result<()> {
-    if matches!(video_out, VideoOut::Sdl) || matches!(audio_out, AudioOut::Sdl) {
-        anyhow::bail!(
-            "built without sdl feature (video_out={video_out:?}, audio_out={audio_out:?}); pass --video-out none/sixel/kitty plus --audio-out none, or rebuild with --features sdl"
-        );
+    match headless_rejection(video_out, audio_out) {
+        Some(message) => anyhow::bail!(message),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(not(feature = "sdl"))]
@@ -266,6 +305,7 @@ impl RunAction {
     }
 
     fn run_interactive(&self, f: &INesFile, palette: Option<ColorTheme>) -> Result<()> {
+        ensure_video_sinks(self.video_out, self.audio_out)?;
         // Create NES machine first so `--load-state` can load before the
         // window opens: a missing or corrupt file errors out here, before
         // any SDL initialization, with the exact #184 text and a non-zero
@@ -286,9 +326,7 @@ impl RunAction {
         // Initialize SDL2 (skipped when non-SDL video meets null audio).
         #[cfg(feature = "sdl")]
         let sdl_context = {
-            let needs_sdl =
-                matches!(self.video_out, VideoOut::Sdl) || matches!(self.audio_out, AudioOut::Sdl);
-            if needs_sdl {
+            if SdlSubsystems::for_sinks(self.video_out, self.audio_out).any() {
                 Some(crate::sdl::sdl2::init().map_err(|e| anyhow::anyhow!(e))?)
             } else {
                 None
@@ -296,9 +334,7 @@ impl RunAction {
         };
         #[cfg(not(feature = "sdl"))]
         let sdl_context: Option<SdlContext> = None;
-        #[cfg(not(feature = "sdl"))]
-        ensure_headless(self.video_out, self.audio_out)?;
-        if !matches!(self.video_out, VideoOut::Sdl) {
+        if !self.video_out.has_window() {
             eprintln!(
                 "Warning: non-SDL video has no keyboard input; running unattended, Ctrl-C stops"
             );
@@ -330,9 +366,9 @@ impl RunAction {
         let mut event_pump_holder;
         #[cfg(feature = "sdl")]
         let is_sdl = matches!(self.video_out, VideoOut::Sdl);
-        #[cfg(not(feature = "sdl"))]
-        let is_sdl = false;
-        let shutdown_flag = (!is_sdl).then(crate::shutdown::install_shutdown_flag);
+        // Windowless sinks have no window to close: OS signals are their exit.
+        let shutdown_flag =
+            (!self.video_out.has_window()).then(crate::shutdown::install_shutdown_flag);
         #[cfg(feature = "sdl")]
         let event_pump_opt = if is_sdl {
             let Some(ref ctx) = sdl_context else {
@@ -346,22 +382,34 @@ impl RunAction {
         #[cfg(not(feature = "sdl"))]
         let event_pump_opt: Option<&mut crate::sdl::event_loop::EventPump> = None;
 
-        // One loop body serves both modes: with no movie, the recording and
+        // One driver serves both modes: with no movie, the recording and
         // overlay slots of `NesRender` stay inactive and the interactive
         // input source keeps today's keys, window, throttle and exit path.
-        // Non-SDL video has no game input; the loop still throttles at 60 FPS.
-        let mut source = InputSource::Interactive;
-        let opts = LoopOptions::interactive();
+        // Non-SDL video has no game input; the driver still throttles at 60 FPS.
         let state_path = crate::save_state::state_path_for_rom(&self.nes_file);
+        let mut driver =
+            FrameDriver::new(InputSource::Interactive, DriverOptions::interactive(), None);
+        #[cfg(feature = "wgpu")]
+        if matches!(self.video_out, VideoOut::Wgpu) {
+            let result = crate::wgpu::run_wgpu_loop(
+                &mut machine,
+                &mut render,
+                &mut audio_driver,
+                &mut driver,
+                Some(&state_path),
+                interactive_window(self.zoom),
+            );
+            drop(render);
+            drop(audio_driver);
+            return result;
+        }
         run_event_loop(
             &mut machine,
             &mut render,
             &mut audio_driver,
             LoopInputs {
                 event_pump: event_pump_opt,
-                source: &mut source,
-                opts: &opts,
-                fast_forward: None,
+                driver: &mut driver,
                 state_path: Some(&state_path),
                 shutdown: shutdown_flag.clone(),
             },
@@ -380,6 +428,7 @@ impl RunAction {
     }
 
     fn run_movie(&self, f: &INesFile, palette: Option<ColorTheme>) -> Result<()> {
+        ensure_video_sinks(self.video_out, self.audio_out)?;
         let movie_path = self.movie.as_ref().expect("--movie is present");
         let input_logs: Box<[movie::InputLog]> = if movie_file_is_bk2(movie_path) {
             let bk2_data = fs::read(movie_path)?;
@@ -516,9 +565,7 @@ impl RunAction {
 
         #[cfg(feature = "sdl")]
         let sdl_context = {
-            let needs_sdl =
-                matches!(self.video_out, VideoOut::Sdl) || matches!(self.audio_out, AudioOut::Sdl);
-            if needs_sdl {
+            if SdlSubsystems::for_sinks(self.video_out, self.audio_out).any() {
                 Some(crate::sdl::sdl2::init().map_err(|e| anyhow::anyhow!(e))?)
             } else {
                 None
@@ -526,8 +573,6 @@ impl RunAction {
         };
         #[cfg(not(feature = "sdl"))]
         let sdl_context: Option<SdlContext> = None;
-        #[cfg(not(feature = "sdl"))]
-        ensure_headless(self.video_out, self.audio_out)?;
         let window = playback_window(self.zoom);
         let (render, audio_driver) = init_sdl_drivers(
             sdl_context.as_ref(),
@@ -575,11 +620,11 @@ impl RunAction {
 
         #[cfg(feature = "sdl")]
         let is_sdl = matches!(self.video_out, VideoOut::Sdl);
-        #[cfg(not(feature = "sdl"))]
-        let is_sdl = false;
         // SDL keeps its window/Quit exit; non-SDL installs the SIGINT/SIGTERM
         // flag so the loop breaks into normal ffmpeg/driver cleanup.
-        let shutdown_flag = (!is_sdl).then(crate::shutdown::install_shutdown_flag);
+        // Windowless sinks have no window to close: OS signals are their exit.
+        let shutdown_flag =
+            (!self.video_out.has_window()).then(crate::shutdown::install_shutdown_flag);
         #[cfg(feature = "sdl")]
         let mut event_pump = if is_sdl {
             let Some(ref ctx) = sdl_context else {
@@ -597,16 +642,12 @@ impl RunAction {
             Vec::new()
         };
 
-        // One loop body serves both modes: the movie input source feeds the
+        // One driver serves both modes: the movie input source feeds the
         // recorded logs with today's reset precedence (BK2 Power is a power
         // cycle; the BK2 Reset column and the FM2 reset flag are the
         // front-panel RESET button), gated throttle and verbatim
         // end-of-movie countdown.
-        let mut source = InputSource::Movie {
-            logs: input_logs,
-            index: start_index,
-        };
-        let opts = LoopOptions {
+        let opts = DriverOptions {
             no_throttle: self.no_throttle,
             has_output: self.output.is_some(),
             auto_fast_forward: self.auto_fast_forward,
@@ -617,15 +658,39 @@ impl RunAction {
             ranges: fast_forward_ranges,
             skip: ff_skip.clone(),
         };
+        let mut driver = FrameDriver::new(
+            InputSource::Movie {
+                logs: input_logs,
+                index: start_index,
+            },
+            opts,
+            Some(fast_forward),
+        );
+        #[cfg(feature = "wgpu")]
+        if matches!(self.video_out, VideoOut::Wgpu) {
+            let result = crate::wgpu::run_wgpu_loop(
+                &mut machine,
+                &mut render,
+                &mut audio_driver,
+                &mut driver,
+                None,
+                playback_window(self.zoom),
+            );
+            // Drivers first: closing channel senders lets the pipe writers and
+            // ffmpeg finish exactly like the SDL path.
+            drop(render);
+            drop(audio_driver);
+            drop(machine);
+            drop(cleanup);
+            return result;
+        }
         run_event_loop(
             &mut machine,
             &mut render,
             &mut audio_driver,
             LoopInputs {
                 event_pump: event_pump.as_mut(),
-                source: &mut source,
-                opts: &opts,
-                fast_forward: Some(&fast_forward),
+                driver: &mut driver,
                 state_path: None,
                 shutdown: shutdown_flag.clone(),
             },
@@ -651,6 +716,41 @@ impl RunAction {
 #[cfg(test)]
 mod tests {
     use nes_core::movie::{Command, GamepadInput, InputLog};
+
+    #[test]
+    fn wgpu_video_is_accepted_only_when_the_feature_is_compiled_in() {
+        let result = super::ensure_wgpu(super::VideoOut::Wgpu);
+        if cfg!(feature = "wgpu") {
+            assert!(result.is_ok());
+        } else {
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.contains("built without wgpu feature"),
+                "unexpected message: {message}"
+            );
+        }
+        assert!(super::ensure_wgpu(super::VideoOut::None).is_ok());
+    }
+
+    #[test]
+    fn headless_build_matrix_rejects_only_sdl_sinks() {
+        use super::{AudioOut, VideoOut, headless_rejection};
+        // Plain --no-default-features stays headless: SDL video and SDL audio
+        // keep their existing rejection...
+        assert!(headless_rejection(VideoOut::Sdl, AudioOut::None).is_some());
+        assert!(headless_rejection(VideoOut::None, AudioOut::Sdl).is_some());
+        // ...while wgpu video with audio none needs no SDL at all, and the
+        // terminal sinks stay usable without it.
+        assert!(headless_rejection(VideoOut::Wgpu, AudioOut::None).is_none());
+        for video in [VideoOut::Sixel, VideoOut::Kitty, VideoOut::None] {
+            assert!(
+                headless_rejection(video, AudioOut::None).is_none(),
+                "{video:?}"
+            );
+        }
+        // SDL audio still needs the SDL feature, whatever the video sink.
+        assert!(headless_rejection(VideoOut::Wgpu, AudioOut::Sdl).is_some());
+    }
 
     #[test]
     fn bk2_extension_selects_the_bk2_parser() {
@@ -936,6 +1036,17 @@ mod tests {
             assert!(matches!(cli.run.video_out, VideoOut::Kitty));
             let cli = TestCli::try_parse_from(["test", "game.nes", "--video-out", "none"]).unwrap();
             assert!(matches!(cli.run.video_out, VideoOut::None));
+            let cli = TestCli::try_parse_from([
+                "test",
+                "game.nes",
+                "--video-out",
+                "wgpu",
+                "--audio-out",
+                "none",
+            ])
+            .unwrap();
+            assert!(matches!(cli.run.video_out, VideoOut::Wgpu));
+            assert!(matches!(cli.run.audio_out, AudioOut::None));
         }
 
         #[test]
