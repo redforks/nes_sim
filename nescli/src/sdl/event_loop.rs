@@ -8,7 +8,8 @@
 
 #[cfg(feature = "sdl")]
 use super::map_keycode_to_button;
-use super::{NesAudioDriver, render::NesRender};
+use super::render::NesRender;
+use crate::audio::NesAudioDriver;
 #[cfg(feature = "sdl")]
 use crate::frame_driver::Action;
 use crate::frame_driver::{FrameDriver, FrameOutcome};

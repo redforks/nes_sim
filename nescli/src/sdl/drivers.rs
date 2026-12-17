@@ -1,72 +1,37 @@
-//! Unified SDL driver factory (ticket #121).
+//! SDL video driver factory.
 //!
-//! Merges the SDL halves of the interactive `run` driver setup
-//! (windowed/interactive-only) and the pre-merge movie-playback driver setup
-//! (windowed/windowless x movie) into a single factory. Both callers share one `AudioSpecDesired`
-//! construction and one window/canvas branch; only the [`WindowSpec`] (title
-//! and size) and the `no_window` flag differ.
-//!
-//! Recording is handled by the unified types themselves (`NesRender`'s video
-//! transmitter and `NesAudioDriver`'s audio transmitter, each with its
-//! fast-forward flag and trim policy). The unified render type lives in
-//! `super::render` (#122); the unified audio type lives in `super`.
+//! Opens the SDL window canvas for the SDL video sink; live audio is created
+//! independently by `crate::audio::create_audio_driver`, and recording is
+//! handled by the unified `NesRender`/`NesAudioDriver` types themselves.
 
-use super::{AUDIO_CHUNK_SAMPLES, AUDIO_SAMPLE_RATE, NesAudioDriver, WindowSpec};
+use super::WindowSpec;
 use anyhow::Result;
-use sdl2::{Sdl, audio::AudioSpecDesired, render::Canvas, video::Window};
-use std::{cell::Cell, rc::Rc, sync::mpsc};
+use sdl2::{Sdl, render::Canvas, video::Window};
 
-/// Open the shared SDL audio queue and, unless `no_window`, the window canvas.
+/// Open the SDL window canvas unless `no_window`.
 ///
-/// Returns the canvas (`None` when windowless) plus the unified audio driver.
-/// Titles, sizes and the windowless-`None` canvas behavior are preserved verbatim
-/// from the two merged constructors. Pass `audio_tx = None` and
-/// `trim_frames = 0` for interactive mode; movie playback passes its channel
-/// and trim count. The `ff_skip` flag is shared with `FastForwardState`.
-pub fn create_sdl_drivers(
+/// Titles and sizes come from the [`WindowSpec`]; a windowless run (terminal
+/// or no video sink) passes `no_window` and gets `None`.
+pub fn create_sdl_video(
     sdl_context: &Sdl,
     window: &WindowSpec,
     no_window: bool,
-    want_audio: bool,
-    audio_tx: Option<mpsc::Sender<Vec<u8>>>,
-    ff_skip: Rc<Cell<bool>>,
-    trim_frames: u32,
-) -> Result<(Option<Canvas<Window>>, NesAudioDriver)> {
-    let audio_queue = if want_audio {
-        let audio_subsystem = sdl_context.audio().map_err(|e| anyhow::anyhow!(e))?;
-        let audio_spec = AudioSpecDesired {
-            freq: Some(AUDIO_SAMPLE_RATE),
-            channels: Some(1),
-            samples: Some(AUDIO_CHUNK_SAMPLES as u16),
-        };
-        let audio_queue = audio_subsystem
-            .open_queue::<f32, _>(None, &audio_spec)
-            .map_err(|e| anyhow::anyhow!(e))?;
-        audio_queue.resume();
-        Some(audio_queue)
-    } else {
-        None
-    };
-    let audio_driver = NesAudioDriver::new(audio_queue, audio_tx, ff_skip, trim_frames);
-
-    let canvas = if !no_window {
-        let video_subsystem = sdl_context.video().map_err(|e| anyhow::anyhow!(e))?;
-        let window = video_subsystem
-            .window(window.title, window.width, window.height)
-            .position_centered()
+) -> Result<Option<Canvas<Window>>> {
+    if no_window {
+        return Ok(None);
+    }
+    let video_subsystem = sdl_context.video().map_err(|e| anyhow::anyhow!(e))?;
+    let window = video_subsystem
+        .window(window.title, window.width, window.height)
+        .position_centered()
+        .build()
+        .map_err(|e| anyhow::anyhow!(e))?;
+    Ok(Some(
+        window
+            .into_canvas()
             .build()
-            .map_err(|e| anyhow::anyhow!(e))?;
-        Some(
-            window
-                .into_canvas()
-                .build()
-                .map_err(|e| anyhow::anyhow!(e))?,
-        )
-    } else {
-        None
-    };
-
-    Ok((canvas, audio_driver))
+            .map_err(|e| anyhow::anyhow!(e))?,
+    ))
 }
 
 #[cfg(test)]

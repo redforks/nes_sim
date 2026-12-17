@@ -2,7 +2,7 @@
 
 CLI tools for the NES emulator with SDL2 and wgpu/winit display. Read this file when touching `run` / `info` / `convert`, window controls, or presentation.
 
-Two optional Cargo features gate the windowed sinks: `sdl` (SDL2 video and audio) and `wgpu` (wgpu presentation in a winit window). Both are in the default feature set. `--no-default-features --features wgpu` builds a wgpu-only binary; passing `--video-out wgpu` without the feature is rejected at runtime with a rebuild hint.
+Three optional Cargo features gate the sinks: `sdl` (SDL2 video and audio), `wgpu` (wgpu presentation in a winit window) and `cpal` (cross-platform audio output). All three are in the default feature set. `--no-default-features --features wgpu` builds a wgpu-only binary; passing `--video-out wgpu` without the feature is rejected at runtime with a rebuild hint. The same rule applies to `--audio-out cpal` without the `cpal` feature.
 
 For the per-frame contract (`process_frame()` save-point boundary, `FrameOutput`, drain cadence, `Apu::SAMPLE_RATE`), see `nes_core/AGENTS.md` — canonical there, not repeated here. Run `cargo run -p nescli -- <cmd> --help` for the full flag list.
 
@@ -47,7 +47,7 @@ cargo run -p nescli --release -- run <file.nes> --movie <movie.fm2|movie.bk2> [-
 - `--zoom <1-8>` (default `2`) sets the host Window Zoom in both modes: SDL/wgpu window, `--output` recording, and `sixel`/`kitty` frames are all `256*N x 240*N`. PPU stays 1x. `--video-out none` shows nothing but recording still follows zoom.
 - `--palette <file.pal>` overrides the color theme in both modes.
 - `--video-out <sdl|wgpu|sixel|kitty|none>` (default `sdl`) selects the video sink in both modes: `sdl` opens the SDL2 window, `wgpu` opens a winit-owned wgpu window (requires the `wgpu` feature; same window size, nearest sampling, clean frame), `sixel`/`kitty` write escape sequences to stdout on the alternate screen (cursor-home per frame, logs stay on stderr), `none` renders host-side with no output. Sixel/kitty bake the clean Nx frame (no overlay) and present it directly (slow at high N allowed, no cap). All sinks keep the 60 FPS throttle policy. `sdl` and `wgpu` own a window and exit through it; `sixel`, `kitty` and `none` have no keyboard input (interactive warns on stderr, Ctrl-C stops). Kitty reuses image id 1 / placement id 1 with `q=2`, so each frame replaces the last. WezTerm needs `enable_kitty_graphics = true` in its config; sixel needs no flag.
-- `--audio-out <sdl|none>` (default `sdl`) selects live audio in both modes: `sdl` opens the SDL audio queue, `none` skips SDL audio init and mutes live sound while `--output` recording keeps its track. Under `--video-out wgpu`, SDL is initialized for audio only (no SDL video, no event pump); `--video-out wgpu --audio-out none` needs no SDL at all.
+- `--audio-out <sdl|cpal|none>` (default `sdl`) selects live audio in both modes: `sdl` opens the SDL audio queue, `cpal` opens a cpal output stream (requires the `cpal` feature; no SDL involved), `none` skips live audio init and mutes live sound while `--output` recording keeps its track. Under `--video-out wgpu`, SDL is initialized for audio only when `--audio-out sdl` (no SDL video, no event pump); `--video-out wgpu --audio-out cpal` and `--audio-out none` need no SDL at all.
 
 ## Controls (SDL2 and wgpu Runners)
 
@@ -70,4 +70,4 @@ Both windowed front ends run the shared `FrameDriver` (`nescli/src/frame_driver.
 
 ## Audio
 
-The windowed runners are per-frame sinks over the `nes_core` frame contract: each frame the driver presents `output.frame` and pushes `output.audio` through chunked queueing (`AUDIO_CHUNK_SAMPLES = 1024`, drops on queue pressure) plus `flush_frame()`. Recording additionally forwards the frame's samples to the encoder channel. Sample rate is `Apu::SAMPLE_RATE` (44.1 kHz mono `f32`, host resamples if needed); mixing happens in the core APU and the SDL side only transports frames of samples.
+The windowed runners are per-frame sinks over the `nes_core` frame contract: each frame the driver presents `output.frame` and pushes `output.audio` through chunked queueing (`AUDIO_CHUNK_SAMPLES = 1024`) into the selected live sink plus `flush_frame()`. Recording additionally forwards the frame's samples to the encoder channel. Sample rate is `Apu::SAMPLE_RATE` (44.1 kHz mono `f32`); mixing happens in the core APU and the sinks only transport frames of samples. `--audio-out sdl` queues into SDL (drops on queue pressure); `--audio-out cpal` feeds a bounded chunk channel consumed by the device callback (drops the newest chunk when full, silence on underrun), converting mono to the device's channels and sample format and linearly resampling when the device rate is not 44.1 kHz.

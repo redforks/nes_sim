@@ -1,12 +1,13 @@
 use crate::actions::{load_palette, read_ines_file};
+use crate::audio::{AudioOut, NesAudioDriver, create_audio_driver};
 use crate::frame_driver::{DriverOptions, FastForwardState, FrameDriver, InputSource};
 #[cfg(not(feature = "sdl"))]
 use crate::sdl::SdlContext;
 #[cfg(feature = "sdl")]
-use crate::sdl::create_sdl_drivers;
+use crate::sdl::create_sdl_video;
 use crate::sdl::{
-    AudioOut, LoopInputs, NesAudioDriver, NesRender, SdlSubsystems, VideoOut, WindowSpec,
-    interactive_window, playback_window, run_event_loop,
+    LoopInputs, NesRender, SdlSubsystems, VideoOut, WindowSpec, interactive_window,
+    playback_window, run_event_loop,
 };
 use anyhow::{Context as _, Result};
 use nes_core::{
@@ -51,9 +52,21 @@ fn ensure_wgpu(video_out: VideoOut) -> Result<()> {
 fn ensure_video_sinks(video_out: VideoOut, audio_out: AudioOut) -> Result<()> {
     #[cfg(not(feature = "sdl"))]
     ensure_headless(video_out, audio_out)?;
-    #[cfg(feature = "sdl")]
+    ensure_wgpu(video_out)?;
+    ensure_cpal(audio_out)
+}
+
+/// Reject `--audio-out cpal` when the cpal feature is not compiled in, in the
+/// style of the wgpu check. The clap variant always exists.
+fn ensure_cpal(audio_out: AudioOut) -> Result<()> {
+    #[cfg(not(feature = "cpal"))]
+    if matches!(audio_out, AudioOut::Cpal) {
+        anyhow::bail!(
+            "built without cpal feature (audio_out={audio_out:?}); rebuild with --features cpal to use --audio-out cpal"
+        );
+    }
     let _ = audio_out;
-    ensure_wgpu(video_out)
+    Ok(())
 }
 
 #[derive(clap::Args)]
@@ -94,7 +107,7 @@ pub struct RunAction {
     /// Video sink: sdl window, sixel/kitty escapes on stdout, or none.
     #[arg(long, value_enum, default_value_t = VideoOut::Sdl)]
     video_out: VideoOut,
-    /// Audio sink: sdl queue or none (recording keeps its track).
+    /// Audio sink: sdl queue, cpal stream or none (recording keeps its track).
     #[arg(long, value_enum, default_value_t = AudioOut::Sdl)]
     audio_out: AudioOut,
     /// Window/frame zoom factor: SDL window is `256*N x 240*N`, recording
@@ -216,7 +229,7 @@ fn compute_fast_forward_ranges(
 #[cfg(feature = "sdl")]
 // A wiring constructor: each argument is one independent CLI/driver input.
 #[allow(clippy::too_many_arguments)]
-fn init_sdl_drivers(
+fn init_drivers(
     sdl_context: Option<&crate::sdl::SdlContext>,
     window: &WindowSpec,
     video_out: VideoOut,
@@ -228,21 +241,11 @@ fn init_sdl_drivers(
     zoom: u8,
 ) -> Result<(NesRender, NesAudioDriver)> {
     let sdl_needs = SdlSubsystems::for_sinks(video_out, audio_out);
-    let (canvas, audio_driver) = match sdl_context {
-        Some(ctx) => create_sdl_drivers(
-            ctx,
-            window,
-            !sdl_needs.video,
-            sdl_needs.audio,
-            audio_tx,
-            ff_skip,
-            trim_frames,
-        )?,
-        None => (
-            None,
-            NesAudioDriver::new(None, audio_tx, ff_skip, trim_frames),
-        ),
+    let canvas = match sdl_context {
+        Some(ctx) => create_sdl_video(ctx, window, !sdl_needs.video)?,
+        None => None,
     };
+    let audio_driver = create_audio_driver(sdl_context, audio_out, audio_tx, ff_skip, trim_frames)?;
 
     let mut render = NesRender::new(canvas, video_tx, trim_frames, zoom);
     if let Some(term) = video_out.terminal() {
@@ -277,7 +280,7 @@ fn ensure_headless(video_out: VideoOut, audio_out: AudioOut) -> Result<()> {
 #[cfg(not(feature = "sdl"))]
 // Same signature as the SDL variant so both modes wire the driver alike.
 #[allow(clippy::too_many_arguments)]
-fn init_sdl_drivers(
+fn init_drivers(
     sdl_context: Option<&SdlContext>,
     window: &WindowSpec,
     video_out: VideoOut,
@@ -290,7 +293,7 @@ fn init_sdl_drivers(
 ) -> Result<(NesRender, NesAudioDriver)> {
     let _ = (sdl_context, window);
     ensure_headless(video_out, audio_out)?;
-    let audio_driver = NesAudioDriver::new(None, audio_tx, ff_skip, trim_frames);
+    let audio_driver = create_audio_driver(None, audio_out, audio_tx, ff_skip, trim_frames)?;
     let mut render = NesRender::new(None, video_tx, trim_frames, zoom);
     if let Some(term) = video_out.terminal() {
         render.set_terminal(term);
@@ -346,7 +349,7 @@ impl RunAction {
         // Interactive mode never records, so the unified driver setup gets
         // no channels, a dummy never-set skip flag and zero trim frames.
         let window = interactive_window(self.zoom);
-        let (render, audio_driver) = init_sdl_drivers(
+        let (render, audio_driver) = init_drivers(
             sdl_context.as_ref(),
             &window,
             self.video_out,
@@ -578,7 +581,7 @@ impl RunAction {
         #[cfg(not(feature = "sdl"))]
         let sdl_context: Option<SdlContext> = None;
         let window = playback_window(self.zoom);
-        let (render, audio_driver) = init_sdl_drivers(
+        let (render, audio_driver) = init_drivers(
             sdl_context.as_ref(),
             &window,
             self.video_out,
@@ -738,7 +741,8 @@ mod tests {
 
     #[test]
     fn headless_build_matrix_rejects_only_sdl_sinks() {
-        use super::{AudioOut, VideoOut, headless_rejection};
+        use super::{VideoOut, headless_rejection};
+        use crate::audio::AudioOut;
         // Plain --no-default-features stays headless: SDL video and SDL audio
         // keep their existing rejection...
         assert!(headless_rejection(VideoOut::Sdl, AudioOut::None).is_some());
@@ -754,6 +758,20 @@ mod tests {
         }
         // SDL audio still needs the SDL feature, whatever the video sink.
         assert!(headless_rejection(VideoOut::Wgpu, AudioOut::Sdl).is_some());
+        // cpal audio needs no SDL, so a headless build keeps it reachable...
+        assert!(headless_rejection(VideoOut::None, AudioOut::Cpal).is_none());
+        assert!(headless_rejection(VideoOut::Wgpu, AudioOut::Cpal).is_none());
+        // ...but SDL video still does.
+        assert!(headless_rejection(VideoOut::Sdl, AudioOut::Cpal).is_some());
+    }
+
+    #[test]
+    fn cpal_sink_is_rejected_only_without_the_feature() {
+        use super::ensure_cpal;
+        use crate::audio::AudioOut;
+        assert_eq!(ensure_cpal(AudioOut::Cpal).is_ok(), cfg!(feature = "cpal"));
+        assert!(ensure_cpal(AudioOut::Sdl).is_ok());
+        assert!(ensure_cpal(AudioOut::None).is_ok());
     }
 
     #[test]
@@ -1020,7 +1038,8 @@ mod tests {
 
         #[test]
         fn video_audio_out_default_to_sdl_and_parse_all_values() {
-            use crate::sdl::{AudioOut, VideoOut};
+            use crate::audio::AudioOut;
+            use crate::sdl::VideoOut;
             let cli = TestCli::try_parse_from(["test", "game.nes"]).unwrap();
             assert!(matches!(cli.run.video_out, VideoOut::Sdl));
             assert!(matches!(cli.run.audio_out, AudioOut::Sdl));
@@ -1051,6 +1070,8 @@ mod tests {
             .unwrap();
             assert!(matches!(cli.run.video_out, VideoOut::Wgpu));
             assert!(matches!(cli.run.audio_out, AudioOut::None));
+            let cli = TestCli::try_parse_from(["test", "game.nes", "--audio-out", "cpal"]).unwrap();
+            assert!(matches!(cli.run.audio_out, AudioOut::Cpal));
         }
 
         #[test]
