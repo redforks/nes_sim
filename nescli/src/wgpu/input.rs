@@ -56,7 +56,7 @@ pub fn keyup(code: KeyCode) -> Option<Action> {
 #[cfg(test)]
 mod tests {
     use super::{keydown, keyup};
-    use crate::frame_driver::Action;
+    use crate::frame_driver::{Action, InputSource, action_allowed, state_hotkey_arms_action};
     use nes_core::nes::controller::Button;
     use winit::keyboard::KeyCode;
 
@@ -121,5 +121,80 @@ mod tests {
         assert_eq!(keydown(KeyCode::Escape, true), None);
         assert_eq!(keydown(KeyCode::F4, true), None);
         assert_eq!(keydown(KeyCode::KeyZ, true), None);
+    }
+
+    /// Every action the wgpu front end can hand to the driver: each mapped
+    /// pad key's press and release, plus every hotkey press.
+    fn translated_actions() -> Vec<Action> {
+        let pad_keys = [
+            KeyCode::KeyZ,
+            KeyCode::KeyM,
+            KeyCode::KeyX,
+            KeyCode::KeyW,
+            KeyCode::Space,
+            KeyCode::Enter,
+            KeyCode::ArrowUp,
+            KeyCode::KeyE,
+            KeyCode::ArrowDown,
+            KeyCode::KeyJ,
+            KeyCode::ArrowLeft,
+            KeyCode::KeyQ,
+            KeyCode::ArrowRight,
+            KeyCode::KeyK,
+        ];
+        let mut actions: Vec<Action> = pad_keys
+            .into_iter()
+            .flat_map(|code| [keydown(code, false), keyup(code)])
+            .flatten()
+            .collect();
+        actions.extend(
+            [
+                KeyCode::Escape,
+                KeyCode::F2,
+                KeyCode::F4,
+                KeyCode::F5,
+                KeyCode::F7,
+            ]
+            .into_iter()
+            .filter_map(|code| keydown(code, false)),
+        );
+        actions
+    }
+
+    #[test]
+    fn movie_mode_filters_every_translated_action_except_quit() {
+        let interactive = InputSource::Interactive;
+        let movie = InputSource::Movie {
+            logs: Vec::new().into_boxed_slice(),
+            index: 0,
+        };
+        for action in translated_actions() {
+            assert!(action_allowed(&interactive, &action), "{action:?}");
+            assert_eq!(
+                action_allowed(&movie, &action),
+                matches!(action, Action::Quit),
+                "movie playback must filter {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_state_hotkeys_never_arm() {
+        let interactive = InputSource::Interactive;
+        for code in [KeyCode::F5, KeyCode::F7] {
+            let repeat = match keydown(code, true) {
+                Some(Action::SaveState { repeat }) | Some(Action::LoadState { repeat }) => repeat,
+                other => panic!("expected a state hotkey for {code:?}, got {other:?}"),
+            };
+            assert!(repeat, "{code:?} must carry the repeat flag");
+            assert!(
+                !state_hotkey_arms_action(&interactive, repeat),
+                "{code:?} repeat must not arm"
+            );
+            assert!(
+                state_hotkey_arms_action(&interactive, false),
+                "{code:?} first press must arm"
+            );
+        }
     }
 }
