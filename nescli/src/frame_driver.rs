@@ -502,7 +502,8 @@ impl FrameDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sdl::{NesAudioDriver, render::NesRender};
+    use crate::audio::NesAudioDriver;
+    use crate::sdl::render::NesRender;
     use nes_core::{
         EmptyPlugin,
         ines::INesFile,

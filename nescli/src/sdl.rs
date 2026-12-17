@@ -8,7 +8,9 @@ pub mod render;
 
 pub use crate::terminal::TerminalVideo;
 #[cfg(feature = "sdl")]
-pub use drivers::create_sdl_drivers;
+pub use drivers::create_sdl_video;
+
+use crate::audio::AudioOut;
 
 /// Window title and size for one SDL consumer.
 /// Size follows `--zoom N`: `256*N x 240*N`.
@@ -56,11 +58,6 @@ pub(crate) type SdlCanvas = ();
 pub(crate) type SdlContext = sdl2::Sdl;
 #[cfg(not(feature = "sdl"))]
 pub(crate) type SdlContext = ();
-/// SDL audio queue handle: real queue with `sdl`, unit without.
-#[cfg(feature = "sdl")]
-pub(crate) type AudioQueueHandle = sdl2::audio::AudioQueue<f32>;
-#[cfg(not(feature = "sdl"))]
-pub(crate) type AudioQueueHandle = ();
 
 /// CLI video sink. Single source for `--video-out`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,16 +72,6 @@ pub enum VideoOut {
     /// Kitty graphics protocol on stdout.
     Kitty,
     /// No video output. Still renders frames host-side; nothing is shown.
-    None,
-}
-
-/// CLI audio sink. Single source for `--audio-out`.
-#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AudioOut {
-    /// SDL2 audio queue (current behavior).
-    #[default]
-    Sdl,
-    /// No live audio. `--output` recording keeps its track.
     None,
 }
 
@@ -109,8 +96,8 @@ impl VideoOut {
 /// SDL subsystems one run needs, decided purely from the CLI sinks.
 ///
 /// Video is needed only by the SDL window sink; audio only by the SDL audio
-/// queue. `--video-out wgpu` needs no SDL video, and with `--audio-out none`
-/// it needs no SDL at all.
+/// queue. `--video-out wgpu` needs no SDL video, and with a `cpal` or `none`
+/// audio sink it needs no SDL at all.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SdlSubsystems {
     pub video: bool,
@@ -137,24 +124,14 @@ pub(crate) use event_loop::{LoopInputs, run_event_loop};
 #[allow(unused_imports)]
 pub(crate) use render::NesRender;
 
-use nes_core::audio_chunk::ChunkedAudioPush;
 #[cfg(feature = "sdl")]
 use nes_core::nes::controller::Button;
 #[cfg(feature = "sdl")]
 use sdl2::keyboard::Keycode;
-use std::{cell::Cell, rc::Rc, sync::mpsc};
 
 /// Re-export sdl2 so downstream crates can use its types without a direct dependency.
 #[cfg(feature = "sdl")]
 pub use sdl2;
-
-#[cfg_attr(not(feature = "sdl"), allow(dead_code))]
-pub const AUDIO_SAMPLE_RATE: i32 = nes_core::nes::apu::Apu::SAMPLE_RATE as i32;
-/// Re-exported so queue sizing (`drivers.rs`) and thresholds name one cadence.
-#[cfg_attr(not(feature = "sdl"), allow(unused_imports))]
-pub use nes_core::audio_chunk::AUDIO_CHUNK_SAMPLES;
-#[cfg_attr(not(feature = "sdl"), allow(dead_code))]
-const AUDIO_MAX_QUEUED_BYTES: u32 = (AUDIO_SAMPLE_RATE as u32) * 4 / 2;
 
 #[cfg(feature = "sdl")]
 pub fn map_keycode_to_button(keycode: Keycode) -> Option<Button> {
@@ -176,101 +153,6 @@ fn pad_key_for_keycode(keycode: Keycode) -> Option<crate::pad_key::PadKey> {
         Keycode::Left | Keycode::Q => Some(PadKey::Left),
         Keycode::Right | Keycode::K => Some(PadKey::Right),
         _ => None,
-    }
-}
-
-/// Unified audio driver: SDL playback runs unless built without a queue
-/// (`--audio-out none`); recording into `audio_tx` is gated by `Option`
-/// exactly like `NesRender::video_tx`. A `None` queue skips the SDL audio
-/// subsystem entirely so audio-less servers never fail on open, while the
-/// `--output` ffmpeg track keeps flowing through `sample_buf`/`send_policy`.
-/// Interactive mode passes `audio_tx = None`, movie mode passes its channel.
-/// The fast-forward skip flag is shared with `FastForwardState` via `Rc`
-/// because `NesMachine` exposes `render_mut()` but no `audio_mut()`.
-#[cfg_attr(not(feature = "sdl"), allow(dead_code))]
-pub struct NesAudioDriver {
-    #[cfg_attr(not(feature = "sdl"), allow(dead_code))]
-    queue: Option<AudioQueueHandle>,
-    #[cfg_attr(not(feature = "sdl"), allow(dead_code))]
-    chunker: ChunkedAudioPush,
-    audio_tx: Option<mpsc::Sender<Vec<u8>>>,
-    sample_buf: Vec<f32>,
-    ff_skip: Rc<Cell<bool>>,
-    send_policy: crate::recording_send::RecordingSendPolicy,
-}
-
-impl NesAudioDriver {
-    pub fn new(
-        queue: Option<AudioQueueHandle>,
-        audio_tx: Option<mpsc::Sender<Vec<u8>>>,
-        ff_skip: Rc<Cell<bool>>,
-        trim_frames: u32,
-    ) -> Self {
-        Self {
-            queue,
-            chunker: ChunkedAudioPush::new(),
-            audio_tx,
-            sample_buf: Vec::new(),
-            ff_skip,
-            send_policy: crate::recording_send::RecordingSendPolicy::new(trim_frames),
-        }
-    }
-}
-
-/// Queue one chunk unless the SDL queue is over the pressure threshold
-/// (the old `try_flush` clear-on-full, applied at the shared chunk
-/// boundary instead of a hand-rolled loop).
-#[cfg(feature = "sdl")]
-fn emit_chunk(queue: &AudioQueueHandle, chunk: &[f32]) {
-    if queue.size() >= AUDIO_MAX_QUEUED_BYTES {
-        return;
-    }
-    queue
-        .queue_audio(chunk)
-        .expect("failed to queue SDL audio samples");
-}
-
-impl NesAudioDriver {
-    pub fn push_samples(&mut self, samples: &[f32]) {
-        #[cfg(feature = "sdl")]
-        if let Some(queue) = self.queue.as_ref() {
-            // Borrow once: queue outlives the closure call.
-            self.chunker.push(samples, |chunk| emit_chunk(queue, chunk));
-        }
-        if self.audio_tx.is_some() {
-            self.sample_buf.extend_from_slice(samples);
-        }
-    }
-
-    pub fn flush_frame(&mut self) {
-        #[cfg(feature = "sdl")]
-        if let Some(queue) = self.queue.as_ref() {
-            self.chunker.flush(|chunk| emit_chunk(queue, chunk));
-        }
-        let send_audio = self.send_policy.should_send(self.ff_skip.get());
-        if let Some(ref tx) = self.audio_tx {
-            if !self.sample_buf.is_empty() && send_audio {
-                let bytes: Vec<u8> = self
-                    .sample_buf
-                    .iter()
-                    .flat_map(|s| s.to_le_bytes())
-                    .collect();
-                let _ = tx.send(bytes);
-            }
-            self.sample_buf.clear();
-        }
-    }
-}
-
-/// The driver-facing audio operations, forwarded to the inherent methods so
-/// `FrameDriver` depends on the trait, not on this type.
-impl crate::frame_driver::AudioSink for NesAudioDriver {
-    fn push_samples(&mut self, samples: &[f32]) {
-        NesAudioDriver::push_samples(self, samples);
-    }
-
-    fn flush_frame(&mut self) {
-        NesAudioDriver::flush_frame(self);
     }
 }
 
@@ -305,7 +187,7 @@ mod tests {
 
     #[test]
     fn sdl_subsystems_follow_video_and_audio_independently() {
-        use AudioOut::{None as AudioNone, Sdl as AudioSdl};
+        use AudioOut::{Cpal as AudioCpal, None as AudioNone, Sdl as AudioSdl};
         use VideoOut::{Kitty, None as VideoNone, Sdl, Sixel, Wgpu};
         let cases = [
             (
@@ -335,6 +217,14 @@ mod tests {
             (
                 Wgpu,
                 AudioNone,
+                SdlSubsystems {
+                    video: false,
+                    audio: false,
+                },
+            ),
+            (
+                Wgpu,
+                AudioCpal,
                 SdlSubsystems {
                     video: false,
                     audio: false,
@@ -388,19 +278,5 @@ mod tests {
             }
         );
         assert!(!SdlSubsystems::for_sinks(VideoOut::Wgpu, AudioOut::None).any());
-    }
-
-    #[test]
-    fn sdl_chunks_at_the_shared_desktop_cadence() {
-        assert_eq!(AUDIO_CHUNK_SAMPLES, 1024);
-        assert_eq!(
-            AUDIO_SAMPLE_RATE,
-            nes_core::nes::apu::Apu::SAMPLE_RATE as i32
-        );
-        assert_eq!(
-            AUDIO_MAX_QUEUED_BYTES,
-            (AUDIO_SAMPLE_RATE as u32) * 4 / 2,
-            "queue-pressure threshold stays a half-second of mono f32 audio"
-        );
     }
 }

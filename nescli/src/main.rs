@@ -2,6 +2,9 @@ use crate::actions::{ConvertAction, InfoAction, RunAction};
 use clap::Parser;
 
 mod actions;
+mod audio;
+#[cfg(feature = "cpal")]
+mod cpal_audio;
 mod frame_driver;
 #[cfg_attr(not(any(feature = "sdl", feature = "wgpu")), allow(dead_code))]
 mod pad_key;

@@ -7,8 +7,9 @@
 //! (unthrottled) instead of a sleeper.
 
 use super::{FrameMailbox, input, presenter::Presenter};
+use crate::audio::NesAudioDriver;
 use crate::frame_driver::{Action, FrameDriver, FrameOutcome};
-use crate::sdl::{NesAudioDriver, WindowSpec, render::NesRender};
+use crate::sdl::{WindowSpec, render::NesRender};
 use nes_core::{Plugin, nes::NesMcu, nes_machine::NesMachine};
 use std::{path::Path, sync::Arc, time::Instant};
 use winit::{

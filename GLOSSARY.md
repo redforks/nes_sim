@@ -360,8 +360,12 @@ Core domain for choosing where frames go and the per-frame policy every windowed
 The `--video-out` value selecting where presented frames go: `sdl` (SDL2 window), `wgpu` (winit-owned wgpu window), `sixel`/`kitty` (terminal escape sequences), or `none` (host-side render only). The sink never changes emulation, pacing, movie or recording semantics; `has_window()` separates windowed sinks from windowless ones. `--audio-out` is a separate sink choice.
 _Avoid_: display backend, renderer (`NesRender` is the host-side frame consumer, not the sink choice)
 
+**Audio Sink**:
+The `--audio-out` value selecting where live sound goes: `sdl` (SDL2 audio queue), `cpal` (cross-platform output stream), or `none` (muted live output; `--output` recording keeps its track). Independent of the **Video Sink**: every combination is allowed, and `cpal` needs no SDL. Each backend is gated by its Cargo feature (`sdl`/`cpal`); without it the value still parses and is rejected at runtime with a rebuild hint.
+_Avoid_: sound backend, audio device (the sink is the choice, not the hardware)
+
 **Wgpu Sink**:
-The `--video-out wgpu` windowed sink: winit owns the window and event loop, and wgpu presents the logical 1x 256x240 RGBA frame as one nearest-sampled quad covering the whole window. Requires the default-on `wgpu` Cargo feature; without it the CLI still parses the value and rejects it at runtime with a rebuild hint. SDL is initialized only for audio when `--audio-out sdl`, and not at all for `--audio-out none`.
+The `--video-out wgpu` windowed sink: winit owns the window and event loop, and wgpu presents the logical 1x 256x240 RGBA frame as one nearest-sampled quad covering the whole window. Requires the default-on `wgpu` Cargo feature; without it the CLI still parses the value and rejects it at runtime with a rebuild hint. SDL is initialized only for audio when `--audio-out sdl`, and not at all for `--audio-out cpal` or `none`.
 _Avoid_: GPU renderer, Vulkan window (wgpu picks the backend)
 
 **Winit Front End**:
@@ -381,7 +385,7 @@ One driver decision per frame: whether to throttle plus the frame deadline (`Pac
 _Avoid_: frame limiter (the decision, not the sleeper), vsync (the wgpu present mode is separate)
 
 **SDL Subsystems**:
-The set of SDL subsystems one run needs (`SdlSubsystems { video, audio }`), decided purely from the CLI sinks: video only for `--video-out sdl`, audio only for `--audio-out sdl`. Under `--video-out wgpu` SDL audio alone is initialized, and `--audio-out none` skips the SDL library entirely.
+The set of SDL subsystems one run needs (`SdlSubsystems { video, audio }`), decided purely from the CLI sinks: video only for `--video-out sdl`, audio only for `--audio-out sdl`. A `cpal` or `none` **Audio Sink** needs no SDL, so `--video-out wgpu --audio-out cpal` initializes no SDL at all, while `--video-out wgpu --audio-out sdl` initializes SDL audio alone.
 _Avoid_: SDL context (the initialized `sdl2::Sdl` handle), SDL init flags
 
 ## Language — Profiling & Performance

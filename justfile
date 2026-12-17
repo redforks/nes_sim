@@ -32,11 +32,14 @@ integration-test:
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings
 
-# The windowed-sink feature matrix: no window, wgpu only, SDL only.
+# The sink feature matrix: no window, wgpu only, SDL only, cpal only, and
+# wgpu+cpal (a windowed build with no SDL at all).
 check-features:
     cargo check -p nescli --all-targets --no-default-features
     cargo check -p nescli --all-targets --no-default-features --features wgpu
     cargo check -p nescli --all-targets --no-default-features --features sdl
+    cargo check -p nescli --all-targets --no-default-features --features cpal
+    cargo check -p nescli --all-targets --no-default-features --features wgpu,cpal
 
 fmt-check:
     cargo fmt --all -- --check
