@@ -1,24 +1,28 @@
 //! wgpu adapter for the pure presentation geometry.
 //!
-//! Owns the surface, device, queue and the one reused 256x240 RGBA frame
-//! texture. Each presented frame uploads the logical 1x picture and draws one
-//! full-window quad with a nearest sampler: no letterboxing, no per-frame
-//! texture or buffer creation. The surface is configured on creation and
-//! reconfigured on resize.
+//! Owns the surface, device, queue and the reused frame resources: a 256x240
+//! RGBA texture (host-flushed frames), and for GPU palette conversion a
+//! 256x240 `R8Uint` index texture, a 64x256 palette texture and the segment
+//! storage buffer. Each presented frame uploads the logical 1x picture and
+//! draws one full-window quad with a nearest sampler: no letterboxing, no
+//! per-frame texture or buffer creation. The surface is configured on creation
+//! and reconfigured on resize.
 
 use super::geometry::{FRAME_HEIGHT, FRAME_WIDTH, geometry};
 use ::wgpu::{
-    BindGroup, BindGroupEntry, BindGroupLayoutEntry, BindingResource, BindingType,
-    BufferDescriptor, BufferUsages, ColorTargetState, ColorWrites, CommandEncoderDescriptor,
-    CompositeAlphaMode, CurrentSurfaceTexture, Device, Extent3d, FragmentState, LoadOp,
-    MultisampleState, Operations, Origin3d, PipelineLayoutDescriptor, PresentMode, PrimitiveState,
-    Queue, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
-    RenderPipelineDescriptor, SamplerBindingType, SamplerDescriptor, ShaderModuleDescriptor,
-    ShaderSource, ShaderStages, StoreOp, Surface, SurfaceColorSpace, SurfaceConfiguration,
-    TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureViewDescriptor,
-    TextureViewDimension, VertexAttribute, VertexBufferLayout, VertexState, VertexStepMode,
+    BindGroup, BindGroupEntry, BindGroupLayout, BindGroupLayoutEntry, BindingResource, BindingType,
+    Buffer, BufferBinding, BufferBindingType, BufferDescriptor, BufferUsages, ColorTargetState,
+    ColorWrites, CommandEncoderDescriptor, CompositeAlphaMode, CurrentSurfaceTexture, Device,
+    Extent3d, FragmentState, LoadOp, MultisampleState, Operations, Origin3d,
+    PipelineLayoutDescriptor, PresentMode, PrimitiveState, Queue, RenderPassColorAttachment,
+    RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, SamplerBindingType,
+    SamplerDescriptor, ShaderModule, ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp,
+    Surface, SurfaceColorSpace, SurfaceConfiguration, TexelCopyBufferLayout, TexelCopyTextureInfo,
+    Texture, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
+    TextureUsages, TextureViewDescriptor, TextureViewDimension, VertexAttribute,
+    VertexBufferLayout, VertexState, VertexStepMode,
 };
+use nes_core::nes::ppu::Ppu;
 use std::{future::Future, sync::Arc, task::Waker};
 use winit::{dpi::PhysicalSize, window::Window};
 
@@ -63,7 +67,85 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// One wgpu surface plus the reusable pipeline and frame texture.
+/// Palette-index variant of [`SHADER`]: the PPU handed over its raw palette
+/// indices (it skipped the host flush), so the fragment shader reconstructs
+/// each pixel's color from a 64x256 palette table and the frame's mid-frame
+/// color splits. Row `m` of the table is the final-color LUT for PPUMASK byte
+/// `m`; a split says "from this linear beam index on, use mask `prior`".
+const INDEX_SHADER: &str = r#"
+struct VertexIn {
+    @location(0) position: vec2<f32>,
+    @location(1) tex_coord: vec2<f32>,
+};
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) tex_coord: vec2<f32>,
+};
+
+@vertex
+fn vs(in: VertexIn) -> VertexOut {
+    var out: VertexOut;
+    out.position = vec4<f32>(in.position, 0.0, 1.0);
+    out.tex_coord = in.tex_coord;
+    return out;
+}
+
+struct Split {
+    index: u32,
+    mask: u32,
+};
+
+struct SegmentData {
+    count: u32,
+    final_mask: u32,
+    splits: array<Split>,
+};
+
+@group(0) @binding(0) var index_texture: texture_2d<u32>;
+@group(0) @binding(1) var palette_texture: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> segments: SegmentData;
+
+@fragment
+fn fs(in: VertexOut) -> @location(0) vec4<f32> {
+    let uv = clamp(in.tex_coord, vec2<f32>(0.0), vec2<f32>(1.0));
+    // Logical 1x pixel under this fragment (the quad covers the whole window).
+    let coord = min(
+        vec2<i32>(floor(uv * vec2<f32>(256.0, 240.0))),
+        vec2<i32>(255, 239),
+    );
+    let palette_index = textureLoad(index_texture, coord, 0).r;
+    let linear = u32(coord.y) * 256u + u32(coord.x);
+    // A split closes the segment below its index with `mask`: the first
+    // split above this pixel supplies its row, else the live final mask.
+    var mask = segments.final_mask;
+    for (var i = 0u; i < segments.count; i += 1u) {
+        let split = segments.splits[i];
+        if (linear < split.index) {
+            mask = split.mask;
+            break;
+        }
+    }
+    return textureLoad(
+        palette_texture,
+        vec2<i32>(i32(palette_index & 0x3Fu), i32(mask)),
+        0,
+    );
+}
+"#;
+
+/// Palette texture width: the 64 entries of one final-color LUT.
+const PALETTE_WIDTH: u32 = 64;
+/// Palette texture height: one LUT row per 8-bit PPUMASK value.
+const PALETTE_ROWS: u32 = 256;
+/// Segment header words: split count plus the final segment's mask.
+const SEGMENT_HEADER_WORDS: u64 = 2;
+/// Split capacity: one split can be recorded per CPU write to $2001 and a
+/// frame is ~29,781 CPU cycles, so the 61,440 visible pixels are a safe bound.
+const SEGMENT_CAPACITY: u64 = (FRAME_WIDTH * FRAME_HEIGHT) as u64;
+const SEGMENT_BUFFER_SIZE: u64 = (SEGMENT_HEADER_WORDS + SEGMENT_CAPACITY * 2) * 4;
+
+/// One wgpu surface plus the reusable pipelines and frame textures.
 pub struct Presenter {
     surface: Surface<'static>,
     device: Device,
@@ -72,6 +154,14 @@ pub struct Presenter {
     pipeline: RenderPipeline,
     bind_group: BindGroup,
     texture: Texture,
+    index_pipeline: RenderPipeline,
+    index_bind_group: BindGroup,
+    index_texture: Texture,
+    palette_texture: Texture,
+    segment_buffer: Buffer,
+    /// Reused staging bytes for the segment storage buffer (header plus one
+    /// `(index, mask)` pair per split): no per-frame allocation.
+    segments: Vec<u8>,
     vertex_buffer: ::wgpu::Buffer,
     size: (u32, u32),
 }
@@ -191,51 +281,112 @@ impl Presenter {
             label: Some("nes frame shader"),
             source: ShaderSource::Wgsl(SHADER.into()),
         });
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("nes frame pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("nes frame pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(VertexBufferLayout {
-                    array_stride: 16,
-                    step_mode: VertexStepMode::Vertex,
-                    attributes: &[
-                        VertexAttribute {
-                            format: ::wgpu::VertexFormat::Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        VertexAttribute {
-                            format: ::wgpu::VertexFormat::Float32x2,
-                            offset: 8,
-                            shader_location: 1,
-                        },
-                    ],
-                })],
+        let pipeline = create_frame_pipeline(&device, &bind_group_layout, &shader, format);
+
+        // Palette-index path: the PPU's 1x index plane, a 64x256 final-color
+        // table, and the frame's color-split segments.
+        let index_texture = device.create_texture(&TextureDescriptor {
+            label: Some("nes palette index texture"),
+            size: Extent3d {
+                width: FRAME_WIDTH,
+                height: FRAME_HEIGHT,
+                depth_or_array_layers: 1,
             },
-            primitive: PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: MultisampleState::default(),
-            fragment: Some(FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::R8Uint,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
         });
+        let palette_texture = device.create_texture(&TextureDescriptor {
+            label: Some("nes palette texture"),
+            size: Extent3d {
+                width: PALETTE_WIDTH,
+                height: PALETTE_ROWS,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let segment_buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("nes color segment buffer"),
+            size: SEGMENT_BUFFER_SIZE,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let index_bind_group_layout =
+            device.create_bind_group_layout(&::wgpu::BindGroupLayoutDescriptor {
+                label: Some("nes palette index bind group layout"),
+                entries: &[
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        ty: BindingType::Texture {
+                            sample_type: TextureSampleType::Uint,
+                            view_dimension: TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        ty: BindingType::Texture {
+                            sample_type: TextureSampleType::Float { filterable: true },
+                            view_dimension: TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: ShaderStages::FRAGMENT,
+                        ty: BindingType::Buffer {
+                            ty: BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let index_view = index_texture.create_view(&TextureViewDescriptor::default());
+        let palette_view = palette_texture.create_view(&TextureViewDescriptor::default());
+        let index_bind_group = device.create_bind_group(&::wgpu::BindGroupDescriptor {
+            label: Some("nes palette index bind group"),
+            layout: &index_bind_group_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&index_view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&palette_view),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Buffer(BufferBinding {
+                        buffer: &segment_buffer,
+                        offset: 0,
+                        size: None,
+                    }),
+                },
+            ],
+        });
+        let index_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("nes palette index shader"),
+            source: ShaderSource::Wgsl(INDEX_SHADER.into()),
+        });
+        let index_pipeline =
+            create_frame_pipeline(&device, &index_bind_group_layout, &index_shader, format);
 
         let vertex_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("nes quad vertex buffer"),
@@ -251,6 +402,12 @@ impl Presenter {
             pipeline,
             bind_group,
             texture,
+            index_pipeline,
+            index_bind_group,
+            index_texture,
+            palette_texture,
+            segment_buffer,
+            segments: Vec::new(),
             vertex_buffer,
             size: (width, height),
         };
@@ -310,6 +467,102 @@ impl Presenter {
             },
         );
 
+        self.draw(false);
+    }
+
+    /// Upload the 64x256 RGBA palette table (one 64-entry row per PPUMASK
+    /// byte; see [`palette_table`]) once per presenter.
+    pub fn upload_palette(&self, table: &[u8]) {
+        debug_assert_eq!(
+            table.len(),
+            (PALETTE_WIDTH * PALETTE_ROWS * 4) as usize,
+            "palette table must hold one 64-entry RGBA row per mask byte"
+        );
+        self.queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &self.palette_texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            table,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(PALETTE_WIDTH * 4),
+                rows_per_image: Some(PALETTE_ROWS),
+            },
+            Extent3d {
+                width: PALETTE_WIDTH,
+                height: PALETTE_ROWS,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Upload one frame's palette indices plus the mid-frame color splits and
+    /// resolve them in the fragment shader (the PPU skipped its VBL flush).
+    /// `splits` are `(linear beam index, prior mask)` in beam order and
+    /// `final_mask` is the PPUMASK latched at the VBL set dot for the last
+    /// segment.
+    pub fn present_indices(
+        &mut self,
+        indices: &[u8],
+        splits: impl Iterator<Item = (u16, u8)>,
+        final_mask: u8,
+    ) {
+        debug_assert_eq!(
+            indices.len(),
+            (FRAME_WIDTH * FRAME_HEIGHT) as usize,
+            "indices must cover the logical 1x frame"
+        );
+        self.queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &self.index_texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            indices,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(FRAME_WIDTH),
+                rows_per_image: Some(FRAME_HEIGHT),
+            },
+            Extent3d {
+                width: FRAME_WIDTH,
+                height: FRAME_HEIGHT,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        // Header + one (index, mask) pair per split, matching `SegmentData`.
+        // The count is patched in after the walk, so the buffer is filled in
+        // one pass and reused across frames.
+        self.segments.clear();
+        self.segments.extend_from_slice(&0u32.to_le_bytes());
+        self.segments
+            .extend_from_slice(&u32::from(final_mask).to_le_bytes());
+        let mut count = 0u32;
+        for (index, mask) in splits {
+            self.segments
+                .extend_from_slice(&u32::from(index).to_le_bytes());
+            self.segments
+                .extend_from_slice(&u32::from(mask).to_le_bytes());
+            count += 1;
+        }
+        self.segments[0..4].copy_from_slice(&count.to_le_bytes());
+        debug_assert!(
+            (count as u64 * 2 + SEGMENT_HEADER_WORDS) * 4 <= SEGMENT_BUFFER_SIZE,
+            "color splits exceed the segment buffer capacity"
+        );
+        self.queue
+            .write_buffer(&self.segment_buffer, 0, &self.segments);
+
+        self.draw(true);
+    }
+
+    /// Draw the full-window quad with the RGBA or palette-index pipeline.
+    fn draw(&mut self, palette_indices: bool) {
         let surface_texture = match self.surface.get_current_texture() {
             CurrentSurfaceTexture::Success(texture)
             | CurrentSurfaceTexture::Suboptimal(texture) => texture,
@@ -329,6 +582,11 @@ impl Presenter {
             .create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("nes frame encoder"),
             });
+        let (pipeline, bind_group) = if palette_indices {
+            (&self.index_pipeline, &self.index_bind_group)
+        } else {
+            (&self.pipeline, &self.bind_group)
+        };
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("nes frame pass"),
@@ -346,14 +604,86 @@ impl Presenter {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             pass.draw(0..6, 0..1);
         }
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(surface_texture);
     }
+}
+
+/// Build the one-quad render pipeline over a bind group layout and shader.
+fn create_frame_pipeline(
+    device: &Device,
+    bind_group_layout: &BindGroupLayout,
+    shader: &ShaderModule,
+    format: TextureFormat,
+) -> RenderPipeline {
+    let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("nes frame pipeline layout"),
+        bind_group_layouts: &[Some(bind_group_layout)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("nes frame pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: VertexState {
+            module: shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[Some(VertexBufferLayout {
+                array_stride: 16,
+                step_mode: VertexStepMode::Vertex,
+                attributes: &[
+                    VertexAttribute {
+                        format: ::wgpu::VertexFormat::Float32x2,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    VertexAttribute {
+                        format: ::wgpu::VertexFormat::Float32x2,
+                        offset: 8,
+                        shader_location: 1,
+                    },
+                ],
+            })],
+        },
+        primitive: PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: MultisampleState::default(),
+        fragment: Some(FragmentState {
+            module: shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(ColorTargetState {
+                format,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Resolve the PPU's 256 possible PPUMASK configurations into one palette
+/// texture row each, so the index shader only needs the mask byte as a row.
+pub(super) fn palette_table(ppu: &Ppu) -> Vec<u8> {
+    let mut table = vec![0u8; (PALETTE_WIDTH * PALETTE_ROWS * 4) as usize];
+    for (mask, row) in table
+        .as_chunks_mut::<{ (PALETTE_WIDTH * 4) as usize }>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let lut = ppu.final_color_lut(mask as u8);
+        for (pixel, dst) in lut.iter().zip(row.as_chunks_mut::<4>().0) {
+            dst.copy_from_slice(pixel);
+        }
+    }
+    table
 }
 
 /// True for surface formats whose writes are sRGB-encoded. The presenter
@@ -363,4 +693,59 @@ fn is_srgb(format: TextureFormat) -> bool {
         format,
         TextureFormat::Bgra8UnormSrgb | TextureFormat::Rgba8UnormSrgb
     )
+}
+
+/// Palette row selected for a linear beam index: the fragment shader's split
+/// walk in Rust, pinning the segment semantics in a host test.
+#[cfg(test)]
+fn segment_row(splits: &[(u16, u8)], final_mask: u8, linear: u16) -> u8 {
+    for &(index, mask) in splits {
+        if linear < index {
+            return mask;
+        }
+    }
+    final_mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both shaders parse and pass naga validation (the same front end wgpu
+    /// uses), so a WGSL typo fails the host test suite instead of the window.
+    #[test]
+    fn shaders_parse_and_validate() {
+        for source in [SHADER, INDEX_SHADER] {
+            let module = ::wgpu::naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|error| panic!("shader must parse: {error}"));
+            let mut validator = ::wgpu::naga::valid::Validator::new(
+                ::wgpu::naga::valid::ValidationFlags::all(),
+                ::wgpu::naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|error| panic!("shader must validate: {error}"));
+        }
+    }
+
+    /// A split closes the segment below it with its `prior` mask; the final
+    /// segment uses the latched PPUMASK.
+    #[test]
+    fn segment_row_matches_the_host_flush_segments() {
+        // Two mid-frame writes: A below 100, B at 100..200, final C after.
+        let splits = [(100u16, 0x0Au8), (200, 0x0B)];
+        assert_eq!(segment_row(&splits, 0x0C, 0), 0x0A);
+        assert_eq!(segment_row(&splits, 0x0C, 99), 0x0A);
+        assert_eq!(segment_row(&splits, 0x0C, 100), 0x0B);
+        assert_eq!(segment_row(&splits, 0x0C, 199), 0x0B);
+        assert_eq!(segment_row(&splits, 0x0C, 200), 0x0C);
+        assert_eq!(segment_row(&splits, 0x0C, 61_439), 0x0C);
+    }
+
+    /// No splits: every pixel uses the final mask row.
+    #[test]
+    fn segment_row_without_splits_is_the_final_mask() {
+        assert_eq!(segment_row(&[], 0x1E, 0), 0x1E);
+        assert_eq!(segment_row(&[], 0x1E, 61_439), 0x1E);
+    }
 }

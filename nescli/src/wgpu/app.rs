@@ -6,7 +6,10 @@
 //! uses; here it maps to `ControlFlow::WaitUntil` (throttled) or
 //! `ControlFlow::Poll` (unthrottled) instead of a sleeper.
 
-use super::{FrameMailbox, input, presenter::Presenter};
+use super::{
+    FrameMailbox, input,
+    presenter::{Presenter, palette_table},
+};
 use crate::audio::NesAudioDriver;
 use crate::frame_driver::{Action, FrameDriver, FrameOutcome};
 use crate::render::NesRender;
@@ -37,7 +40,14 @@ where
 {
     let event_loop = EventLoop::new()?;
     let frame_slot = FrameMailbox::default();
-    render.set_wgpu_frame_sink(frame_slot.clone());
+    // The window alone needs no RGBA framebuffer: let the PPU keep its palette
+    // indices and resolve them in the shader. Recording/terminal still read
+    // the host-flushed frame, so they keep the normal mailbox path.
+    let gpu_palette = !render.needs_host_frame();
+    machine.set_palette_convert_on_gpu(gpu_palette);
+    if !gpu_palette {
+        render.set_wgpu_frame_sink(frame_slot.clone());
+    }
     let mut app = WgpuApp {
         window: None,
         presenter: None,
@@ -48,6 +58,7 @@ where
         state_path,
         window_spec: window,
         frame_slot,
+        gpu_palette,
         next_frame_at: None,
         finished: false,
     };
@@ -69,6 +80,9 @@ where
     window_spec: WindowSpec,
     /// Filled by `NesRender` each frame and consumed here after the tick.
     frame_slot: FrameMailbox,
+    /// The PPU skipped its VBL flush; read indices and splits from the
+    /// machine instead of the RGBA mailbox.
+    gpu_palette: bool,
     next_frame_at: Option<Instant>,
     finished: bool,
 }
@@ -81,6 +95,15 @@ where
         let Some(presenter) = self.presenter.as_mut() else {
             return;
         };
+        if self.gpu_palette {
+            let ppu = self.machine.mcu().ppu();
+            presenter.present_indices(
+                ppu.palette_indices(),
+                ppu.color_splits(),
+                ppu.final_segment_mask(),
+            );
+            return;
+        }
         let slot = self.frame_slot.borrow();
         if let Some(frame) = slot.as_deref() {
             presenter.present(frame);
@@ -120,6 +143,9 @@ where
         };
         match Presenter::new(window.clone()) {
             Ok(presenter) => {
+                if self.gpu_palette {
+                    presenter.upload_palette(&palette_table(self.machine.mcu().ppu()));
+                }
                 self.presenter = Some(presenter);
                 self.window = Some(window);
                 self.next_frame_at = None;
