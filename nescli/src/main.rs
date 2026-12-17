@@ -3,6 +3,8 @@ use clap::Parser;
 
 mod actions;
 mod frame_driver;
+#[cfg_attr(not(any(feature = "sdl", feature = "wgpu")), allow(dead_code))]
+mod pad_key;
 mod recording_send;
 mod save_state;
 mod sdl;

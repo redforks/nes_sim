@@ -9,13 +9,13 @@ An NES (Nintendo Entertainment System) emulator implemented in Rust with a modul
 | `nes_core/` | Core emulation library (no std dependency except image/log) | [nes_core/AGENTS.md](nes_core/AGENTS.md) |
 | `nes_cpu_test/` | CLI tool for running CPU test ROMs with exit code detection | [nes_cpu_test/AGENTS.md](nes_cpu_test/AGENTS.md) |
 | `nes_web/` | WebAssembly build for browser-based emulation | - (no dedicated doc; see `nes_web/src/` and `www/`) |
-| `nescli/` | CLI tools with SDL2 display (SDL driver, render, and event loop live under `nescli/src/sdl/`) | [nescli/AGENTS.md](nescli/AGENTS.md) |
+| `nescli/` | CLI tools with SDL2 and wgpu/winit display (SDL driver, render and event pump under `nescli/src/sdl/`, wgpu presenter and winit front end under `nescli/src/wgpu/`, shared frame driver in `nescli/src/frame_driver.rs`) | [nescli/AGENTS.md](nescli/AGENTS.md) |
 | `www/` | Frontend for WASM build | - |
 
 Read the crate doc when touching that crate:
 
 - `nes_core/AGENTS.md` for CPU/PPU/APU, mapper, timing, audio, and the per-frame `FrameOutput` / drain contract.
-- `nescli/AGENTS.md` for `run` / `info` / `convert`, SDL controls, and presentation.
+- `nescli/AGENTS.md` for `run` / `info` / `convert`, SDL and wgpu/winit controls, and presentation.
 - `nes_cpu_test/AGENTS.md` for the test ROM harness, plugins, and blessing captures (`--dump-frame`, `--dump-audio`, `--press`).
 
 ## Quick Start
