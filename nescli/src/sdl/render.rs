@@ -291,7 +291,7 @@ pub(crate) struct NesRender {
     /// With the wgpu feature, the winit front end's frame mailbox: each 1x
     /// RGBA frame is copied here for the wgpu presenter to upload.
     #[cfg(feature = "wgpu")]
-    wgpu_frame: Option<std::rc::Rc<std::cell::RefCell<Option<Vec<u8>>>>>,
+    wgpu_frame: Option<crate::wgpu::FrameMailbox>,
 }
 
 impl std::fmt::Debug for NesRender {
@@ -364,10 +364,7 @@ impl NesRender {
 
     /// Install the wgpu front end's frame mailbox.
     #[cfg(feature = "wgpu")]
-    pub(crate) fn set_wgpu_frame_sink(
-        &mut self,
-        sink: std::rc::Rc<std::cell::RefCell<Option<Vec<u8>>>>,
-    ) {
+    pub(crate) fn set_wgpu_frame_sink(&mut self, sink: crate::wgpu::FrameMailbox) {
         self.wgpu_frame = Some(sink);
     }
 
@@ -454,6 +451,22 @@ impl NesRender {
             }
             let _ = tx.send(self.record_scratch.clone());
         }
+    }
+}
+
+/// The driver-facing video operations, forwarded to the inherent methods so
+/// `FrameDriver` depends on the trait, not on this type.
+impl crate::frame_driver::FrameSink for NesRender {
+    fn set_input(&mut self, port0: &GamepadInput, port1: &GamepadInput) {
+        NesRender::set_input(self, port0, port1);
+    }
+
+    fn set_fast_forward(&mut self, enabled: bool) {
+        NesRender::set_fast_forward(self, enabled);
+    }
+
+    fn present_frame_bytes(&mut self, frame_bytes: &[u8]) {
+        NesRender::present_frame_bytes(self, frame_bytes);
     }
 }
 
