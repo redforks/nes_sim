@@ -1,21 +1,21 @@
 //! winit key translation for the wgpu sink.
 //!
-//! Mirrors the SDL front end: native key events become the shared [`Action`]
-//! vocabulary, and the frame driver applies movie-mode and key-repeat policy.
-//! Pure translation is unit-testable without opening a window.
+//! Native key events become the shared [`Action`] vocabulary, and the frame
+//! driver applies movie-mode and key-repeat policy. Pure translation is
+//! unit-testable without opening a window.
 
 use crate::frame_driver::Action;
 use crate::pad_key::PadKey;
 use nes_core::nes::controller::Button;
 use winit::keyboard::KeyCode;
 
-/// Physical key to NES pad button, matching [`crate::sdl::map_keycode_to_button`].
+/// Physical key to NES pad button.
 pub fn button_for_key(code: KeyCode) -> Option<Button> {
     pad_key_for_key(code).map(PadKey::button)
 }
 
 /// winit key names to the shared pad keys; the button table lives in
-/// [`crate::pad_key`] so this mapping cannot drift from the SDL one.
+/// [`crate::pad_key`] so the mapping stays in one place.
 fn pad_key_for_key(code: KeyCode) -> Option<PadKey> {
     match code {
         KeyCode::KeyZ | KeyCode::KeyM => Some(PadKey::A),
@@ -94,46 +94,6 @@ mod tests {
             })
         );
     }
-
-    /// Both native translators go through the shared [`crate::pad_key`]
-    /// table, so equivalent SDL and winit key codes must agree.
-    #[cfg(feature = "sdl")]
-    #[test]
-    fn controller_keys_match_the_sdl_mapping() {
-        use crate::sdl::map_keycode_to_button;
-        use sdl2::keyboard::Keycode;
-        let pairs = [
-            (KeyCode::KeyZ, Keycode::Z),
-            (KeyCode::KeyM, Keycode::M),
-            (KeyCode::KeyX, Keycode::X),
-            (KeyCode::KeyW, Keycode::W),
-            (KeyCode::Space, Keycode::Space),
-            (KeyCode::Enter, Keycode::Return),
-            (KeyCode::ArrowUp, Keycode::Up),
-            (KeyCode::KeyE, Keycode::E),
-            (KeyCode::ArrowDown, Keycode::Down),
-            (KeyCode::KeyJ, Keycode::J),
-            (KeyCode::ArrowLeft, Keycode::Left),
-            (KeyCode::KeyQ, Keycode::Q),
-            (KeyCode::ArrowRight, Keycode::Right),
-            (KeyCode::KeyK, Keycode::K),
-        ];
-        for (winit_code, sdl_code) in pairs {
-            assert_eq!(
-                keydown(winit_code, false),
-                map_keycode_to_button(sdl_code).map(Action::PressButton),
-                "press {winit_code:?} vs {sdl_code:?}"
-            );
-            assert_eq!(
-                keyup(winit_code),
-                map_keycode_to_button(sdl_code).map(Action::ReleaseButton),
-                "release {winit_code:?} vs {sdl_code:?}"
-            );
-        }
-        assert_eq!(keydown(KeyCode::KeyA, false), None);
-        assert_eq!(keyup(KeyCode::KeyA), None);
-    }
-
     #[test]
     fn repeats_are_carried_only_for_hotkeys_the_driver_gates() {
         assert_eq!(

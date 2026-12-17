@@ -6,13 +6,16 @@ mod audio;
 #[cfg(feature = "cpal")]
 mod cpal_audio;
 mod frame_driver;
-#[cfg_attr(not(any(feature = "sdl", feature = "wgpu")), allow(dead_code))]
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 mod pad_key;
+mod presentation;
 mod recording_send;
+mod render;
+mod run_loop;
 mod save_state;
-mod sdl;
 mod shutdown;
 mod terminal;
+mod video;
 mod wgpu;
 
 /// NES emulator cli tools
@@ -28,7 +31,7 @@ type AppResult<T> = Result<T, anyhow::Error>;
 enum Action {
     /// Show information about the ines file
     Info(InfoAction),
-    /// Run the NES simulator with SDL2 display
+    /// Run the NES simulator with a display or terminal output
     Run(RunAction),
     /// Convert an FCEUX .fm2 movie to a Mesen .mmo movie
     Convert(ConvertAction),

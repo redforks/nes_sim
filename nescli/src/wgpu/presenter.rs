@@ -104,8 +104,8 @@ impl Presenter {
             return Err("wgpu surface reports no supported formats".to_owned());
         }
         // Prefer a non-sRGB surface so the PPU's RGBA bytes reach the display
-        // unchanged, matching the SDL path's color fidelity. An sRGB-only
-        // surface is still usable, with the format's encode applied.
+        // unchanged. An sRGB-only surface is still usable, with the format's
+        // encode applied.
         let format = capabilities
             .formats
             .iter()

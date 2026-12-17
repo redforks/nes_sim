@@ -2,7 +2,7 @@
 //!
 //! Measured scope: exactly one [`NesMachine::process_frame`] call
 //! (CPU+PPU+APU through vblank entry), with the result folded through
-//! `black_box`. SDL presentation, file IO, and save-state restore stay
+//! `black_box`. Host presentation, file IO, and save-state restore stay
 //! outside the timed section.
 //!
 //! Fixture: each game advances from power-on with a fixed input script to

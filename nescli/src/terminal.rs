@@ -13,9 +13,9 @@ pub const FRAME_W: usize = 256;
 #[allow(dead_code)]
 pub const FRAME_H: usize = 240;
 
-/// Terminal video selector. `Sdl` lives in the SDL path; this enum covers the
-/// terminal half. The clap `ValueEnum` lives on the re-export in `sdl.rs`
-/// (single source); this type is the codec without CLI glue.
+/// Terminal video selector. This enum covers the windowless half; the clap
+/// `ValueEnum` lives on `VideoOut` in `video.rs` (single source); this type is
+/// the codec without CLI glue.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TerminalVideo {
     #[default]

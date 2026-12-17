@@ -2,7 +2,7 @@
 
 ## Status
 
-accepted
+accepted; the SDL audio queue and SDL default are superseded by [0029](0029-remove-sdl-front-end.md)
 
 ## Context
 

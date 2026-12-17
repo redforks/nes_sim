@@ -18,8 +18,7 @@ matrix. This file holds the judgement calls those checks cannot make.
   front end's mapping instead of restating the table.
 - A shared module names no front-end type. Put a trait at the seam
   (`FrameSink`, `AudioSink` in `frame_driver.rs`) and implement it in the front
-  end. If a shared file imports `sdl2` or `winit`, the seam is in the wrong
-  place.
+  end. If a shared file imports `winit`, the seam is in the wrong place.
 
 ## Naming
 
@@ -40,13 +39,13 @@ matrix. This file holds the judgement calls those checks cannot make.
 
 ## Feature gates
 
-- `sdl` and `wgpu` are independent features: every gated path must compile
-  with no features, `sdl` only, `wgpu` only, and both (`just check-features`
-  covers the first three; the default build covers both).
+- `wgpu` and `cpal` are independent features: every gated path must compile
+  with no features, `wgpu` only, `cpal` only, and both (`just check-features`
+  covers all four).
 - A test that depends on another feature carries the matching
   `#[cfg(feature = "...")]`.
-- Reject an impossible sink combination (`--video-out sdl` in a build without
-  SDL) before suggesting a rebuild or a different feature.
+- Reject an impossible sink combination (`--video-out wgpu` in a build without
+  wgpu) before suggesting a rebuild or a different feature.
 
 ## Documentation is part of the change
 

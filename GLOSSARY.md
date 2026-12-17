@@ -333,7 +333,7 @@ Borrowed per-frame read `FrameOutput<'a> { status, frame: &'a [u8], audio: &'a [
 _Avoid_: re-borrowing the machine per frame, `ImageRender<N>` (retired), `Render` trait (retired)
 
 **Drain cadence**:
-Per-frame drain is canonical: `process_frame()` clears the APU buffer at the start of each call, so every call yields exactly one frame's samples and SDL/web sinks drain the returned `FrameOutput` the same frame. Tick-stepped capture (`--dump-audio`) is the deliberate exception: per-dot `tick()` stepping never clears, so the buffer accumulates the whole run for one end-of-run export. Stepping that loop via `process_frame()` without a per-frame drain truncates the dump to the last frame.
+Per-frame drain is canonical: `process_frame()` clears the APU buffer at the start of each call, so every call yields exactly one frame's samples and host/web sinks drain the returned `FrameOutput` the same frame. Tick-stepped capture (`--dump-audio`) is the deliberate exception: per-dot `tick()` stepping never clears, so the buffer accumulates the whole run for one end-of-run export. Stepping that loop via `process_frame()` without a per-frame drain truncates the dump to the last frame.
 _Avoid_: end-of-run drain after per-frame stepping, per-sample `push_sample`/`flush` callbacks (retired)
 
 **Reset picture**:
@@ -341,52 +341,40 @@ Soft reset (front-panel RESET) preserves the visible screen: the PPU keeps runni
 _Avoid_: blank-vs-preserved as accident, theme reset on power cycle
 
 **Window Zoom**:
-Host-side integer scale N (`--zoom`, 1-8, default 2): the SDL/wgpu window, the `--output` recording, and the sixel/kitty terminal frames all display `256*N x 240*N`. The PPU stays 1x; SDL scales the 1x frame with one nearest copy, recording/sixel upscale host-side into Nx scratch, kitty sends wire 1x `256x240` with `c,r` display rect (terminal linear upscale, blur accepted) and falls back to host-baked Nx when cell size is unknown. Overlay icons stay 16px logical (SDL keeps 64px textures; baked paths use `16*N`px).
+Host-side integer scale N (`--zoom`, 1-8, default 2): the wgpu window, the `--output` recording, and the sixel/kitty terminal frames all display `256*N x 240*N`. The PPU stays 1x; the wgpu window presents the logical 1x frame as one nearest-sampled quad, recording/sixel upscale host-side into Nx scratch, kitty sends wire 1x `256x240` with `c,r` display rect (terminal linear upscale, blur accepted) and falls back to host-baked Nx when cell size is unknown. Overlay icons stay 16px logical (baked paths use `16*N`px).
 _Avoid_: PPU Zoom, zoom-factor generic
-
-**Presentation Plan**:
-The pure, SDL-free description of what one frame puts on screen: `FramePresentation { bytes, width, height, dst, overlays }`, built by `plan(frame_bytes, overlays, dst_size)` in `nescli::sdl::presentation`. It carries the logical 1x frame's RGBA bytes and dimensions, the destination rect (the whole window), and the overlay placements scaled from logical 1x 256x240 coordinates into destination pixels; consumed by the SDL adapter `FramePresenter`. Playback passes the 1x frame bytes, so SDL scales the logical picture to the window with one nearest copy; the `--output` recording path instead upscales the frame host-side into its own Nx scratch frame (`256*N x 240*N`). The kitty terminal path likewise passes 1x with a `c,r` display rect for terminal-side upscale; sixel keeps host-baked Nx.
-_Avoid_: render plan, draw plan, frame plan, PPU zoom-factor generic
-
-**Reused Frame Texture**:
-The single sdl2 streaming texture owned by `FramePresenter`, created on first present and reused for every frame (recreated only when the frame dimensions change). Upload is one `Texture::update`; drawing is one scaled `Canvas::copy` to the plan's destination rect. Expressible without `unsafe` because sdl2's `unsafe_textures` feature makes a `Texture` owned by the `Canvas` and free of a borrow.
-_Avoid_: per-frame texture, texture per frame
 
 ## Language — Video Sinks and Frame Driving
 
-Core domain for choosing where frames go and the per-frame policy every windowed sink shares.
+Core domain for choosing where frames go and the per-frame policy every front end shares.
 
 **Video Sink**:
-The `--video-out` value selecting where presented frames go: `sdl` (SDL2 window), `wgpu` (winit-owned wgpu window), `sixel`/`kitty` (terminal escape sequences), or `none` (host-side render only). The sink never changes emulation, pacing, movie or recording semantics; `has_window()` separates windowed sinks from windowless ones. `--audio-out` is a separate sink choice.
+The `--video-out` value selecting where presented frames go: `wgpu` (winit-owned wgpu window), `sixel`/`kitty` (terminal escape sequences), or `none` (host-side render only). The sink never changes emulation, pacing, movie or recording semantics; `has_window()` separates windowed sinks from windowless ones. `--audio-out` is a separate sink choice.
 _Avoid_: display backend, renderer (`NesRender` is the host-side frame consumer, not the sink choice)
 
 **Audio Sink**:
-The `--audio-out` value selecting where live sound goes: `sdl` (SDL2 audio queue), `cpal` (cross-platform output stream), or `none` (muted live output; `--output` recording keeps its track). Independent of the **Video Sink**: every combination is allowed, and `cpal` needs no SDL. Each backend is gated by its Cargo feature (`sdl`/`cpal`); without it the value still parses and is rejected at runtime with a rebuild hint.
+The `--audio-out` value selecting where live sound goes: `cpal` (cross-platform output stream) or `none` (muted live output; `--output` recording keeps its track). Independent of the **Video Sink**: every combination is allowed. The cpal backend is gated by its Cargo feature; without it the value still parses and is rejected at runtime with a rebuild hint.
 _Avoid_: sound backend, audio device (the sink is the choice, not the hardware)
 
 **Wgpu Sink**:
-The `--video-out wgpu` windowed sink: winit owns the window and event loop, and wgpu presents the logical 1x 256x240 RGBA frame as one nearest-sampled quad covering the whole window. Requires the default-on `wgpu` Cargo feature; without it the CLI still parses the value and rejects it at runtime with a rebuild hint. SDL is initialized only for audio when `--audio-out sdl`, and not at all for `--audio-out cpal` or `none`.
+The `--video-out wgpu` windowed sink: winit owns the window and event loop, and wgpu presents the logical 1x 256x240 frame as one nearest-sampled quad covering the whole window. Requires the default-on `wgpu` Cargo feature; without it the CLI still parses the value and rejects it at runtime with a rebuild hint.
 _Avoid_: GPU renderer, Vulkan window (wgpu picks the backend)
 
 **Winit Front End**:
 The `ApplicationHandler` in `nescli/src/wgpu/app.rs` that owns the main thread: the window and wgpu presenter are created on `resumed`, key/resize/close events are translated there, and the driver ticks from `about_to_wait`. It maps the driver's Pacing to `ControlFlow::WaitUntil` (throttled) or `ControlFlow::Poll` (unthrottled) and contains no emulation policy.
-_Avoid_: winit runner (ambiguous with the SDL runner), event loop (the `EventLoop` is the winit object)
+_Avoid_: winit runner (ambiguous with the shared run loop), event loop (the `EventLoop` is the winit object)
 
 **Shared Frame Driver** (`FrameDriver`):
-The SDL- and winit-free per-frame policy in `nescli/src/frame_driver.rs`: applies queued Actions, advances the movie source, applies reset precedence, latches controllers, handles fast-forward/idle skip, `ExecuteResult`, trim-after and the extra-frames countdown, gates key repeats, and returns the throttle decision as Pacing. Both windowed front ends run it, so movie, hotkey and throttle semantics cannot drift between sinks.
+The front-end-free per-frame policy in `nescli/src/frame_driver.rs`: applies queued Actions, advances the movie source, applies reset precedence, latches controllers, handles fast-forward/idle skip, `ExecuteResult`, trim-after and the extra-frames countdown, gates key repeats, and returns the throttle decision as Pacing. Both front ends (winit and the windowless loop) run it, so movie, hotkey and throttle semantics cannot drift between sinks.
 _Avoid_: game loop (the front end owns the loop), event loop
 
 **Action**:
-One semantic input event shared by every front end (`Quit`, `SoftReset`, `SaveState`, `LoadState`, `PressButton`, `ReleaseButton`), translated from native SDL or winit keys. Hotkeys carry the key event's `repeat` flag so the driver, not the front end, gates repeats and movie-mode filtering (`action_allowed`: movie playback honors only quit).
+One semantic input event shared by every front end (`Quit`, `SoftReset`, `SaveState`, `LoadState`, `PressButton`, `ReleaseButton`), translated from native winit keys. Hotkeys carry the key event's `repeat` flag so the driver, not the front end, gates repeats and movie-mode filtering (`action_allowed`: movie playback honors only quit).
 _Avoid_: event (the native event belongs to the front end), command (movie entries use `Command`)
 
 **Pacing**:
-One driver decision per frame: whether to throttle plus the frame deadline (`Pacing { throttle, deadline }`). The driver decides; the front end applies it: the SDL loop sleeps with `spin_sleep` until the deadline, the winit loop sets `ControlFlow::WaitUntil(deadline)` or `ControlFlow::Poll`. The video sink never changes pacing: interactive always throttles, movie playback throttles unless `--no-throttle` or `--output`.
+One driver decision per frame: whether to throttle plus the frame deadline (`Pacing { throttle, deadline }`). The driver decides; the front end applies it: the windowless loop sleeps with `spin_sleep` until the deadline, the winit loop sets `ControlFlow::WaitUntil(deadline)` or `ControlFlow::Poll`. The video sink never changes pacing: interactive always throttles, movie playback throttles unless `--no-throttle` or `--output`.
 _Avoid_: frame limiter (the decision, not the sleeper), vsync (the wgpu present mode is separate)
-
-**SDL Subsystems**:
-The set of SDL subsystems one run needs (`SdlSubsystems { video, audio }`), decided purely from the CLI sinks: video only for `--video-out sdl`, audio only for `--audio-out sdl`. A `cpal` or `none` **Audio Sink** needs no SDL, so `--video-out wgpu --audio-out cpal` initializes no SDL at all, while `--video-out wgpu --audio-out sdl` initializes SDL audio alone.
-_Avoid_: SDL context (the initialized `sdl2::Sdl` handle), SDL init flags
 
 ## Language — Profiling & Performance
 
