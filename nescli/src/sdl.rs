@@ -68,6 +68,8 @@ pub enum VideoOut {
     /// SDL2 window (current behavior).
     #[default]
     Sdl,
+    /// wgpu window owned by winit (requires the `wgpu` feature).
+    Wgpu,
     /// Sixel escape sequences on stdout.
     Sixel,
     /// Kitty graphics protocol on stdout.
@@ -89,7 +91,7 @@ pub enum AudioOut {
 impl VideoOut {
     pub fn terminal(self) -> Option<TerminalVideo> {
         match self {
-            VideoOut::Sdl => None,
+            VideoOut::Sdl | VideoOut::Wgpu => None,
             VideoOut::Sixel => Some(TerminalVideo::Sixel),
             VideoOut::Kitty => Some(TerminalVideo::Kitty),
             VideoOut::None => None,
@@ -230,6 +232,12 @@ mod tests {
     /// threshold derives from is the 1024-sample playback cadence, so a
     /// change here must be a deliberate cross-sink decision. The rate
     /// itself stays at the `Apu::SAMPLE_RATE` associated path (#142).
+    #[test]
+    fn wgpu_is_a_windowed_sink_like_sdl() {
+        assert_eq!(VideoOut::Wgpu.terminal(), None);
+        assert_eq!(VideoOut::Sdl.terminal(), None);
+    }
+
     #[test]
     fn sdl_chunks_at_the_shared_desktop_cadence() {
         assert_eq!(AUDIO_CHUNK_SAMPLES, 1024);

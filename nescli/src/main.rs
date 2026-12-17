@@ -8,6 +8,7 @@ mod save_state;
 mod sdl;
 mod shutdown;
 mod terminal;
+mod wgpu;
 
 /// NES emulator cli tools
 #[derive(clap::Parser)]
