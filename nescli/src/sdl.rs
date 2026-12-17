@@ -158,15 +158,23 @@ const AUDIO_MAX_QUEUED_BYTES: u32 = (AUDIO_SAMPLE_RATE as u32) * 4 / 2;
 
 #[cfg(feature = "sdl")]
 pub fn map_keycode_to_button(keycode: Keycode) -> Option<Button> {
+    pad_key_for_keycode(keycode).map(crate::pad_key::PadKey::button)
+}
+
+/// SDL key names to the shared pad keys; the button table lives in
+/// [`crate::pad_key`] so the winit mapping cannot drift from this one.
+#[cfg(feature = "sdl")]
+fn pad_key_for_keycode(keycode: Keycode) -> Option<crate::pad_key::PadKey> {
+    use crate::pad_key::PadKey;
     match keycode {
-        Keycode::Z | Keycode::M => Some(Button::A),
-        Keycode::X | Keycode::W => Some(Button::B),
-        Keycode::Space => Some(Button::Select),
-        Keycode::Return => Some(Button::Start),
-        Keycode::Up | Keycode::E => Some(Button::Up),
-        Keycode::Down | Keycode::J => Some(Button::Down),
-        Keycode::Left | Keycode::Q => Some(Button::Left),
-        Keycode::Right | Keycode::K => Some(Button::Right),
+        Keycode::Z | Keycode::M => Some(PadKey::A),
+        Keycode::X | Keycode::W => Some(PadKey::B),
+        Keycode::Space => Some(PadKey::Select),
+        Keycode::Return => Some(PadKey::Start),
+        Keycode::Up | Keycode::E => Some(PadKey::Up),
+        Keycode::Down | Keycode::J => Some(PadKey::Down),
+        Keycode::Left | Keycode::Q => Some(PadKey::Left),
+        Keycode::Right | Keycode::K => Some(PadKey::Right),
         _ => None,
     }
 }
@@ -253,6 +261,18 @@ impl NesAudioDriver {
             }
             self.sample_buf.clear();
         }
+    }
+}
+
+/// The driver-facing audio operations, forwarded to the inherent methods so
+/// `FrameDriver` depends on the trait, not on this type.
+impl crate::frame_driver::AudioSink for NesAudioDriver {
+    fn push_samples(&mut self, samples: &[f32]) {
+        NesAudioDriver::push_samples(self, samples);
+    }
+
+    fn flush_frame(&mut self) {
+        NesAudioDriver::flush_frame(self);
     }
 }
 

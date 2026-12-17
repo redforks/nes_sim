@@ -1,5 +1,5 @@
 use crate::actions::{load_palette, read_ines_file};
-use crate::frame_driver::{FastForwardState, FrameDriver, InputSource, LoopOptions};
+use crate::frame_driver::{DriverOptions, FastForwardState, FrameDriver, InputSource};
 #[cfg(not(feature = "sdl"))]
 use crate::sdl::SdlContext;
 #[cfg(feature = "sdl")]
@@ -41,6 +41,19 @@ fn ensure_wgpu(video_out: VideoOut) -> Result<()> {
     }
     let _ = video_out;
     Ok(())
+}
+
+/// Reject unavailable windowed sinks in precedence order. A build without
+/// SDL keeps its existing SDL/headless rejection for any run that needs SDL
+/// (plain `--no-default-features`, or `--audio-out sdl`), so that message wins
+/// over the wgpu feature hint; a wgpu window that needs no SDL then hits the
+/// wgpu check.
+fn ensure_video_sinks(video_out: VideoOut, audio_out: AudioOut) -> Result<()> {
+    #[cfg(not(feature = "sdl"))]
+    ensure_headless(video_out, audio_out)?;
+    #[cfg(feature = "sdl")]
+    let _ = audio_out;
+    ensure_wgpu(video_out)
 }
 
 #[derive(clap::Args)]
@@ -292,7 +305,7 @@ impl RunAction {
     }
 
     fn run_interactive(&self, f: &INesFile, palette: Option<ColorTheme>) -> Result<()> {
-        ensure_wgpu(self.video_out)?;
+        ensure_video_sinks(self.video_out, self.audio_out)?;
         // Create NES machine first so `--load-state` can load before the
         // window opens: a missing or corrupt file errors out here, before
         // any SDL initialization, with the exact #184 text and a non-zero
@@ -321,8 +334,6 @@ impl RunAction {
         };
         #[cfg(not(feature = "sdl"))]
         let sdl_context: Option<SdlContext> = None;
-        #[cfg(not(feature = "sdl"))]
-        ensure_headless(self.video_out, self.audio_out)?;
         if !self.video_out.has_window() {
             eprintln!(
                 "Warning: non-SDL video has no keyboard input; running unattended, Ctrl-C stops"
@@ -377,7 +388,7 @@ impl RunAction {
         // Non-SDL video has no game input; the driver still throttles at 60 FPS.
         let state_path = crate::save_state::state_path_for_rom(&self.nes_file);
         let mut driver =
-            FrameDriver::new(InputSource::Interactive, LoopOptions::interactive(), None);
+            FrameDriver::new(InputSource::Interactive, DriverOptions::interactive(), None);
         #[cfg(feature = "wgpu")]
         if matches!(self.video_out, VideoOut::Wgpu) {
             let result = crate::wgpu::run_wgpu_loop(
@@ -417,7 +428,7 @@ impl RunAction {
     }
 
     fn run_movie(&self, f: &INesFile, palette: Option<ColorTheme>) -> Result<()> {
-        ensure_wgpu(self.video_out)?;
+        ensure_video_sinks(self.video_out, self.audio_out)?;
         let movie_path = self.movie.as_ref().expect("--movie is present");
         let input_logs: Box<[movie::InputLog]> = if movie_file_is_bk2(movie_path) {
             let bk2_data = fs::read(movie_path)?;
@@ -562,8 +573,6 @@ impl RunAction {
         };
         #[cfg(not(feature = "sdl"))]
         let sdl_context: Option<SdlContext> = None;
-        #[cfg(not(feature = "sdl"))]
-        ensure_headless(self.video_out, self.audio_out)?;
         let window = playback_window(self.zoom);
         let (render, audio_driver) = init_sdl_drivers(
             sdl_context.as_ref(),
@@ -638,7 +647,7 @@ impl RunAction {
         // cycle; the BK2 Reset column and the FM2 reset flag are the
         // front-panel RESET button), gated throttle and verbatim
         // end-of-movie countdown.
-        let opts = LoopOptions {
+        let opts = DriverOptions {
             no_throttle: self.no_throttle,
             has_output: self.output.is_some(),
             auto_fast_forward: self.auto_fast_forward,

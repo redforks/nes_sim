@@ -1,14 +1,16 @@
 //! Shared per-frame driver for every windowed video sink.
 //!
-//! The driver owns the policy that must not drift between the SDL loop and a
-//! future winit loop: movie source advancement, reset precedence, controller
-//! latching, fast-forward/idle skip, [`ExecuteResult`] handling, trim-after,
-//! extra-frames countdown, key-repeat gating and the throttle decision. It has
-//! no SDL or winit types: front ends translate native events into [`Action`]s,
-//! push them here, and pace themselves from the returned [`Pacing`] decision.
+//! The driver owns the policy that must not drift between the SDL front end
+//! and the winit front end: movie source advancement, reset precedence,
+//! controller latching, fast-forward/idle skip, [`ExecuteResult`] handling,
+//! trim-after, extra-frames countdown, hotkey repeat gating and the throttle
+//! decision. It has no SDL or winit types: front ends translate native events
+//! into [`Action`]s, push them here, and pace themselves from the returned
+//! [`Pacing`] decision.
 //!
 //! Input authority is mode-dependent: interactive honors quit, soft reset,
-//! save/load state and controller actions; movie playback honors only quit.
+//! save/load state and controller actions; movie playback honors only
+//! window/OS close (`Action::Quit`), never a keyboard quit.
 //! Reset precedence is movie-driven reset first (`hard_reset` > `soft_reset`)
 //! with `ShouldReset -> soft_reset` shared by both modes; the sources are
 //! mutually exclusive per mode. One movie entry plays one frame and consumes
@@ -18,7 +20,6 @@
 //! frames).
 
 use crate::save_state::{load_machine_from_path, save_machine_to_path};
-use crate::sdl::{NesAudioDriver, render::NesRender};
 use nes_core::{
     Plugin,
     movie::{GamepadInput, InputLog},
@@ -99,9 +100,9 @@ impl InputSource {
 }
 
 /// Mode-gated pacing and end-of-movie knobs. Interactive uses
-/// [`LoopOptions::interactive`] (windowed, always throttled, no countdown);
+/// [`DriverOptions::interactive`] (windowed, always throttled, no countdown);
 /// playback fills every field from its action flags.
-pub struct LoopOptions {
+pub struct DriverOptions {
     pub no_throttle: bool,
     pub has_output: bool,
     pub auto_fast_forward: bool,
@@ -109,7 +110,7 @@ pub struct LoopOptions {
     pub extra_frames: u32,
 }
 
-impl LoopOptions {
+impl DriverOptions {
     /// Interactive `run`: always windowed, never fast-forwards, never trims,
     /// never counts down.
     pub fn interactive() -> Self {
@@ -134,29 +135,49 @@ pub struct FastForwardState {
 /// remaining frame budget; playback sleeps when throttled and not recording.
 /// The video sink never changes pacing: `--video-out none` still throttles
 /// at 60 FPS unless `--no-throttle` or `--output` is given.
-pub fn should_throttle(source: &InputSource, opts: &LoopOptions) -> bool {
+pub fn should_throttle(source: &InputSource, opts: &DriverOptions) -> bool {
     matches!(source, InputSource::Interactive) || (!opts.no_throttle && !opts.has_output)
 }
 
 /// One semantic input action, shared by every front end.
 ///
-/// Hotkeys carry the key event's `repeat` flag so key-repeat gating is part of
-/// the driver policy instead of each front end's event match.
+/// Window/OS close (`Quit`) is not a hotkey: it is always honored, even in
+/// movie playback. Keyboard quit carries the key event's `repeat` flag and
+/// whether it announces itself (F4), so both the repeat gate and the message
+/// are driver policy instead of each front end's event match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(feature = "sdl"), allow(dead_code))]
 pub enum Action {
+    /// Window or OS close request: always honored.
     Quit,
-    SoftReset { repeat: bool },
-    SaveState { repeat: bool },
-    LoadState { repeat: bool },
+    /// Escape/F4: honored only outside movie playback and without repeat.
+    /// `announce` prints `>> Quitting application` once (F4).
+    KeyboardQuit {
+        repeat: bool,
+        announce: bool,
+    },
+    SoftReset {
+        repeat: bool,
+    },
+    SaveState {
+        repeat: bool,
+    },
+    LoadState {
+        repeat: bool,
+    },
     PressButton(Button),
     ReleaseButton(Button),
 }
 
-/// True when `action` may run for `source`: movie playback honors only quit,
-/// so a recorded run stays deterministic.
+/// True when `action` may run for `source`: movie playback honors only
+/// window/OS close, so a recorded run stays deterministic. A keyboard quit
+/// is a hotkey, so it also needs a first press (no key repeat).
 pub fn action_allowed(source: &InputSource, action: &Action) -> bool {
-    matches!(action, Action::Quit) || !source.is_movie()
+    match action {
+        Action::Quit => true,
+        Action::KeyboardQuit { repeat, .. } => !repeat && !source.is_movie(),
+        _ => !source.is_movie(),
+    }
 }
 
 /// F5 (save) and F7 (load) arm only outside movie playback and with no key
@@ -178,6 +199,21 @@ pub struct Pacing {
 pub enum FrameOutcome {
     Continue(Pacing),
     Finished,
+}
+
+/// The video operations the driver performs on a frame sink. Implemented by
+/// the render path in [`crate::sdl`]; the driver never names a front-end type.
+pub trait FrameSink {
+    fn set_input(&mut self, port0: &GamepadInput, port1: &GamepadInput);
+    fn set_fast_forward(&mut self, enabled: bool);
+    fn present_frame_bytes(&mut self, frame_bytes: &[u8]);
+}
+
+/// The audio operations the driver performs on an audio sink. Implemented by
+/// the audio driver in [`crate::sdl`].
+pub trait AudioSink {
+    fn push_samples(&mut self, samples: &[f32]);
+    fn flush_frame(&mut self);
 }
 
 fn set_controller_from_gamepad<P>(machine: &mut NesMachine<P>, input: &GamepadInput, port_b: bool)
@@ -238,7 +274,7 @@ where
 /// Owns the per-frame policy and the input source it applies to.
 pub struct FrameDriver {
     source: InputSource,
-    opts: LoopOptions,
+    opts: DriverOptions,
     fast_forward: Option<FastForwardState>,
     extra_frames_remaining: u32,
     save_requested: bool,
@@ -248,7 +284,7 @@ pub struct FrameDriver {
 impl FrameDriver {
     pub fn new(
         source: InputSource,
-        opts: LoopOptions,
+        opts: DriverOptions,
         fast_forward: Option<FastForwardState>,
     ) -> Self {
         let extra_frames_remaining = opts.extra_frames;
@@ -289,6 +325,12 @@ impl FrameDriver {
         }
         match action {
             Action::Quit => return true,
+            Action::KeyboardQuit { announce, .. } => {
+                if announce {
+                    eprintln!(">> Quitting application");
+                }
+                return true;
+            }
             Action::SoftReset { repeat } => {
                 if !repeat {
                     eprintln!(">> Resetting simulator");
@@ -328,16 +370,18 @@ impl FrameDriver {
     ///
     /// `frame_start` is when the front end began this iteration (before event
     /// polling), so the deadline preserves the original frame budget.
-    pub fn tick<P>(
+    pub fn tick<P, R, A>(
         &mut self,
         frame_start: Instant,
         machine: &mut NesMachine<P>,
-        render: &mut NesRender,
-        audio: &mut NesAudioDriver,
+        render: &mut R,
+        audio: &mut A,
         state_path: Option<&Path>,
     ) -> FrameOutcome
     where
         P: Plugin<NesMcu>,
+        R: FrameSink,
+        A: AudioSink,
     {
         // Apply queued actions in event order. Movie playback drops every
         // non-quit action inside `apply_action`.
@@ -458,6 +502,7 @@ impl FrameDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sdl::{NesAudioDriver, render::NesRender};
     use nes_core::{
         EmptyPlugin,
         ines::INesFile,
@@ -478,8 +523,8 @@ mod tests {
         }
     }
 
-    fn movie_opts(no_throttle: bool, has_output: bool) -> LoopOptions {
-        LoopOptions {
+    fn movie_opts(no_throttle: bool, has_output: bool) -> DriverOptions {
+        DriverOptions {
             no_throttle,
             has_output,
             auto_fast_forward: false,
@@ -505,6 +550,14 @@ mod tests {
         let interactive = InputSource::Interactive;
         let actions = [
             Action::Quit,
+            Action::KeyboardQuit {
+                repeat: false,
+                announce: false,
+            },
+            Action::KeyboardQuit {
+                repeat: false,
+                announce: true,
+            },
             Action::SoftReset { repeat: false },
             Action::SaveState { repeat: false },
             Action::LoadState { repeat: false },
@@ -519,6 +572,59 @@ mod tests {
                 "movie playback filters {action:?}"
             );
         }
+    }
+
+    #[test]
+    fn keyboard_quit_needs_interactive_mode_and_no_repeat() {
+        let interactive = InputSource::Interactive;
+        let movie = movie_source();
+        for announce in [false, true] {
+            let first = Action::KeyboardQuit {
+                repeat: false,
+                announce,
+            };
+            let repeat = Action::KeyboardQuit {
+                repeat: true,
+                announce,
+            };
+            assert!(action_allowed(&interactive, &first), "{first:?}");
+            assert!(!action_allowed(&interactive, &repeat), "{repeat:?}");
+            assert!(!action_allowed(&movie, &first), "{first:?}");
+            assert!(!action_allowed(&movie, &repeat), "{repeat:?}");
+        }
+    }
+
+    #[test]
+    fn movie_tick_ignores_keyboard_quit_but_window_close_finishes() {
+        let mut machine = machine();
+        let mut render = test_render();
+        let mut audio = test_audio();
+        let mut driver = FrameDriver::new(
+            movie_of(vec![
+                entry(Command::default(), a_pressed()),
+                entry(Command::default(), a_pressed()),
+                entry(Command::default(), a_pressed()),
+            ]),
+            DriverOptions::interactive(),
+            None,
+        );
+        driver.push_action(Action::KeyboardQuit {
+            repeat: false,
+            announce: true,
+        });
+        assert!(
+            matches!(
+                driver.tick(Instant::now(), &mut machine, &mut render, &mut audio, None),
+                FrameOutcome::Continue(_)
+            ),
+            "movie playback must ignore Escape/F4"
+        );
+        driver.push_action(Action::Quit);
+        assert_eq!(
+            driver.tick(Instant::now(), &mut machine, &mut render, &mut audio, None),
+            FrameOutcome::Finished,
+            "window close still exits during movie playback"
+        );
     }
 
     #[test]
@@ -722,7 +828,7 @@ mod tests {
         let mut audio = test_audio();
         let mut driver = FrameDriver::new(
             movie_of(vec![entry(Command::default(), a_pressed())]),
-            LoopOptions::interactive(),
+            DriverOptions::interactive(),
             None,
         );
         driver.push_action(Action::Quit);
@@ -744,7 +850,7 @@ mod tests {
                 Command::new().with_soft_reset(true),
                 a_pressed(),
             )]),
-            LoopOptions::interactive(),
+            DriverOptions::interactive(),
             None,
         );
         let outcome = driver.tick(Instant::now(), &mut machine, &mut render, &mut audio, None);
@@ -763,7 +869,7 @@ mod tests {
         let mut render = test_render();
         let mut audio = test_audio();
         let mut driver =
-            FrameDriver::new(InputSource::Interactive, LoopOptions::interactive(), None);
+            FrameDriver::new(InputSource::Interactive, DriverOptions::interactive(), None);
         let start = Instant::now();
         match driver.tick(start, &mut machine, &mut render, &mut audio, None) {
             FrameOutcome::Continue(pacing) => {
@@ -798,9 +904,9 @@ mod tests {
         let mut audio = test_audio();
         let mut driver = FrameDriver::new(
             InputSource::Interactive,
-            LoopOptions {
+            DriverOptions {
                 trim_after: 2,
-                ..LoopOptions::interactive()
+                ..DriverOptions::interactive()
             },
             None,
         );
@@ -826,7 +932,7 @@ mod tests {
         let mut audio = test_audio();
         let mut driver = FrameDriver::new(
             movie_of(vec![entry(Command::default(), a_pressed())]),
-            LoopOptions {
+            DriverOptions {
                 extra_frames: 1,
                 ..movie_opts(false, false)
             },
@@ -870,7 +976,7 @@ mod tests {
                 entry(Command::default(), a_pressed()),
                 entry(Command::default(), b_pressed()),
             ]),
-            LoopOptions {
+            DriverOptions {
                 extra_frames: 0,
                 ..movie_opts(false, true)
             },
