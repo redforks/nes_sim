@@ -574,6 +574,84 @@ mod tests {
         assert_eq!(sent, expected);
     }
 
+    /// The wgpu front end's mailbox gets the logical 1x frame while the
+    /// recording sender gets the Nx upscale: the window presents PPU pixels,
+    /// the encoder gets the zoomed frame.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn wgpu_mailbox_gets_the_logical_frame_while_recording_gets_the_upscale() {
+        use std::cell::RefCell;
+        let sink = Rc::new(RefCell::new(None));
+        let (tx, rx) = mpsc::channel();
+        let mut render = NesRender::new(None, Some(tx), 0, 4);
+        render.set_wgpu_frame_sink(sink.clone());
+        let mut frame = blank_frame();
+        frame[0..4].copy_from_slice(&[10, 20, 30, 255]);
+        render.present_frame_bytes(&frame);
+        assert_eq!(
+            sink.borrow().as_deref(),
+            Some(frame.as_slice()),
+            "the wgpu window presents the logical 1x frame"
+        );
+        let sent = rx.try_recv().expect("active sender must receive one frame");
+        let (rw, rh) = record_dims(4);
+        let mut expected = vec![0u8; rw * rh * 4];
+        upscale_into(&frame, &mut expected, 4);
+        assert_eq!(sent, expected);
+        assert_ne!(sent.len(), frame.len());
+    }
+
+    /// Gamepad overlay is record-only under the wgpu sink too: the window
+    /// mailbox stays the clean frame while the recording composites icons.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn wgpu_window_stays_clean_when_overlay_is_enabled() {
+        use std::cell::RefCell;
+        let sink = Rc::new(RefCell::new(None));
+        let (tx, rx) = mpsc::channel();
+        let mut render = NesRender::new(None, Some(tx), 0, 4);
+        render.set_wgpu_frame_sink(sink.clone());
+        render.set_overlay_enabled(true);
+        render.set_input(&pad(PAD_A), &pad(0));
+        let frame = blank_frame();
+        render.present_frame_bytes(&frame);
+        assert_eq!(
+            sink.borrow().as_deref(),
+            Some(frame.as_slice()),
+            "the wgpu window never shows the recording overlay"
+        );
+        let sent = rx.try_recv().expect("overlay frame must send");
+        let (rw, rh) = record_dims(4);
+        let mut plain = vec![0u8; rw * rh * 4];
+        upscale_into(&frame, &mut plain, 4);
+        assert_ne!(sent, plain, "overlay must mark the recording");
+    }
+
+    /// The display sink never changes the recording: the same frame with the
+    /// same overlay inputs sends the same bytes with or without the wgpu
+    /// mailbox installed.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn installing_the_wgpu_sink_does_not_change_the_recording() {
+        use std::cell::RefCell;
+        let (plain_tx, plain_rx) = mpsc::channel();
+        let mut plain = NesRender::new(None, Some(plain_tx), 0, 4);
+        let sink = Rc::new(RefCell::new(None));
+        let (wgpu_tx, wgpu_rx) = mpsc::channel();
+        let mut with_wgpu = NesRender::new(None, Some(wgpu_tx), 0, 4);
+        with_wgpu.set_wgpu_frame_sink(sink);
+        for render in [&mut plain, &mut with_wgpu] {
+            render.set_overlay_enabled(true);
+            render.set_input(&pad(PAD_A), &pad(PAD_UP));
+            render.present_frame_bytes(&blank_frame());
+        }
+        assert_eq!(
+            plain_rx.try_recv().expect("plain recording frame"),
+            wgpu_rx.try_recv().expect("wgpu recording frame"),
+            "the wgpu sink must not alter the recorded bytes"
+        );
+    }
+
     /// The trim policy gates the recording sender: the first `trim_frames`
     /// finishes send nothing.
     #[test]
