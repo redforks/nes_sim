@@ -12,11 +12,7 @@ An NES (Nintendo Entertainment System) emulator implemented in Rust with a modul
 | `nescli/` | CLI tools with SDL2 and wgpu/winit display (SDL driver, render and event pump under `nescli/src/sdl/`, wgpu presenter and winit front end under `nescli/src/wgpu/`, shared frame driver in `nescli/src/frame_driver.rs`) | [nescli/AGENTS.md](nescli/AGENTS.md) |
 | `www/` | Frontend for WASM build | - |
 
-Read the crate doc when touching that crate:
-
-- `nes_core/AGENTS.md` for CPU/PPU/APU, mapper, timing, audio, and the per-frame `FrameOutput` / drain contract.
-- `nescli/AGENTS.md` for `run` / `info` / `convert`, SDL and wgpu/winit controls, and presentation.
-- `nes_cpu_test/AGENTS.md` for the test ROM harness, plugins, and blessing captures (`--dump-frame`, `--dump-audio`, `--press`).
+Read the crate's `AGENTS.md` before touching that crate.
 
 ## Quick Start
 
@@ -30,10 +26,9 @@ cargo build --release              # Build all crates in release mode
 
 ```bash
 just unit-test                     # lib unit tests
-just passed                        # unit tests + full ROM gate (unit-test + passed_rom_tests)
+just check                         # fmt, clippy, unit + integration tests, feature matrix
+just passed                        # check + full ROM gate
 ```
-
-`just --list` and the `justfile` are canonical for all recipes.
 
 ### Web Development
 
@@ -48,7 +43,7 @@ See [nescli/AGENTS.md](nescli/AGENTS.md) for `run` (interactive + `--movie` play
 
 ## Architecture
 
-See [nes_core/AGENTS.md](nes_core/AGENTS.md) for the emulation architecture (CPU, MCU, NES hardware, machine/frame execution, cartridge, PPU, APU, iNES). Domain language lives in `GLOSSARY.md`; decisions live in `docs/adr/`.
+See [nes_core/AGENTS.md](nes_core/AGENTS.md) for the emulation architecture (CPU, MCU, NES hardware, machine/frame execution, cartridge, PPU, APU, iNES). Domain language lives in `GLOSSARY.md`; decisions live in `docs/adr/`; review-time rules live in `CODING_STANDARDS.md`.
 
 ## Build System
 

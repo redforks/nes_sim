@@ -430,6 +430,21 @@ fn push_decimal_at(buf: &mut [u8], mut pos: usize, n: usize) -> usize {
     pos
 }
 
+/// One transpose pass: the band slice, the chunk window, and the color
+/// tables it reads. The output `mask_buf` stays a separate argument so the
+/// caller's borrow stays simple.
+struct TransposeJob<'a> {
+    band_buf: &'a [u8],
+    rows: usize,
+    w: usize,
+    x0: usize,
+    cw: usize,
+    mstride: usize,
+    slot_of: &'a [u8; 216],
+    order_len: usize,
+    zero_slot: u8,
+}
+
 /// Transpose one chunk (`cw` columns at band offset `x0`) into `mask_buf`
 /// at fixed row stride `mstride`: column masks for ALL used colors,
 /// landing `[color][chunk-x]` for sequential RLE below.
@@ -440,18 +455,18 @@ fn push_decimal_at(buf: &mut [u8], mut pos: usize, n: usize) -> usize {
 /// unseen test so the OR-accumulation goes branchless; the fallback covers
 /// the rest with identical bytes.
 #[inline(always)]
-fn transpose_chunk(
-    band_buf: &[u8],
-    rows: usize,
-    w: usize,
-    x0: usize,
-    cw: usize,
-    mstride: usize,
-    slot_of: &[u8; 216],
-    order_len: usize,
-    zero_slot: u8,
-    mask_buf: &mut [u8],
-) {
+fn transpose_chunk(job: &TransposeJob<'_>, mask_buf: &mut [u8]) {
+    let TransposeJob {
+        band_buf,
+        rows,
+        w,
+        x0,
+        cw,
+        mstride,
+        slot_of,
+        order_len,
+        zero_slot,
+    } = *job;
     // SAFETY: `x0 + x < w` and `dy < rows` by construction, so
     // `dy * w + x0 + x < rows * w <= band_buf.len()`; `pc < 216 <=
     // slot_of.len()` (quantizer range); `s < order_len <= 64 <= m.len()`;
@@ -692,7 +707,18 @@ fn encode_bands(
             }
             // One transpose call handles the whole band (fits L1).
             transpose_chunk(
-                band_buf, rows, w, 0, w, w, &slot_of, order_len, zero_slot, mask_buf,
+                &TransposeJob {
+                    band_buf,
+                    rows,
+                    w,
+                    x0: 0,
+                    cw: w,
+                    mstride: w,
+                    slot_of: &slot_of,
+                    order_len,
+                    zero_slot,
+                },
+                mask_buf,
             );
             for (ci, &c) in order.iter().enumerate() {
                 out.write_all(color_sel(c))?;
@@ -742,7 +768,18 @@ fn encode_bands(
                 let cw = (w - x0).min(512);
                 // One transpose call per chunk through the same 32KB buffer.
                 transpose_chunk(
-                    band_buf, rows, w, x0, cw, 512, &slot_of, order_len, zero_slot, mask_buf,
+                    &TransposeJob {
+                        band_buf,
+                        rows,
+                        w,
+                        x0,
+                        cw,
+                        mstride: 512,
+                        slot_of: &slot_of,
+                        order_len,
+                        zero_slot,
+                    },
+                    mask_buf,
                 );
                 // RLE each color's chunk column into its staging region,
                 // chaining the trailing run across chunks via carry.
@@ -781,7 +818,7 @@ mod tests {
 
     fn solid_frame(r: u8, g: u8, b: u8) -> Vec<u8> {
         let mut f = vec![0u8; FRAME_W * FRAME_H * 4];
-        for px in f.chunks_exact_mut(4) {
+        for px in f.as_chunks_mut::<4>().0 {
             px[0] = r;
             px[1] = g;
             px[2] = b;
@@ -927,7 +964,7 @@ mod tests {
     fn kitty_multipart_chunks_stay_within_4096_and_aligned() {
         // Incompressible pixels force a PNG bigger than one chunk.
         let mut f = vec![0u8; FRAME_W * FRAME_H * 4];
-        for (i, px) in f.chunks_exact_mut(4).enumerate() {
+        for (i, px) in f.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let x = i % FRAME_W;
             let y = i / FRAME_W;
             px[0] = ((x * 31 + y * 57 + i) % 251) as u8;

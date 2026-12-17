@@ -14,7 +14,11 @@
 //! ROMs: read from `$NES_BENCH_ROM_DIR`, never vendored. Missing dir or
 //! missing file skips that game with a message; exit status stays green.
 
-use std::{env, fs, hint::black_box, path::PathBuf};
+use std::{
+    env, fs,
+    hint::black_box,
+    path::{Path, PathBuf},
+};
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use nes_core::{
@@ -51,7 +55,7 @@ fn hold_from(machine: &mut BenchMachine, frame: usize, buttons: &[Button]) {
 
 fn tap_every(machine: &mut BenchMachine, frame: usize, period: usize, button: Button) {
     let since = frame.saturating_sub(PLAY_FRAME);
-    if frame >= PLAY_FRAME && since % period == 0 {
+    if frame >= PLAY_FRAME && since.is_multiple_of(period) {
         machine.press_controller_a(button);
     } else if frame >= PLAY_FRAME && since % period == 5 {
         machine.release_controller_a(button);
@@ -76,7 +80,8 @@ fn galaxian_input(machine: &mut BenchMachine, frame: usize) {
     } else if frame >= PLAY_FRAME && (frame - PLAY_FRAME) % 120 == 60 {
         machine.release_controller_a(Button::Right);
         machine.press_controller_a(Button::Left);
-    } else if frame >= PLAY_FRAME && (frame - PLAY_FRAME) % 120 == 0 && frame > PLAY_FRAME {
+    } else if frame >= PLAY_FRAME && (frame - PLAY_FRAME).is_multiple_of(120) && frame > PLAY_FRAME
+    {
         machine.release_controller_a(Button::Left);
         machine.press_controller_a(Button::Right);
     }
@@ -104,7 +109,7 @@ const GAMES: &[Game] = &[
     },
 ];
 
-fn build_fixture(game: &Game, rom_dir: &PathBuf) -> Option<(INesFile, String)> {
+fn build_fixture(game: &Game, rom_dir: &Path) -> Option<(INesFile, String)> {
     let path = rom_dir.join(game.file_name);
     if !path.exists() {
         eprintln!(

@@ -10,6 +10,10 @@
 
 use nes_core::nes::ppu::{TOTAL_PIXELS, VISIBLE_HEIGHT, VISIBLE_WIDTH};
 
+// The SIMD upscalers consume 8 source pixels per iteration and keep no
+// scalar tail; a width that is not a multiple of 8 must fail to compile.
+const _: () = assert!((VISIBLE_WIDTH as usize).is_multiple_of(8));
+
 /// A destination rectangle `(x, y, width, height)` in destination pixels.
 pub type DstRect = (i32, i32, u32, u32);
 
@@ -281,12 +285,6 @@ unsafe fn upscale_z2_sse2(src: *const u8, dst: *mut u8) {
                 s = s.add(32);
                 d = d.add(64);
             }
-            for _ in 0..W % 8 {
-                let px = (s as *const u32).read_unaligned();
-                (d as *mut u64).write_unaligned((px as u64) | ((px as u64) << 32));
-                s = s.add(4);
-                d = d.add(8);
-            }
             std::ptr::copy_nonoverlapping(drow, drow.add(DST_STRIDE), DST_STRIDE);
             srow = srow.add(SRC_STRIDE);
             drow = drow.add(DSTEP);
@@ -326,12 +324,6 @@ unsafe fn upscale_z2_avx2(src: *const u8, dst: *mut u8) {
                 );
                 s = s.add(32);
                 d = d.add(64);
-            }
-            for _ in 0..W % 8 {
-                let px = (s as *const u32).read_unaligned();
-                (d as *mut u64).write_unaligned((px as u64) | ((px as u64) << 32));
-                s = s.add(4);
-                d = d.add(8);
             }
             std::ptr::copy_nonoverlapping(drow, drow.add(DST_STRIDE), DST_STRIDE);
             srow = srow.add(SRC_STRIDE);
@@ -373,12 +365,6 @@ unsafe fn upscale_z4_sse2(src: *const u8, dst: *mut u8) {
                 _mm_storeu_si128(d.add(112) as *mut __m128i, _mm_shuffle_epi32(v1, 0xFF));
                 s = s.add(32);
                 d = d.add(128);
-            }
-            for _ in 0..W % 8 {
-                let px = (s as *const u32).read_unaligned() as u128;
-                (d as *mut u128).write_unaligned(px | (px << 32) | (px << 64) | (px << 96));
-                s = s.add(4);
-                d = d.add(16);
             }
             std::ptr::copy_nonoverlapping(drow, drow.add(DST_STRIDE), DST_STRIDE);
             std::ptr::copy_nonoverlapping(drow, drow.add(2 * DST_STRIDE), 2 * DST_STRIDE);

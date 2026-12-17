@@ -28,7 +28,7 @@ const ZOOMS: [u8; 3] = [1, 2, 4];
 
 fn solid_1x() -> Vec<u8> {
     let mut frame = vec![0u8; VISIBLE_WIDTH as usize * VISIBLE_HEIGHT as usize * 4];
-    for px in frame.chunks_exact_mut(4) {
+    for px in frame.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[200, 30, 40, 255]);
     }
     frame
@@ -37,7 +37,7 @@ fn solid_1x() -> Vec<u8> {
 fn noisy_1x() -> Vec<u8> {
     let w = VISIBLE_WIDTH as usize;
     let mut frame = vec![0u8; w * VISIBLE_HEIGHT as usize * 4];
-    for (i, px) in frame.chunks_exact_mut(4).enumerate() {
+    for (i, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let x = i % w;
         let y = i / w;
         px[0] = ((x * 31 + y * 57 + i) % 251) as u8;

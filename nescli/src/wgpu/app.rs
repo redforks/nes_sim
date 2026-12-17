@@ -179,11 +179,11 @@ where
         }
         // Winit may call `about_to_wait` for unrelated wakeups: only tick when
         // the pacing deadline has actually arrived.
-        if let Some(deadline) = self.next_frame_at {
-            if Instant::now() < deadline {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-                return;
-            }
+        if let Some(deadline) = self.next_frame_at
+            && Instant::now() < deadline
+        {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            return;
         }
         let frame_start = Instant::now();
         match self.driver.tick(
