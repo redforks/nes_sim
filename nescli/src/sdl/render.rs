@@ -288,6 +288,10 @@ pub(crate) struct NesRender {
     p2: GamepadOverlay,
     ff_skip: bool,
     send_policy: crate::recording_send::RecordingSendPolicy,
+    /// With the wgpu feature, the winit front end's frame mailbox: each 1x
+    /// RGBA frame is copied here for the wgpu presenter to upload.
+    #[cfg(feature = "wgpu")]
+    wgpu_frame: Option<std::rc::Rc<std::cell::RefCell<Option<Vec<u8>>>>>,
 }
 
 impl std::fmt::Debug for NesRender {
@@ -336,6 +340,8 @@ impl NesRender {
             p2: GamepadOverlay::new(),
             ff_skip: false,
             send_policy: crate::recording_send::RecordingSendPolicy::new(trim_frames),
+            #[cfg(feature = "wgpu")]
+            wgpu_frame: None,
         }
     }
 
@@ -356,6 +362,15 @@ impl NesRender {
         self.p2.set_input(port1);
     }
 
+    /// Install the wgpu front end's frame mailbox.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn set_wgpu_frame_sink(
+        &mut self,
+        sink: std::rc::Rc<std::cell::RefCell<Option<Vec<u8>>>>,
+    ) {
+        self.wgpu_frame = Some(sink);
+    }
+
     pub(crate) fn set_terminal(&mut self, mode: TerminalVideo) {
         if mode == TerminalVideo::Kitty
             && self.zoom > 1
@@ -373,6 +388,21 @@ impl NesRender {
 
 impl NesRender {
     pub(crate) fn present_frame_bytes(&mut self, frame_bytes: &[u8]) {
+        // Copy the logical 1x frame into the wgpu mailbox (reusing its buffer)
+        // before any recording work; the winit front end presents it after
+        // the driver tick.
+        #[cfg(feature = "wgpu")]
+        if let Some(sink) = &self.wgpu_frame {
+            let mut slot = sink.borrow_mut();
+            match slot.as_mut() {
+                Some(buffer) => {
+                    buffer.clear();
+                    buffer.extend_from_slice(frame_bytes);
+                }
+                None => *slot = Some(frame_bytes.to_vec()),
+            }
+        }
+
         // Decide whether this frame reaches the recording before building any
         // recording frame, so a trimmed or fast-forwarded frame is never
         // upscaled. The window still presents every frame.
