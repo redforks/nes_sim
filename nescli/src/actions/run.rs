@@ -1,11 +1,12 @@
 use crate::actions::{load_palette, read_ines_file};
+use crate::frame_driver::{FastForwardState, FrameDriver, InputSource, LoopOptions};
 #[cfg(not(feature = "sdl"))]
 use crate::sdl::SdlContext;
 #[cfg(feature = "sdl")]
 use crate::sdl::create_sdl_drivers;
 use crate::sdl::{
-    AudioOut, FastForwardState, InputSource, LoopInputs, LoopOptions, NesAudioDriver, NesRender,
-    VideoOut, WindowSpec, interactive_window, playback_window, run_event_loop,
+    AudioOut, LoopInputs, NesAudioDriver, NesRender, VideoOut, WindowSpec, interactive_window,
+    playback_window, run_event_loop,
 };
 use anyhow::{Context as _, Result};
 use nes_core::{
@@ -346,22 +347,20 @@ impl RunAction {
         #[cfg(not(feature = "sdl"))]
         let event_pump_opt: Option<&mut crate::sdl::event_loop::EventPump> = None;
 
-        // One loop body serves both modes: with no movie, the recording and
+        // One driver serves both modes: with no movie, the recording and
         // overlay slots of `NesRender` stay inactive and the interactive
         // input source keeps today's keys, window, throttle and exit path.
-        // Non-SDL video has no game input; the loop still throttles at 60 FPS.
-        let mut source = InputSource::Interactive;
-        let opts = LoopOptions::interactive();
+        // Non-SDL video has no game input; the driver still throttles at 60 FPS.
         let state_path = crate::save_state::state_path_for_rom(&self.nes_file);
+        let mut driver =
+            FrameDriver::new(InputSource::Interactive, LoopOptions::interactive(), None);
         run_event_loop(
             &mut machine,
             &mut render,
             &mut audio_driver,
             LoopInputs {
                 event_pump: event_pump_opt,
-                source: &mut source,
-                opts: &opts,
-                fast_forward: None,
+                driver: &mut driver,
                 state_path: Some(&state_path),
                 shutdown: shutdown_flag.clone(),
             },
@@ -597,15 +596,11 @@ impl RunAction {
             Vec::new()
         };
 
-        // One loop body serves both modes: the movie input source feeds the
+        // One driver serves both modes: the movie input source feeds the
         // recorded logs with today's reset precedence (BK2 Power is a power
         // cycle; the BK2 Reset column and the FM2 reset flag are the
         // front-panel RESET button), gated throttle and verbatim
         // end-of-movie countdown.
-        let mut source = InputSource::Movie {
-            logs: input_logs,
-            index: start_index,
-        };
         let opts = LoopOptions {
             no_throttle: self.no_throttle,
             has_output: self.output.is_some(),
@@ -617,15 +612,21 @@ impl RunAction {
             ranges: fast_forward_ranges,
             skip: ff_skip.clone(),
         };
+        let mut driver = FrameDriver::new(
+            InputSource::Movie {
+                logs: input_logs,
+                index: start_index,
+            },
+            opts,
+            Some(fast_forward),
+        );
         run_event_loop(
             &mut machine,
             &mut render,
             &mut audio_driver,
             LoopInputs {
                 event_pump: event_pump.as_mut(),
-                source: &mut source,
-                opts: &opts,
-                fast_forward: Some(&fast_forward),
+                driver: &mut driver,
                 state_path: None,
                 shutdown: shutdown_flag.clone(),
             },
