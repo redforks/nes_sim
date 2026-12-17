@@ -1,6 +1,8 @@
 # NES CLI
 
-CLI tools for the NES emulator with SDL2 display. Read this file when touching `run` / `info` / `convert`, SDL controls, or presentation.
+CLI tools for the NES emulator with SDL2 and wgpu/winit display. Read this file when touching `run` / `info` / `convert`, window controls, or presentation.
+
+Two optional Cargo features gate the windowed sinks: `sdl` (SDL2 video and audio) and `wgpu` (wgpu presentation in a winit window). Both are in the default feature set. `--no-default-features --features wgpu` builds a wgpu-only binary; passing `--video-out wgpu` without the feature is rejected at runtime with a rebuild hint.
 
 For the per-frame contract (`process_frame()` save-point boundary, `FrameOutput`, drain cadence, `Apu::SAMPLE_RATE`), see `nes_core/AGENTS.md` — canonical there, not repeated here. Run `cargo run -p nescli -- <cmd> --help` for the full flag list.
 
@@ -33,21 +35,23 @@ Converts an FCEUX `.fm2` movie into a Mesen 2 `.mmo` movie (a zip holding
 metadata and warns when the ROM does not match the FM2 checksum. Four-score,
 FDS, and VS movies are rejected because a Mesen movie cannot represent them.
 
-### `run` - Run with SDL2 Display
+### `run` - Run with SDL2, wgpu or Terminal Display
 
 ```bash
 cargo run -p nescli --release -- run <file.nes>
 cargo run -p nescli --release -- run <file.nes> --movie <movie.fm2|movie.bk2> [--video-out none] [--no-throttle] [--output out.mp4]
 ```
 
-- Interactive mode (no `--movie`): opens an SDL2 window at `--zoom N` (`256*N x 240*N`, default 2x 512x480) via one SDL nearest-neighbour scale-copy of the logical 1x 256x240 frame, 60 FPS frame limiting, keyboard input, and audio output. `--load-state <path>` loads a save file before the window opens (same code as F7); a missing/corrupt file fails pre-window, non-zero. F5/F7 save/load target stays `<rom-dir>/<rom-stem>.state`.
-- Movie mode (`--movie`): plays `.fm2` or `.bk2` (parser selected by extension) in a `--zoom N` window (default 2x 512x480; `--zoom 4` restores the legacy 1024x960). Movie-only flags: `--no-throttle`, `--output` (ffmpeg recording), `--auto-fast-forward`, `--gamepad-overlay` (record-only: composited into `--output`, never into the SDL/terminal game screen), `--trim-frames`, `--trim-after`, `--extra-frames`, `--idle-frames`, `--crf`, `--play-from-power-on` (BK2 only), `--load-state` (resume at the state's frame; savestate-anchored BK2 is refused). `--output` recording upscales the 1x frame host-side into a reused `256*N x 240*N` scratch frame.
-- `--zoom <1-8>` (default `2`) sets the host Window Zoom in both modes: SDL window, `--output` recording, and `sixel`/`kitty` frames are all `256*N x 240*N`. PPU stays 1x. `--video-out none` shows nothing but recording still follows zoom.
+- Interactive mode (no `--movie`): opens a window at `--zoom N` (`256*N x 240*N`, default 2x 512x480), 60 FPS frame limiting, keyboard input, and audio output. `--video-out sdl` (default) opens the SDL2 window and shows the logical 1x 256x240 frame via one nearest-neighbour SDL scale-copy; `--video-out wgpu` opens a winit-owned wgpu window of the same size and draws the 1x frame as one nearest-sampled full-window quad. `--load-state <path>` loads a save file before the window opens (same code as F7); a missing/corrupt file fails pre-window, non-zero. F5/F7 save/load target stays `<rom-dir>/<rom-stem>.state`.
+- Movie mode (`--movie`): plays `.fm2` or `.bk2` (parser selected by extension) in a `--zoom N` window (default 2x 512x480; `--zoom 4` restores the legacy 1024x960). Movie-only flags: `--no-throttle`, `--output` (ffmpeg recording), `--auto-fast-forward`, `--gamepad-overlay` (record-only: composited into `--output`, never into the SDL/wgpu/terminal game screen), `--trim-frames`, `--trim-after`, `--extra-frames`, `--idle-frames`, `--crf`, `--play-from-power-on` (BK2 only), `--load-state` (resume at the state's frame; savestate-anchored BK2 is refused). `--output` recording upscales the 1x frame host-side into a reused `256*N x 240*N` scratch frame. In a wgpu window movie mode honors only quit (window close, Escape, F4), exactly like the SDL movie path.
+- `--zoom <1-8>` (default `2`) sets the host Window Zoom in both modes: SDL/wgpu window, `--output` recording, and `sixel`/`kitty` frames are all `256*N x 240*N`. PPU stays 1x. `--video-out none` shows nothing but recording still follows zoom.
 - `--palette <file.pal>` overrides the color theme in both modes.
-- `--video-out <sdl|sixel|kitty|none>` (default `sdl`) selects the video sink in both modes: `sdl` opens the SDL2 window, `sixel`/`kitty` write escape sequences to stdout on the alternate screen (cursor-home per frame, logs stay on stderr), `none` renders host-side with no output. Sixel/kitty bake the clean Nx frame (no overlay) and present it directly (slow at high N allowed, no cap). All non-SDL sinks keep 60 FPS throttle, have no keyboard input (interactive warns on stderr, Ctrl-C stops). Kitty reuses image id 1 / placement id 1 with `q=2`, so each frame replaces the last. WezTerm needs `enable_kitty_graphics = true` in its config; sixel needs no flag.
-- `--audio-out <sdl|none>` (default `sdl`) selects live audio in both modes: `none` skips SDL audio init and mutes live sound while `--output` recording keeps its track.
+- `--video-out <sdl|wgpu|sixel|kitty|none>` (default `sdl`) selects the video sink in both modes: `sdl` opens the SDL2 window, `wgpu` opens a winit-owned wgpu window (requires the `wgpu` feature; same window size, nearest sampling, clean frame), `sixel`/`kitty` write escape sequences to stdout on the alternate screen (cursor-home per frame, logs stay on stderr), `none` renders host-side with no output. Sixel/kitty bake the clean Nx frame (no overlay) and present it directly (slow at high N allowed, no cap). All sinks keep the 60 FPS throttle policy. `sdl` and `wgpu` own a window and exit through it; `sixel`, `kitty` and `none` have no keyboard input (interactive warns on stderr, Ctrl-C stops). Kitty reuses image id 1 / placement id 1 with `q=2`, so each frame replaces the last. WezTerm needs `enable_kitty_graphics = true` in its config; sixel needs no flag.
+- `--audio-out <sdl|none>` (default `sdl`) selects live audio in both modes: `sdl` opens the SDL audio queue, `none` skips SDL audio init and mutes live sound while `--output` recording keeps its track. Under `--video-out wgpu`, SDL is initialized for audio only (no SDL video, no event pump); `--video-out wgpu --audio-out none` needs no SDL at all.
 
-## Controls (SDL2 Runner)
+## Controls (SDL2 and wgpu Runners)
+
+Both windowed runners map the same keys; in the wgpu runner, closing the window also quits.
 
 | Key | Button |
 |-----|--------|
@@ -60,6 +64,10 @@ cargo run -p nescli --release -- run <file.nes> --movie <movie.fm2|movie.bk2> [-
 | F4 | Quit |
 | Escape | Quit |
 
+## Frame Loop
+
+Both windowed front ends run the shared `FrameDriver` (`nescli/src/frame_driver.rs`). It owns movie source advancement, reset precedence, controller latching, fast-forward/idle skip, `ExecuteResult` handling, trim-after, extra-frames countdown, key-repeat gating and the throttle decision, and has no SDL or winit types. Front ends translate native events into shared `Action`s and apply the returned `Pacing` decision: `nescli/src/sdl/event_loop.rs` sleeps with `spin_sleep`, `nescli/src/wgpu/app.rs` maps it to `ControlFlow::WaitUntil` or `ControlFlow::Poll`. Movie and hotkey policy is implemented and tested once in the driver. The wgpu presenter (`nescli/src/wgpu/presenter.rs`) uploads each 1x frame into one reused texture and draws one full-window quad, reconfigured on resize; `--gamepad-overlay` stays record-only and never reaches either window.
+
 ## Audio
 
-The SDL2 runner is a per-frame sink over the `nes_core` frame contract: each frame it presents `output.frame` and pushes `output.audio` through chunked queueing (`AUDIO_CHUNK_SAMPLES = 1024`, drops on queue pressure) plus `flush_frame()`. Recording additionally forwards the frame's samples to the encoder channel. Sample rate is `Apu::SAMPLE_RATE` (44.1 kHz mono `f32`, host resamples if needed); mixing happens in the core APU and the SDL side only transports frames of samples.
+The windowed runners are per-frame sinks over the `nes_core` frame contract: each frame the driver presents `output.frame` and pushes `output.audio` through chunked queueing (`AUDIO_CHUNK_SAMPLES = 1024`, drops on queue pressure) plus `flush_frame()`. Recording additionally forwards the frame's samples to the encoder channel. Sample rate is `Apu::SAMPLE_RATE` (44.1 kHz mono `f32`, host resamples if needed); mixing happens in the core APU and the SDL side only transports frames of samples.

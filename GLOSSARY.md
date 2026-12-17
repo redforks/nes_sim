@@ -341,7 +341,7 @@ Soft reset (front-panel RESET) preserves the visible screen: the PPU keeps runni
 _Avoid_: blank-vs-preserved as accident, theme reset on power cycle
 
 **Window Zoom**:
-Host-side integer scale N (`--zoom`, 1-8, default 2): the SDL window, the `--output` recording, and the sixel/kitty terminal frames all display `256*N x 240*N`. The PPU stays 1x; SDL scales the 1x frame with one nearest copy, recording/sixel upscale host-side into Nx scratch, kitty sends wire 1x `256x240` with `c,r` display rect (terminal linear upscale, blur accepted) and falls back to host-baked Nx when cell size is unknown. Overlay icons stay 16px logical (SDL keeps 64px textures; baked paths use `16*N`px).
+Host-side integer scale N (`--zoom`, 1-8, default 2): the SDL/wgpu window, the `--output` recording, and the sixel/kitty terminal frames all display `256*N x 240*N`. The PPU stays 1x; SDL scales the 1x frame with one nearest copy, recording/sixel upscale host-side into Nx scratch, kitty sends wire 1x `256x240` with `c,r` display rect (terminal linear upscale, blur accepted) and falls back to host-baked Nx when cell size is unknown. Overlay icons stay 16px logical (SDL keeps 64px textures; baked paths use `16*N`px).
 _Avoid_: PPU Zoom, zoom-factor generic
 
 **Presentation Plan**:
@@ -351,6 +351,38 @@ _Avoid_: render plan, draw plan, frame plan, PPU zoom-factor generic
 **Reused Frame Texture**:
 The single sdl2 streaming texture owned by `FramePresenter`, created on first present and reused for every frame (recreated only when the frame dimensions change). Upload is one `Texture::update`; drawing is one scaled `Canvas::copy` to the plan's destination rect. Expressible without `unsafe` because sdl2's `unsafe_textures` feature makes a `Texture` owned by the `Canvas` and free of a borrow.
 _Avoid_: per-frame texture, texture per frame
+
+## Language — Video Sinks and Frame Driving
+
+Core domain for choosing where frames go and the per-frame policy every windowed sink shares.
+
+**Video Sink**:
+The `--video-out` value selecting where presented frames go: `sdl` (SDL2 window), `wgpu` (winit-owned wgpu window), `sixel`/`kitty` (terminal escape sequences), or `none` (host-side render only). The sink never changes emulation, pacing, movie or recording semantics; `has_window()` separates windowed sinks from windowless ones. `--audio-out` is a separate sink choice.
+_Avoid_: display backend, renderer (`NesRender` is the host-side frame consumer, not the sink choice)
+
+**Wgpu Sink**:
+The `--video-out wgpu` windowed sink: winit owns the window and event loop, and wgpu presents the logical 1x 256x240 RGBA frame as one nearest-sampled quad covering the whole window. Requires the default-on `wgpu` Cargo feature; without it the CLI still parses the value and rejects it at runtime with a rebuild hint. SDL is initialized only for audio when `--audio-out sdl`, and not at all for `--audio-out none`.
+_Avoid_: GPU renderer, Vulkan window (wgpu picks the backend)
+
+**Winit Front End**:
+The `ApplicationHandler` in `nescli/src/wgpu/app.rs` that owns the main thread: the window and wgpu presenter are created on `resumed`, key/resize/close events are translated there, and the driver ticks from `about_to_wait`. It maps the driver's Pacing to `ControlFlow::WaitUntil` (throttled) or `ControlFlow::Poll` (unthrottled) and contains no emulation policy.
+_Avoid_: winit runner (ambiguous with the SDL runner), event loop (the `EventLoop` is the winit object)
+
+**Shared Frame Driver** (`FrameDriver`):
+The SDL- and winit-free per-frame policy in `nescli/src/frame_driver.rs`: applies queued Actions, advances the movie source, applies reset precedence, latches controllers, handles fast-forward/idle skip, `ExecuteResult`, trim-after and the extra-frames countdown, gates key repeats, and returns the throttle decision as Pacing. Both windowed front ends run it, so movie, hotkey and throttle semantics cannot drift between sinks.
+_Avoid_: game loop (the front end owns the loop), event loop
+
+**Action**:
+One semantic input event shared by every front end (`Quit`, `SoftReset`, `SaveState`, `LoadState`, `PressButton`, `ReleaseButton`), translated from native SDL or winit keys. Hotkeys carry the key event's `repeat` flag so the driver, not the front end, gates repeats and movie-mode filtering (`action_allowed`: movie playback honors only quit).
+_Avoid_: event (the native event belongs to the front end), command (movie entries use `Command`)
+
+**Pacing**:
+One driver decision per frame: whether to throttle plus the frame deadline (`Pacing { throttle, deadline }`). The driver decides; the front end applies it: the SDL loop sleeps with `spin_sleep` until the deadline, the winit loop sets `ControlFlow::WaitUntil(deadline)` or `ControlFlow::Poll`. The video sink never changes pacing: interactive always throttles, movie playback throttles unless `--no-throttle` or `--output`.
+_Avoid_: frame limiter (the decision, not the sleeper), vsync (the wgpu present mode is separate)
+
+**SDL Subsystems**:
+The set of SDL subsystems one run needs (`SdlSubsystems { video, audio }`), decided purely from the CLI sinks: video only for `--video-out sdl`, audio only for `--audio-out sdl`. Under `--video-out wgpu` SDL audio alone is initialized, and `--audio-out none` skips the SDL library entirely.
+_Avoid_: SDL context (the initialized `sdl2::Sdl` handle), SDL init flags
 
 ## Language — Profiling & Performance
 
