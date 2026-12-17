@@ -2,14 +2,15 @@
 //!
 //! winit owns the main thread: the window and the wgpu presenter are created on
 //! `resumed`, and the driver ticks once per event-loop wait. The driver returns
-//! the same [`Pacing`](crate::frame_driver::Pacing) decision the SDL loop uses;
-//! here it maps to `ControlFlow::WaitUntil` (throttled) or `ControlFlow::Poll`
-//! (unthrottled) instead of a sleeper.
+//! the same [`Pacing`](crate::frame_driver::Pacing) decision the shared run loop
+//! uses; here it maps to `ControlFlow::WaitUntil` (throttled) or
+//! `ControlFlow::Poll` (unthrottled) instead of a sleeper.
 
 use super::{FrameMailbox, input, presenter::Presenter};
 use crate::audio::NesAudioDriver;
 use crate::frame_driver::{Action, FrameDriver, FrameOutcome};
-use crate::sdl::{WindowSpec, render::NesRender};
+use crate::render::NesRender;
+use crate::video::WindowSpec;
 use nes_core::{Plugin, nes::NesMcu, nes_machine::NesMachine};
 use std::{path::Path, sync::Arc, time::Instant};
 use winit::{
@@ -147,7 +148,7 @@ where
     ) {
         match event {
             WindowEvent::CloseRequested => {
-                // Same exit path as the SDL Quit event: the driver sees the
+                // Same exit path as a quit action: the driver sees the
                 // action and finishes on the next tick.
                 self.driver.push_action(Action::Quit);
                 self.next_frame_at = None;

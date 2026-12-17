@@ -2,17 +2,13 @@
 //!
 //! `NesRender` is the single `Render` implementation serving both the
 //! interactive `run` loop and movie playback: the recording (`video_tx`) and
-//! overlay (`enabled`) slots are simply inactive in interactive mode, so the
-//! display path presents exactly what the old `SdlRender` presented. The overlay
-//! is record-only: it composites into the `--output` recording scratch, never
-//! into the SDL/terminal screens. The 1x
-//! display buffer, the reused 4x recording scratch frame and the reused
-//! `FramePresenter` (ADR 0016: no per-frame texture creation) are retained
-//! verbatim from the playback `RecordRender` this type was renamed from.
+//! overlay (`enabled`) slots are simply inactive in interactive mode. The
+//! overlay is record-only: it composites into the `--output` recording
+//! scratch, never into the wgpu/terminal screens. The 1x display buffer, the
+//! reused Nx recording scratch frame and the wgpu frame mailbox are retained
+//! across frames (ADR 0016: no per-frame allocation).
 
-use super::presentation::{OverlayIcon, OverlayPlacement, record_dims, upscale_into};
-#[cfg(feature = "sdl")]
-use super::presenter::{FramePresenter, present_frame};
+use crate::presentation::{OverlayIcon, OverlayPlacement, record_dims, upscale_into};
 use crate::terminal::{TerminalPresenter, TerminalVideo};
 use image::{imageops, load_from_memory};
 use nes_core::movie::GamepadInput;
@@ -265,22 +261,18 @@ fn blit_icon(
 }
 
 pub(crate) struct NesRender {
-    /// Zoom factor N (1-8): recording frames are `256*N x 240*N`; SDL window
-    /// is `256*N x 240*N`; terminal is Nx display (sixel wire Nx, kitty wire
-    /// 1x with `c,r` display rect, fallback wire Nx). PPU stays 1x.
+    /// Zoom factor N (1-8): recording frames are `256*N x 240*N`; the wgpu
+    /// window is `256*N x 240*N`; terminal is Nx display (sixel wire Nx, kitty
+    /// wire 1x with `c,r` display rect, fallback wire Nx). PPU stays 1x.
     zoom: u8,
     /// Nx recording frame: raw RGBA pixels fed to ffmpeg (`rw*rh*4` bytes).
     /// Reused across frames; sent frames cloned for encoder thread. Sixel
     /// and kitty-fallback reuse the same scratch; kitty protocol-zoom sends
     /// 1x straight and never touches it.
     record_scratch: Vec<u8>,
-    #[cfg_attr(not(feature = "sdl"), allow(dead_code))]
-    canvas: Option<super::SdlCanvas>,
-    #[cfg(feature = "sdl")]
-    presenter: FramePresenter,
     terminal: Option<TerminalPresenter>,
     video_tx: Option<mpsc::Sender<Vec<u8>>>,
-    /// Scaled icons (16*N px) for recording/terminal composite. SDL keeps 64px.
+    /// Scaled icons (16*N px) for recording/terminal composite.
     baked_icons: Rc<[OverlayIcon]>,
     dual_player: bool,
     enabled: bool,
@@ -301,36 +293,18 @@ impl std::fmt::Debug for NesRender {
 }
 
 impl NesRender {
-    /// Build the unified render path: a 1x display buffer, a reused 4x
-    /// recording scratch frame, and a reused `FramePresenter` sharing one
-    /// overlay icon table. Recording/overlay slots stay inactive until
+    /// Build the unified render path: a 1x display buffer and a reused Nx
+    /// recording scratch frame. Recording/overlay slots stay inactive until
     /// configured: `video_tx = None` skips the upscale/send and
     /// `enabled = false` skips overlay projection/compositing. The overlay
-    /// is record-only: SDL/terminal screens stay clean, only the `--output`
+    /// is record-only: wgpu/terminal screens stay clean, only the `--output`
     /// recording sender gets the composited icons.
-    pub(crate) fn new(
-        canvas: Option<super::SdlCanvas>,
-        video_tx: Option<mpsc::Sender<Vec<u8>>>,
-        trim_frames: u32,
-        zoom: u8,
-    ) -> Self {
-        // SDL keeps 64px textures; recording/terminal composite uses 16*N px.
-        #[cfg(feature = "sdl")]
-        let icons: Rc<[OverlayIcon]> = Rc::from(load_overlay_icons());
+    pub(crate) fn new(video_tx: Option<mpsc::Sender<Vec<u8>>>, trim_frames: u32, zoom: u8) -> Self {
         let baked_icons: Rc<[OverlayIcon]> = Rc::from(load_overlay_icons_scaled(zoom));
-        #[cfg(feature = "sdl")]
-        let presenter = {
-            let mut presenter = FramePresenter::new();
-            presenter.set_overlay_icons(icons.clone());
-            presenter
-        };
         let (rw, rh) = record_dims(zoom);
         Self {
             zoom,
             record_scratch: vec![0u8; rw * rh * 4],
-            canvas,
-            #[cfg(feature = "sdl")]
-            presenter,
             terminal: None,
             video_tx,
             baked_icons,
@@ -406,18 +380,13 @@ impl NesRender {
         let send_video = self.send_policy.should_send(self.ff_skip);
 
         // Advance the hold counters and derive the icon placements once per
-        // frame. Record-only: SDL/terminal screens stay clean, only the
+        // frame. Record-only: wgpu/terminal screens stay clean, only the
         // `--output` recording composites the icons.
         let overlays = if self.enabled {
             project_overlay_icons(&mut self.p1, &mut self.p2, self.dual_player)
         } else {
             Vec::new()
         };
-
-        #[cfg(feature = "sdl")]
-        if let Some(ref mut canvas) = self.canvas {
-            present_frame(canvas, &mut self.presenter, frame_bytes, &[]);
-        }
 
         let mut baked_clean = false;
         if let Some(ref mut term) = self.terminal {
@@ -473,7 +442,7 @@ impl crate::frame_driver::FrameSink for NesRender {
 /// Decode the gamepad sprite sheet into the fixed overlay icon table (17
 /// square crops: 0 = A, 1 = B, 2..=16 = the held-direction combinations).
 pub(crate) fn load_overlay_icons() -> Vec<OverlayIcon> {
-    let sprite_sheet = load_from_memory(include_bytes!("../../design/gamepad_sprite.png"))
+    let sprite_sheet = load_from_memory(include_bytes!("../design/gamepad_sprite.png"))
         .expect("failed to decode gamepad sprite")
         .into_rgba8();
     assert_eq!(sprite_sheet.width(), 17 * OVERLAY_SHEET_ICON_SIZE);
@@ -522,7 +491,6 @@ fn scale_icon_nearest(src: &OverlayIcon, zoom: u8) -> OverlayIcon {
 }
 
 /// Overlay icons scaled to `16*N` px for recording/terminal composite.
-/// SDL keeps the original 64px textures and scales via the GPU copy.
 pub(crate) fn load_overlay_icons_scaled(zoom: u8) -> Vec<OverlayIcon> {
     load_overlay_icons()
         .iter()
@@ -533,14 +501,14 @@ pub(crate) fn load_overlay_icons_scaled(zoom: u8) -> Vec<OverlayIcon> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sdl::presentation::blank_frame;
+    use crate::presentation::blank_frame;
 
     /// Interactive shape: no canvas, no recording sender. `finish` must
     /// present nothing and send nothing without panicking.
     #[test]
     fn inactive_render_finish_is_a_noop() {
         let frame = blank_frame();
-        let mut render = NesRender::new(None, None, 0, 4);
+        let mut render = NesRender::new(None, 0, 4);
         render.present_frame_bytes(&frame);
     }
 
@@ -549,7 +517,7 @@ mod tests {
     #[test]
     fn active_sender_receives_the_plain_upscale() {
         let (tx, rx) = mpsc::channel();
-        let mut render = NesRender::new(None, Some(tx), 0, 4);
+        let mut render = NesRender::new(Some(tx), 0, 4);
         let mut frame = blank_frame();
         frame[0..4].copy_from_slice(&[10, 20, 30, 255]);
         render.present_frame_bytes(&frame);
@@ -566,7 +534,7 @@ mod tests {
     #[test]
     fn enabled_overlay_composites_into_recording() {
         let (tx, rx) = mpsc::channel();
-        let mut render = NesRender::new(None, Some(tx), 0, 4);
+        let mut render = NesRender::new(Some(tx), 0, 4);
         render.set_overlay_enabled(true);
         render.set_input(&pad(PAD_A), &pad(0));
         let frame = blank_frame();
@@ -596,7 +564,7 @@ mod tests {
         use std::cell::RefCell;
         let sink = Rc::new(RefCell::new(None));
         let (tx, rx) = mpsc::channel();
-        let mut render = NesRender::new(None, Some(tx), 0, 4);
+        let mut render = NesRender::new(Some(tx), 0, 4);
         render.set_wgpu_frame_sink(sink.clone());
         let mut frame = blank_frame();
         frame[0..4].copy_from_slice(&[10, 20, 30, 255]);
@@ -622,7 +590,7 @@ mod tests {
         use std::cell::RefCell;
         let sink = Rc::new(RefCell::new(None));
         let (tx, rx) = mpsc::channel();
-        let mut render = NesRender::new(None, Some(tx), 0, 4);
+        let mut render = NesRender::new(Some(tx), 0, 4);
         render.set_wgpu_frame_sink(sink.clone());
         render.set_overlay_enabled(true);
         render.set_input(&pad(PAD_A), &pad(0));
@@ -648,10 +616,10 @@ mod tests {
     fn installing_the_wgpu_sink_does_not_change_the_recording() {
         use std::cell::RefCell;
         let (plain_tx, plain_rx) = mpsc::channel();
-        let mut plain = NesRender::new(None, Some(plain_tx), 0, 4);
+        let mut plain = NesRender::new(Some(plain_tx), 0, 4);
         let sink = Rc::new(RefCell::new(None));
         let (wgpu_tx, wgpu_rx) = mpsc::channel();
-        let mut with_wgpu = NesRender::new(None, Some(wgpu_tx), 0, 4);
+        let mut with_wgpu = NesRender::new(Some(wgpu_tx), 0, 4);
         with_wgpu.set_wgpu_frame_sink(sink);
         for render in [&mut plain, &mut with_wgpu] {
             render.set_overlay_enabled(true);
@@ -670,7 +638,7 @@ mod tests {
     #[test]
     fn trim_frames_skip_the_first_frames() {
         let (tx, rx) = mpsc::channel();
-        let mut render = NesRender::new(None, Some(tx), 2, 4);
+        let mut render = NesRender::new(Some(tx), 2, 4);
         let frame = blank_frame();
         render.present_frame_bytes(&frame);
         render.present_frame_bytes(&frame);
@@ -683,7 +651,7 @@ mod tests {
         // Overlay parity (#103): BK2-parsed inputs project player-1 icons
         // left and player-2 icons right through the unchanged overlay path.
         // Frame 2 of the inputs fixture is P1 Up+A with P2 Left+Start.
-        let data = include_bytes!("../../../testdata/bk2/bk2-inputs-5f.bk2");
+        let data = include_bytes!("../../testdata/bk2/bk2-inputs-5f.bk2");
         let movie = nes_core::bk2::parse(data).expect("inputs BK2 must parse");
         let mut p1 = GamepadOverlay::new();
         let mut p2 = GamepadOverlay::new();

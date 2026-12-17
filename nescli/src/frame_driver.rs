@@ -1,12 +1,11 @@
-//! Shared per-frame driver for every windowed video sink.
+//! Shared per-frame driver for every video sink.
 //!
-//! The driver owns the policy that must not drift between the SDL front end
-//! and the winit front end: movie source advancement, reset precedence,
-//! controller latching, fast-forward/idle skip, [`ExecuteResult`] handling,
-//! trim-after, extra-frames countdown, hotkey repeat gating and the throttle
-//! decision. It has no SDL or winit types: front ends translate native events
-//! into [`Action`]s, push them here, and pace themselves from the returned
-//! [`Pacing`] decision.
+//! The driver owns the policy that must not drift between front ends: movie
+//! source advancement, reset precedence, controller latching, fast-forward/
+//! idle skip, [`ExecuteResult`] handling, trim-after, extra-frames countdown,
+//! hotkey repeat gating and the throttle decision. It has no winit types:
+//! front ends translate native events into [`Action`]s, push them here, and
+//! pace themselves from the returned [`Pacing`] decision.
 //!
 //! Input authority is mode-dependent: interactive honors quit, soft reset,
 //! save/load state and controller actions; movie playback honors only
@@ -54,8 +53,8 @@ pub struct MovieFrame {
 }
 
 /// Decode the movie entry at `index` into the frame that plays it. Hard reset
-/// wins over soft reset. `None` past the end of the movie. Pure: needs no SDL
-/// and no machine.
+/// wins over soft reset. `None` past the end of the movie. Pure: needs no
+/// window and no machine.
 pub fn movie_frame_at(logs: &[InputLog], index: usize) -> Option<MovieFrame> {
     logs.get(index).map(|log| MovieFrame {
         reset: if log.command.hard_reset() {
@@ -146,7 +145,7 @@ pub fn should_throttle(source: &InputSource, opts: &DriverOptions) -> bool {
 /// whether it announces itself (F4), so both the repeat gate and the message
 /// are driver policy instead of each front end's event match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(feature = "sdl"), allow(dead_code))]
+#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub enum Action {
     /// Window or OS close request: always honored.
     Quit,
@@ -202,7 +201,7 @@ pub enum FrameOutcome {
 }
 
 /// The video operations the driver performs on a frame sink. Implemented by
-/// the render path in [`crate::sdl`]; the driver never names a front-end type.
+/// the render path in [`crate::render`]; the driver never names a front-end type.
 pub trait FrameSink {
     fn set_input(&mut self, port0: &GamepadInput, port1: &GamepadInput);
     fn set_fast_forward(&mut self, enabled: bool);
@@ -210,7 +209,7 @@ pub trait FrameSink {
 }
 
 /// The audio operations the driver performs on an audio sink. Implemented by
-/// the audio driver in [`crate::sdl`].
+/// the audio driver in [`crate::audio`].
 pub trait AudioSink {
     fn push_samples(&mut self, samples: &[f32]);
     fn flush_frame(&mut self);
@@ -305,7 +304,7 @@ impl FrameDriver {
     }
 
     /// Queue one translated action for the next [`FrameDriver::tick`].
-    #[cfg_attr(not(feature = "sdl"), allow(dead_code))]
+    #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
     pub fn push_action(&mut self, action: Action) {
         self.pending.push_back(action);
     }
@@ -503,7 +502,7 @@ impl FrameDriver {
 mod tests {
     use super::*;
     use crate::audio::NesAudioDriver;
-    use crate::sdl::render::NesRender;
+    use crate::render::NesRender;
     use nes_core::{
         EmptyPlugin,
         ines::INesFile,
@@ -815,7 +814,7 @@ mod tests {
     }
 
     fn test_render() -> NesRender {
-        NesRender::new(None, None, 0, 1)
+        NesRender::new(None, 0, 1)
     }
 
     fn test_audio() -> NesAudioDriver {
@@ -962,13 +961,13 @@ mod tests {
     #[cfg(feature = "wgpu")]
     #[test]
     fn movie_playback_feeds_clean_wgpu_frames_and_overlaid_recording_to_the_end() {
-        use crate::sdl::presentation::{record_dims, upscale_into};
+        use crate::presentation::{record_dims, upscale_into};
         use std::{cell::RefCell, sync::mpsc};
 
         let mut machine = machine();
         let sink = Rc::new(RefCell::new(None));
         let (tx, rx) = mpsc::channel();
-        let mut render = NesRender::new(None, Some(tx), 0, 4);
+        let mut render = NesRender::new(Some(tx), 0, 4);
         render.set_wgpu_frame_sink(sink.clone());
         render.set_overlay_enabled(true);
         let mut audio = test_audio();

@@ -1,12 +1,7 @@
-//! Pure presentation planning: what one frame puts on screen.
+//! Pure host-side presentation helpers: frame dimensions, nearest-neighbour
+//! upscale, overlay icons and placements.
 //!
-//! [`plan`] is SDL-free and unit-testable without a window. It turns a rendered
-//! frame, the overlay placements the caller wants shown, and the destination
-//! (window) size into a [`FramePresentation`]: the frame bytes and dimensions,
-//! the destination rectangle (the whole window), and the overlay placements
-//! scaled from logical 1x coordinates into destination pixels. The SDL adapter
-//! (`FramePresenter`) owns the reused frame texture and performs the upload and
-//! the scaled copy.
+//! Everything here is window-free and unit-testable without a display.
 
 use nes_core::nes::ppu::{TOTAL_PIXELS, VISIBLE_HEIGHT, VISIBLE_WIDTH};
 
@@ -29,8 +24,8 @@ pub struct OverlayPlacement {
 
 /// Raw RGBA pixels for one overlay icon (the sprite-sheet crop).
 ///
-/// The SDL adapter turns each of these into one texture the first time the
-/// icon is needed and reuses it for the life of the canvas.
+/// The recording path bakes these at `16*N` px once per run and reuses them
+/// for every composited frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayIcon {
     pub bytes: Vec<u8>,
@@ -38,62 +33,10 @@ pub struct OverlayIcon {
     pub height: u32,
 }
 
-/// Everything one frame puts on screen, ready for the SDL adapter.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(feature = "sdl"), allow(dead_code))]
-pub struct FramePresentation<'a> {
-    /// Raw RGBA bytes of the frame (`width * height * 4`).
-    pub bytes: &'a [u8],
-    /// Frame width in pixels (Zoom Factor applied).
-    pub width: u32,
-    /// Frame height in pixels (Zoom Factor applied).
-    pub height: u32,
-    /// Destination rectangle: the whole window.
-    pub dst: DstRect,
-    /// Overlay icons scaled to destination pixels, in draw order.
-    pub overlays: Vec<OverlayPlacement>,
-}
-
-/// Compute the presentation for one frame.
-///
-/// The frame is scaled by SDL, so the destination rect is the whole window and
-/// no pixel replication happens here. Overlay placements are given in logical
-/// 1x 256x240 coordinates and are scaled by the destination size, independent
-/// of the frame's Zoom Factor `N`.
-#[cfg_attr(not(feature = "sdl"), allow(dead_code))]
-pub fn plan<'a>(
-    frame_bytes: &'a [u8],
-    overlays: &'a [OverlayPlacement],
-    dst_size: (u32, u32),
-) -> FramePresentation<'a> {
-    let scale_x = dst_size.0 as f64 / VISIBLE_WIDTH as f64;
-    let scale_y = dst_size.1 as f64 / VISIBLE_HEIGHT as f64;
-    let scaled_overlays = overlays
-        .iter()
-        .map(|p| OverlayPlacement {
-            icon: p.icon,
-            dst: (
-                (p.dst.0 as f64 * scale_x).round() as i32,
-                (p.dst.1 as f64 * scale_y).round() as i32,
-                (p.dst.2 as f64 * scale_x).round() as u32,
-                (p.dst.3 as f64 * scale_y).round() as u32,
-            ),
-        })
-        .collect();
-    FramePresentation {
-        bytes: frame_bytes,
-        width: VISIBLE_WIDTH as u32,
-        height: VISIBLE_HEIGHT as u32,
-        dst: (0, 0, dst_size.0, dst_size.1),
-        overlays: scaled_overlays,
-    }
-}
-
 /// Frame dims at zoom N: 256*N x 240*N.
 ///
-/// Host-side upscale target (`Window Zoom`): the PPU stays 1x, SDL scales
-/// the 1x frame with one nearest copy while recording/terminal upscale
-/// host-side into this Nx scratch frame.
+/// Host-side upscale target (`Window Zoom`): the PPU stays 1x and
+/// recording/terminal paths upscale into this Nx scratch frame.
 pub fn record_dims(zoom: u8) -> (usize, usize) {
     (
         VISIBLE_WIDTH as usize * zoom as usize,
@@ -467,104 +410,11 @@ mod tests {
     fn one_x_frame_bytes_and_dimensions() {
         let mut frame = blank_frame();
         frame[0..4].copy_from_slice(&[1, 2, 3, 255]);
-        let p = plan(&frame, &[], (512, 480));
-        assert_eq!(p.width, 256);
-        assert_eq!(p.height, 240);
-        assert_eq!(p.bytes.len(), 256 * 240 * 4);
-        assert_eq!(p.bytes[0..4], [1, 2, 3, 255]);
-    }
-
-    #[test]
-    fn presentation_bytes_are_the_frame_bytes() {
-        let mut frame = blank_frame();
-        let idx = (2 + 3 * 256) * 4;
-        frame[idx..idx + 4].copy_from_slice(&[9, 8, 7, 255]);
-        let p = plan(&frame, &[], (1024, 960));
-        assert_eq!(p.bytes, frame.as_slice());
-    }
-
-    #[test]
-    fn destination_rect_is_the_whole_window() {
-        let frame = blank_frame();
-        let p = plan(&frame, &[], (1024, 960));
-        assert_eq!(p.dst, (0, 0, 1024, 960));
-    }
-
-    #[test]
-    fn no_overlays_makes_an_empty_list() {
-        let frame = blank_frame();
-        let p = plan(&frame, &[], (512, 480));
-        assert!(p.overlays.is_empty());
-    }
-
-    #[test]
-    fn overlays_scale_from_logical_to_destination() {
-        let frame = blank_frame();
-        let overlays = [
-            OverlayPlacement {
-                icon: 3,
-                dst: (205, 222, 16, 16),
-            },
-            OverlayPlacement {
-                icon: 0,
-                dst: (238, 222, 16, 16),
-            },
-            OverlayPlacement {
-                icon: 1,
-                dst: (222, 222, 16, 16),
-            },
-        ];
-        let p = plan(&frame, &overlays, (1024, 960));
-        assert_eq!(
-            p.overlays[0],
-            OverlayPlacement {
-                icon: 3,
-                dst: (820, 888, 64, 64)
-            }
-        );
-        assert_eq!(
-            p.overlays[1],
-            OverlayPlacement {
-                icon: 0,
-                dst: (952, 888, 64, 64)
-            }
-        );
-        assert_eq!(
-            p.overlays[2],
-            OverlayPlacement {
-                icon: 1,
-                dst: (888, 888, 64, 64)
-            }
-        );
-    }
-
-    #[test]
-    fn overlays_scale_at_two_x_window() {
-        let frame = blank_frame();
-        let overlays = [OverlayPlacement {
-            icon: 5,
-            dst: (205, 222, 16, 16),
-        }];
-        let p = plan(&frame, &overlays, (512, 480));
-        assert_eq!(p.overlays[0].dst, (410, 444, 32, 32));
-    }
-
-    #[test]
-    fn overlays_keep_draw_order() {
-        let frame = blank_frame();
-        let overlays = [
-            OverlayPlacement {
-                icon: 7,
-                dst: (10, 10, 8, 8),
-            },
-            OverlayPlacement {
-                icon: 11,
-                dst: (20, 20, 8, 8),
-            },
-        ];
-        let p = plan(&frame, &overlays, (1024, 960));
-        assert_eq!(p.overlays[0].icon, 7);
-        assert_eq!(p.overlays[1].icon, 11);
+        let (width, height) = record_dims(1);
+        assert_eq!(width, 256);
+        assert_eq!(height, 240);
+        assert_eq!(frame.len(), 256 * 240 * 4);
+        assert_eq!(frame[0..4], [1, 2, 3, 255]);
     }
 
     fn distinct_frame() -> Vec<u8> {

@@ -1,15 +1,15 @@
 //! Shared chunked audio-push routine for all three audio sinks
-//! (SDL playback, web worklet, test-runner capture).
+//! (live playback, web worklet, test-runner capture).
 //!
 //! Every sink accumulates pushed `f32` mono samples and releases them in
 //! fixed-size chunks of [`AUDIO_CHUNK_SAMPLES`], so queue thresholds and
 //! browser buffering change in one place and all sinks share one cadence.
-//! The per-sink emit policy (SDL queue-pressure drop, worklet post, WAV
+//! The per-sink emit policy (live queue-pressure drop, worklet post, WAV
 //! append) stays in each sink; only the chunk-boundary loop lives here.
 
-/// Samples per emitted chunk: the SDL playback cadence all sinks share.
-/// (SDL's `AudioQueue` consumes `f32` frames; the web worklet and the WAV
-/// capture re-chunk the same boundaries.)
+/// Samples per emitted chunk: the playback cadence all sinks share.
+/// (Live sinks consume `f32` frames; the web worklet and the WAV capture
+/// re-chunk the same boundaries.)
 pub const AUDIO_CHUNK_SAMPLES: usize = 1024;
 
 /// Accumulates pushed samples and releases full chunks in order.
@@ -143,8 +143,8 @@ mod tests {
 
     #[test]
     fn capture_cadence_matches_playback_for_a_typical_dump() {
-        // 2500 samples: SDL's legacy sequence was two full chunks plus a
-        // 452-sample remainder on flush. Capture must chunk identically.
+        // 2500 samples: the legacy playback sequence was two full chunks plus
+        // a 452-sample remainder on flush. Capture must chunk identically.
         let input = samples(2500);
         let emitted = collect(&[&input], true);
         assert_eq!(emitted.len(), 3);

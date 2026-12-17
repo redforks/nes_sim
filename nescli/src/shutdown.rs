@@ -1,11 +1,11 @@
-//! OS shutdown signals for non-SDL video runs.
+//! OS shutdown signals for windowless video runs.
 //!
-//! SDL video exits through window/keys; non-SDL video (`Sixel`, `Kitty`,
-//! `None`) runs with `event_pump: None`, so `SIGINT` (Ctrl-C) and `SIGTERM`
-//! (`kill`) are the only way to stop it. The default disposition terminates
-//! without unwinding, which skips `TerminalGuard::drop` and leaves the
-//! alternate screen active (needs `reset`). The handler here only sets an
-//! atomic flag; `run_event_loop` polls it once per frame and breaks so RAII
+//! The wgpu window exits through window/keys; windowless video (`Sixel`,
+//! `Kitty`, `None`) runs with no native event source, so `SIGINT` (Ctrl-C) and
+//! `SIGTERM` (`kill`) are the only way to stop it. The default disposition
+//! terminates without unwinding, which skips `TerminalGuard::drop` and leaves
+//! the alternate screen active (needs `reset`). The handler here only sets an
+//! atomic flag; `run_loop::run` polls it once per frame and breaks so RAII
 //! cleanup (terminal restore, ffmpeg finalize) runs. A second signal while
 //! shutting down force-exits with code 130 at once.
 //!

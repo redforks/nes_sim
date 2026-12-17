@@ -113,7 +113,7 @@ where
     /// Drain contract (per-frame drain is canonical): the APU buffer is
     /// cleared at the start of each call, so every call yields exactly one
     /// frame's samples and sinks drain the returned [`FrameOutput`] the
-    /// same frame — SDL (`nescli` event loop) and web (`nes_web::Machine`)
+    /// same frame — `nescli` front ends and web (`nes_web::Machine`)
     /// both `push_samples(output.audio)` + `flush_frame()` per frame.
     /// Tick-stepped capture (`nes_cpu_test --dump-audio`) is the deliberate
     /// exception: it never calls this, so the buffer accumulates the whole

@@ -18,7 +18,7 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
 };
 
-/// Half a second of audio in chunks, matching the SDL queue pressure budget.
+/// Half a second of audio in chunks: the queue-pressure budget.
 const QUEUE_CHUNKS: usize = (AUDIO_SAMPLE_RATE as usize) / 2 / AUDIO_CHUNK_SAMPLES;
 
 /// Live cpal output stream.
@@ -49,9 +49,9 @@ impl CpalAudioSink {
 
 impl LiveAudio for CpalAudioSink {
     fn push(&mut self, chunk: &[f32]) {
-        // A full queue means the device is behind: drop this chunk, like the
-        // SDL sink drops on queue pressure. A disconnected receiver means the
-        // stream is gone; there is nothing left to feed.
+        // A full queue means the device is behind: drop this chunk on queue
+        // pressure. A disconnected receiver means the stream is gone; there
+        // is nothing left to feed.
         let _ = self.tx.try_send(chunk.to_vec());
     }
 }

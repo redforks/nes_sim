@@ -2,7 +2,7 @@
 
 ## Status
 
-accepted
+accepted; the SDL video sink and SDL-audio references are superseded by [0029](0029-remove-sdl-front-end.md)
 
 ## Context
 

@@ -814,7 +814,7 @@ impl Ppu {
         VISIBLE_HEIGHT as u32
     }
 
-    /// Raw byte view (`W*H*4` bytes, row-major RGBA) for SDL `texture.update`.
+    /// Raw byte view (`W*H*4` bytes, row-major RGBA) for host texture upload.
     #[inline]
     pub(crate) fn frame_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&*self.framebuffer)

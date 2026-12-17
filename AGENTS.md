@@ -9,7 +9,7 @@ An NES (Nintendo Entertainment System) emulator implemented in Rust with a modul
 | `nes_core/` | Core emulation library (no std dependency except image/log) | [nes_core/AGENTS.md](nes_core/AGENTS.md) |
 | `nes_cpu_test/` | CLI tool for running CPU test ROMs with exit code detection | [nes_cpu_test/AGENTS.md](nes_cpu_test/AGENTS.md) |
 | `nes_web/` | WebAssembly build for browser-based emulation | - (no dedicated doc; see `nes_web/src/` and `www/`) |
-| `nescli/` | CLI tools with SDL2 and wgpu/winit display (SDL driver, render and event pump under `nescli/src/sdl/`, wgpu presenter and winit front end under `nescli/src/wgpu/`, shared frame driver in `nescli/src/frame_driver.rs`) | [nescli/AGENTS.md](nescli/AGENTS.md) |
+| `nescli/` | CLI tools with wgpu/winit display and terminal output (wgpu presenter and winit front end under `nescli/src/wgpu/`, shared frame driver in `nescli/src/frame_driver.rs`, windowless loop in `nescli/src/run_loop.rs`) | [nescli/AGENTS.md](nescli/AGENTS.md) |
 | `www/` | Frontend for WASM build | - |
 
 Read the crate's `AGENTS.md` before touching that crate.
