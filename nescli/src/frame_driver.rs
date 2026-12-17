@@ -848,4 +848,56 @@ mod tests {
         // Frame 3 is past the end with the countdown exhausted.
         assert_eq!(tick(&mut driver, &mut machine), FrameOutcome::Finished);
     }
+
+    /// A movie run through the wgpu sink: every played frame reaches the
+    /// window mailbox as the clean 1x picture and the recording as the Nx
+    /// upscale with the record-only overlay, then end of movie finishes.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn movie_playback_feeds_clean_wgpu_frames_and_overlaid_recording_to_the_end() {
+        use crate::sdl::presentation::{record_dims, upscale_into};
+        use std::{cell::RefCell, sync::mpsc};
+
+        let mut machine = machine();
+        let sink = Rc::new(RefCell::new(None));
+        let (tx, rx) = mpsc::channel();
+        let mut render = NesRender::new(None, Some(tx), 0, 4);
+        render.set_wgpu_frame_sink(sink.clone());
+        render.set_overlay_enabled(true);
+        let mut audio = test_audio();
+        let mut driver = FrameDriver::new(
+            movie_of(vec![
+                entry(Command::default(), a_pressed()),
+                entry(Command::default(), b_pressed()),
+            ]),
+            LoopOptions {
+                extra_frames: 0,
+                ..movie_opts(false, true)
+            },
+            None,
+        );
+        let (rw, rh) = record_dims(4);
+        for _ in 0..2 {
+            assert!(matches!(
+                driver.tick(Instant::now(), &mut machine, &mut render, &mut audio, None),
+                FrameOutcome::Continue(_)
+            ));
+            let mailbox = sink.borrow().clone().expect("wgpu frame present");
+            assert_eq!(
+                mailbox.len(),
+                256 * 240 * 4,
+                "window gets the logical 1x frame"
+            );
+            let recorded = rx.try_recv().expect("recording frame sent");
+            assert_eq!(recorded.len(), rw * rh * 4, "recording gets the Nx frame");
+            let mut clean = vec![0u8; rw * rh * 4];
+            upscale_into(&mailbox, &mut clean, 4);
+            assert_ne!(recorded, clean, "overlay stays record-only");
+        }
+        assert_eq!(
+            driver.tick(Instant::now(), &mut machine, &mut render, &mut audio, None),
+            FrameOutcome::Finished,
+            "the movie ends after its entries and extra frames"
+        );
+    }
 }
