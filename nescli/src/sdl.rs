@@ -97,6 +97,38 @@ impl VideoOut {
             VideoOut::None => None,
         }
     }
+
+    /// True for the sinks that own a window (`Sdl`, `Wgpu`) and therefore
+    /// exit through it. Windowless sinks (`Sixel`, `Kitty`, `None`) instead
+    /// warn that there is no keyboard input and rely on the Ctrl-C flag.
+    pub fn has_window(self) -> bool {
+        matches!(self, VideoOut::Sdl | VideoOut::Wgpu)
+    }
+}
+
+/// SDL subsystems one run needs, decided purely from the CLI sinks.
+///
+/// Video is needed only by the SDL window sink; audio only by the SDL audio
+/// queue. `--video-out wgpu` needs no SDL video, and with `--audio-out none`
+/// it needs no SDL at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SdlSubsystems {
+    pub video: bool,
+    pub audio: bool,
+}
+
+impl SdlSubsystems {
+    pub fn for_sinks(video_out: VideoOut, audio_out: AudioOut) -> Self {
+        Self {
+            video: matches!(video_out, VideoOut::Sdl),
+            audio: matches!(audio_out, AudioOut::Sdl),
+        }
+    }
+
+    /// True when the run needs the SDL library initialized at all.
+    pub fn any(self) -> bool {
+        self.video || self.audio
+    }
 }
 /// Needed by the binary (`crate::sdl::NesRender` et al.); unused in the lib
 /// surface, which only exposes encoders/upscale to benches.
@@ -236,6 +268,108 @@ mod tests {
     fn wgpu_is_a_windowed_sink_like_sdl() {
         assert_eq!(VideoOut::Wgpu.terminal(), None);
         assert_eq!(VideoOut::Sdl.terminal(), None);
+    }
+
+    #[test]
+    fn windowed_sinks_own_a_window_and_windowless_sinks_do_not() {
+        // The no-keyboard warning and the Ctrl-C shutdown flag both follow
+        // this one predicate, so the matrix cannot drift between them.
+        for (video, has_window) in [
+            (VideoOut::Sdl, true),
+            (VideoOut::Wgpu, true),
+            (VideoOut::Sixel, false),
+            (VideoOut::Kitty, false),
+            (VideoOut::None, false),
+        ] {
+            assert_eq!(video.has_window(), has_window, "{video:?}");
+        }
+    }
+
+    #[test]
+    fn sdl_subsystems_follow_video_and_audio_independently() {
+        use AudioOut::{None as AudioNone, Sdl as AudioSdl};
+        use VideoOut::{Kitty, None as VideoNone, Sdl, Sixel, Wgpu};
+        let cases = [
+            (
+                Sdl,
+                AudioSdl,
+                SdlSubsystems {
+                    video: true,
+                    audio: true,
+                },
+            ),
+            (
+                Sdl,
+                AudioNone,
+                SdlSubsystems {
+                    video: true,
+                    audio: false,
+                },
+            ),
+            (
+                Wgpu,
+                AudioSdl,
+                SdlSubsystems {
+                    video: false,
+                    audio: true,
+                },
+            ),
+            (
+                Wgpu,
+                AudioNone,
+                SdlSubsystems {
+                    video: false,
+                    audio: false,
+                },
+            ),
+            (
+                Sixel,
+                AudioSdl,
+                SdlSubsystems {
+                    video: false,
+                    audio: true,
+                },
+            ),
+            (
+                Kitty,
+                AudioNone,
+                SdlSubsystems {
+                    video: false,
+                    audio: false,
+                },
+            ),
+            (
+                VideoNone,
+                AudioNone,
+                SdlSubsystems {
+                    video: false,
+                    audio: false,
+                },
+            ),
+        ];
+        for (video, audio, expected) in cases {
+            let needs = SdlSubsystems::for_sinks(video, audio);
+            assert_eq!(needs, expected, "{video:?} + {audio:?}");
+            assert_eq!(
+                needs.any(),
+                expected.video || expected.audio,
+                "{video:?} + {audio:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wgpu_video_needs_only_audio_from_sdl() {
+        // SDL audio stays independent of video: wgpu video initializes no SDL
+        // video, and with audio none it initializes no SDL at all.
+        assert_eq!(
+            SdlSubsystems::for_sinks(VideoOut::Wgpu, AudioOut::Sdl),
+            SdlSubsystems {
+                video: false,
+                audio: true
+            }
+        );
+        assert!(!SdlSubsystems::for_sinks(VideoOut::Wgpu, AudioOut::None).any());
     }
 
     #[test]
