@@ -5,8 +5,8 @@ use crate::sdl::SdlContext;
 #[cfg(feature = "sdl")]
 use crate::sdl::create_sdl_drivers;
 use crate::sdl::{
-    AudioOut, LoopInputs, NesAudioDriver, NesRender, VideoOut, WindowSpec, interactive_window,
-    playback_window, run_event_loop,
+    AudioOut, LoopInputs, NesAudioDriver, NesRender, SdlSubsystems, VideoOut, WindowSpec,
+    interactive_window, playback_window, run_event_loop,
 };
 use anyhow::{Context as _, Result};
 use nes_core::{
@@ -212,13 +212,13 @@ fn init_sdl_drivers(
     trim_frames: u32,
     zoom: u8,
 ) -> Result<(NesRender, NesAudioDriver)> {
-    let no_window = !matches!(video_out, VideoOut::Sdl);
+    let sdl_needs = SdlSubsystems::for_sinks(video_out, audio_out);
     let (canvas, audio_driver) = match sdl_context {
         Some(ctx) => create_sdl_drivers(
             ctx,
             window,
-            no_window,
-            matches!(audio_out, AudioOut::Sdl),
+            !sdl_needs.video,
+            sdl_needs.audio,
             audio_tx,
             ff_skip,
             trim_frames,
@@ -237,14 +237,26 @@ fn init_sdl_drivers(
     Ok((render, audio_driver))
 }
 
+/// Rejection text for sinks a build without the SDL feature cannot honor, if
+/// any. Feature-independent so the headless matrix is unit-testable in every
+/// build; only [`ensure_headless`] (no-SDL builds) acts on it.
+#[cfg(any(not(feature = "sdl"), test))]
+fn headless_rejection(video_out: VideoOut, audio_out: AudioOut) -> Option<String> {
+    SdlSubsystems::for_sinks(video_out, audio_out)
+        .any()
+        .then(|| {
+            format!(
+                "built without sdl feature (video_out={video_out:?}, audio_out={audio_out:?}); pass --video-out none/sixel/kitty plus --audio-out none, or rebuild with --features sdl"
+            )
+        })
+}
+
 #[cfg(not(feature = "sdl"))]
 fn ensure_headless(video_out: VideoOut, audio_out: AudioOut) -> Result<()> {
-    if matches!(video_out, VideoOut::Sdl) || matches!(audio_out, AudioOut::Sdl) {
-        anyhow::bail!(
-            "built without sdl feature (video_out={video_out:?}, audio_out={audio_out:?}); pass --video-out none/sixel/kitty plus --audio-out none, or rebuild with --features sdl"
-        );
+    match headless_rejection(video_out, audio_out) {
+        Some(message) => anyhow::bail!(message),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(not(feature = "sdl"))]
@@ -301,9 +313,7 @@ impl RunAction {
         // Initialize SDL2 (skipped when non-SDL video meets null audio).
         #[cfg(feature = "sdl")]
         let sdl_context = {
-            let needs_sdl =
-                matches!(self.video_out, VideoOut::Sdl) || matches!(self.audio_out, AudioOut::Sdl);
-            if needs_sdl {
+            if SdlSubsystems::for_sinks(self.video_out, self.audio_out).any() {
                 Some(crate::sdl::sdl2::init().map_err(|e| anyhow::anyhow!(e))?)
             } else {
                 None
@@ -313,10 +323,7 @@ impl RunAction {
         let sdl_context: Option<SdlContext> = None;
         #[cfg(not(feature = "sdl"))]
         ensure_headless(self.video_out, self.audio_out)?;
-        if matches!(
-            self.video_out,
-            VideoOut::Sixel | VideoOut::Kitty | VideoOut::None
-        ) {
+        if !self.video_out.has_window() {
             eprintln!(
                 "Warning: non-SDL video has no keyboard input; running unattended, Ctrl-C stops"
             );
@@ -349,11 +356,8 @@ impl RunAction {
         #[cfg(feature = "sdl")]
         let is_sdl = matches!(self.video_out, VideoOut::Sdl);
         // Windowless sinks have no window to close: OS signals are their exit.
-        let is_windowless = matches!(
-            self.video_out,
-            VideoOut::Sixel | VideoOut::Kitty | VideoOut::None
-        );
-        let shutdown_flag = is_windowless.then(crate::shutdown::install_shutdown_flag);
+        let shutdown_flag =
+            (!self.video_out.has_window()).then(crate::shutdown::install_shutdown_flag);
         #[cfg(feature = "sdl")]
         let event_pump_opt = if is_sdl {
             let Some(ref ctx) = sdl_context else {
@@ -550,9 +554,7 @@ impl RunAction {
 
         #[cfg(feature = "sdl")]
         let sdl_context = {
-            let needs_sdl =
-                matches!(self.video_out, VideoOut::Sdl) || matches!(self.audio_out, AudioOut::Sdl);
-            if needs_sdl {
+            if SdlSubsystems::for_sinks(self.video_out, self.audio_out).any() {
                 Some(crate::sdl::sdl2::init().map_err(|e| anyhow::anyhow!(e))?)
             } else {
                 None
@@ -612,11 +614,8 @@ impl RunAction {
         // SDL keeps its window/Quit exit; non-SDL installs the SIGINT/SIGTERM
         // flag so the loop breaks into normal ffmpeg/driver cleanup.
         // Windowless sinks have no window to close: OS signals are their exit.
-        let is_windowless = matches!(
-            self.video_out,
-            VideoOut::Sixel | VideoOut::Kitty | VideoOut::None
-        );
-        let shutdown_flag = is_windowless.then(crate::shutdown::install_shutdown_flag);
+        let shutdown_flag =
+            (!self.video_out.has_window()).then(crate::shutdown::install_shutdown_flag);
         #[cfg(feature = "sdl")]
         let mut event_pump = if is_sdl {
             let Some(ref ctx) = sdl_context else {
@@ -722,6 +721,26 @@ mod tests {
             );
         }
         assert!(super::ensure_wgpu(super::VideoOut::None).is_ok());
+    }
+
+    #[test]
+    fn headless_build_matrix_rejects_only_sdl_sinks() {
+        use super::{AudioOut, VideoOut, headless_rejection};
+        // Plain --no-default-features stays headless: SDL video and SDL audio
+        // keep their existing rejection...
+        assert!(headless_rejection(VideoOut::Sdl, AudioOut::None).is_some());
+        assert!(headless_rejection(VideoOut::None, AudioOut::Sdl).is_some());
+        // ...while wgpu video with audio none needs no SDL at all, and the
+        // terminal sinks stay usable without it.
+        assert!(headless_rejection(VideoOut::Wgpu, AudioOut::None).is_none());
+        for video in [VideoOut::Sixel, VideoOut::Kitty, VideoOut::None] {
+            assert!(
+                headless_rejection(video, AudioOut::None).is_none(),
+                "{video:?}"
+            );
+        }
+        // SDL audio still needs the SDL feature, whatever the video sink.
+        assert!(headless_rejection(VideoOut::Wgpu, AudioOut::Sdl).is_some());
     }
 
     #[test]
@@ -1008,6 +1027,17 @@ mod tests {
             assert!(matches!(cli.run.video_out, VideoOut::Kitty));
             let cli = TestCli::try_parse_from(["test", "game.nes", "--video-out", "none"]).unwrap();
             assert!(matches!(cli.run.video_out, VideoOut::None));
+            let cli = TestCli::try_parse_from([
+                "test",
+                "game.nes",
+                "--video-out",
+                "wgpu",
+                "--audio-out",
+                "none",
+            ])
+            .unwrap();
+            assert!(matches!(cli.run.video_out, VideoOut::Wgpu));
+            assert!(matches!(cli.run.audio_out, AudioOut::None));
         }
 
         #[test]
