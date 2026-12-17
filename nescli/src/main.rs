@@ -2,6 +2,7 @@ use crate::actions::{ConvertAction, InfoAction, RunAction};
 use clap::Parser;
 
 mod actions;
+mod frame_driver;
 mod recording_send;
 mod save_state;
 mod sdl;
