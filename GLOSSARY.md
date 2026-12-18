@@ -369,11 +369,11 @@ The `ApplicationHandler` in `nescli/src/window_app.rs` shared by the wgpu and Wa
 _Avoid_: winit runner (ambiguous with the shared run loop), event loop (the `EventLoop` is the winit object)
 
 **Eframe Front End**:
-The `eframe::App` in `nes_gui/src/lib.rs`, entered from `nes_gui/src/main.rs`: it owns the window and main thread, draws the File menu (Load, Exit) and status line, translates egui key events into Player-1 controller edges, steps the machine once per repaint, uploads the 256x240 RGBA frame into a nearest-neighbour texture, and re-arms a ~16 ms repaint while running. The native file dialog is `rfd`; the front end contains no emulation policy.
+The `eframe::App` in `nes_gui/src/lib.rs`, entered from `nes_gui/src/main.rs`: it owns the window and main thread, draws the File menu (Load, Exit) and status line, translates egui key events into Player-1 controller edges, steps the machine once per repaint, uploads the 256x240 RGBA frame into a nearest-neighbour texture, and re-arms a ~16 ms repaint while running. The native file dialog is `rfd`; the front end holds no emulation policy of its own: it forwards `nes_core`'s `ExecuteResult` (soft-reset, halt/stop) and presents frames.
 _Avoid_: egui runner, eframe loop
 
 **Shared Frame Driver** (`FrameDriver`):
-The front-end-free per-frame policy in `nescli/src/frame_driver.rs`: applies queued Actions, advances the movie source, applies reset precedence, latches controllers, handles fast-forward/idle skip, `ExecuteResult`, trim-after and the extra-frames countdown, gates key repeats, and returns the throttle decision as Pacing. Both front ends (winit and the windowless loop) run it, so movie, hotkey and throttle semantics cannot drift between sinks.
+The front-end-free per-frame policy in `nescli/src/frame_driver.rs`: applies queued Actions, advances the movie source, applies reset precedence, latches controllers, handles fast-forward/idle skip, `ExecuteResult`, trim-after and the extra-frames countdown, gates key repeats, and returns the throttle decision as Pacing. The Winit Front End and the windowless loop run it, so movie, hotkey and throttle semantics cannot drift between sinks; the Eframe Front End does not run it in v1 (it drives the machine directly).
 _Avoid_: game loop (the front end owns the loop), event loop
 
 **Action**:

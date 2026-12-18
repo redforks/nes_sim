@@ -10,7 +10,6 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("nes_gui")
             .with_inner_size([768.0, 800.0]),
-        renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
 
