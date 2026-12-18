@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["nes_core", "nes_cpu_test", "nes_web", "nescli"]
+members = ["nes_core", "nes_cpu_test", "nes_web", "nescli", "nes_gui"]
 
 # Workspace dependencies - ALL dependencies managed here
 [workspace.dependencies]
@@ -77,6 +77,21 @@ web-sys = { version = "0.3", features = [
     "AudioContextState",
     "MessagePort",
 ] }
+
+# eframe GUI front end. default-features = false + the explicit list keeps
+# eframe's default wgpu backend out (the workspace already pins wgpu 31 for
+# nescli); glow is the renderer. wayland/x11 are required to compile on Linux.
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "links",
+    "system_fonts",
+    "wayland",
+    "x11",
+    "glow",
+] }
+rfd = "0.18.0"
 
 # Local path dependencies (for reference)
 nes_core = { path = "nes_core" }
