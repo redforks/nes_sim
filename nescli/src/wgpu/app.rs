@@ -91,10 +91,11 @@ impl<P> WgpuApp<'_, P>
 where
     P: Plugin<NesMcu>,
 {
-    fn present_frame(&mut self) {
+    fn present_frame(&mut self, throttled: bool) {
         let Some(presenter) = self.presenter.as_mut() else {
             return;
         };
+        presenter.set_pacing(throttled);
         if self.gpu_palette {
             let ppu = self.machine.mcu().ppu();
             presenter.present_indices(ppu.palette_indices(), ppu.frame_segments());
@@ -230,7 +231,7 @@ where
                 event_loop.exit();
             }
             FrameOutcome::Continue(pacing) => {
-                self.present_frame();
+                self.present_frame(pacing.throttle);
                 if pacing.throttle {
                     self.next_frame_at = Some(pacing.deadline);
                     event_loop.set_control_flow(ControlFlow::WaitUntil(pacing.deadline));
