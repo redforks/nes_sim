@@ -164,8 +164,24 @@ pub enum Action {
     LoadState {
         repeat: bool,
     },
-    PressButton(Button),
-    ReleaseButton(Button),
+    PressButton {
+        port: PadPort,
+        button: Button,
+    },
+    ReleaseButton {
+        port: PadPort,
+        button: Button,
+    },
+}
+
+/// The NES controller port an [`Action`] targets: A is port 1 (`$4016`), B is
+/// port 2 (`$4017`). The keyboard drives A; a physical gamepad claims the
+/// first free port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "gamepad"), allow(dead_code))]
+pub enum PadPort {
+    A,
+    B,
 }
 
 /// True when `action` may run for `source`: movie playback honors only
@@ -230,9 +246,6 @@ where
         (Button::Right, input.right()),
     ] {
         if pressed {
-            if button == Button::Start {
-                eprintln!("press {:?}", button);
-            }
             if port_b {
                 machine.press_controller_b(button);
             } else {
@@ -356,8 +369,14 @@ impl FrameDriver {
                     eprintln!("{message}");
                 }
             }
-            Action::PressButton(button) => machine.press_controller_a(button),
-            Action::ReleaseButton(button) => machine.release_controller_a(button),
+            Action::PressButton { port, button } => match port {
+                PadPort::A => machine.press_controller_a(button),
+                PadPort::B => machine.press_controller_b(button),
+            },
+            Action::ReleaseButton { port, button } => match port {
+                PadPort::A => machine.release_controller_a(button),
+                PadPort::B => machine.release_controller_b(button),
+            },
         }
         false
     }
@@ -561,8 +580,14 @@ mod tests {
             Action::SoftReset { repeat: false },
             Action::SaveState { repeat: false },
             Action::LoadState { repeat: false },
-            Action::PressButton(Button::A),
-            Action::ReleaseButton(Button::A),
+            Action::PressButton {
+                port: PadPort::A,
+                button: Button::A,
+            },
+            Action::ReleaseButton {
+                port: PadPort::B,
+                button: Button::A,
+            },
         ];
         for action in actions {
             assert!(action_allowed(&interactive, &action), "{action:?}");

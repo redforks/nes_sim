@@ -39,9 +39,9 @@ matrix. This file holds the judgement calls those checks cannot make.
 
 ## Feature gates
 
-- `wgpu`, `cpal` and `wayland` are independent features: every gated path
-  must compile with no features and with every combination of the three
-  (`just check-features` covers all eight).
+- `wgpu`, `cpal`, `wayland` and `gamepad` are independent features: every
+  gated path must compile with no features and with every combination of the
+  four (`just check-features` covers all sixteen).
 - A test that depends on another feature carries the matching
   `#[cfg(feature = "...")]`.
 - Reject an impossible sink combination (`--video-out wgpu` in a build without

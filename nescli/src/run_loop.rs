@@ -49,6 +49,8 @@ pub fn run<P>(
     // sleeper and spins the tail, landing the frame boundary more
     // precisely than `std::thread::sleep` alone.
     let sleeper = spin_sleep::SpinSleeper::default();
+    #[cfg(feature = "gamepad")]
+    let mut gamepads = crate::gamepad::Gamepads::open();
 
     loop {
         let frame_start = Instant::now();
@@ -60,6 +62,11 @@ pub fn run<P>(
             .is_some_and(|flag| flag.load(Ordering::SeqCst))
         {
             break;
+        }
+
+        #[cfg(feature = "gamepad")]
+        if let Some(gamepads) = gamepads.as_mut() {
+            gamepads.poll_into(driver);
         }
 
         match driver.tick(frame_start, machine, render, audio, state_path) {

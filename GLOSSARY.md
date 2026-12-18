@@ -373,8 +373,16 @@ The front-end-free per-frame policy in `nescli/src/frame_driver.rs`: applies que
 _Avoid_: game loop (the front end owns the loop), event loop
 
 **Action**:
-One semantic input event shared by every front end (`Quit`, `SoftReset`, `SaveState`, `LoadState`, `PressButton`, `ReleaseButton`), translated from native winit keys. Hotkeys carry the key event's `repeat` flag so the driver, not the front end, gates repeats and movie-mode filtering (`action_allowed`: movie playback honors only quit).
+One semantic input event shared by every front end (`Quit`, `SoftReset`, `SaveState`, `LoadState`, `PressButton { port, button }`, `ReleaseButton { port, button }`), translated from native winit keys and **Gamepad** events. Hotkeys carry the key event's `repeat` flag so the driver, not the front end, gates repeats and movie-mode filtering (`action_allowed`: movie playback honors only quit).
 _Avoid_: event (the native event belongs to the front end), command (movie entries use `Command`)
+
+**Gamepad**:
+A physical controller read through `gilrs` behind the default-on `gamepad` Cargo feature. The first connected pad drives NES controller A, the second controller B; hotplug reassigns free ports, and the left stick emulates the D-Pad past a deadzone. Distinct from the movie's per-frame `GamepadInput` replay state, which remains a `nes_core` value.
+_Avoid_: joystick, controller (the NES side is the controller port; a gamepad is the host device feeding it)
+
+**Pad Port** (`PadPort`):
+The NES controller port an **Action** targets: `A` (port 1, `$4016`) or `B` (port 2, `$4017`). Keyboard input always targets A; a **Gamepad** claims the first free port. It is not a player identity: connection order decides the port.
+_Avoid_: player number, joypad index
 
 **Pacing**:
 One driver decision per frame: whether to throttle plus the frame deadline (`Pacing { throttle, deadline }`). The driver decides; the front end applies it: the windowless loop sleeps with `spin_sleep` until the deadline, the winit loop sets `ControlFlow::WaitUntil(deadline)` or `ControlFlow::Poll`. The video sink never changes pacing: interactive always throttles, movie playback throttles unless `--no-throttle` or `--output`.

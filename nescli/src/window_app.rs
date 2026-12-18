@@ -9,6 +9,8 @@
 
 use crate::audio::NesAudioDriver;
 use crate::frame_driver::{Action, FrameDriver, FrameOutcome};
+#[cfg(feature = "gamepad")]
+use crate::gamepad::Gamepads;
 use crate::input;
 use crate::render::NesRender;
 use crate::video::{FrameMailbox, WindowSpec};
@@ -65,6 +67,8 @@ where
         frame_slot,
         next_frame_at: None,
         finished: false,
+        #[cfg(feature = "gamepad")]
+        gamepads: Gamepads::open(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -87,6 +91,8 @@ where
     frame_slot: FrameMailbox,
     next_frame_at: Option<Instant>,
     finished: bool,
+    #[cfg(feature = "gamepad")]
+    gamepads: Option<Gamepads>,
 }
 
 impl<P, W> WindowApp<'_, P, W>
@@ -212,6 +218,10 @@ where
             return;
         }
         let frame_start = Instant::now();
+        #[cfg(feature = "gamepad")]
+        if let Some(gamepads) = self.gamepads.as_mut() {
+            gamepads.poll_into(self.driver);
+        }
         match self.driver.tick(
             frame_start,
             self.machine,

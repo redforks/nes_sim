@@ -6,6 +6,8 @@ mod audio;
 #[cfg(feature = "cpal")]
 mod cpal_audio;
 mod frame_driver;
+#[cfg(feature = "gamepad")]
+mod gamepad;
 #[cfg(any(feature = "wgpu", feature = "wayland"))]
 mod input;
 #[cfg_attr(not(any(feature = "wgpu", feature = "wayland")), allow(dead_code))]
