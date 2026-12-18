@@ -8,6 +8,7 @@ pub mod palette;
 mod registers;
 mod sprite;
 
+use std::iter::once;
 use std::num::NonZeroU64;
 
 use crate::nes::{
@@ -15,8 +16,7 @@ use crate::nes::{
     ppu::{palette::ColorTheme, sprite::SpriteManager},
 };
 pub(crate) use oam::{Attribute, Oam, Sprite};
-use palette::Palette;
-pub use palette::Pixel;
+use palette::{Palette, Pixel};
 use registers::{PpuCtrl, PpuMask, PpuStatus, Registers};
 pub(crate) use sprite::{
     SpriteEvalModeTag, SpriteManagerState, SpriteOverflowEvalState, SpriteRowState,
@@ -343,117 +343,13 @@ impl TileCache {
 
 /// A mid-frame `$2001` color change (ticket #63): the beam position at
 /// which the change takes effect, plus the color configuration in force
-/// before the write. The flush applies `mask` below `index` and the new
+/// before the write. The flush applies `prior` below `index` and the new
 /// configuration at/after it — the new configuration is the next split's
-/// `mask`, or the live mask at flush time for the final segment.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ColorSplit {
-    index: u16,
-    mask: u8,
-}
-
-impl ColorSplit {
-    pub const fn new(index: u16, mask: u8) -> Self {
-        Self { index, mask }
-    }
-
-    /// Linear beam index where this split takes effect.
-    pub const fn index(self) -> u16 {
-        self.index
-    }
-
-    /// PPUMASK byte in force below [`Self::index`].
-    pub const fn mask(self) -> u8 {
-        self.mask
-    }
-}
-
-/// One contiguous `[start, end)` run of pixels rendered under one PPUMASK
-/// byte, in raster order.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ColorSegment {
-    start: usize,
-    end: usize,
-    mask: u8,
-}
-
-impl ColorSegment {
-    pub const fn new(start: usize, end: usize, mask: u8) -> Self {
-        Self { start, end, mask }
-    }
-
-    pub const fn start(self) -> usize {
-        self.start
-    }
-
-    pub const fn end(self) -> usize {
-        self.end
-    }
-
-    pub const fn mask(self) -> u8 {
-        self.mask
-    }
-
-    pub fn contains(self, linear: usize) -> bool {
-        (self.start..self.end).contains(&linear)
-    }
-}
-
-/// One frame's color segments: the mid-frame splits plus the PPUMASK latched
-/// at the VBL set dot for the final segment. A split closes the segment below
-/// its index with its `mask`; the final segment uses `final_mask`.
+/// `prior`, or the live mask at flush time for the final segment.
 #[derive(Copy, Clone)]
-pub struct FrameSegments<'a> {
-    splits: &'a [ColorSplit],
-    final_mask: u8,
-}
-
-impl<'a> FrameSegments<'a> {
-    pub const fn new(splits: &'a [ColorSplit], final_mask: u8) -> Self {
-        Self { splits, final_mask }
-    }
-
-    /// Mid-frame color changes in beam order.
-    pub fn splits(self) -> impl Iterator<Item = ColorSplit> + 'a {
-        self.splits.iter().copied()
-    }
-
-    /// PPUMASK of the final segment, latched at the VBL set dot.
-    pub const fn final_mask(self) -> u8 {
-        self.final_mask
-    }
-
-    /// Contiguous `[start, end)` pixel ranges with the mask each renders
-    /// under, in raster order. The one definition of segment boundaries: the
-    /// host flush, the shader mirror and tests all follow it.
-    pub fn segments(self) -> impl Iterator<Item = ColorSegment> + 'a {
-        let total = usize::from(TOTAL_PIXELS);
-        let mut start = 0usize;
-        let mut splits = self.splits();
-        std::iter::from_fn(move || {
-            if let Some(split) = splits.next() {
-                let end = usize::from(split.index()).min(total);
-                let segment = ColorSegment::new(start, end, split.mask());
-                start = end;
-                Some(segment)
-            } else if start < total {
-                let segment = ColorSegment::new(start, total, self.final_mask);
-                start = total;
-                Some(segment)
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Mask for one linear beam index: the first split above it, else the
-    /// final mask. The shader's `segment_mask` is the WGSL mirror.
-    pub fn mask_at(self, linear: u16) -> u8 {
-        let linear = usize::from(linear);
-        self.segments()
-            .find(|segment| segment.contains(linear))
-            .map_or(self.final_mask, ColorSegment::mask)
-    }
+struct ColorSplit {
+    index: u16,
+    prior: PpuMask,
 }
 
 #[derive(Copy, Clone)]
@@ -727,22 +623,7 @@ pub struct Ppu {
     /// [`Self::flush_palette_index_buffer`]; splits recorded after the
     /// flush (during vblank/pre-render) are discarded at the next frame
     /// start, since the live mask already carries them into that frame.
-    /// With [`Self::defer_palette_flush`] the VBL flush is skipped
-    /// and the splits stay readable through [`Self::frame_segments`] until
-    /// the front end has converted the frame.
     color_splits: Vec<ColorSplit>,
-    /// When set, the host front end converts [`Self::palette_indices`] on
-    /// the GPU: the VBL set dot skips [`Self::flush_palette_index_buffer`]
-    /// and leaves the palette index buffer and color splits intact for the
-    /// front end to read. Host-only consumers (recording, terminal) need
-    /// the flushed RGBA framebuffer, so only the wgpu-only path sets this.
-    palette_flush_deferred: bool,
-    /// PPUMASK captured at the VBL set dot, i.e. the color configuration of
-    /// the final flush segment. A CPU write later in the same tick records a
-    /// split at the frame end (index 61,440) and changes the live mask, so a
-    /// GPU front end reading the live mask after `process_frame` would apply
-    /// the new mask to the whole frame; this latch keeps the frame's mask.
-    final_segment_mask: u8,
     /// Set when the PPU timing enters vblank (scanline 241, dot 1).
     /// This is a pure timing event, independent of the $2002 VBL flag
     /// (which `$2002` reads clear and the dot-0 race can suppress).
@@ -819,8 +700,6 @@ impl Ppu {
             ppudata_last_read: None,
             palette_index_buffer: Box::new([0; VISIBLE_WIDTH as usize * VISIBLE_HEIGHT as usize]),
             color_splits: Vec::new(),
-            palette_flush_deferred: false,
-            final_segment_mask: 0,
             vblank_entered: false,
             nmi_level: false,
             nmi_dirty: false,
@@ -848,16 +727,6 @@ impl Ppu {
 
     pub(crate) fn set_color_theme(&mut self, theme: ColorTheme) {
         self.color_theme = theme;
-    }
-
-    /// Defer the VBL palette flush (host configuration, set before
-    /// running): when enabled, the VBL set dot keeps the palette index
-    /// buffer and color splits instead of flushing them into the RGBA
-    /// framebuffer. A front end that resolves the indices itself (the wgpu
-    /// sink) converts them in its fragment shader; every host-side consumer
-    /// keeps the default flush.
-    pub fn defer_palette_flush(&mut self, enabled: bool) {
-        self.palette_flush_deferred = enabled;
     }
 
     /// Soft reset (front-panel RESET button): the PPU keeps running
@@ -955,33 +824,6 @@ impl Ppu {
     #[inline]
     pub fn frame_pixels(&self) -> &[[u8; 4]] {
         bytemuck::cast_slice(&*self.framebuffer)
-    }
-
-    /// Flat palette-index buffer for the current frame: one 6-bit palette
-    /// entry per visible beam position, indexed by `y * 256 + x`. Valid at the
-    /// VBL boundary even when [`Self::defer_palette_flush`] skipped the RGBA
-    /// flush; the GPU front end resolves these through
-    /// [`Self::final_color_lut`] and [`Self::frame_segments`].
-    pub fn palette_indices(&self) -> &[u8] {
-        &self.palette_index_buffer[..]
-    }
-
-    /// The frame's color segments: mid-frame splits plus the PPUMASK latched
-    /// at the VBL set dot. Use this (not [`Self::mask_bits`]) when the host
-    /// flush was deferred.
-    pub fn frame_segments(&self) -> FrameSegments<'_> {
-        FrameSegments::new(&self.color_splits, self.final_segment_mask)
-    }
-
-    /// 64-entry final-color table for one PPUMASK configuration: exactly
-    /// the per-segment LUT the batch flush uses (grayscale, palette lookup and
-    /// emphasis folded together), for GPU palette conversion.
-    pub fn final_color_lut(&self, mask_bits: u8) -> [Pixel; 64] {
-        let lut = batch_convert::build_final_color_lut(
-            &self.color_theme,
-            PpuMask::from_bytes([mask_bits]),
-        );
-        std::array::from_fn(|index| Pixel(lut.words[index].0))
     }
 
     /// Read a single output pixel (for tests). Caller must guarantee bounds.
@@ -1410,12 +1252,8 @@ impl Ppu {
     fn tick_vertical_blank_dot_1(&mut self) {
         // Flush the whole frame's buffered palette indices into the
         // owned framebuffer (raster order), exactly once per frame,
-        // at the VBL set dot. The GPU front end resolves the indices in
-        // its shader instead, keeping the buffer and splits readable.
-        if !self.palette_flush_deferred {
-            self.flush_palette_index_buffer();
-        }
-        self.final_segment_mask = self.registers.mask.bits();
+        // at the VBL set dot.
+        self.flush_palette_index_buffer();
         self.vblank_entered = true;
         if !self.suppress_vblank_pending {
             self.registers.status.set_v_blank(true);
@@ -1790,23 +1628,25 @@ impl Ppu {
         // `flush_palette_index_buffer` runs at the VBL set dot, after the
         // frame is complete, so every buffer slot holds a scanned index
         // (a mid-frame soft reset leaves pre-reset slots as stale indices).
-        let segments = FrameSegments::new(&self.color_splits, self.registers.mask.bits());
-        for segment in segments.segments() {
+        let mut start = 0usize;
+        for (end, config) in self
+            .color_splits
+            .drain(..)
+            .map(|split| (split.index, split.prior))
+            .chain(once((TOTAL_PIXELS, self.registers.mask)))
+        {
             // Every flush segment goes through the per-segment 64-entry
             // LUT + batched gather (scalar or SSSE3, identical output).
             // Ticket #67 removed the small-segment bypass: one path, no
             // extra branch, and `perf` shows the flush is not the Hot Path.
-            let lut = batch_convert::build_final_color_lut(
-                &self.color_theme,
-                PpuMask::from_bytes([segment.mask()]),
-            );
+            let lut = batch_convert::build_final_color_lut(&self.color_theme, config);
             batch_convert::convert(
-                &self.palette_index_buffer[segment.start()..segment.end()],
+                &self.palette_index_buffer[start..((end) as usize)],
                 &lut,
-                &mut self.framebuffer[segment.start()..segment.end()],
+                &mut self.framebuffer[start..((end) as usize)],
             );
+            start = end as usize;
         }
-        self.color_splits.clear();
     }
 
     /// Resolve one buffered palette index to its final pixel under a
@@ -1980,7 +1820,7 @@ impl Ppu {
                         }
                     };
                     let index = next.saturating_sub(pending);
-                    self.color_splits.push(ColorSplit::new(index, prior.bits()));
+                    self.color_splits.push(ColorSplit { index, prior });
                 }
             }
             // OAMADDR

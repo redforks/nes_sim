@@ -1,15 +1,10 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable, Default)]
 #[repr(transparent)]
-pub struct Pixel(pub(crate) [u8; 4]);
+pub(crate) struct Pixel(pub [u8; 4]);
 
 impl Pixel {
     pub(crate) const fn new(r: u8, g: u8, b: u8) -> Self {
         Self([r, g, b, 0xff])
-    }
-
-    /// The `[R, G, B, A]` bytes of this pixel.
-    pub const fn rgba(self) -> [u8; 4] {
-        self.0
     }
 
     #[allow(dead_code)]

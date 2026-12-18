@@ -419,15 +419,6 @@ where
         self.bus.mcu_mut().ppu_mut().set_color_theme(theme);
     }
 
-    /// Defer the VBL palette flush for a front end that resolves the PPU's
-    /// palette indices itself (the wgpu sink): the PPU then skips its VBL
-    /// flush and keeps the index buffer and color segments readable. Host-side
-    /// consumers (recording, terminal) need the flushed framebuffer and must
-    /// leave this off.
-    pub fn defer_palette_flush(&mut self, enabled: bool) {
-        self.bus.mcu_mut().ppu_mut().defer_palette_flush(enabled);
-    }
-
     /// Set the CPU program counter.
     /// Drains any pending microcodes (e.g. from reset) before setting PC.
     /// Uses the CPU-only drain so APU/DMA state is not advanced during
