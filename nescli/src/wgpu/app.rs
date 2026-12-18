@@ -44,7 +44,7 @@ where
     // indices and resolve them in the shader. Recording/terminal still read
     // the host-flushed frame, so they keep the normal mailbox path.
     let gpu_palette = !render.needs_host_frame();
-    machine.set_palette_convert_on_gpu(gpu_palette);
+    machine.defer_palette_flush(gpu_palette);
     if !gpu_palette {
         render.set_wgpu_frame_sink(frame_slot.clone());
     }
@@ -97,11 +97,7 @@ where
         };
         if self.gpu_palette {
             let ppu = self.machine.mcu().ppu();
-            presenter.present_indices(
-                ppu.palette_indices(),
-                ppu.color_splits(),
-                ppu.final_segment_mask(),
-            );
+            presenter.present_indices(ppu.palette_indices(), ppu.frame_segments());
             return;
         }
         let slot = self.frame_slot.borrow();

@@ -22,7 +22,7 @@ use ::wgpu::{
     TextureUsages, TextureViewDescriptor, TextureViewDimension, VertexAttribute,
     VertexBufferLayout, VertexState, VertexStepMode,
 };
-use nes_core::nes::ppu::Ppu;
+use nes_core::nes::ppu::{FrameSegments, Pixel, Ppu};
 use std::{future::Future, sync::Arc, task::Waker};
 use winit::{dpi::PhysicalSize, window::Window};
 
@@ -39,7 +39,9 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-const SHADER: &str = r#"
+/// Shared vertex stage: both fragment shaders consume the same quad
+/// interface, so the vertex module is created once and bound to each pipeline.
+const VERTEX_SHADER: &str = r#"
 struct VertexIn {
     @location(0) position: vec2<f32>,
     @location(1) tex_coord: vec2<f32>,
@@ -57,6 +59,14 @@ fn vs(in: VertexIn) -> VertexOut {
     out.tex_coord = in.tex_coord;
     return out;
 }
+"#;
+
+/// RGBA fragment stage for host-flushed frames.
+const RGBA_SHADER: &str = r#"
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) tex_coord: vec2<f32>,
+};
 
 @group(0) @binding(0) var frame_texture: texture_2d<f32>;
 @group(0) @binding(1) var frame_sampler: sampler;
@@ -67,29 +77,16 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Palette-index variant of [`SHADER`]: the PPU handed over its raw palette
-/// indices (it skipped the host flush), so the fragment shader reconstructs
-/// each pixel's color from a 64x256 palette table and the frame's mid-frame
-/// color splits. Row `m` of the table is the final-color LUT for PPUMASK byte
-/// `m`; a split says "from this linear beam index on, use mask `prior`".
+/// Palette-index fragment stage: the PPU handed over its raw palette indices
+/// (it deferred the host flush), so the shader reconstructs each pixel's color
+/// from a 64x256 palette table and the frame's mid-frame color segments. Row
+/// `m` of the table is the final-color LUT for PPUMASK byte `m`; a split says
+/// "from this linear beam index on, use mask `prior`".
 const INDEX_SHADER: &str = r#"
-struct VertexIn {
-    @location(0) position: vec2<f32>,
-    @location(1) tex_coord: vec2<f32>,
-};
-
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
     @location(0) tex_coord: vec2<f32>,
 };
-
-@vertex
-fn vs(in: VertexIn) -> VertexOut {
-    var out: VertexOut;
-    out.position = vec4<f32>(in.position, 0.0, 1.0);
-    out.tex_coord = in.tex_coord;
-    return out;
-}
 
 struct Split {
     index: u32,
@@ -106,6 +103,20 @@ struct SegmentData {
 @group(0) @binding(1) var palette_texture: texture_2d<f32>;
 @group(0) @binding(2) var<storage, read> segments: SegmentData;
 
+/// WGSL mirror of `FrameSegments::mask_at`: the first split above this pixel
+/// supplies its mask, else the latched final mask.
+fn segment_mask(linear: u32) -> u32 {
+    var mask = segments.final_mask;
+    for (var i = 0u; i < segments.count; i += 1u) {
+        let split = segments.splits[i];
+        if (linear < split.index) {
+            mask = split.mask;
+            break;
+        }
+    }
+    return mask;
+}
+
 @fragment
 fn fs(in: VertexOut) -> @location(0) vec4<f32> {
     let uv = clamp(in.tex_coord, vec2<f32>(0.0), vec2<f32>(1.0));
@@ -116,19 +127,9 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
     );
     let palette_index = textureLoad(index_texture, coord, 0).r;
     let linear = u32(coord.y) * 256u + u32(coord.x);
-    // A split closes the segment below its index with `mask`: the first
-    // split above this pixel supplies its row, else the live final mask.
-    var mask = segments.final_mask;
-    for (var i = 0u; i < segments.count; i += 1u) {
-        let split = segments.splits[i];
-        if (linear < split.index) {
-            mask = split.mask;
-            break;
-        }
-    }
     return textureLoad(
         palette_texture,
-        vec2<i32>(i32(palette_index & 0x3Fu), i32(mask)),
+        vec2<i32>(i32(palette_index & 0x3Fu), i32(segment_mask(linear))),
         0,
     );
 }
@@ -140,10 +141,72 @@ const PALETTE_WIDTH: u32 = 64;
 const PALETTE_ROWS: u32 = 256;
 /// Segment header words: split count plus the final segment's mask.
 const SEGMENT_HEADER_WORDS: u64 = 2;
+/// Words per split record: linear beam index plus mask.
+const SEGMENT_SPLIT_WORDS: u64 = 2;
 /// Split capacity: one split can be recorded per CPU write to $2001 and a
 /// frame is ~29,781 CPU cycles, so the 61,440 visible pixels are a safe bound.
 const SEGMENT_CAPACITY: u64 = (FRAME_WIDTH * FRAME_HEIGHT) as u64;
-const SEGMENT_BUFFER_SIZE: u64 = (SEGMENT_HEADER_WORDS + SEGMENT_CAPACITY * 2) * 4;
+const SEGMENT_BUFFER_SIZE: u64 =
+    (SEGMENT_HEADER_WORDS + SEGMENT_CAPACITY * SEGMENT_SPLIT_WORDS) * 4;
+const SEGMENT_HEADER_BYTES: usize = (SEGMENT_HEADER_WORDS * 4) as usize;
+const SEGMENT_SPLIT_BYTES: usize = (SEGMENT_SPLIT_WORDS * 4) as usize;
+
+/// Header of the segment storage buffer, matching `SegmentData` in
+/// [`INDEX_SHADER`].
+#[derive(Clone, Copy)]
+struct SegmentHeader {
+    count: u32,
+    final_mask: u32,
+}
+
+impl SegmentHeader {
+    fn write_into(self, dst: &mut [u8]) {
+        debug_assert_eq!(dst.len(), SEGMENT_HEADER_BYTES);
+        for (word, chunk) in [self.count, self.final_mask]
+            .into_iter()
+            .zip(dst.as_chunks_mut::<4>().0)
+        {
+            *chunk = word.to_le_bytes();
+        }
+    }
+}
+
+/// Reused staging bytes for the segment storage buffer. Owns the packing so
+/// call sites never patch header offsets by hand.
+#[derive(Default)]
+struct SegmentBuffer {
+    bytes: Vec<u8>,
+}
+
+impl SegmentBuffer {
+    fn encode(&mut self, segments: FrameSegments<'_>) {
+        self.bytes.clear();
+        self.bytes.resize(SEGMENT_HEADER_BYTES, 0);
+        for split in segments.splits() {
+            self.bytes
+                .extend_from_slice(&u32::from(split.index()).to_le_bytes());
+            self.bytes
+                .extend_from_slice(&u32::from(split.mask()).to_le_bytes());
+        }
+        let count = ((self.bytes.len() - SEGMENT_HEADER_BYTES) / SEGMENT_SPLIT_BYTES) as u32;
+        SegmentHeader {
+            count,
+            final_mask: u32::from(segments.final_mask()),
+        }
+        .write_into(&mut self.bytes[..SEGMENT_HEADER_BYTES]);
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Which fragment pipeline draws the quad.
+#[derive(Clone, Copy)]
+enum FrameMode {
+    Rgba,
+    PaletteIndices,
+}
 
 /// One wgpu surface plus the reusable pipelines and frame textures.
 pub struct Presenter {
@@ -159,9 +222,7 @@ pub struct Presenter {
     index_texture: Texture,
     palette_texture: Texture,
     segment_buffer: Buffer,
-    /// Reused staging bytes for the segment storage buffer (header plus one
-    /// `(index, mask)` pair per split): no per-frame allocation.
-    segments: Vec<u8>,
+    segment_upload: SegmentBuffer,
     vertex_buffer: ::wgpu::Buffer,
     size: (u32, u32),
 }
@@ -277,11 +338,21 @@ impl Presenter {
             ],
         });
 
-        let shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("nes frame shader"),
-            source: ShaderSource::Wgsl(SHADER.into()),
+        let vertex_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("nes quad vertex shader"),
+            source: ShaderSource::Wgsl(VERTEX_SHADER.into()),
         });
-        let pipeline = create_frame_pipeline(&device, &bind_group_layout, &shader, format);
+        let rgba_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("nes frame shader"),
+            source: ShaderSource::Wgsl(RGBA_SHADER.into()),
+        });
+        let pipeline = create_frame_pipeline(
+            &device,
+            &bind_group_layout,
+            &vertex_shader,
+            &rgba_shader,
+            format,
+        );
 
         // Palette-index path: the PPU's 1x index plane, a 64x256 final-color
         // table, and the frame's color-split segments.
@@ -385,8 +456,13 @@ impl Presenter {
             label: Some("nes palette index shader"),
             source: ShaderSource::Wgsl(INDEX_SHADER.into()),
         });
-        let index_pipeline =
-            create_frame_pipeline(&device, &index_bind_group_layout, &index_shader, format);
+        let index_pipeline = create_frame_pipeline(
+            &device,
+            &index_bind_group_layout,
+            &vertex_shader,
+            &index_shader,
+            format,
+        );
 
         let vertex_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("nes quad vertex buffer"),
@@ -407,7 +483,7 @@ impl Presenter {
             index_texture,
             palette_texture,
             segment_buffer,
-            segments: Vec::new(),
+            segment_upload: SegmentBuffer::default(),
             vertex_buffer,
             size: (width, height),
         };
@@ -467,17 +543,18 @@ impl Presenter {
             },
         );
 
-        self.draw(false);
+        self.draw(FrameMode::Rgba);
     }
 
-    /// Upload the 64x256 RGBA palette table (one 64-entry row per PPUMASK
-    /// byte; see [`palette_table`]) once per presenter.
-    pub fn upload_palette(&self, table: &[u8]) {
+    /// Upload the 64x256 palette table (one 64-entry row per PPUMASK byte;
+    /// see [`palette_table`]) once per presenter.
+    pub fn upload_palette(&self, table: &[Pixel]) {
         debug_assert_eq!(
             table.len(),
-            (PALETTE_WIDTH * PALETTE_ROWS * 4) as usize,
+            (PALETTE_WIDTH * PALETTE_ROWS) as usize,
             "palette table must hold one 64-entry RGBA row per mask byte"
         );
+        let bytes: Vec<u8> = table.iter().flat_map(|pixel| pixel.rgba()).collect();
         self.queue.write_texture(
             TexelCopyTextureInfo {
                 texture: &self.palette_texture,
@@ -485,7 +562,7 @@ impl Presenter {
                 origin: Origin3d::ZERO,
                 aspect: TextureAspect::All,
             },
-            table,
+            &bytes,
             TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(PALETTE_WIDTH * 4),
@@ -499,17 +576,9 @@ impl Presenter {
         );
     }
 
-    /// Upload one frame's palette indices plus the mid-frame color splits and
-    /// resolve them in the fragment shader (the PPU skipped its VBL flush).
-    /// `splits` are `(linear beam index, prior mask)` in beam order and
-    /// `final_mask` is the PPUMASK latched at the VBL set dot for the last
-    /// segment.
-    pub fn present_indices(
-        &mut self,
-        indices: &[u8],
-        splits: impl Iterator<Item = (u16, u8)>,
-        final_mask: u8,
-    ) {
+    /// Upload one frame's palette indices plus its color segments and resolve
+    /// them in the fragment shader (the PPU deferred its VBL flush).
+    pub fn present_indices(&mut self, indices: &[u8], segments: FrameSegments<'_>) {
         debug_assert_eq!(
             indices.len(),
             (FRAME_WIDTH * FRAME_HEIGHT) as usize,
@@ -535,34 +604,19 @@ impl Presenter {
             },
         );
 
-        // Header + one (index, mask) pair per split, matching `SegmentData`.
-        // The count is patched in after the walk, so the buffer is filled in
-        // one pass and reused across frames.
-        self.segments.clear();
-        self.segments.extend_from_slice(&0u32.to_le_bytes());
-        self.segments
-            .extend_from_slice(&u32::from(final_mask).to_le_bytes());
-        let mut count = 0u32;
-        for (index, mask) in splits {
-            self.segments
-                .extend_from_slice(&u32::from(index).to_le_bytes());
-            self.segments
-                .extend_from_slice(&u32::from(mask).to_le_bytes());
-            count += 1;
-        }
-        self.segments[0..4].copy_from_slice(&count.to_le_bytes());
+        self.segment_upload.encode(segments);
         debug_assert!(
-            (count as u64 * 2 + SEGMENT_HEADER_WORDS) * 4 <= SEGMENT_BUFFER_SIZE,
+            self.segment_upload.as_bytes().len() as u64 <= SEGMENT_BUFFER_SIZE,
             "color splits exceed the segment buffer capacity"
         );
         self.queue
-            .write_buffer(&self.segment_buffer, 0, &self.segments);
+            .write_buffer(&self.segment_buffer, 0, self.segment_upload.as_bytes());
 
-        self.draw(true);
+        self.draw(FrameMode::PaletteIndices);
     }
 
-    /// Draw the full-window quad with the RGBA or palette-index pipeline.
-    fn draw(&mut self, palette_indices: bool) {
+    /// Draw the full-window quad with the selected fragment pipeline.
+    fn draw(&mut self, mode: FrameMode) {
         let surface_texture = match self.surface.get_current_texture() {
             CurrentSurfaceTexture::Success(texture)
             | CurrentSurfaceTexture::Suboptimal(texture) => texture,
@@ -582,10 +636,9 @@ impl Presenter {
             .create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("nes frame encoder"),
             });
-        let (pipeline, bind_group) = if palette_indices {
-            (&self.index_pipeline, &self.index_bind_group)
-        } else {
-            (&self.pipeline, &self.bind_group)
+        let (pipeline, bind_group) = match mode {
+            FrameMode::Rgba => (&self.pipeline, &self.bind_group),
+            FrameMode::PaletteIndices => (&self.index_pipeline, &self.index_bind_group),
         };
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -614,11 +667,13 @@ impl Presenter {
     }
 }
 
-/// Build the one-quad render pipeline over a bind group layout and shader.
+/// Build the one-quad render pipeline over a bind group layout, a shared
+/// vertex shader and the fragment shader for this pipeline.
 fn create_frame_pipeline(
     device: &Device,
     bind_group_layout: &BindGroupLayout,
-    shader: &ShaderModule,
+    vertex_shader: &ShaderModule,
+    fragment_shader: &ShaderModule,
     format: TextureFormat,
 ) -> RenderPipeline {
     let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -630,7 +685,7 @@ fn create_frame_pipeline(
         label: Some("nes frame pipeline"),
         layout: Some(&pipeline_layout),
         vertex: VertexState {
-            module: shader,
+            module: vertex_shader,
             entry_point: Some("vs"),
             compilation_options: Default::default(),
             buffers: &[Some(VertexBufferLayout {
@@ -654,7 +709,7 @@ fn create_frame_pipeline(
         depth_stencil: None,
         multisample: MultisampleState::default(),
         fragment: Some(FragmentState {
-            module: shader,
+            module: fragment_shader,
             entry_point: Some("fs"),
             compilation_options: Default::default(),
             targets: &[Some(ColorTargetState {
@@ -670,18 +725,15 @@ fn create_frame_pipeline(
 
 /// Resolve the PPU's 256 possible PPUMASK configurations into one palette
 /// texture row each, so the index shader only needs the mask byte as a row.
-pub(super) fn palette_table(ppu: &Ppu) -> Vec<u8> {
-    let mut table = vec![0u8; (PALETTE_WIDTH * PALETTE_ROWS * 4) as usize];
+pub(super) fn palette_table(ppu: &Ppu) -> Vec<Pixel> {
+    let mut table = vec![Pixel::default(); (PALETTE_WIDTH * PALETTE_ROWS) as usize];
     for (mask, row) in table
-        .as_chunks_mut::<{ (PALETTE_WIDTH * 4) as usize }>()
+        .as_chunks_mut::<{ PALETTE_WIDTH as usize }>()
         .0
         .iter_mut()
         .enumerate()
     {
-        let lut = ppu.final_color_lut(mask as u8);
-        for (pixel, dst) in lut.iter().zip(row.as_chunks_mut::<4>().0) {
-            dst.copy_from_slice(pixel);
-        }
+        *row = ppu.final_color_lut(mask as u8);
     }
     table
 }
@@ -695,27 +747,17 @@ fn is_srgb(format: TextureFormat) -> bool {
     )
 }
 
-/// Palette row selected for a linear beam index: the fragment shader's split
-/// walk in Rust, pinning the segment semantics in a host test.
-#[cfg(test)]
-fn segment_row(splits: &[(u16, u8)], final_mask: u8, linear: u16) -> u8 {
-    for &(index, mask) in splits {
-        if linear < index {
-            return mask;
-        }
-    }
-    final_mask
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nes_core::nes::ppu::{ColorSegment, ColorSplit};
 
-    /// Both shaders parse and pass naga validation (the same front end wgpu
-    /// uses), so a WGSL typo fails the host test suite instead of the window.
+    /// Every shader module parses and passes naga validation (the same front
+    /// end wgpu uses), so a WGSL typo fails the host test suite instead of the
+    /// window.
     #[test]
     fn shaders_parse_and_validate() {
-        for source in [SHADER, INDEX_SHADER] {
+        for source in [VERTEX_SHADER, RGBA_SHADER, INDEX_SHADER] {
             let module = ::wgpu::naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|error| panic!("shader must parse: {error}"));
             let mut validator = ::wgpu::naga::valid::Validator::new(
@@ -728,24 +770,36 @@ mod tests {
         }
     }
 
-    /// A split closes the segment below it with its `prior` mask; the final
-    /// segment uses the latched PPUMASK.
+    /// A split closes the segment below it with its mask; the final segment
+    /// uses the latched PPUMASK. `FrameSegments` is the host definition the
+    /// WGSL `segment_mask` mirrors.
     #[test]
-    fn segment_row_matches_the_host_flush_segments() {
+    fn segment_mask_matches_the_host_flush_segments() {
         // Two mid-frame writes: A below 100, B at 100..200, final C after.
-        let splits = [(100u16, 0x0Au8), (200, 0x0B)];
-        assert_eq!(segment_row(&splits, 0x0C, 0), 0x0A);
-        assert_eq!(segment_row(&splits, 0x0C, 99), 0x0A);
-        assert_eq!(segment_row(&splits, 0x0C, 100), 0x0B);
-        assert_eq!(segment_row(&splits, 0x0C, 199), 0x0B);
-        assert_eq!(segment_row(&splits, 0x0C, 200), 0x0C);
-        assert_eq!(segment_row(&splits, 0x0C, 61_439), 0x0C);
+        let splits = [ColorSplit::new(100, 0x0A), ColorSplit::new(200, 0x0B)];
+        let segments = FrameSegments::new(&splits, 0x0C);
+        let frame_pixels = (FRAME_WIDTH * FRAME_HEIGHT) as usize;
+        assert_eq!(
+            segments.segments().collect::<Vec<_>>(),
+            vec![
+                ColorSegment::new(0, 100, 0x0A),
+                ColorSegment::new(100, 200, 0x0B),
+                ColorSegment::new(200, frame_pixels, 0x0C),
+            ]
+        );
+        assert_eq!(segments.mask_at(0), 0x0A);
+        assert_eq!(segments.mask_at(99), 0x0A);
+        assert_eq!(segments.mask_at(100), 0x0B);
+        assert_eq!(segments.mask_at(199), 0x0B);
+        assert_eq!(segments.mask_at(200), 0x0C);
+        assert_eq!(segments.mask_at(61_439), 0x0C);
     }
 
     /// No splits: every pixel uses the final mask row.
     #[test]
-    fn segment_row_without_splits_is_the_final_mask() {
-        assert_eq!(segment_row(&[], 0x1E, 0), 0x1E);
-        assert_eq!(segment_row(&[], 0x1E, 61_439), 0x1E);
+    fn segment_mask_without_splits_is_the_final_mask() {
+        let segments = FrameSegments::new(&[], 0x1E);
+        assert_eq!(segments.mask_at(0), 0x1E);
+        assert_eq!(segments.mask_at(61_439), 0x1E);
     }
 }

@@ -419,16 +419,13 @@ where
         self.bus.mcu_mut().ppu_mut().set_color_theme(theme);
     }
 
-    /// Select GPU palette conversion for a front end that resolves the PPU's
+    /// Defer the VBL palette flush for a front end that resolves the PPU's
     /// palette indices itself (the wgpu sink): the PPU then skips its VBL
-    /// flush and keeps the index buffer and color splits readable. Host-side
+    /// flush and keeps the index buffer and color segments readable. Host-side
     /// consumers (recording, terminal) need the flushed framebuffer and must
     /// leave this off.
-    pub fn set_palette_convert_on_gpu(&mut self, enabled: bool) {
-        self.bus
-            .mcu_mut()
-            .ppu_mut()
-            .set_palette_convert_on_gpu(enabled);
+    pub fn defer_palette_flush(&mut self, enabled: bool) {
+        self.bus.mcu_mut().ppu_mut().defer_palette_flush(enabled);
     }
 
     /// Set the CPU program counter.
