@@ -6,7 +6,10 @@
 //! storage buffer. Each presented frame uploads the logical 1x picture and
 //! draws one full-window quad with a nearest sampler: no letterboxing, no
 //! per-frame texture or buffer creation. The surface is configured on creation
-//! and reconfigured on resize.
+//! and reconfigured on resize. Present mode follows pacing: FIFO (vsync) while
+//! throttled, IMMEDIATE while unthrottled so fast-forward is not capped at the
+//! display refresh. The segment upload is skipped when a frame's segments match
+//! the last uploaded set.
 
 use super::geometry::{FRAME_HEIGHT, FRAME_WIDTH, geometry};
 use ::wgpu::{
@@ -22,7 +25,7 @@ use ::wgpu::{
     TextureUsages, TextureViewDescriptor, TextureViewDimension, VertexAttribute,
     VertexBufferLayout, VertexState, VertexStepMode,
 };
-use nes_core::nes::ppu::{FrameSegments, Pixel, Ppu};
+use nes_core::nes::ppu::{ColorSplit, FrameSegments, Pixel, Ppu};
 use std::{future::Future, sync::Arc, task::Waker};
 use winit::{dpi::PhysicalSize, window::Window};
 
@@ -172,14 +175,25 @@ impl SegmentHeader {
 }
 
 /// Reused staging bytes for the segment storage buffer. Owns the packing so
-/// call sites never patch header offsets by hand.
+/// call sites never patch header offsets by hand, and remembers the last
+/// encoded segments so an unchanged frame does no encoding and no upload.
 #[derive(Default)]
 struct SegmentBuffer {
     bytes: Vec<u8>,
+    uploaded_splits: Vec<ColorSplit>,
+    uploaded_final_mask: Option<u8>,
 }
 
 impl SegmentBuffer {
-    fn encode(&mut self, segments: FrameSegments<'_>) {
+    /// Encode `segments` and report whether they differ from the last encoded
+    /// set, i.e. whether the storage buffer needs an upload. The first call
+    /// always differs: the buffer has never been written.
+    fn encode_if_changed(&mut self, segments: FrameSegments<'_>) -> bool {
+        let unchanged = self.uploaded_final_mask == Some(segments.final_mask())
+            && segments.splits().eq(self.uploaded_splits.iter().copied());
+        if unchanged {
+            return false;
+        }
         self.bytes.clear();
         self.bytes.resize(SEGMENT_HEADER_BYTES, 0);
         for split in segments.splits() {
@@ -194,6 +208,10 @@ impl SegmentBuffer {
             final_mask: u32::from(segments.final_mask()),
         }
         .write_into(&mut self.bytes[..SEGMENT_HEADER_BYTES]);
+        self.uploaded_splits.clear();
+        self.uploaded_splits.extend(segments.splits());
+        self.uploaded_final_mask = Some(segments.final_mask());
+        true
     }
 
     fn as_bytes(&self) -> &[u8] {
@@ -223,6 +241,9 @@ pub struct Presenter {
     palette_texture: Texture,
     segment_buffer: Buffer,
     segment_upload: SegmentBuffer,
+    /// The surface can present without waiting for vsync, so an unthrottled
+    /// run may use [`PresentMode::Immediate`].
+    immediate_supported: bool,
     vertex_buffer: ::wgpu::Buffer,
     size: (u32, u32),
 }
@@ -251,6 +272,7 @@ impl Presenter {
         let size = window.inner_size();
         let (width, height) = (size.width.max(1), size.height.max(1));
         let capabilities = surface.get_capabilities(&adapter);
+        let immediate_supported = capabilities.present_modes.contains(&PresentMode::Immediate);
         if capabilities.formats.is_empty() {
             return Err("wgpu surface reports no supported formats".to_owned());
         }
@@ -484,6 +506,7 @@ impl Presenter {
             palette_texture,
             segment_buffer,
             segment_upload: SegmentBuffer::default(),
+            immediate_supported,
             vertex_buffer,
             size: (width, height),
         };
@@ -604,15 +627,29 @@ impl Presenter {
             },
         );
 
-        self.segment_upload.encode(segments);
-        debug_assert!(
-            self.segment_upload.as_bytes().len() as u64 <= SEGMENT_BUFFER_SIZE,
-            "color splits exceed the segment buffer capacity"
-        );
-        self.queue
-            .write_buffer(&self.segment_buffer, 0, self.segment_upload.as_bytes());
+        if self.segment_upload.encode_if_changed(segments) {
+            debug_assert!(
+                self.segment_upload.as_bytes().len() as u64 <= SEGMENT_BUFFER_SIZE,
+                "color splits exceed the segment buffer capacity"
+            );
+            self.queue
+                .write_buffer(&self.segment_buffer, 0, self.segment_upload.as_bytes());
+        }
 
         self.draw(FrameMode::PaletteIndices);
+    }
+
+    /// Match presentation to pacing: FIFO while throttled (vsync, no
+    /// tearing), IMMEDIATE while unthrottled when the surface supports it, so
+    /// fast-forward is not capped at the display refresh. Reconfigures only
+    /// on a change.
+    pub fn set_pacing(&mut self, throttled: bool) {
+        let mode = present_mode(throttled, self.immediate_supported);
+        if self.config.present_mode == mode {
+            return;
+        }
+        self.config.present_mode = mode;
+        self.surface.configure(&self.device, &self.config);
     }
 
     /// Draw the full-window quad with the selected fragment pipeline.
@@ -738,6 +775,17 @@ pub(super) fn palette_table(ppu: &Ppu) -> Vec<Pixel> {
     table
 }
 
+/// The present mode for a pacing decision: FIFO keeps vsync for throttled
+/// playback, IMMEDIATE removes the refresh cap while unthrottled. FIFO is the
+/// fallback because every surface supports it.
+fn present_mode(throttled: bool, immediate_supported: bool) -> PresentMode {
+    if !throttled && immediate_supported {
+        PresentMode::Immediate
+    } else {
+        PresentMode::Fifo
+    }
+}
+
 /// True for surface formats whose writes are sRGB-encoded. The presenter
 /// prefers a non-sRGB format when the surface offers one.
 fn is_srgb(format: TextureFormat) -> bool {
@@ -801,5 +849,48 @@ mod tests {
         let segments = FrameSegments::new(&[], 0x1E);
         assert_eq!(segments.mask_at(0), 0x1E);
         assert_eq!(segments.mask_at(61_439), 0x1E);
+    }
+
+    /// The segment upload runs only when the splits or the final mask change;
+    /// the first frame always uploads because the buffer is unwritten.
+    #[test]
+    fn segment_upload_skips_unchanged_segments() {
+        let mut upload = SegmentBuffer::default();
+        let splits = [ColorSplit::new(100, 0x0A)];
+        assert!(upload.encode_if_changed(FrameSegments::new(&splits, 0x1E)));
+        assert!(!upload.encode_if_changed(FrameSegments::new(&splits, 0x1E)));
+        // Final mask changed.
+        assert!(upload.encode_if_changed(FrameSegments::new(&splits, 0x1F)));
+        // Splits changed (one removed).
+        assert!(upload.encode_if_changed(FrameSegments::new(&[], 0x1F)));
+        assert!(!upload.encode_if_changed(FrameSegments::new(&[], 0x1F)));
+        // A different split at the same mask.
+        let other = [ColorSplit::new(200, 0x0B)];
+        assert!(upload.encode_if_changed(FrameSegments::new(&other, 0x1F)));
+    }
+
+    /// The staging bytes are the shader's `SegmentData` layout: count, final
+    /// mask, then one index/mask word pair per split.
+    #[test]
+    fn segment_upload_packs_header_and_splits() {
+        let mut upload = SegmentBuffer::default();
+        let splits = [ColorSplit::new(100, 0x0A), ColorSplit::new(200, 0x0B)];
+        assert!(upload.encode_if_changed(FrameSegments::new(&splits, 0x0C)));
+        let words: Vec<u32> = upload
+            .as_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(words, [2, 0x0C, 100, 0x0A, 200, 0x0B]);
+    }
+
+    /// Presentation follows pacing and degrades to vsync without Immediate.
+    #[test]
+    fn present_mode_follows_pacing() {
+        assert_eq!(present_mode(true, true), PresentMode::Fifo);
+        assert_eq!(present_mode(false, true), PresentMode::Immediate);
+        assert_eq!(present_mode(false, false), PresentMode::Fifo);
     }
 }
