@@ -32,13 +32,16 @@ integration-test:
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings
 
-# The sink feature matrix: every combination of wgpu, cpal and wayland.
+# The sink feature matrix: every combination of wgpu, cpal, wayland and gamepad.
 check-features:
     #!/usr/bin/env bash
     set -euo pipefail
-    for features in "" wgpu cpal wayland wgpu,cpal wayland,wgpu wayland,cpal wayland,wgpu,cpal; do
-        echo ">> check features: '${features}'"
-        cargo check -p nescli --all-targets --no-default-features ${features:+--features "$features"}
+    for gamepad in "" gamepad; do
+        for features in "" wgpu cpal wayland wgpu,cpal wayland,wgpu wayland,cpal wayland,wgpu,cpal; do
+            all="${features}${features:+${gamepad:+,}}${gamepad}"
+            echo ">> check features: '${all}'"
+            cargo check -p nescli --all-targets --no-default-features ${all:+--features "$all"}
+        done
     done
 
 fmt-check:

@@ -4,7 +4,7 @@
 //! driver applies movie-mode and key-repeat policy. Pure translation is
 //! unit-testable without opening a window.
 
-use crate::frame_driver::Action;
+use crate::frame_driver::{Action, PadPort};
 use crate::pad_key::PadKey;
 use nes_core::nes::controller::Button;
 use winit::keyboard::KeyCode;
@@ -49,14 +49,20 @@ pub fn keydown(code: KeyCode, repeat: bool) -> Option<Action> {
             if repeat {
                 return None;
             }
-            button_for_key(code).map(Action::PressButton)
+            button_for_key(code).map(|button| Action::PressButton {
+                port: PadPort::A,
+                button,
+            })
         }
     }
 }
 
 /// Translate one key release; a non-controller key releases nothing.
 pub fn keyup(code: KeyCode) -> Option<Action> {
-    button_for_key(code).map(Action::ReleaseButton)
+    button_for_key(code).map(|button| Action::ReleaseButton {
+        port: PadPort::A,
+        button,
+    })
 }
 
 #[cfg(test)]

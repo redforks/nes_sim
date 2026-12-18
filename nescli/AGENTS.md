@@ -2,7 +2,7 @@
 
 CLI tools for the NES emulator with wgpu/winit display and terminal output. Read this file when touching `run` / `info` / `convert`, window controls, or presentation.
 
-Three optional Cargo features gate the sinks: `wgpu` (wgpu presentation in a winit window), `wayland` (wl_shm presentation into that same winit window, scaled by the compositor through `wp_viewporter`), and `cpal` (cross-platform audio output). All are in the default feature set. `--no-default-features` builds a headless binary; passing `--video-out wgpu` without the `wgpu` feature is rejected at runtime with a rebuild hint, and `--video-out wayland` is rejected without the `wayland` feature or a Wayland session. The same rule applies to `--audio-out cpal` without the `cpal` feature.
+Three optional Cargo features gate the sinks: `wgpu` (wgpu presentation in a winit window), `wayland` (wl_shm presentation into that same winit window, scaled by the compositor through `wp_viewporter`), `cpal` (cross-platform audio output), and `gamepad` (physical gamepad input through `gilrs`; links `libudev` on Linux). All are in the default feature set. `--no-default-features` builds a headless binary; passing `--video-out wgpu` without the `wgpu` feature is rejected at runtime with a rebuild hint, and `--video-out wayland` is rejected without the `wayland` feature or a Wayland session. The same rule applies to `--audio-out cpal` without the `cpal` feature.
 
 For the per-frame contract (`process_frame()` save-point boundary, `FrameOutput`, drain cadence, `Apu::SAMPLE_RATE`), see `nes_core/AGENTS.md` — canonical there, not repeated here. Run `cargo run -p nescli -- <cmd> --help` for the full flag list.
 
@@ -54,7 +54,7 @@ cargo run -p nescli --release -- run <file.nes> --movie <movie.fm2|movie.bk2> [-
 The windowed runners map these keys; closing the window also quits.
 
 | Key | Button |
-|-----|--------|
+| --- | --- |
 | Arrow Keys | D-Pad |
 | Z | A |
 | X | B |
@@ -63,6 +63,8 @@ The windowed runners map these keys; closing the window also quits.
 | F2 | Reset |
 | F4 | Quit |
 | Escape | Quit |
+
+With the `gamepad` feature, the first connected gamepad drives controller A and the second controller B: South is A, East is B, Select/Start are Select/Start, and the D-Pad or left stick (0.5 deadzone) is the direction pad. Gamepads have no hotkeys; window close and the keyboard still own quit. Movie playback filters gamepad input exactly like keyboard input.
 
 ## Frame Loop
 
