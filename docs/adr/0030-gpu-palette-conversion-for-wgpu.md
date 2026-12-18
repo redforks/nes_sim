@@ -10,7 +10,7 @@ The PPU resolves its flat palette-index buffer to RGBA once per frame at the VBL
 
 ## Decision
 
-- `Ppu::set_palette_convert_on_gpu(true)` makes the VBL set dot skip the host flush; the palette index buffer, the mid-frame color splits and the PPUMASK latched at that dot stay readable for the front end.
+- `Ppu::defer_palette_flush(true)` makes the VBL set dot skip the host flush; the palette index buffer, the mid-frame color splits and the PPUMASK latched at that dot stay readable for the front end.
 - The wgpu presenter uploads the index plane as an `R8Uint` texture, a 64x256 palette table (one 64-entry final-color LUT per PPUMASK byte, built once from `Ppu::final_color_lut`) and the frame's splits. Its fragment shader selects the LUT row per pixel and resolves the color.
 - The mode is enabled only when no host-side consumer needs the RGBA frame: recording (`--output`) and terminal sinks keep the normal flush because they read `FrameOutput.frame`. `NesRender::needs_host_frame` makes that call in `run_wgpu_loop`.
 
