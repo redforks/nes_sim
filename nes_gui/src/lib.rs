@@ -359,12 +359,15 @@ impl App for NesGuiApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show_menu(ui);
 
+        self.apply_keyboard(ui);
+        self.step_frame();
+
+        // The status bar is drawn after stepping: a `Stop`/`Halt` result sets
+        // its status during the step, and the halted pass requests no further
+        // repaint, so drawing it earlier would leave the old text on screen.
         Panel::bottom("status_bar").show(ui, |ui| {
             ui.label(self.load.status_text());
         });
-
-        self.apply_keyboard(ui);
-        self.step_frame();
 
         self.show_frame(ui);
 
