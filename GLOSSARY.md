@@ -357,12 +357,8 @@ The `--audio-out` value selecting where live sound goes: `cpal` (cross-platform 
 _Avoid_: sound backend, audio device (the sink is the choice, not the hardware)
 
 **Wgpu Sink**:
-The `--video-out wgpu` windowed sink: winit owns the window and event loop, and wgpu presents the logical 1x 256x240 frame as one nearest-sampled quad covering the whole window (RGBA, or palette indices resolved in the shader when no host consumer needs RGBA; see **GPU Palette Conversion**). Requires the default-on `wgpu` Cargo feature; without it the CLI still parses the value and rejects it at runtime with a rebuild hint.
+The `--video-out wgpu` windowed sink: winit owns the window and event loop, and wgpu presents the logical 1x 256x240 frame as one nearest-sampled quad covering the whole window. Requires the default-on `wgpu` Cargo feature; without it the CLI still parses the value and rejects it at runtime with a rebuild hint.
 _Avoid_: GPU renderer, Vulkan window (wgpu picks the backend)
-
-**GPU Palette Conversion**:
-The wgpu-only path where the PPU skips its VBL palette-index flush and the presenter's fragment shader resolves the 1x palette-index plane through a 64-entry final-color LUT selected by the frame's color splits. Enabled only when no host-side consumer (recording, terminal) needs the RGBA framebuffer.
-_Avoid_: GPU rendering (the PPU still renders the indices), palette upload
 
 **Winit Front End**:
 The `ApplicationHandler` in `nescli/src/wgpu/app.rs` that owns the main thread: the window and wgpu presenter are created on `resumed`, key/resize/close events are translated there, and the driver ticks from `about_to_wait`. It maps the driver's Pacing to `ControlFlow::WaitUntil` (throttled) or `ControlFlow::Poll` (unthrottled) and contains no emulation policy.
