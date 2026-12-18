@@ -44,7 +44,11 @@ rstest = { version = "0.23", default-features = false }
 criterion = { version = "0.5" }
 
 # Windowed wgpu video sink (optional in nescli)
-wgpu = "31.0.1"
+wgpu = { version = "31.0.1", default-features = false, features = [
+    "std",
+    "vulkan",
+    "wgsl",
+] }
 winit = { version = "0.30.13", default-features = false }
 
 # Cross-platform audio output (optional in nescli)
