@@ -6,9 +6,17 @@ edition = "2024"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-default = ["wgpu", "cpal"]
+default = ["wgpu", "cpal", "wayland"]
 wgpu = ["dep:wgpu", "dep:winit"]
 cpal = ["dep:cpal"]
+# Software presentation into a winit-owned Wayland surface (wl_shm + wp_viewporter).
+wayland = [
+    "dep:winit",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+    "dep:rustix",
+    "dep:memmap2",
+]
 hotpath = ["hotpath/hotpath", "nes_core/hotpath"]
 # Sampling-based CPU profiling (samply): per-function CPU sample attribution.
 # Needs samply + hotpath-samply in PATH and kernel perf permissions; see
@@ -33,6 +41,14 @@ winit = { workspace = true, features = ["x11", "wayland", "rwh_06"], optional = 
 spin_sleep.workspace = true
 ctrlc.workspace = true
 hotpath = "0.30"
+
+# Wayland shm sink (optional, `wayland` feature). Target-gated like winit's own
+# Wayland dependencies so other platforms never link libwayland.
+[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_os = "redox", target_family = "wasm", target_os = "windows")))'.dependencies]
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", features = ["client"], optional = true }
+rustix = { version = "1", features = ["fs", "mm"], optional = true }
+memmap2 = { version = "0.9", optional = true }
 
 [[bench]]
 name = "present"

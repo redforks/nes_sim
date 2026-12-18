@@ -6,7 +6,9 @@ mod audio;
 #[cfg(feature = "cpal")]
 mod cpal_audio;
 mod frame_driver;
-#[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
+#[cfg(any(feature = "wgpu", feature = "wayland"))]
+mod input;
+#[cfg_attr(not(any(feature = "wgpu", feature = "wayland")), allow(dead_code))]
 mod pad_key;
 mod presentation;
 mod recording_send;
@@ -16,7 +18,11 @@ mod save_state;
 mod shutdown;
 mod terminal;
 mod video;
+#[cfg(all(feature = "wayland", target_os = "linux"))]
+mod wayland;
 mod wgpu;
+#[cfg(any(feature = "wgpu", feature = "wayland"))]
+mod window_app;
 
 /// NES emulator cli tools
 #[derive(clap::Parser)]

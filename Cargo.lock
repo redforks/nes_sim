@@ -1643,8 +1643,12 @@ dependencies = [
  "hotpath",
  "image",
  "log",
+ "memmap2",
  "nes_core",
+ "rustix 1.1.6",
  "spin_sleep",
+ "wayland-client",
+ "wayland-protocols",
  "wgpu",
  "winit",
 ]

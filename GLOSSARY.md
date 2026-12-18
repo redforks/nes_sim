@@ -341,7 +341,7 @@ Soft reset (front-panel RESET) preserves the visible screen: the PPU keeps runni
 _Avoid_: blank-vs-preserved as accident, theme reset on power cycle
 
 **Window Zoom**:
-Host-side integer scale N (`--zoom`, 1-8, default 2): the wgpu window, the `--output` recording, and the sixel/kitty terminal frames all display `256*N x 240*N`. The PPU stays 1x; the wgpu window presents the logical 1x frame as one nearest-sampled quad, recording/sixel upscale host-side into Nx scratch, kitty sends wire 1x `256x240` with `c,r` display rect (terminal linear upscale, blur accepted) and falls back to host-baked Nx when cell size is unknown. Overlay icons stay 16px logical (baked paths use `16*N`px).
+Host-side integer scale N (`--zoom`, 1-8, default 2): the wgpu and Wayland windows, the `--output` recording, and the sixel/kitty terminal frames all display `256*N x 240*N`. The PPU stays 1x; the wgpu window presents the logical 1x frame as one nearest-sampled quad, the Wayland sink attaches the 1x frame and lets the compositor scale it to the window, recording/sixel upscale host-side into Nx scratch, kitty sends wire 1x `256x240` with `c,r` display rect (terminal linear upscale, blur accepted) and falls back to host-baked Nx when cell size is unknown. Overlay icons stay 16px logical (baked paths use `16*N`px).
 _Avoid_: PPU Zoom, zoom-factor generic
 
 ## Language — Video Sinks and Frame Driving
@@ -349,7 +349,7 @@ _Avoid_: PPU Zoom, zoom-factor generic
 Core domain for choosing where frames go and the per-frame policy every front end shares.
 
 **Video Sink**:
-The `--video-out` value selecting where presented frames go: `wgpu` (winit-owned wgpu window), `sixel`/`kitty` (terminal escape sequences), or `none` (host-side render only). The sink never changes emulation, pacing, movie or recording semantics; `has_window()` separates windowed sinks from windowless ones. `--audio-out` is a separate sink choice.
+The `--video-out` value selecting where presented frames go: `wgpu` (winit-owned wgpu window), `wayland` (winit-owned window with 1x shm frames scaled by the compositor), `sixel`/`kitty` (terminal escape sequences), or `none` (host-side render only). The sink never changes emulation, pacing, movie or recording semantics; `has_window()` separates windowed sinks from windowless ones. `--audio-out` is a separate sink choice.
 _Avoid_: display backend, renderer (`NesRender` is the host-side frame consumer, not the sink choice)
 
 **Audio Sink**:
@@ -360,8 +360,12 @@ _Avoid_: sound backend, audio device (the sink is the choice, not the hardware)
 The `--video-out wgpu` windowed sink: winit owns the window and event loop, and wgpu presents the logical 1x 256x240 frame as one nearest-sampled quad covering the whole window. Requires the default-on `wgpu` Cargo feature; without it the CLI still parses the value and rejects it at runtime with a rebuild hint.
 _Avoid_: GPU renderer, Vulkan window (wgpu picks the backend)
 
+**Wayland Sink**:
+The `--video-out wayland` windowed sink: winit owns the window, event loop and keyboard input, while `nescli/src/wayland/presenter.rs` attaches 1x 256x240 shm frames to winit's surface. Zoom is the compositor's job: the surface's `wp_viewport` destination (the logical window size) maps the 1x frame onto the `256*N x 240*N` window, so no Nx frame is baked and the compositor's filter decides sharpness. Requires the default-on `wayland` Cargo feature and a Wayland session; otherwise the CLI still parses the value and rejects it at runtime with a hint.
+_Avoid_: Wayland backend (winit already selects the backend), software renderer (shm is the transport, not the renderer)
+
 **Winit Front End**:
-The `ApplicationHandler` in `nescli/src/wgpu/app.rs` that owns the main thread: the window and wgpu presenter are created on `resumed`, key/resize/close events are translated there, and the driver ticks from `about_to_wait`. It maps the driver's Pacing to `ControlFlow::WaitUntil` (throttled) or `ControlFlow::Poll` (unthrottled) and contains no emulation policy.
+The `ApplicationHandler` in `nescli/src/window_app.rs` shared by the wgpu and Wayland sinks: it owns the main thread, creates the window on `resumed`, translates key/resize/close events, ticks the driver from `about_to_wait`, and delegates presentation to the sink's `WindowPresenter`. It maps the driver's Pacing to `ControlFlow::WaitUntil` (throttled) or `ControlFlow::Poll` (unthrottled) and contains no emulation policy.
 _Avoid_: winit runner (ambiguous with the shared run loop), event loop (the `EventLoop` is the winit object)
 
 **Shared Frame Driver** (`FrameDriver`):

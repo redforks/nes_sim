@@ -39,13 +39,14 @@ matrix. This file holds the judgement calls those checks cannot make.
 
 ## Feature gates
 
-- `wgpu` and `cpal` are independent features: every gated path must compile
-  with no features, `wgpu` only, `cpal` only, and both (`just check-features`
-  covers all four).
+- `wgpu`, `cpal` and `wayland` are independent features: every gated path
+  must compile with no features and with every combination of the three
+  (`just check-features` covers all eight).
 - A test that depends on another feature carries the matching
   `#[cfg(feature = "...")]`.
 - Reject an impossible sink combination (`--video-out wgpu` in a build without
-  wgpu) before suggesting a rebuild or a different feature.
+  wgpu, `--video-out wayland` without the feature or a Wayland session) before
+  suggesting a rebuild or a different feature.
 
 ## Documentation is part of the change
 
