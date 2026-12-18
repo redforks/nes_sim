@@ -96,6 +96,10 @@ pub enum LoadState {
         texture: TextureHandle,
         file_name: String,
         status: Option<String>,
+        /// A `Stop`/`Halt` status froze the machine: keep the last frame,
+        /// stop stepping and stop requesting repaints until another ROM is
+        /// loaded.
+        halted: bool,
     },
 }
 
@@ -131,6 +135,44 @@ impl LoadState {
         }
     }
 
+    /// Whether a `Stop`/`Halt` result froze the machine.
+    pub fn is_halted(&self) -> bool {
+        matches!(self, Self::Running { halted: true, .. })
+    }
+
+    /// Whether the frame loop should ask for another repaint: only while a
+    /// machine is loaded and not halted. Pacing is re-armed every frame, so
+    /// an overrunning frame simply runs late (no catch-up steps).
+    pub fn wants_repaint(&self) -> bool {
+        matches!(self, Self::Running { halted: false, .. })
+    }
+
+    /// Match one frame's [`ExecuteResult`], mirroring `nescli`'s
+    /// present-then-match handling: `ShouldReset` soft-resets and keeps
+    /// running; `Stop`/`Halt` freeze the machine and set the status line.
+    pub fn apply_frame_result(&mut self, result: ExecuteResult) {
+        match result {
+            ExecuteResult::Continue => {}
+            ExecuteResult::ShouldReset => {
+                if let Self::Running { machine, .. } = self {
+                    machine.soft_reset();
+                }
+            }
+            ExecuteResult::Stop(code) => {
+                if let Self::Running { halted, .. } = self {
+                    *halted = true;
+                }
+                self.set_status(Some(format!("Stopped with code {code}")));
+            }
+            ExecuteResult::Halt => {
+                if let Self::Running { halted, .. } = self {
+                    *halted = true;
+                }
+                self.set_status(Some("Halted: invalid instruction".to_owned()));
+            }
+        }
+    }
+
     /// Apply one dialog outcome: the pure, unit-tested seam.
     ///
     /// `make_texture` is only called when a first successful load needs the
@@ -149,12 +191,14 @@ impl LoadState {
                             texture: make_texture(),
                             file_name,
                             status: None,
+                            halted: false,
                         },
                         Self::Running { texture, .. } => Self::Running {
                             machine,
                             texture,
                             file_name,
                             status: None,
+                            halted: false,
                         },
                     }
                 }
@@ -166,12 +210,14 @@ impl LoadState {
                             machine,
                             texture,
                             file_name,
+                            halted,
                             ..
                         } => Self::Running {
                             machine,
                             texture,
                             file_name,
                             status,
+                            halted,
                         },
                     }
                 }
@@ -183,9 +229,6 @@ impl LoadState {
 /// The eframe application: menu, load slot, presentation, silent audio drain.
 pub struct NesGuiApp {
     load: LoadState,
-    /// A `Stop`/`Halt` status froze the machine: keep the last frame, stop
-    /// stepping and stop requesting repaints until another ROM is loaded.
-    halted: bool,
 }
 
 impl NesGuiApp {
@@ -193,12 +236,10 @@ impl NesGuiApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         Self {
             load: LoadState::empty(),
-            halted: false,
         }
     }
 
     fn apply_load(&mut self, ctx: &egui::Context, input: LoadInput) {
-        let succeeded = matches!(&input, LoadInput::Chosen { rom: Ok(_), .. });
         let previous = std::mem::replace(&mut self.load, LoadState::empty());
         self.load = previous.apply(input, || {
             ctx.load_texture(
@@ -207,9 +248,6 @@ impl NesGuiApp {
                 TextureOptions::NEAREST,
             )
         });
-        if succeeded {
-            self.halted = false;
-        }
     }
 
     /// Apply this pass's keyboard edges before the machine steps.
@@ -242,7 +280,7 @@ impl NesGuiApp {
 
     /// Step one frame, present it, drain the audio, and react to the status.
     fn step_frame(&mut self) {
-        if self.halted {
+        if self.load.is_halted() {
             return;
         }
 
@@ -267,23 +305,8 @@ impl NesGuiApp {
             LoadState::Empty { .. } => None,
         };
 
-        match status {
-            None | Some(ExecuteResult::Continue) => {}
-            Some(ExecuteResult::ShouldReset) => {
-                if let LoadState::Running { machine, .. } = &mut self.load {
-                    machine.soft_reset();
-                }
-            }
-            Some(ExecuteResult::Stop(code)) => {
-                self.halted = true;
-                self.load
-                    .set_status(Some(format!("Stopped with code {code}")));
-            }
-            Some(ExecuteResult::Halt) => {
-                self.halted = true;
-                self.load
-                    .set_status(Some("Halted: invalid instruction".to_owned()));
-            }
+        if let Some(status) = status {
+            self.load.apply_frame_result(status);
         }
     }
 
@@ -345,7 +368,7 @@ impl App for NesGuiApp {
 
         self.show_frame(ui);
 
-        if !self.halted && matches!(self.load, LoadState::Running { .. }) {
+        if self.load.wants_repaint() {
             ui.ctx().request_repaint_after(FRAME_REPAINT_DELAY);
         }
     }
@@ -515,6 +538,89 @@ mod tests {
             LoadState::Running { machine, .. } => assert_eq!(machine.clock_cycles(), clock),
             LoadState::Empty { .. } => panic!("expected the machine to survive a cancel"),
         }
+    }
+
+    #[test]
+    fn halt_freezes_on_the_last_frame_with_the_halt_status() {
+        let mut state = LoadState::empty().apply(chosen("game.nes", Ok(test_ines())), test_texture);
+
+        state.apply_frame_result(ExecuteResult::Halt);
+
+        assert!(state.is_halted());
+        assert!(!state.wants_repaint(), "a halted machine must not repaint");
+        assert_eq!(state.status_text(), "Halted: invalid instruction");
+    }
+
+    #[test]
+    fn stop_freezes_with_its_code() {
+        let mut state = LoadState::empty().apply(chosen("game.nes", Ok(test_ines())), test_texture);
+
+        state.apply_frame_result(ExecuteResult::Stop(7));
+
+        assert!(state.is_halted());
+        assert!(!state.wants_repaint());
+        assert_eq!(state.status_text(), "Stopped with code 7");
+    }
+
+    #[test]
+    fn should_reset_keeps_running() {
+        let mut state = LoadState::empty().apply(chosen("game.nes", Ok(test_ines())), test_texture);
+
+        state.apply_frame_result(ExecuteResult::ShouldReset);
+
+        assert!(!state.is_halted());
+        assert!(state.wants_repaint());
+        assert_eq!(state.status_text(), "Loaded: game.nes");
+    }
+
+    #[test]
+    fn continue_keeps_running() {
+        let mut state = LoadState::empty().apply(chosen("game.nes", Ok(test_ines())), test_texture);
+
+        state.apply_frame_result(ExecuteResult::Continue);
+
+        assert!(!state.is_halted());
+        assert!(state.wants_repaint());
+        assert_eq!(state.status_text(), "Loaded: game.nes");
+    }
+
+    #[test]
+    fn nothing_loaded_never_requests_repaints() {
+        assert!(!LoadState::empty().wants_repaint());
+        let failed = LoadState::empty().apply(
+            chosen("broken.nes", Err("invalid iNES header".to_owned())),
+            test_texture,
+        );
+        assert!(!failed.wants_repaint());
+    }
+
+    #[test]
+    fn loading_a_new_rom_clears_the_halt() {
+        let mut state =
+            LoadState::empty().apply(chosen("first.nes", Ok(test_ines())), test_texture);
+        state.apply_frame_result(ExecuteResult::Halt);
+        assert!(state.is_halted());
+
+        let state = state.apply(chosen("second.nes", Ok(test_ines())), test_texture);
+
+        assert!(!state.is_halted());
+        assert!(state.wants_repaint());
+        assert_eq!(state.status_text(), "Loaded: second.nes");
+    }
+
+    #[test]
+    fn a_failed_load_keeps_a_halted_machine_halted() {
+        let mut state = LoadState::empty().apply(chosen("game.nes", Ok(test_ines())), test_texture);
+        state.apply_frame_result(ExecuteResult::Halt);
+
+        let state = state.apply(
+            chosen("broken.nes", Err("invalid iNES header".to_owned())),
+            test_texture,
+        );
+
+        assert!(state.is_halted());
+        assert!(!state.wants_repaint());
+        assert_eq!(state.status_text(), "Failed to load: invalid iNES header");
     }
 
     #[test]
