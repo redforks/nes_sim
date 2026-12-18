@@ -1,7 +1,7 @@
 //! Neutral NES pad keys shared by the native key translators.
 //!
 //! Each front end maps its own key codes to [`PadKey`]
-//! (`winit::keyboard::KeyCode` in [`crate::wgpu`]); the
+//! (`winit::keyboard::KeyCode` in [`crate::input`]); the
 //! [`PadKey`] -> [`Button`] table lives here once, so the two native mappings
 //! cannot drift.
 

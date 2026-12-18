@@ -19,7 +19,7 @@ Two design questions fell out of that:
 
 ### winit owns the main thread and the window
 
-- `--video-out wgpu` runs `nescli::wgpu::run_wgpu_loop` (`nescli/src/wgpu/app.rs`). It creates the `EventLoop` and calls `event_loop.run_app`, so winit owns the main thread for the life of the run.
+- `--video-out wgpu` runs `nescli::wgpu::run_wgpu_loop` (`nescli/src/wgpu/app.rs`, now a thin adapter over the shared winit front end in `nescli/src/window_app.rs`, ADR 0032). It creates the `EventLoop` and calls `event_loop.run_app`, so winit owns the main thread for the life of the run.
 - The window is created in `resumed` (never earlier), at `WindowSpec` size `256*N x 240*N` from `--zoom`, with the interactive or playback title. `Presenter::new(window)` (`nescli/src/wgpu/presenter.rs`) then creates the wgpu instance, surface, adapter, device, queue and pipeline on that same thread.
 - The surface is configured at creation and reconfigured on `WindowEvent::Resized`; the destination quad is refreshed from the new surface size. The quad always covers the whole window (no letterboxing).
 - Every frame uploads the logical 1x 256x240 RGBA frame into one reused texture and draws one full-window quad with a nearest sampler. `PresentMode::Fifo` is kept, and a non-sRGB surface format is preferred so PPU bytes reach the display unchanged, matching the SDL path.
@@ -31,7 +31,7 @@ Two design questions fell out of that:
 - `FrameDriver` (`nescli/src/frame_driver.rs`) owns the per-frame policy and contains no SDL or winit types: apply queued actions, movie source advancement, reset precedence (`hard_reset` > `soft_reset`, plus `ShouldReset`), controller latch, fast-forward/idle skip, `ExecuteResult`, trim-after, extra-frames countdown, key-repeat gating and the throttle decision.
 - Both front ends translate native events into one `Action` vocabulary (`Quit` for window/OS close, `KeyboardQuit { repeat, announce }`, `SoftReset`, `SaveState`, `LoadState`, `PressButton`, `ReleaseButton`); the driver applies them. Movie-mode filtering and hotkey repeat gating are written once in the driver: `action_allowed` keeps movie playback to window close only and drops repeated `KeyboardQuit`, and `state_hotkey_arms_action` gates F5/F7 repeats. Each front end still owns its native key translation and the first-press-only rule for controller keys; the shared `PadKey` table (`nescli/src/pad_key.rs`) backs both native pad mappings so they cannot drift.
 - Pacing is returned as a decision (`Pacing { throttle, deadline }`), not performed by the driver: the SDL front end sleeps with `spin_sleep` to the deadline, while the winit front end maps it to `ControlFlow::WaitUntil` or `ControlFlow::Poll`. This is what lets a blocking sleeper and a non-blocking event loop share one policy.
-- `nescli/src/sdl/event_loop.rs` keeps only SDL event translation, the sleeper and the shutdown-flag check; `nescli/src/wgpu/app.rs` keeps only winit event translation and the `ControlFlow` mapping.
+- `nescli/src/sdl/event_loop.rs` keeps only SDL event translation, the sleeper and the shutdown-flag check; `nescli/src/wgpu/app.rs` keeps only the wgpu presenter adapter, while winit event translation lives in `nescli/src/window_app.rs` (ADR 0032).
 
 ## Considered Options
 

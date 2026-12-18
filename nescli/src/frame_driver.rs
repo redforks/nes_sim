@@ -958,9 +958,9 @@ mod tests {
     /// A movie run through the wgpu sink: every played frame reaches the
     /// window mailbox as the clean 1x picture and the recording as the Nx
     /// upscale with the record-only overlay, then end of movie finishes.
-    #[cfg(feature = "wgpu")]
+    #[cfg(any(feature = "wgpu", feature = "wayland"))]
     #[test]
-    fn movie_playback_feeds_clean_wgpu_frames_and_overlaid_recording_to_the_end() {
+    fn movie_playback_feeds_clean_window_frames_and_overlaid_recording_to_the_end() {
         use crate::presentation::{record_dims, upscale_into};
         use std::{cell::RefCell, sync::mpsc};
 
@@ -968,7 +968,7 @@ mod tests {
         let sink = Rc::new(RefCell::new(None));
         let (tx, rx) = mpsc::channel();
         let mut render = NesRender::new(Some(tx), 0, 4);
-        render.set_wgpu_frame_sink(sink.clone());
+        render.set_window_frame_sink(sink.clone());
         render.set_overlay_enabled(true);
         let mut audio = test_audio();
         let mut driver = FrameDriver::new(

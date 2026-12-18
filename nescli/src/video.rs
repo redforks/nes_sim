@@ -1,10 +1,17 @@
 //! Host-window description and the CLI video sink choice.
 //!
-//! The window spec is only consumed by the wgpu front end, so builds without
-//! that feature allow it to stay unused.
-#![cfg_attr(not(feature = "wgpu"), allow(dead_code))]
+//! The window spec and the frame mailbox are only consumed by windowed front
+//! ends, so builds without one allow them to stay unused.
+#![cfg_attr(not(any(feature = "wgpu", feature = "wayland")), allow(dead_code))]
 
 use crate::terminal::TerminalVideo;
+use std::{cell::RefCell, rc::Rc};
+
+/// One-slot frame mailbox between the shared render path and a windowed
+/// presenter: the renderer copies the logical 1x RGBA frame in, and the winit
+/// front end reads it after each driver tick. The buffer is reused across
+/// frames.
+pub(crate) type FrameMailbox = Rc<RefCell<Option<Vec<u8>>>>;
 
 /// Window title and size for one windowed consumer.
 /// Size follows `--zoom N`: `256*N x 240*N`.
@@ -46,6 +53,9 @@ pub enum VideoOut {
     /// wgpu window owned by winit (requires the `wgpu` feature).
     #[default]
     Wgpu,
+    /// winit window presenting 1x shm frames, scaled by the compositor
+    /// through wp_viewporter (requires the `wayland` feature).
+    Wayland,
     /// Sixel escape sequences on stdout.
     Sixel,
     /// Kitty graphics protocol on stdout.
@@ -58,17 +68,18 @@ impl VideoOut {
     pub fn terminal(self) -> Option<TerminalVideo> {
         match self {
             VideoOut::Wgpu => None,
+            VideoOut::Wayland => None,
             VideoOut::Sixel => Some(TerminalVideo::Sixel),
             VideoOut::Kitty => Some(TerminalVideo::Kitty),
             VideoOut::None => None,
         }
     }
 
-    /// True for the sinks that own a window (`Wgpu`) and therefore exit
-    /// through it. Windowless sinks (`Sixel`, `Kitty`, `None`) instead warn
-    /// that there is no keyboard input and rely on the Ctrl-C flag.
+    /// True for the sinks that own a window (`Wgpu`, `Wayland`) and therefore
+    /// exit through it. Windowless sinks (`Sixel`, `Kitty`, `None`) instead
+    /// warn that there is no keyboard input and rely on the Ctrl-C flag.
     pub fn has_window(self) -> bool {
-        matches!(self, VideoOut::Wgpu)
+        matches!(self, VideoOut::Wgpu | VideoOut::Wayland)
     }
 }
 
@@ -110,10 +121,12 @@ mod tests {
     }
 
     #[test]
-    fn wgpu_is_the_default_and_the_only_windowed_sink() {
+    fn wgpu_is_the_default_and_a_windowed_sink() {
         assert_eq!(VideoOut::default(), VideoOut::Wgpu);
         assert_eq!(VideoOut::Wgpu.terminal(), None);
         assert!(VideoOut::Wgpu.has_window());
+        assert_eq!(VideoOut::Wayland.terminal(), None);
+        assert!(VideoOut::Wayland.has_window());
     }
 
     #[test]
@@ -122,6 +135,7 @@ mod tests {
         // this one predicate, so the matrix cannot drift between them.
         for (video, has_window) in [
             (VideoOut::Wgpu, true),
+            (VideoOut::Wayland, true),
             (VideoOut::Sixel, false),
             (VideoOut::Kitty, false),
             (VideoOut::None, false),

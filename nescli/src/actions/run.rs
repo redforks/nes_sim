@@ -4,7 +4,7 @@ use crate::frame_driver::{DriverOptions, FastForwardState, FrameDriver, InputSou
 use crate::render::NesRender;
 use crate::run_loop::{self, LoopInputs};
 use crate::video::VideoOut;
-#[cfg(feature = "wgpu")]
+#[cfg(any(feature = "wgpu", feature = "wayland"))]
 use crate::video::{interactive_window, playback_window};
 use anyhow::{Context as _, Result};
 use nes_core::{
@@ -44,7 +44,46 @@ fn ensure_wgpu(video_out: VideoOut) -> Result<()> {
 /// Reject sinks whose Cargo feature is not compiled in.
 fn ensure_video_sinks(video_out: VideoOut, audio_out: AudioOut) -> Result<()> {
     ensure_wgpu(video_out)?;
+    ensure_wayland(video_out)?;
     ensure_cpal(audio_out)
+}
+
+/// True when this binary has a Wayland-capable window target compiled in.
+const fn has_wayland_feature() -> bool {
+    cfg!(all(feature = "wayland", target_os = "linux"))
+}
+
+/// True when the environment points at a Wayland compositor.
+fn has_wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("WAYLAND_SOCKET").is_some()
+}
+
+/// Why `--video-out wayland` cannot run, if it cannot. Pure so the feature and
+/// session cases stay unit-testable without touching the environment.
+fn wayland_unavailable_reason(has_feature: bool, has_session: bool) -> Option<&'static str> {
+    if !has_feature {
+        Some(
+            "built without wayland support for this target; rebuild with --features wayland to use --video-out wayland",
+        )
+    } else if !has_session {
+        Some(
+            "--video-out wayland needs a Wayland session (WAYLAND_DISPLAY is not set); use --video-out wgpu instead",
+        )
+    } else {
+        None
+    }
+}
+
+/// Reject `--video-out wayland` before any window work when the feature is
+/// missing or winit has no Wayland session to connect to.
+fn ensure_wayland(video_out: VideoOut) -> Result<()> {
+    if !matches!(video_out, VideoOut::Wayland) {
+        return Ok(());
+    }
+    if let Some(reason) = wayland_unavailable_reason(has_wayland_feature(), has_wayland_session()) {
+        anyhow::bail!("{reason} (video_out={video_out:?})");
+    }
+    Ok(())
 }
 
 /// Reject `--audio-out cpal` when the cpal feature is not compiled in, in the
@@ -95,7 +134,7 @@ pub struct RunAction {
     /// instead of refusing them.
     #[arg(long, requires = "movie")]
     play_from_power_on: bool,
-    /// Video sink: wgpu window, sixel/kitty escapes on stdout, or none.
+    /// Video sink: wgpu or Wayland window, sixel/kitty escapes on stdout, or none.
     #[arg(long, value_enum, default_value_t = VideoOut::Wgpu)]
     video_out: VideoOut,
     /// Audio sink: cpal stream or none (recording keeps its track).
@@ -299,6 +338,20 @@ impl RunAction {
         #[cfg(feature = "wgpu")]
         if matches!(self.video_out, VideoOut::Wgpu) {
             let result = crate::wgpu::run_wgpu_loop(
+                &mut machine,
+                &mut render,
+                &mut audio_driver,
+                &mut driver,
+                Some(&state_path),
+                interactive_window(self.zoom),
+            );
+            drop(render);
+            drop(audio_driver);
+            return result;
+        }
+        #[cfg(all(feature = "wayland", target_os = "linux"))]
+        if matches!(self.video_out, VideoOut::Wayland) {
+            let result = crate::wayland::run_wayland_loop(
                 &mut machine,
                 &mut render,
                 &mut audio_driver,
@@ -562,6 +615,22 @@ impl RunAction {
             drop(cleanup);
             return result;
         }
+        #[cfg(all(feature = "wayland", target_os = "linux"))]
+        if matches!(self.video_out, VideoOut::Wayland) {
+            let result = crate::wayland::run_wayland_loop(
+                &mut machine,
+                &mut render,
+                &mut audio_driver,
+                &mut driver,
+                None,
+                playback_window(self.zoom),
+            );
+            drop(render);
+            drop(audio_driver);
+            drop(machine);
+            drop(cleanup);
+            return result;
+        }
         run_loop::run(
             &mut machine,
             &mut render,
@@ -607,6 +676,22 @@ mod tests {
             );
         }
         assert!(super::ensure_wgpu(super::VideoOut::None).is_ok());
+    }
+
+    #[test]
+    fn wayland_reasons_cover_feature_and_session() {
+        assert_eq!(super::wayland_unavailable_reason(true, true), None);
+        assert!(
+            super::wayland_unavailable_reason(false, true)
+                .unwrap()
+                .contains("without wayland support")
+        );
+        assert!(
+            super::wayland_unavailable_reason(true, false)
+                .unwrap()
+                .contains("needs a Wayland session")
+        );
+        assert!(super::ensure_wayland(super::VideoOut::None).is_ok());
     }
 
     #[test]

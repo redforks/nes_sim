@@ -32,12 +32,14 @@ integration-test:
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings
 
-# The sink feature matrix: no window, wgpu only, cpal only, and both.
+# The sink feature matrix: every combination of wgpu, cpal and wayland.
 check-features:
-    cargo check -p nescli --all-targets --no-default-features
-    cargo check -p nescli --all-targets --no-default-features --features wgpu
-    cargo check -p nescli --all-targets --no-default-features --features cpal
-    cargo check -p nescli --all-targets --no-default-features --features wgpu,cpal
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for features in "" wgpu cpal wayland wgpu,cpal wayland,wgpu wayland,cpal wayland,wgpu,cpal; do
+        echo ">> check features: '${features}'"
+        cargo check -p nescli --all-targets --no-default-features ${features:+--features "$features"}
+    done
 
 fmt-check:
     cargo fmt --all -- --check
