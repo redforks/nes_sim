@@ -2,7 +2,7 @@
 
 ## Status
 
-accepted; the SDL audio queue and SDL default are superseded by [0029](0029-remove-sdl-front-end.md)
+accepted; the SDL audio queue and SDL default are superseded by [0029](0029-remove-sdl-front-end.md); the cpal sink and per-frame chunker moved to `nes_audio` (see [0034](0034-shared-nes-audio-crate-and-gui-live-audio.md))
 
 ## Context
 
