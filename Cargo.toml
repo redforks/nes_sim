@@ -100,7 +100,7 @@ nes_audio = { path = "nes_audio" }
 
 [profile.dev]
 split-debuginfo = "unpacked"
-opt-level = 1
+opt-level = 2
 
 [profile.release]
 # uncomment below to enable profile release build
