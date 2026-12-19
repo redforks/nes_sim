@@ -8,4 +8,5 @@ directories = { workspace = true }
 eframe = { workspace = true }
 rfd = { workspace = true }
 nes_core = { workspace = true }
+nes_audio = { workspace = true, features = ["cpal"] }
 log = { workspace = true }

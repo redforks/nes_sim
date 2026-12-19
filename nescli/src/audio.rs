@@ -1,21 +1,13 @@
-//! Audio sink selection and the shared per-frame audio driver.
+//! Audio sink selection and the CLI's per-frame audio driver.
 //!
 //! `--audio-out` picks one live sink (a cpal output stream or none);
-//! [`NesAudioDriver`] owns chunking and the recording sender so every backend
-//! drains the frame at the same cadence.
+//! [`NesAudioDriver`] owns the shared [`AudioOutput`] plus the recording
+//! sender so every backend drains the frame at the same cadence.
 
 use crate::recording_send::RecordingSendPolicy;
 use anyhow::Result;
-use nes_core::audio_chunk::ChunkedAudioPush;
+use nes_audio::AudioOutput;
 use std::{cell::Cell, rc::Rc, sync::mpsc};
-
-/// Live audio output a backend feeds, one chunk at a time.
-///
-/// Implemented by the cpal stream; the driver only sees this seam, so
-/// chunking and recording policy stay backend-independent.
-pub trait LiveAudio {
-    fn push(&mut self, chunk: &[f32]);
-}
 
 /// CLI audio sink. Single source for `--audio-out`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,14 +19,7 @@ pub enum AudioOut {
     None,
 }
 
-/// The core sample rate every live sink consumes.
-#[cfg_attr(not(feature = "cpal"), allow(dead_code))]
-pub const AUDIO_SAMPLE_RATE: i32 = nes_core::nes::apu::Apu::SAMPLE_RATE as i32;
-/// Shared desktop chunk cadence, re-exported for the backends.
-#[cfg_attr(not(feature = "cpal"), allow(unused_imports))]
-pub use nes_core::audio_chunk::AUDIO_CHUNK_SAMPLES;
-
-/// Unified audio driver: one optional live sink plus the recording channel.
+/// Unified audio driver: one optional live output plus the recording channel.
 ///
 /// `None` live audio (`--audio-out none`) skips device initialization while
 /// the `--output` ffmpeg track keeps flowing through `sample_buf`/
@@ -43,8 +28,7 @@ pub use nes_core::audio_chunk::AUDIO_CHUNK_SAMPLES;
 /// `FastForwardState` via `Rc` because `NesMachine` exposes `render_mut()` but
 /// no `audio_mut()`.
 pub struct NesAudioDriver {
-    live: Option<Box<dyn LiveAudio>>,
-    chunker: ChunkedAudioPush,
+    live: Option<AudioOutput>,
     audio_tx: Option<mpsc::Sender<Vec<u8>>>,
     sample_buf: Vec<f32>,
     ff_skip: Rc<Cell<bool>>,
@@ -53,14 +37,13 @@ pub struct NesAudioDriver {
 
 impl NesAudioDriver {
     pub fn new(
-        live: Option<Box<dyn LiveAudio>>,
+        live: Option<AudioOutput>,
         audio_tx: Option<mpsc::Sender<Vec<u8>>>,
         ff_skip: Rc<Cell<bool>>,
         trim_frames: u32,
     ) -> Self {
         Self {
             live,
-            chunker: ChunkedAudioPush::new(),
             audio_tx,
             sample_buf: Vec::new(),
             ff_skip,
@@ -70,7 +53,7 @@ impl NesAudioDriver {
 
     pub fn push_samples(&mut self, samples: &[f32]) {
         if let Some(live) = self.live.as_mut() {
-            self.chunker.push(samples, |chunk| live.push(chunk));
+            live.push_samples(samples);
         }
         if self.audio_tx.is_some() {
             self.sample_buf.extend_from_slice(samples);
@@ -79,7 +62,7 @@ impl NesAudioDriver {
 
     pub fn flush_frame(&mut self) {
         if let Some(live) = self.live.as_mut() {
-            self.chunker.flush(|chunk| live.push(chunk));
+            live.flush_frame();
         }
         let send_audio = self.send_policy.should_send(self.ff_skip.get());
         if let Some(ref tx) = self.audio_tx {
@@ -115,12 +98,14 @@ pub fn create_audio_driver(
     ff_skip: Rc<Cell<bool>>,
     trim_frames: u32,
 ) -> Result<NesAudioDriver> {
-    let live: Option<Box<dyn LiveAudio>> = match audio_out {
+    let live: Option<AudioOutput> = match audio_out {
         AudioOut::None => None,
         AudioOut::Cpal => {
             #[cfg(feature = "cpal")]
             {
-                Some(Box::new(crate::cpal_audio::CpalAudioSink::open()?))
+                Some(AudioOutput::new(
+                    Box::new(nes_audio::CpalAudioSink::open()?),
+                ))
             }
             #[cfg(not(feature = "cpal"))]
             {
