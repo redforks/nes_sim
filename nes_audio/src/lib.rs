@@ -1,0 +1,138 @@
+//! Shared live audio output for the desktop front ends.
+//!
+//! [`AudioOutput`] owns the per-frame chunker and one [`LiveAudio`] sink, so
+//! every front end drains a frame the same way: push the frame's samples,
+//! then flush the partial tail. The cpal sink lives here behind the `cpal`
+//! feature; the trait and the chunker compile without it.
+
+use nes_core::audio_chunk::ChunkedAudioPush;
+
+#[cfg(feature = "cpal")]
+mod cpal_sink;
+#[cfg(feature = "cpal")]
+pub use cpal_sink::CpalAudioSink;
+
+/// The core sample rate every live sink consumes.
+#[cfg_attr(not(feature = "cpal"), allow(dead_code))]
+pub const AUDIO_SAMPLE_RATE: i32 = nes_core::nes::apu::Apu::SAMPLE_RATE as i32;
+
+/// Shared desktop chunk cadence, re-exported for the backends.
+pub use nes_core::audio_chunk::AUDIO_CHUNK_SAMPLES;
+
+/// Live audio output a backend feeds, one chunk at a time.
+///
+/// The cpal stream implements it; [`AudioOutput`] only sees this seam, so
+/// chunking stays backend-independent and testable with a fake sink.
+pub trait LiveAudio {
+    fn push(&mut self, chunk: &[f32]);
+}
+
+/// One live sink fed at the shared desktop chunk cadence.
+///
+/// Owns the chunker so every front end pushes frame samples and flushes the
+/// frame tail the same way.
+pub struct AudioOutput {
+    sink: Box<dyn LiveAudio>,
+    chunker: ChunkedAudioPush,
+}
+
+impl AudioOutput {
+    pub fn new(sink: Box<dyn LiveAudio>) -> Self {
+        Self {
+            sink,
+            chunker: ChunkedAudioPush::new(),
+        }
+    }
+
+    /// Feed one frame's mono samples; full 1024-sample chunks go to the sink
+    /// in order and a partial tail stays staged.
+    pub fn push_samples(&mut self, samples: &[f32]) {
+        let Self { sink, chunker } = self;
+        chunker.push(samples, |chunk| sink.push(chunk));
+    }
+
+    /// Release the staged partial tail at frame end. No-op when the frame
+    /// ended on a chunk boundary.
+    pub fn flush_frame(&mut self) {
+        let Self { sink, chunker } = self;
+        chunker.flush(|chunk| sink.push(chunk));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    /// Records emitted chunks through shared state, so a test can inspect
+    /// them after the [`AudioOutput`] call returns.
+    #[derive(Clone, Default)]
+    struct FakeSink {
+        chunks: Rc<RefCell<Vec<Vec<f32>>>>,
+    }
+
+    impl LiveAudio for FakeSink {
+        fn push(&mut self, chunk: &[f32]) {
+            self.chunks.borrow_mut().push(chunk.to_vec());
+        }
+    }
+
+    fn output() -> (AudioOutput, FakeSink) {
+        let sink = FakeSink::default();
+        (AudioOutput::new(Box::new(sink.clone())), sink)
+    }
+
+    fn samples(range: std::ops::Range<usize>) -> Vec<f32> {
+        range.map(|i| i as f32).collect()
+    }
+
+    #[test]
+    fn full_chunks_emit_in_order_across_frame_boundaries() {
+        let (mut output, sink) = output();
+        // Two frames whose sizes straddle the 1024-sample boundary: the first
+        // full chunk is completed by the second frame's push.
+        output.push_samples(&samples(0..300));
+        output.push_samples(&samples(300..1100));
+        assert_eq!(sink.chunks.borrow().len(), 1);
+        assert_eq!(sink.chunks.borrow()[0], samples(0..1024));
+
+        output.push_samples(&samples(1100..2100));
+        assert_eq!(
+            sink.chunks.borrow().as_slice(),
+            &[samples(0..1024), samples(1024..2048)]
+        );
+    }
+
+    #[test]
+    fn flush_frame_releases_a_partial_tail() {
+        let (mut output, sink) = output();
+        output.push_samples(&samples(0..100));
+        assert!(sink.chunks.borrow().is_empty(), "partial tail stays staged");
+
+        output.flush_frame();
+        assert_eq!(sink.chunks.borrow().as_slice(), &[samples(0..100)]);
+
+        // A second flush has nothing left to release.
+        output.flush_frame();
+        assert_eq!(sink.chunks.borrow().len(), 1);
+    }
+
+    #[test]
+    fn empty_push_and_flush_emit_nothing() {
+        let (mut output, sink) = output();
+        output.push_samples(&[]);
+        output.flush_frame();
+        assert!(sink.chunks.borrow().is_empty());
+    }
+
+    #[test]
+    fn exact_multiple_needs_no_flush_tail() {
+        let (mut output, sink) = output();
+        output.push_samples(&samples(0..AUDIO_CHUNK_SAMPLES));
+        output.flush_frame();
+        assert_eq!(
+            sink.chunks.borrow().as_slice(),
+            &[samples(0..AUDIO_CHUNK_SAMPLES)]
+        );
+    }
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["nes_core", "nes_cpu_test", "nes_web", "nescli", "nes_gui"]
+members = ["nes_core", "nes_audio", "nes_cpu_test", "nes_web", "nescli", "nes_gui"]
 
 # Workspace dependencies - ALL dependencies managed here
 [workspace.dependencies]
@@ -96,6 +96,7 @@ rfd = "0.18.0"
 
 # Local path dependencies (for reference)
 nes_core = { path = "nes_core" }
+nes_audio = { path = "nes_audio" }
 
 [profile.dev]
 split-debuginfo = "unpacked"

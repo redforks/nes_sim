@@ -1,0 +1,14 @@
+[package]
+name = "nes_audio"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# cpal live output. Without it the crate still exposes the sink trait and the
+# per-frame chunker; the cpal sink and its device code are left out.
+cpal = ["dep:cpal"]
+
+[dependencies]
+anyhow = { workspace = true }
+nes_core = { workspace = true }
+cpal = { workspace = true, optional = true }
