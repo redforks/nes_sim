@@ -37,7 +37,7 @@ log.workspace =true
 image = { workspace = true, features = ["png"] }
 base64.workspace = true
 nes_core = { workspace = true }
-nes_audio = { workspace = true }
+nes_audio = { workspace = true, default-features = false }
 gilrs = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 winit = { workspace = true, features = ["x11", "wayland", "rwh_06"], optional = true }
