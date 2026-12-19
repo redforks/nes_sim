@@ -4,6 +4,8 @@
 //! File menu, ROM loading, keyboard translation and frame presentation. All
 //! emulation policy stays in `nes_core`; this crate only drives it.
 
+mod recent;
+
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,6 +20,8 @@ use nes_core::{
     nes::{NesMcu, controller::Button},
     nes_machine::NesMachine,
 };
+
+use recent::RecentRoms;
 
 /// Width of the NES visible frame in pixels.
 const FRAME_WIDTH: usize = 256;
@@ -72,6 +76,14 @@ fn pad_edge(key: Key, pressed: bool, repeat: bool) -> Option<PadEdge> {
 fn load_ines_file(path: &Path) -> Result<INesFile, String> {
     let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
     INesFile::new(bytes).map_err(|err| err.to_string())
+}
+
+/// The menu label for a ROM path: its file name, or the whole path when it
+/// has no final component.
+fn rom_display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 /// What the file dialog produced this pass.
@@ -313,6 +325,8 @@ fn key_edges(ui: &Ui) -> Vec<PadEdge> {
 /// The eframe application: menu, load slot, presentation, silent audio drain.
 pub struct NesGuiApp {
     load: LoadState,
+    /// File > Recent ROMs, newest first, persisted across runs.
+    recent: RecentRoms,
 }
 
 impl NesGuiApp {
@@ -320,6 +334,7 @@ impl NesGuiApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         Self {
             load: LoadState::empty(),
+            recent: RecentRoms::load(),
         }
     }
 
@@ -334,31 +349,59 @@ impl NesGuiApp {
         });
     }
 
+    /// Load `path` and keep the recent list honest: a successful load moves
+    /// it to the front, a failed one drops it.
+    fn load_path(&mut self, ctx: &egui::Context, path: &Path) {
+        let rom = load_ines_file(path);
+        let loaded = rom.is_ok();
+        let input = LoadInput::Chosen {
+            file_name: rom_display_name(path),
+            rom,
+        };
+        self.load_rom(ctx, input);
+        if loaded {
+            self.recent.record(path);
+        } else {
+            self.recent.remove(path);
+        }
+    }
+
     fn show_menu(&mut self, ui: &mut Ui) {
         Panel::top("menu_bar").show(ui, |ui| {
             MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("Load").clicked() {
-                        let input = match rfd::FileDialog::new()
+                        let picked = rfd::FileDialog::new()
                             .add_filter("NES ROM", &["nes"])
-                            .pick_file()
-                        {
-                            Some(path) => {
-                                let file_name = path
-                                    .file_name()
-                                    .map(|name| name.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| path.display().to_string());
-                                LoadInput::Chosen {
-                                    file_name,
-                                    rom: load_ines_file(&path),
-                                }
-                            }
+                            .pick_file();
+                        match picked {
+                            Some(path) => self.load_path(ui.ctx(), &path),
                             // A cancelled dialog is a no-op in the load seam.
-                            None => LoadInput::Cancelled,
-                        };
-                        self.load_rom(ui.ctx(), input);
+                            None => self.load_rom(ui.ctx(), LoadInput::Cancelled),
+                        }
                         ui.close();
                     }
+
+                    if !self.recent.is_empty() {
+                        let mut chosen = None;
+                        ui.menu_button("Recent ROMs", |ui| {
+                            for path in self.recent.paths() {
+                                if ui.button(rom_display_name(path)).clicked() {
+                                    chosen = Some(path.clone());
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Clear Recent").clicked() {
+                                self.recent.clear();
+                                ui.close();
+                            }
+                        });
+                        if let Some(path) = chosen {
+                            self.load_path(ui.ctx(), &path);
+                        }
+                    }
+
                     if ui.button("Exit").clicked() {
                         ui.ctx().send_viewport_cmd(ViewportCommand::Close);
                     }
