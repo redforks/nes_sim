@@ -353,7 +353,7 @@ The `--video-out` value selecting where presented frames go: `wgpu` (winit-owned
 _Avoid_: display backend, renderer (`NesRender` is the host-side frame consumer, not the sink choice)
 
 **Audio Sink**:
-The `--audio-out` value selecting where live sound goes: `cpal` (cross-platform output stream) or `none` (muted live output; `--output` recording keeps its track). Independent of the **Video Sink**: every combination is allowed. The cpal backend is gated by its Cargo feature; without it the value still parses and is rejected at runtime with a rebuild hint.
+The destination for live sound in a front end: in `nescli`, the `--audio-out` value (`cpal` cross-platform output stream, or `none` for muted live output while `--output` recording keeps its track); in `nes_gui`, the always-on cpal output opened after the first successful ROM load, with no mute or volume controls. Independent of the **Video Sink**: every combination is allowed. The cpal backend is gated by its Cargo feature; without it the CLI value still parses and is rejected at runtime with a rebuild hint.
 _Avoid_: sound backend, audio device (the sink is the choice, not the hardware)
 
 **Wgpu Sink**:
@@ -369,7 +369,7 @@ The `ApplicationHandler` in `nescli/src/window_app.rs` shared by the wgpu and Wa
 _Avoid_: winit runner (ambiguous with the shared run loop), event loop (the `EventLoop` is the winit object)
 
 **Eframe Front End**:
-The `eframe::App` in `nes_gui/src/lib.rs`, entered from `nes_gui/src/main.rs`: it owns the window and main thread, draws the File menu (Load, Recent ROMs, Exit) and status line, translates egui key events into Player-1 controller edges, steps the machine once per repaint, uploads the 256x240 RGBA frame into a nearest-neighbour texture, and re-arms a ~16 ms repaint while running. The native file dialog is `rfd`; the front end holds no emulation policy of its own: it forwards `nes_core`'s `ExecuteResult` (soft-reset, halt/stop) and presents frames.
+The `eframe::App` in `nes_gui/src/lib.rs`, entered from `nes_gui/src/main.rs`: it owns the window and main thread, draws the File menu (Load, Recent ROMs, Exit) and status line, translates egui key events into Player-1 controller edges, steps the machine once per repaint, forwards each running frame's samples to the live audio output, uploads the 256x240 RGBA frame into a nearest-neighbour texture, and re-arms a ~16 ms repaint while running. The native file dialog is `rfd`; the front end holds no emulation policy of its own: it forwards `nes_core`'s `ExecuteResult` (soft-reset, halt/stop) and presents frames.
 _Avoid_: egui runner, eframe loop
 
 **Recent ROMs**:

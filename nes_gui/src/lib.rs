@@ -14,6 +14,7 @@ use eframe::egui::{
     self, CentralPanel, Color32, ColorImage, Image, Key, MenuBar, Panel, TextureHandle,
     TextureOptions, Ui, ViewportCommand,
 };
+use nes_audio::{AudioOutput, CpalAudioSink};
 use nes_core::{
     EmptyPlugin, ExecuteResult,
     ines::INesFile,
@@ -222,8 +223,10 @@ impl LoadState {
 
     /// Step and present one frame, then record its result.
     ///
-    /// No-op while nothing is loaded or the machine is halted.
-    fn step_frame(&mut self) {
+    /// No-op while nothing is loaded or the machine is halted. A running
+    /// frame's samples go to `audio` (push, then flush the frame tail); empty
+    /// and halted states push nothing.
+    fn step_frame(&mut self, audio: Option<&mut AudioOutput>) {
         if self.is_halted() {
             return;
         }
@@ -232,17 +235,14 @@ impl LoadState {
             Self::Running {
                 machine, texture, ..
             } => {
-                let (result, image) = {
-                    let output = machine.process_frame();
-                    let result = output.status;
-                    let image = ColorImage::from_rgba_unmultiplied(
-                        [FRAME_WIDTH, FRAME_HEIGHT],
-                        output.frame,
-                    );
-                    // v1 is silent: the samples are drained by dropping the
-                    // frame output at the end of this block.
-                    (result, image)
-                };
+                let output = machine.process_frame();
+                let result = output.status;
+                if let Some(audio) = audio {
+                    audio.push_samples(output.audio);
+                    audio.flush_frame();
+                }
+                let image =
+                    ColorImage::from_rgba_unmultiplied([FRAME_WIDTH, FRAME_HEIGHT], output.frame);
                 texture.set(image, TextureOptions::NEAREST);
                 Some(result)
             }
@@ -303,6 +303,61 @@ impl LoadState {
     }
 }
 
+/// The GUI's live audio slot.
+///
+/// One stream lives for the app's lifetime: it opens after the first
+/// successful ROM load and survives reloads and halts. A device that cannot
+/// open leaves the slot empty and its reason in the status line; emulation
+/// keeps running silently.
+struct GuiAudio {
+    output: Option<AudioOutput>,
+    /// Why the device could not open, appended to the status line.
+    error: Option<String>,
+}
+
+impl GuiAudio {
+    fn new() -> Self {
+        Self {
+            output: None,
+            error: None,
+        }
+    }
+
+    /// Open the device when no stream is live yet; once open it is kept, so a
+    /// stream survives reloads. A failed open is retried on the next call.
+    fn ensure_open(&mut self, open: impl FnOnce() -> Result<AudioOutput, String>) {
+        if self.output.is_some() {
+            return;
+        }
+        match open() {
+            Ok(output) => {
+                self.output = Some(output);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn output_mut(&mut self) -> Option<&mut AudioOutput> {
+        self.output.as_mut()
+    }
+
+    /// `base` plus the device-open reason, when there is one.
+    fn status_text(&self, base: String) -> String {
+        match &self.error {
+            Some(error) => format!("{base} | {error}"),
+            None => base,
+        }
+    }
+}
+
+/// Open the GUI's cpal output, formatting the failure for the status line.
+fn open_cpal_audio() -> Result<AudioOutput, String> {
+    CpalAudioSink::open()
+        .map(|sink| AudioOutput::new(Box::new(sink)))
+        .map_err(|error| format!("audio unavailable: {error:#}"))
+}
+
 /// Collect this pass's controller edges from egui's key events.
 fn key_edges(ui: &Ui) -> Vec<PadEdge> {
     ui.input(|input| {
@@ -322,23 +377,29 @@ fn key_edges(ui: &Ui) -> Vec<PadEdge> {
     })
 }
 
-/// The eframe application: menu, load slot, presentation, silent audio drain.
+/// The eframe application: menu, load slot, presentation, live audio.
 pub struct NesGuiApp {
     load: LoadState,
     /// File > Recent ROMs, newest first, persisted across runs.
     recent: RecentRoms,
+    /// One live output stream for the app's lifetime, opened after the first
+    /// successful ROM load.
+    audio: GuiAudio,
 }
 
 impl NesGuiApp {
-    /// Build the app. No texture is created until the first ROM loads.
+    /// Build the app. No texture is created until the first ROM loads, and no
+    /// audio device is opened until the first load succeeds.
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         Self {
             load: LoadState::empty(),
             recent: RecentRoms::load(),
+            audio: GuiAudio::new(),
         }
     }
 
     fn load_rom(&mut self, ctx: &egui::Context, input: LoadInput) {
+        let loaded = matches!(&input, LoadInput::Chosen { rom: Ok(_), .. });
         let previous = std::mem::replace(&mut self.load, LoadState::empty());
         self.load = previous.with_load_input(input, || {
             ctx.load_texture(
@@ -347,6 +408,11 @@ impl NesGuiApp {
                 TextureOptions::NEAREST,
             )
         });
+        // A failed load never opens or feeds a device; a successful one opens
+        // the stream once and keeps it across later reloads and halts.
+        if loaded {
+            self.audio.ensure_open(open_cpal_audio);
+        }
     }
 
     /// Load `path` and keep the recent list honest: a successful load moves
@@ -432,13 +498,13 @@ impl App for NesGuiApp {
 
         // Keyboard edges land before the machine steps.
         self.load.forward_pad_edges(key_edges(ui));
-        self.load.step_frame();
+        self.load.step_frame(self.audio.output_mut());
 
         // The status bar is drawn after stepping: a `Stop`/`Halt` result sets
         // its status during the step, and the halted pass requests no further
         // repaint, so drawing it earlier would leave the old text on screen.
         Panel::bottom("status_bar").show(ui, |ui| {
-            ui.label(self.load.status_text());
+            ui.label(self.audio.status_text(self.load.status_text()));
         });
 
         self.show_frame(ui);
@@ -453,7 +519,9 @@ impl App for NesGuiApp {
 mod tests {
     use super::*;
     use eframe::egui::{Color32, ColorImage, Context, Key, TextureHandle, TextureOptions};
+    use nes_audio::{AudioOutput, LiveAudio};
     use nes_core::{ines::INesFile, nes::controller::Button};
+    use std::{cell::RefCell, rc::Rc};
 
     fn test_texture() -> TextureHandle {
         Context::default().load_texture(
@@ -475,6 +543,119 @@ mod tests {
             file_name: file_name.to_owned(),
             rom,
         }
+    }
+
+    /// Records emitted audio chunks through shared state, so a test can
+    /// inspect them after `step_frame` returns.
+    #[derive(Clone, Default)]
+    struct RecordingSink {
+        chunks: Rc<RefCell<Vec<Vec<f32>>>>,
+    }
+
+    impl LiveAudio for RecordingSink {
+        fn push(&mut self, chunk: &[f32]) {
+            self.chunks.borrow_mut().push(chunk.to_vec());
+        }
+    }
+
+    fn audio_output() -> (AudioOutput, RecordingSink) {
+        let sink = RecordingSink::default();
+        (AudioOutput::new(Box::new(sink.clone())), sink)
+    }
+
+    fn running_state() -> LoadState {
+        LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture)
+    }
+
+    #[test]
+    fn a_running_frame_forwards_its_samples() {
+        let mut state = running_state();
+        let (mut audio, sink) = audio_output();
+
+        state.step_frame(Some(&mut audio));
+
+        assert!(
+            !sink.chunks.borrow().is_empty(),
+            "the frame's flushed tail reaches the sink"
+        );
+    }
+
+    #[test]
+    fn nothing_loaded_forwards_no_samples() {
+        let mut state = LoadState::empty();
+        let (mut audio, sink) = audio_output();
+
+        state.step_frame(Some(&mut audio));
+
+        assert!(sink.chunks.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_halted_machine_forwards_no_samples() {
+        let mut state = running_state();
+        state.record_frame_result(ExecuteResult::Halt);
+        let (mut audio, sink) = audio_output();
+
+        state.step_frame(Some(&mut audio));
+
+        assert!(sink.chunks.borrow().is_empty());
+    }
+
+    #[test]
+    fn audio_opens_once_and_survives_reloads() {
+        let mut audio = GuiAudio::new();
+        let opens = Rc::new(RefCell::new(0));
+
+        for _ in 0..2 {
+            let opens = opens.clone();
+            audio.ensure_open(move || {
+                *opens.borrow_mut() += 1;
+                let (output, _sink) = audio_output();
+                Ok(output)
+            });
+        }
+
+        assert_eq!(*opens.borrow(), 1, "the stream opens only once");
+        assert!(audio.output_mut().is_some());
+    }
+
+    #[test]
+    fn audio_open_failure_is_reported_and_the_next_attempt_succeeds() {
+        let mut audio = GuiAudio::new();
+        let opens = Rc::new(RefCell::new(0));
+
+        let first = opens.clone();
+        audio.ensure_open(move || {
+            *first.borrow_mut() += 1;
+            Err("no default cpal output device".to_owned())
+        });
+        assert!(audio.output_mut().is_none());
+        assert_eq!(
+            audio.status_text("Loaded: game.nes".to_owned()),
+            "Loaded: game.nes | no default cpal output device"
+        );
+
+        let second = opens.clone();
+        audio.ensure_open(move || {
+            *second.borrow_mut() += 1;
+            let (output, _sink) = audio_output();
+            Ok(output)
+        });
+
+        assert_eq!(*opens.borrow(), 2, "a failed open is retried");
+        assert!(audio.output_mut().is_some());
+        assert_eq!(
+            audio.status_text("Loaded: game.nes".to_owned()),
+            "Loaded: game.nes"
+        );
+    }
+
+    #[test]
+    fn status_text_is_unchanged_without_an_audio_error() {
+        assert_eq!(
+            GuiAudio::new().status_text("Loaded: game.nes".to_owned()),
+            "Loaded: game.nes"
+        );
     }
 
     #[test]

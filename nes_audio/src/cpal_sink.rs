@@ -6,7 +6,7 @@
 //! count, converts to the device sample format, and linearly resamples when
 //! the device rate differs from [`AUDIO_SAMPLE_RATE`].
 
-use crate::audio::{AUDIO_CHUNK_SAMPLES, AUDIO_SAMPLE_RATE, LiveAudio};
+use crate::{AUDIO_CHUNK_SAMPLES, AUDIO_SAMPLE_RATE, LiveAudio};
 use anyhow::{Context as _, Result};
 use cpal::{
     Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,

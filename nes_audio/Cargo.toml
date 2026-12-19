@@ -1,0 +1,16 @@
+[package]
+name = "nes_audio"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# cpal live output is on by default so the sink tests run under a plain
+# `cargo test -p nes_audio`. Front ends that must avoid cpal disable defaults;
+# without it the crate still exposes the sink trait and the per-frame chunker.
+default = ["cpal"]
+cpal = ["dep:cpal", "dep:anyhow"]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+nes_core = { workspace = true }
+cpal = { workspace = true, optional = true }
