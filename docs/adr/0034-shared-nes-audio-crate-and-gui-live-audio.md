@@ -7,7 +7,7 @@ The cpal sink, the 1024-sample chunker, the bounded queue and the resampler live
 ## Decision
 
 - A new workspace member `nes_audio` owns the `LiveAudio` sink trait, `AudioOutput` (the chunker plus one sink, with `push_samples` and `flush_frame`), `CpalAudioSink`, the shared sample-rate constant and the chunk-size re-export.
-- `cpal` is an optional feature of `nes_audio`: without it the trait and the chunker still compile, and the cpal sink and its device code are left out. `nescli`'s `cpal` feature forwards to `nes_audio/cpal`; `nes_gui` always enables it.
+- `cpal` is an optional feature of `nes_audio`, on by default so its sink tests run under a plain `cargo test -p nes_audio`: without it the trait and the chunker still compile, and the cpal sink and its device code are left out. `nescli` disables `nes_audio`'s default features and forwards its own `cpal` feature to `nes_audio/cpal`; `nes_gui` enables it.
 - `nescli`'s `NesAudioDriver` embeds `AudioOutput` and keeps only CLI-specific behavior: the recording sender, the sample buffer and the fast-forward send policy.
 - `nes_gui`'s application owns one optional `AudioOutput` for its lifetime. It opens after the first successful ROM load and keeps the stream across reloads and halts; a halt leaves the stream open but stops pushing samples.
 - `LoadState::step_frame` takes `Option<&mut AudioOutput>`: a running frame pushes the frame's samples and then flushes the frame tail; empty and halted states push nothing.
