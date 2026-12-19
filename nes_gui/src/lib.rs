@@ -311,8 +311,6 @@ impl LoadState {
 /// keeps running silently.
 struct GuiAudio {
     output: Option<AudioOutput>,
-    /// Set once the first successful load has tried to open the device.
-    attempted: bool,
     /// Why the device could not open, appended to the status line.
     error: Option<String>,
 }
@@ -321,20 +319,21 @@ impl GuiAudio {
     fn new() -> Self {
         Self {
             output: None,
-            attempted: false,
             error: None,
         }
     }
 
-    /// Try `open` once; later calls are no-ops, so a stream survives reloads
-    /// and a failure is not retried on every load.
+    /// Open the device when no stream is live yet; once open it is kept, so a
+    /// stream survives reloads. A failed open is retried on the next call.
     fn ensure_open(&mut self, open: impl FnOnce() -> Result<AudioOutput, String>) {
-        if self.attempted {
+        if self.output.is_some() {
             return;
         }
-        self.attempted = true;
         match open() {
-            Ok(output) => self.output = Some(output),
+            Ok(output) => {
+                self.output = Some(output);
+                self.error = None;
+            }
             Err(error) => self.error = Some(error),
         }
     }
@@ -621,23 +620,33 @@ mod tests {
     }
 
     #[test]
-    fn audio_open_failure_is_reported_in_the_status_line_and_not_retried() {
+    fn audio_open_failure_is_reported_and_the_next_attempt_succeeds() {
         let mut audio = GuiAudio::new();
         let opens = Rc::new(RefCell::new(0));
 
-        for _ in 0..2 {
-            let opens = opens.clone();
-            audio.ensure_open(move || {
-                *opens.borrow_mut() += 1;
-                Err("no default cpal output device".to_owned())
-            });
-        }
-
-        assert_eq!(*opens.borrow(), 1);
+        let first = opens.clone();
+        audio.ensure_open(move || {
+            *first.borrow_mut() += 1;
+            Err("no default cpal output device".to_owned())
+        });
         assert!(audio.output_mut().is_none());
         assert_eq!(
             audio.status_text("Loaded: game.nes".to_owned()),
             "Loaded: game.nes | no default cpal output device"
+        );
+
+        let second = opens.clone();
+        audio.ensure_open(move || {
+            *second.borrow_mut() += 1;
+            let (output, _sink) = audio_output();
+            Ok(output)
+        });
+
+        assert_eq!(*opens.borrow(), 2, "a failed open is retried");
+        assert!(audio.output_mut().is_some());
+        assert_eq!(
+            audio.status_text("Loaded: game.nes".to_owned()),
+            "Loaded: game.nes"
         );
     }
 
