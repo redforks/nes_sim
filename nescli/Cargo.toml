@@ -8,7 +8,7 @@ edition = "2024"
 [features]
 default = ["wgpu", "cpal", "wayland", "gamepad"]
 wgpu = ["dep:wgpu", "dep:winit"]
-cpal = ["dep:cpal"]
+cpal = ["nes_audio/cpal"]
 # Physical gamepad/joystick input through gilrs (needs libudev on Linux).
 gamepad = ["dep:gilrs"]
 # Software presentation into a winit-owned Wayland surface (wl_shm + wp_viewporter).
@@ -37,7 +37,7 @@ log.workspace =true
 image = { workspace = true, features = ["png"] }
 base64.workspace = true
 nes_core = { workspace = true }
-cpal = { workspace = true, optional = true }
+nes_audio = { workspace = true }
 gilrs = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 winit = { workspace = true, features = ["x11", "wayland", "rwh_06"], optional = true }

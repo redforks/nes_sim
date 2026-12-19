@@ -2738,6 +2738,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nes_audio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cpal",
+ "nes_core",
+]
+
+[[package]]
 name = "nes_core"
 version = "0.1.0"
 dependencies = [
@@ -2813,7 +2822,6 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "clap",
- "cpal",
  "criterion",
  "ctrlc",
  "env_logger",
@@ -2822,6 +2830,7 @@ dependencies = [
  "image",
  "log",
  "memmap2",
+ "nes_audio",
  "nes_core",
  "rustix 1.1.6",
  "spin_sleep",
