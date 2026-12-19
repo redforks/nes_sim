@@ -3,8 +3,6 @@ use clap::Parser;
 
 mod actions;
 mod audio;
-#[cfg(feature = "cpal")]
-mod cpal_audio;
 mod frame_driver;
 #[cfg(feature = "gamepad")]
 mod gamepad;
