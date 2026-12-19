@@ -2798,6 +2798,7 @@ dependencies = [
  "directories",
  "eframe",
  "log",
+ "nes_audio",
  "nes_core",
  "rfd",
 ]
