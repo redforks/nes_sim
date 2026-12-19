@@ -1,0 +1,10 @@
+[package]
+name = "nes_gui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { workspace = true }
+rfd = { workspace = true }
+nes_core = { workspace = true }
+log = { workspace = true }
