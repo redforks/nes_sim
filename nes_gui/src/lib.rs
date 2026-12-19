@@ -7,7 +7,7 @@
 mod recent;
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::App;
 use eframe::egui::{
@@ -28,8 +28,51 @@ use recent::RecentRoms;
 const FRAME_WIDTH: usize = 256;
 /// Height of the NES visible frame in pixels.
 const FRAME_HEIGHT: usize = 240;
-/// Delay between emulated frames while the machine runs (~60 Hz).
-const FRAME_REPAINT_DELAY: Duration = Duration::from_millis(16);
+/// One NTSC PPU frame: 89,342 dots at 5,369,318 Hz (~60.0988 Hz). Pacing at
+/// this rate makes the APU produce exactly `Apu::SAMPLE_RATE` samples per
+/// second, so the live audio queue neither drains nor overflows.
+const FRAME_DURATION: Duration = Duration::from_nanos(16_639_357);
+
+/// Converts egui's irregular repaint cadence into the NES frame cadence.
+///
+/// One repaint is not one emulated frame: egui repaints on input events and at
+/// the display rate, neither of which is the NES rate. Stepping only when a
+/// wall-clock deadline is due keeps audio production matched to the device
+/// consuming it, and the bounded catch-up keeps a slow pass from spiralling.
+struct FramePacer {
+    next: Instant,
+}
+
+impl FramePacer {
+    /// Frames one late repaint may run, so a slow pass catches up without a
+    /// long burst.
+    const MAX_CATCH_UP: u32 = 3;
+    /// Behind by more than this (window drag, debugger): resync instead of
+    /// replaying the gap.
+    const MAX_LAG: Duration = Duration::from_millis(250);
+
+    fn new(now: Instant) -> Self {
+        Self { next: now }
+    }
+
+    /// Advance the deadline to `now` and return how many frames are due.
+    fn steps(&mut self, now: Instant) -> u32 {
+        let mut steps = 0;
+        while now >= self.next && steps < Self::MAX_CATCH_UP {
+            self.next += FRAME_DURATION;
+            steps += 1;
+        }
+        if now.saturating_duration_since(self.next) > Self::MAX_LAG {
+            self.next = now;
+        }
+        steps
+    }
+
+    /// Time until the next frame is due; zero when one already is.
+    fn time_until_next(&self, now: Instant) -> Duration {
+        self.next.saturating_duration_since(now)
+    }
+}
 
 /// The machine this front end drives: `nes_core` with no plugin.
 type NesGuiMachine = NesMachine<EmptyPlugin<NesMcu>>;
@@ -385,6 +428,8 @@ pub struct NesGuiApp {
     /// One live output stream for the app's lifetime, opened after the first
     /// successful ROM load.
     audio: GuiAudio,
+    /// Wall-clock frame pacing, so repaints do not set the emulation rate.
+    pacer: FramePacer,
 }
 
 impl NesGuiApp {
@@ -395,6 +440,7 @@ impl NesGuiApp {
             load: LoadState::empty(),
             recent: RecentRoms::load(),
             audio: GuiAudio::new(),
+            pacer: FramePacer::new(Instant::now()),
         }
     }
 
@@ -412,6 +458,9 @@ impl NesGuiApp {
         // the stream once and keeps it across later reloads and halts.
         if loaded {
             self.audio.ensure_open(open_cpal_audio);
+            // A load is a fresh start: do not replay the idle gap since the
+            // last frame.
+            self.pacer = FramePacer::new(Instant::now());
         }
     }
 
@@ -498,7 +547,14 @@ impl App for NesGuiApp {
 
         // Keyboard edges land before the machine steps.
         self.load.forward_pad_edges(key_edges(ui));
-        self.load.step_frame(self.audio.output_mut());
+
+        // Repaints are event- and display-driven; the pacer decides how many
+        // emulated frames are actually due so audio production matches the
+        // device consuming it.
+        let now = Instant::now();
+        for _ in 0..self.pacer.steps(now) {
+            self.load.step_frame(self.audio.output_mut());
+        }
 
         // The status bar is drawn after stepping: a `Stop`/`Halt` result sets
         // its status during the step, and the halted pass requests no further
@@ -510,7 +566,8 @@ impl App for NesGuiApp {
         self.show_frame(ui);
 
         if self.load.wants_repaint() {
-            ui.ctx().request_repaint_after(FRAME_REPAINT_DELAY);
+            ui.ctx()
+                .request_repaint_after(self.pacer.time_until_next(Instant::now()));
         }
     }
 }
@@ -914,5 +971,55 @@ mod tests {
             error.contains("No such file or directory"),
             "unexpected error: {error}"
         );
+    }
+
+    /// Feed the pacer repaint timestamps at `hz` for `seconds` and count steps.
+    fn paced_steps(hz: u32, seconds: u32) -> u32 {
+        let start = std::time::Instant::now();
+        let mut pacer = FramePacer::new(start);
+        let mut steps = 0;
+        for i in 1..=hz as u64 * seconds as u64 {
+            let now = start + Duration::from_secs_f64(i as f64 / hz as f64);
+            steps += pacer.steps(now);
+        }
+        steps
+    }
+
+    #[test]
+    fn the_pacer_steps_at_the_nes_frame_rate_whatever_the_repaint_rate() {
+        // The audio device consumes Apu::SAMPLE_RATE samples per second, so the
+        // pacer must produce one NES frame per FRAME_DURATION regardless of how
+        // often egui repaints.
+        let expected = (10.0 / FRAME_DURATION.as_secs_f64()).round() as i64;
+        for hz in [58, 60, 144] {
+            let steps = paced_steps(hz, 10) as i64;
+            assert!(
+                (steps - expected).abs() <= 1,
+                "repaint {hz} Hz stepped {steps} frames, expected ~{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_repaints_at_the_same_instant_step_one_frame() {
+        let now = std::time::Instant::now();
+        let mut pacer = FramePacer::new(now);
+
+        assert_eq!(pacer.steps(now), 1);
+        for _ in 0..100 {
+            assert_eq!(pacer.steps(now), 0, "an event repaint must not add a frame");
+        }
+    }
+
+    #[test]
+    fn a_long_stall_resyncs_instead_of_bursting() {
+        let start = std::time::Instant::now();
+        let mut pacer = FramePacer::new(start);
+        let stalled = start + Duration::from_secs(5);
+
+        assert_eq!(pacer.steps(stalled), FramePacer::MAX_CATCH_UP);
+        // The deadline resynced to the stall, so the next pass runs one frame.
+        assert_eq!(pacer.steps(stalled), 1);
+        assert!(pacer.time_until_next(stalled) <= FRAME_DURATION);
     }
 }
