@@ -25,7 +25,7 @@ use nes_core::{
 use gamepad::{ConnectedPad, Gamepads};
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadStatus,
-    PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, button_name, captured_key, captured_pad_button,
+    PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
     gamepad_button_name, pad_status, turbo_index,
 };
 use recent::RecentRoms;
@@ -506,8 +506,9 @@ impl NesGuiApp {
         // the stream once and keeps it across later reloads and halts.
         if loaded {
             self.audio.ensure_open(open_cpal_audio);
-            // A load is a fresh start: no Turbo latch survives it, and the
-            // pacing gap since the last frame is not replayed.
+            // A load is a fresh start: the machine is replaced, so a Turbo
+            // release edge has no one to reach and the whole resolver resets.
+            // The pacing gap since the last frame is not replayed either.
             self.turbo = TurboState::default();
             self.pacer = FramePacer::new(Instant::now());
         }
@@ -838,12 +839,7 @@ impl NesGuiApp {
             BindingTarget::new(port, button)
         };
         ui.horizontal(|ui| {
-            let label = if turbo {
-                format!("Turbo {}", button_name(button))
-            } else {
-                button_name(button).to_owned()
-            };
-            ui.add_sized([64.0, 20.0], egui::Label::new(label));
+            ui.add_sized([64.0, 20.0], egui::Label::new(target.label()));
             self.binding_cell(ui, target, BindingKind::Keyboard, pad_names);
             self.binding_cell(ui, target, BindingKind::Gamepad, pad_names);
             if let Some((notice_target, message)) = &self.capture_notice
@@ -931,22 +927,19 @@ impl App for NesGuiApp {
             self.handle_key_capture(ui);
         }
 
-        // Opening the window clears every Turbo latch; the releases replay when
-        // it closes.
+        // Opening the window clears every Turbo latch. Forward the release
+        // now: pending releases are replayed through the resolver, which would
+        // swallow it (the resolver already recorded the button as up).
         if !input_was_open && self.input_window_open {
             let releases = self.turbo.clear_all();
-            self.pending_pad_releases.extend(releases);
+            self.load.forward_pad_edges(releases);
         }
 
         // A window that lost focus may never deliver the key/pad releases
         // behind a latch; drop them rather than fire unseen.
         if !ui.ctx().input(|state| state.focused) && self.turbo.any_active() {
             let releases = self.turbo.clear_all();
-            if self.input_window_open {
-                self.pending_pad_releases.extend(releases);
-            } else {
-                self.load.forward_pad_edges(releases);
-            }
+            self.load.forward_pad_edges(releases);
         }
 
         // Poll pads once per pass while a machine is loaded or the input
@@ -989,7 +982,7 @@ impl App for NesGuiApp {
             for edge in turbo_edges {
                 if let TurboEdge::Cancel(port) = edge {
                     let releases = self.turbo.clear_port(port);
-                    self.pending_pad_releases.extend(releases);
+                    self.load.forward_pad_edges(releases);
                 }
             }
             // Continuous repaint keeps a gamepad/key capture responsive.
@@ -1006,7 +999,7 @@ impl App for NesGuiApp {
                     gamepads.forget_held();
                 }
                 let releases = self.turbo.clear_all();
-                self.pending_pad_releases.extend(releases);
+                self.load.forward_pad_edges(releases);
             }
 
             let key_input = key_input(ui, &self.input);

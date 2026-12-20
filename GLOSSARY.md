@@ -405,7 +405,7 @@ One NES button's assignment to a host input on one **Pad Port**: an egui `Key` f
 _Avoid_: shortcut, hotkey (hotkeys are separate from controller bindings)
 
 **Turbo**:
-A latched autofire toggle for NES A or B on one **Pad Port**. A fresh press of that port's Turbo A/B binding latches it; the latch then alternates the button three emulated frames on and three off, ten state changes per second at ~60.1 Hz. Pressing the same turbo binding again, or the corresponding normal A/B input, clears the latch. A turbo press while the normal button is held is ignored. The combined ON state is `normal held OR turbo phase on`, resolved once per emulated frame so a turbo release can never clear a still-held normal press. Latches are runtime state only: they clear when the Input window opens or closes, on ROM load, halt, focus loss and pad loss. The **Input Mapping** persists the bindings; gamepad defaults are `LeftTrigger` for Turbo A and `RightTrigger` for Turbo B, with keyboard turbo unbound.
+A latched autofire toggle for NES A or B on one **Pad Port**: a fresh press of that port's Turbo A/B binding latches it, and the latch alternates the button on and off; pressing it again, or the corresponding normal A/B input, clears it. The **Input Mapping** persists the bindings (gamepad defaults are the left and right triggers, keyboard unbound) and resolves the combined state per emulated frame. See ADR 0037 for the rate, phase and lifecycle.
 _Avoid_: autofire (acceptable in prose, not in code), rapid fire, hold-to-repeat (a turbo latch toggles, it does not require holding)
 
 **Pacing**:
