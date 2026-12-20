@@ -369,7 +369,7 @@ The `ApplicationHandler` in `nescli/src/window_app.rs` shared by the wgpu and Wa
 _Avoid_: winit runner (ambiguous with the shared run loop), event loop (the `EventLoop` is the winit object)
 
 **Eframe Front End**:
-The `eframe::App` in `nes_gui/src/lib.rs`, entered from `nes_gui/src/main.rs`: it owns the window and main thread, draws the File menu (Load, Recent ROMs, Exit) and status line, translates egui key events into Player-1 controller edges, steps the machine once per repaint, forwards each running frame's samples to the live audio output, uploads the 256x240 RGBA frame into a nearest-neighbour texture, and re-arms a ~16 ms repaint while running. The native file dialog is `rfd`; the front end holds no emulation policy of its own: it forwards `nes_core`'s `ExecuteResult` (soft-reset, halt/stop) and presents frames.
+The `eframe::App` in `nes_gui/src/lib.rs`, entered from `nes_gui/src/main.rs`: it owns the window and main thread, draws the File menu (Load, Recent ROMs, Exit), the Config menu (Input...) and the status line, translates egui key events and **Gamepad** edges through the per-port **Input Mapping** into controller edges for either **Pad Port**, steps the machine once per repaint, forwards each running frame's samples to the live audio output, uploads the 256x240 RGBA frame into a nearest-neighbour texture, and re-arms a ~16 ms repaint while running. The Config > Input... window pauses emulation and suppresses every controller edge while it is open. The native file dialog is `rfd`; the front end holds no emulation policy of its own: it forwards `nes_core`'s `ExecuteResult` (soft-reset, halt/stop) and presents frames.
 _Avoid_: egui runner, eframe loop
 
 **Recent ROMs**:
@@ -385,12 +385,20 @@ One semantic input event shared by every front end (`Quit`, `SoftReset`, `SaveSt
 _Avoid_: event (the native event belongs to the front end), command (movie entries use `Command`)
 
 **Gamepad**:
-A physical controller read through `gilrs` behind the default-on `gamepad` Cargo feature. The first connected pad drives NES controller A, the second controller B; hotplug reassigns free ports, and the left stick emulates the D-Pad past a deadzone. Distinct from the movie's per-frame `GamepadInput` replay state, which remains a `nes_core` value.
+A physical controller read through `gilrs`. In `nescli` it sits behind the default-on `gamepad` Cargo feature; in `nes_gui` it is unconditional, because that front end is desktop-only and its input configuration is baseline (ADR 0035). The first connected pad drives NES controller A, the second controller B; hotplug reassigns free ports, and the left stick emulates the D-Pad past a 0.5 deadzone. Distinct from the movie's per-frame `GamepadInput` replay state, which remains a `nes_core` value.
 _Avoid_: joystick, controller (the NES side is the controller port; a gamepad is the host device feeding it)
 
 **Pad Port** (`PadPort`):
-The NES controller port an **Action** targets: `A` (port 1, `$4016`) or `B` (port 2, `$4017`). Keyboard input always targets A; a **Gamepad** claims the first free port. It is not a player identity: connection order decides the port.
+The NES controller port an **Action** targets: `A` (port 1, `$4016`) or `B` (port 2, `$4017`). A **Gamepad** claims the first free port. In `nescli` keyboard input always targets A; in `nes_gui` keyboard and gamepad **Bindings** are configured per port through the **Input Mapping** (port 2 keyboard starts unbound). It is not a player identity: connection order decides the port.
 _Avoid_: player number, joypad index
+
+**Input Mapping**:
+The per-port binding model in `nes_gui/src/input.rs`: each **Pad Port** holds eight keyboard slots and eight gamepad slots indexed by NES button in canonical order (A, B, Select, Start, Up, Down, Left, Right). It owns the defaults (port 1 keyboard `Z`/`X`/`Space`/`Enter` plus the arrows, port 2 keyboard unbound, both ports the conventional pad layout), conflict checks, sanitizing and pure edge translation, and persists to `input.json` in the app config directory as a versioned JSON document (`version` plus two port profiles). A missing, corrupt or unsupported-version file loads defaults with a warning; one unknown **Binding** name degrades to unbound rather than failing the file.
+_Avoid_: keymap, controller config (the NES-side hardware is the controller; this is the host mapping)
+
+**Binding**:
+One NES button's assignment to a host input on one **Pad Port**: an egui `Key` for the keyboard cell or a `gilrs` button for the gamepad cell, persisted by its stable name. A cell holds at most one binding of each kind, so one NES button can have both a keyboard and a gamepad binding. Keyboard conflicts are checked across both ports (one key drives only one controller); gamepad conflicts only within a port (two pads may share a button for their own ports). `Escape` is reserved for capture cancel, and Clear unbinds one cell.
+_Avoid_: shortcut, hotkey (hotkeys are separate from controller bindings)
 
 **Pacing**:
 One driver decision per frame: whether to throttle plus the frame deadline (`Pacing { throttle, deadline }`). The driver decides; the front end applies it: the windowless loop sleeps with `spin_sleep` until the deadline, the winit loop sets `ControlFlow::WaitUntil(deadline)` or `ControlFlow::Poll`. The video sink never changes pacing: interactive always throttles, movie playback throttles unless `--no-throttle` or `--output`.
