@@ -4,6 +4,7 @@
 //! File menu, ROM loading, per-port input translation and frame presentation.
 //! All emulation policy stays in `nes_core`; this crate only drives it.
 
+mod gamepad;
 mod input;
 mod recent;
 
@@ -21,6 +22,7 @@ use nes_core::{
     nes_machine::NesMachine,
 };
 
+use gamepad::Gamepads;
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPort, button_name, captured_key,
 };
@@ -410,6 +412,9 @@ pub struct NesGuiApp {
     capture: Option<BindingTarget>,
     /// Why the last capture was refused, shown beside its cell.
     capture_notice: Option<(BindingTarget, String)>,
+    /// Physical pads on the two controller ports; `None` when gilrs cannot
+    /// initialize, which leaves keyboard input working.
+    gamepads: Option<Gamepads>,
 }
 
 impl NesGuiApp {
@@ -425,6 +430,7 @@ impl NesGuiApp {
             input_window_open: false,
             capture: None,
             capture_notice: None,
+            gamepads: Gamepads::open(),
         }
     }
 
@@ -643,17 +649,33 @@ impl App for NesGuiApp {
             self.show_input_window(ui);
         }
 
-        if self.input_window_open {
+        let input_open = self.input_window_open;
+        if input_open {
             // Continuous repaint keeps a gamepad/key capture responsive.
             ui.ctx().request_repaint();
-        } else {
-            if input_was_open {
-                // Closing resumes: re-arm pacing so the paused span is not
-                // replayed as a catch-up burst, and drop the capture state.
-                self.pacer = FramePacer::new(Instant::now());
-                self.capture = None;
-                self.capture_notice = None;
+        } else if input_was_open {
+            // Closing resumes: re-arm pacing so the paused span is not
+            // replayed as a catch-up burst, and drop the capture state.
+            self.pacer = FramePacer::new(Instant::now());
+            self.capture = None;
+            self.capture_notice = None;
+        }
+
+        // Poll pads once per pass while a machine is loaded or the input
+        // window is open (capture needs fresh pad state). Held-state diffing,
+        // hotplug and disconnect releases all happen in the adapter; while the
+        // window is open its edges are generated but suppressed with all other
+        // emulator input.
+        if (input_open || matches!(self.load, LoadState::Running { .. }))
+            && let Some(gamepads) = &mut self.gamepads
+        {
+            let edges = gamepads.poll(&self.input);
+            if !input_open {
+                self.load.forward_pad_edges(edges);
             }
+        }
+
+        if !input_open {
             // Keyboard edges land before the machine steps. While the input
             // window is open this branch does not run, so every controller
             // edge (and any hotkey) is suppressed.

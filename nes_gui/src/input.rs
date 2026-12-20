@@ -20,6 +20,10 @@ pub(crate) const INPUT_CONFIG_VERSION: u32 = 1;
 /// File name under the app config dir, beside the Recent ROMs list.
 const INPUT_CONFIG_FILE: &str = "input.json";
 
+/// Left-stick deflection that counts as a D-Pad press. gilrs normalizes axes
+/// and Y is positive-up.
+const STICK_DEADZONE: f32 = 0.5;
+
 /// Canonical NES button order shared by every per-port slot array: the same
 /// order the controller shift register reads.
 pub(crate) const BUTTONS: [Button; 8] = [
@@ -32,6 +36,47 @@ pub(crate) const BUTTONS: [Button; 8] = [
     Button::Left,
     Button::Right,
 ];
+
+/// Every bindable gamepad button with its stable persisted name, in a fixed
+/// order so a name never depends on gilrs' `Debug` output. `Unknown` is
+/// deliberately absent: it cannot be pressed or bound.
+const GAMEPAD_BUTTON_NAMES: [(&str, gilrs::Button); 19] = [
+    ("South", gilrs::Button::South),
+    ("East", gilrs::Button::East),
+    ("North", gilrs::Button::North),
+    ("West", gilrs::Button::West),
+    ("C", gilrs::Button::C),
+    ("Z", gilrs::Button::Z),
+    ("LeftTrigger", gilrs::Button::LeftTrigger),
+    ("LeftTrigger2", gilrs::Button::LeftTrigger2),
+    ("RightTrigger", gilrs::Button::RightTrigger),
+    ("RightTrigger2", gilrs::Button::RightTrigger2),
+    ("Select", gilrs::Button::Select),
+    ("Start", gilrs::Button::Start),
+    ("Mode", gilrs::Button::Mode),
+    ("LeftThumb", gilrs::Button::LeftThumb),
+    ("RightThumb", gilrs::Button::RightThumb),
+    ("DPadUp", gilrs::Button::DPadUp),
+    ("DPadDown", gilrs::Button::DPadDown),
+    ("DPadLeft", gilrs::Button::DPadLeft),
+    ("DPadRight", gilrs::Button::DPadRight),
+];
+
+/// The persisted name of a bindable gamepad button.
+pub(crate) fn gamepad_button_name(button: gilrs::Button) -> Option<&'static str> {
+    GAMEPAD_BUTTON_NAMES
+        .iter()
+        .find(|(_, known)| *known == button)
+        .map(|(name, _)| *name)
+}
+
+/// Parse a persisted gamepad button name; unknown names are unbound.
+pub(crate) fn gamepad_button_from_name(name: &str) -> Option<gilrs::Button> {
+    GAMEPAD_BUTTON_NAMES
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, button)| *button)
+}
 
 /// One NES controller port. Keyboard and gamepad bindings are configured
 /// per port, and a pad edge names the port it drives.
@@ -135,15 +180,81 @@ pub(crate) enum PadEdge {
     Release(PadPort, Button),
 }
 
+/// Whether the left stick deflects far enough to press `button`. Only the
+/// four directions react; the stick is a fixed D-Pad extra, not a binding.
+pub(crate) fn stick_pressed(button: Button, x: f32, y: f32) -> bool {
+    match button {
+        Button::Up => y >= STICK_DEADZONE,
+        Button::Down => y <= -STICK_DEADZONE,
+        Button::Left => x <= -STICK_DEADZONE,
+        Button::Right => x >= STICK_DEADZONE,
+        _ => false,
+    }
+}
+
+/// One press or release edge per NES button whose state differs from `held`,
+/// updating `held` in place. Holding a button emits nothing after its press.
+pub(crate) fn changed_edges(
+    port: PadPort,
+    held: &mut [bool; 8],
+    pressed: [bool; 8],
+) -> Vec<PadEdge> {
+    let mut edges = Vec::new();
+    for (index, is_pressed) in pressed.into_iter().enumerate() {
+        if is_pressed == held[index] {
+            continue;
+        }
+        held[index] = is_pressed;
+        let button = BUTTONS[index];
+        edges.push(if is_pressed {
+            PadEdge::Press(port, button)
+        } else {
+            PadEdge::Release(port, button)
+        });
+    }
+    edges
+}
+
 /// One port's bindings: eight keyboard slots indexed by [`BUTTONS`] order.
 ///
 /// #260 adds the gamepad slots beside `keyboard`; keeping the profile a
 /// struct (rather than parallel arrays on the root) makes that an additive
 /// serde field with a default.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PortProfile {
     #[serde(default, with = "keyboard_slots")]
     pub(crate) keyboard: [Option<Key>; 8],
+    #[serde(default = "default_gamepad_slots", with = "gamepad_slots")]
+    pub(crate) gamepad: [Option<gilrs::Button>; 8],
+}
+
+impl Default for PortProfile {
+    fn default() -> Self {
+        Self {
+            keyboard: [None; 8],
+            gamepad: default_gamepad_slots(),
+        }
+    }
+}
+
+/// The conventional gamepad layout shared by both ports: South/East are the
+/// face buttons, Select/Start the menu buttons, and the D-Pad the directions.
+fn default_gamepad_slots() -> [Option<gilrs::Button>; 8] {
+    let mut slots = [None; 8];
+    let layout = [
+        (Button::A, gilrs::Button::South),
+        (Button::B, gilrs::Button::East),
+        (Button::Select, gilrs::Button::Select),
+        (Button::Start, gilrs::Button::Start),
+        (Button::Up, gilrs::Button::DPadUp),
+        (Button::Down, gilrs::Button::DPadDown),
+        (Button::Left, gilrs::Button::DPadLeft),
+        (Button::Right, gilrs::Button::DPadRight),
+    ];
+    for (button, pad_button) in layout {
+        slots[button_index(button)] = Some(pad_button);
+    }
+    slots
 }
 
 impl PortProfile {
@@ -287,7 +398,44 @@ impl InputConfig {
                     *slot = None;
                 }
             }
+            let mut seen_gamepad = std::collections::HashSet::new();
+            for slot in &mut profile.gamepad {
+                if let Some(button) = *slot
+                    && !seen_gamepad.insert(button)
+                {
+                    *slot = None;
+                }
+            }
         }
+    }
+
+    /// The NES button `button` drives on `port`, if any.
+    // The input window (#261) is the first caller; the model ships before
+    // its UI.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn gamepad_button(&self, port: PadPort, button: gilrs::Button) -> Option<Button> {
+        self.ports[port.index()]
+            .gamepad
+            .iter()
+            .position(|bound| *bound == Some(button))
+            .map(|index| BUTTONS[index])
+    }
+
+    /// The NES pad state `port` should see this pass: each bound digital
+    /// button that is pressed, plus the left stick as a D-Pad extra.
+    pub(crate) fn gamepad_pressed(
+        &self,
+        port: PadPort,
+        pressed: impl Fn(gilrs::Button) -> bool,
+        stick: (f32, f32),
+    ) -> [bool; 8] {
+        let profile = &self.ports[port.index()];
+        let mut state = [false; 8];
+        for (index, slot) in profile.gamepad.iter().enumerate() {
+            state[index] =
+                slot.is_some_and(&pressed) || stick_pressed(BUTTONS[index], stick.0, stick.1);
+        }
+        state
     }
 
     /// The NES button `key` drives on `port`, if any.
@@ -435,6 +583,38 @@ mod keyboard_slots {
     }
 }
 
+/// Serde adapter for the gamepad slots, mirroring [`keyboard_slots`]: persist
+/// stable button names and degrade unknown names or malformed entries to
+/// unbound.
+mod gamepad_slots {
+    use gilrs::Button;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{gamepad_button_from_name, gamepad_button_name};
+
+    pub(super) fn serialize<S: Serializer>(
+        slots: &[Option<Button>; 8],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let names: Vec<Option<&str>> = slots
+            .iter()
+            .map(|slot| slot.and_then(gamepad_button_name))
+            .collect();
+        names.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<[Option<Button>; 8], D::Error> {
+        let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
+        let mut slots = [None; 8];
+        for (slot, value) in slots.iter_mut().zip(values) {
+            *slot = value.as_str().and_then(gamepad_button_from_name);
+        }
+        Ok(slots)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,6 +664,31 @@ mod tests {
     }
 
     #[test]
+    fn both_ports_default_to_the_same_gamepad_layout() {
+        let config = InputConfig::default();
+        let layout = [
+            (gilrs::Button::South, Button::A),
+            (gilrs::Button::East, Button::B),
+            (gilrs::Button::Select, Button::Select),
+            (gilrs::Button::Start, Button::Start),
+            (gilrs::Button::DPadUp, Button::Up),
+            (gilrs::Button::DPadDown, Button::Down),
+            (gilrs::Button::DPadLeft, Button::Left),
+            (gilrs::Button::DPadRight, Button::Right),
+        ];
+        for port in PadPort::ALL {
+            for (pad_button, button) in layout {
+                assert_eq!(
+                    config.gamepad_button(port, pad_button),
+                    Some(button),
+                    "{port:?} {pad_button:?}"
+                );
+            }
+            assert_eq!(config.gamepad_button(port, gilrs::Button::North), None);
+        }
+    }
+
+    #[test]
     fn json_round_trips_through_the_store() {
         let store = temp_store("roundtrip");
         let mut config = InputConfig::load_from(Some(store.clone()));
@@ -499,6 +704,126 @@ mod tests {
         );
         assert_eq!(reloaded.keyboard_button(PadPort::A, Key::Z), None);
         cleanup(&store);
+    }
+
+    #[test]
+    fn gamepad_bindings_round_trip_through_the_store() {
+        let store = temp_store("gamepad_roundtrip");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        config.ports[PadPort::B.index()].gamepad[button_index(Button::A)] =
+            Some(gilrs::Button::West);
+        config.save();
+
+        let reloaded = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(reloaded, config);
+        assert_eq!(
+            reloaded.gamepad_button(PadPort::B, gilrs::Button::West),
+            Some(Button::A)
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn unknown_gamepad_button_names_and_invalid_entries_load_as_unbound() {
+        let store = write_store(
+            "unknown_gamepad",
+            r#"{"version": 1, "ports": [
+                {"gamepad": ["South", "NotAPadButton", null, null, "DPadUp", 42, null, null]},
+                {"gamepad": []}
+            ]}"#,
+        );
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(
+            config.gamepad_button(PadPort::A, gilrs::Button::South),
+            Some(Button::A)
+        );
+        assert_eq!(
+            config.gamepad_button(PadPort::A, gilrs::Button::DPadUp),
+            Some(Button::Up)
+        );
+        assert_eq!(port(&config, PadPort::A).gamepad[1], None, "unknown name");
+        assert_eq!(
+            port(&config, PadPort::A).gamepad[5],
+            None,
+            "non-string entry"
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn gamepad_duplicates_are_cleared_per_port_with_the_first_row_winning() {
+        let store = write_store(
+            "gamepad_duplicates",
+            r#"{"version": 1, "ports": [
+                {"gamepad": ["South", "South", "East", null, null, null, null, null]},
+                {"gamepad": ["South", "East", "East", null, null, null, null, null]}
+            ]}"#,
+        );
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(
+            port(&config, PadPort::A).gamepad[0],
+            Some(gilrs::Button::South)
+        );
+        assert_eq!(
+            port(&config, PadPort::A).gamepad[1],
+            None,
+            "same-port duplicate"
+        );
+        assert_eq!(
+            port(&config, PadPort::A).gamepad[2],
+            Some(gilrs::Button::East)
+        );
+        assert_eq!(
+            port(&config, PadPort::B).gamepad[0],
+            Some(gilrs::Button::South),
+            "the same button is allowed on another port"
+        );
+        assert_eq!(
+            port(&config, PadPort::B).gamepad[1],
+            Some(gilrs::Button::East)
+        );
+        assert_eq!(
+            port(&config, PadPort::B).gamepad[2],
+            None,
+            "port two's own duplicate"
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn gamepad_button_names_round_trip_for_every_bindable_button() {
+        for button in [
+            gilrs::Button::South,
+            gilrs::Button::East,
+            gilrs::Button::North,
+            gilrs::Button::West,
+            gilrs::Button::C,
+            gilrs::Button::Z,
+            gilrs::Button::LeftTrigger,
+            gilrs::Button::LeftTrigger2,
+            gilrs::Button::RightTrigger,
+            gilrs::Button::RightTrigger2,
+            gilrs::Button::Select,
+            gilrs::Button::Start,
+            gilrs::Button::Mode,
+            gilrs::Button::LeftThumb,
+            gilrs::Button::RightThumb,
+            gilrs::Button::DPadUp,
+            gilrs::Button::DPadDown,
+            gilrs::Button::DPadLeft,
+            gilrs::Button::DPadRight,
+        ] {
+            let name = gamepad_button_name(button).expect("bindable");
+            assert_eq!(gamepad_button_from_name(name), Some(button), "{name}");
+        }
+        assert_eq!(gamepad_button_name(gilrs::Button::Unknown), None);
+        assert_eq!(gamepad_button_from_name("Unknown"), None);
+        assert_eq!(gamepad_button_from_name("NotAPadButton"), None);
     }
 
     #[test]
@@ -683,6 +1008,89 @@ mod tests {
             Some(Button::Start)
         );
         std::fs::remove_file(&blocker).unwrap();
+    }
+
+    #[test]
+    fn the_left_stick_presses_directions_only_at_the_deadzone() {
+        let cases = [
+            (Button::Up, 0.0, 0.5),
+            (Button::Down, 0.0, -0.5),
+            (Button::Left, -0.5, 0.0),
+            (Button::Right, 0.5, 0.0),
+        ];
+        for (button, x, y) in cases {
+            assert!(stick_pressed(button, x, y), "{button:?} at 0.5");
+            assert!(
+                !stick_pressed(button, x * 0.98, y * 0.98),
+                "{button:?} at 0.49"
+            );
+        }
+        assert!(!stick_pressed(Button::A, 1.0, 1.0), "only directions");
+    }
+
+    #[test]
+    fn gamepad_state_translates_per_port_bindings_and_the_stick() {
+        let config = InputConfig::default();
+        let pressed = [gilrs::Button::South, gilrs::Button::DPadLeft];
+
+        let state =
+            config.gamepad_pressed(PadPort::A, |button| pressed.contains(&button), (0.0, 0.5));
+
+        assert!(state[button_index(Button::A)]);
+        assert!(state[button_index(Button::Left)]);
+        assert!(state[button_index(Button::Up)], "the stick presses Up");
+        assert!(!state[button_index(Button::B)]);
+
+        let mut config = InputConfig::default();
+        config.ports[PadPort::B.index()].gamepad[button_index(Button::A)] =
+            Some(gilrs::Button::West);
+        let west_pressed = |button| button == gilrs::Button::West;
+        let port_b = config.gamepad_pressed(PadPort::B, west_pressed, (0.0, 0.0));
+        let port_a = config.gamepad_pressed(PadPort::A, west_pressed, (0.0, 0.0));
+        assert!(port_b[button_index(Button::A)]);
+        assert_eq!(port_a, [false; 8], "port A does not see port B's binding");
+    }
+
+    #[test]
+    fn the_stick_presses_directions_even_with_no_gamepad_bindings() {
+        let mut config = InputConfig::default();
+        config.ports[PadPort::A.index()].gamepad = [None; 8];
+
+        let state = config.gamepad_pressed(PadPort::A, |_| false, (0.5, 0.0));
+
+        assert!(state[button_index(Button::Right)]);
+        assert_eq!(state.iter().filter(|pressed| **pressed).count(), 1);
+    }
+
+    #[test]
+    fn held_state_diffing_emits_one_edge_per_change_without_repeats() {
+        let mut held = [false; 8];
+        let mut pressed = [false; 8];
+        pressed[button_index(Button::A)] = true;
+        pressed[button_index(Button::Up)] = true;
+
+        assert_eq!(
+            changed_edges(PadPort::A, &mut held, pressed),
+            vec![
+                PadEdge::Press(PadPort::A, Button::A),
+                PadEdge::Press(PadPort::A, Button::Up),
+            ]
+        );
+        assert!(
+            changed_edges(PadPort::A, &mut held, pressed).is_empty(),
+            "holding emits no repeats"
+        );
+
+        pressed[button_index(Button::A)] = false;
+        assert_eq!(
+            changed_edges(PadPort::B, &mut held, pressed),
+            vec![PadEdge::Release(PadPort::B, Button::A)],
+            "the edge carries the port"
+        );
+        assert!(
+            held[button_index(Button::Up)],
+            "unchanged buttons stay held"
+        );
     }
 
     #[test]
