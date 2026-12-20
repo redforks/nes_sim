@@ -8,10 +8,7 @@
 
 use gilrs::{Axis, EventType, GamepadId, Gilrs};
 
-use crate::input::{BUTTONS, InputConfig, PadEdge, PadPort, changed_edges};
-
-/// One NES controller port per pad slot, in connection order.
-const PORTS: [PadPort; 2] = [PadPort::A, PadPort::B];
+use crate::input::{BUTTONS, InputConfig, PadEdge, PadPort, PadPress, PadPresses, changed_edges};
 
 /// A connected pad and the NES buttons it held at the last poll.
 #[derive(Clone, Copy)]
@@ -23,32 +20,33 @@ struct Slot {
 /// Owns `gilrs` and the two NES controller-port slots.
 pub(crate) struct Gamepads {
     gilrs: Gilrs,
-    slots: [Option<Slot>; PORTS.len()],
+    slots: [Option<Slot>; PadPort::ALL.len()],
 }
 
 impl Gamepads {
-    /// Open the gamepad subsystem. Returns `None` (after a warning) when
-    /// `gilrs` cannot initialize, so keyboard input keeps working.
-    pub(crate) fn open() -> Option<Self> {
+    /// Open the gamepad subsystem. Returns the failure reason (after a
+    /// warning) when `gilrs` cannot initialize, so keyboard input keeps
+    /// working and the input window can explain why.
+    pub(crate) fn open() -> Result<Self, String> {
         match Gilrs::new() {
             Ok(gilrs) => {
                 let mut gamepads = Self {
                     gilrs,
-                    slots: [None; PORTS.len()],
+                    slots: [None; PadPort::ALL.len()],
                 };
                 gamepads.assign_connected();
-                Some(gamepads)
+                Ok(gamepads)
             }
             Err(error) => {
                 log::warn!("gamepad input disabled: {error}");
-                None
+                Err(error.to_string())
             }
         }
     }
 
     /// The connected pad name for each port, in slot order. A pad is named by
     /// the port it drives, so the window can list Controller 1 then 2.
-    pub(crate) fn pad_names(&self) -> [Option<String>; PORTS.len()] {
+    pub(crate) fn pad_names(&self) -> [Option<String>; PadPort::ALL.len()] {
         self.slots.map(|slot| {
             slot.and_then(|slot| self.gilrs.connected_gamepad(slot.id))
                 .map(|gamepad| gamepad.name().to_owned())
@@ -56,30 +54,34 @@ impl Gamepads {
     }
 
     /// Drain device events and return this pass's controller edges, plus the
-    /// first digital button press when `capture` is set. Hotplug is handled
-    /// first: a disconnected pad releases everything it held, and the next
-    /// connected pad takes the freed slot.
+    /// first digital button press per port when `capture` is set. Hotplug is
+    /// handled first: a disconnected pad releases everything it held, and the
+    /// next connected pad takes the freed slot.
     pub(crate) fn poll(
         &mut self,
         input: &InputConfig,
         capture: bool,
-    ) -> (Vec<PadEdge>, Option<gilrs::Button>) {
+    ) -> (Vec<PadEdge>, PadPresses) {
         let mut edges = Vec::new();
-        let mut captured = None;
+        let mut presses: PadPresses = [None; PadPort::ALL.len()];
         while let Some(event) = self.gilrs.next_event() {
             match event.event {
                 EventType::Connected => self.connect(event.id),
                 EventType::Disconnected => self.disconnect(event.id, &mut edges),
                 EventType::ButtonPressed(button, _)
-                    if capture && captured.is_none() && button != gilrs::Button::Unknown =>
+                    if capture && button != gilrs::Button::Unknown =>
                 {
-                    captured = Some(button);
+                    if let Some(port) = self.port_of(event.id)
+                        && presses[port.index()].is_none()
+                    {
+                        presses[port.index()] = Some(PadPress { port, button });
+                    }
                 }
                 _ => {}
             }
         }
 
-        for (slot, port) in self.slots.iter_mut().zip(PORTS) {
+        for (slot, port) in self.slots.iter_mut().zip(PadPort::ALL) {
             let Some(slot) = slot else {
                 continue;
             };
@@ -96,7 +98,15 @@ impl Gamepads {
             );
             edges.extend(changed_edges(port, &mut slot.held, pressed));
         }
-        (edges, captured)
+        (edges, presses)
+    }
+
+    /// The port a connected pad drives, if it owns a slot.
+    fn port_of(&self, id: GamepadId) -> Option<PadPort> {
+        self.slots
+            .iter()
+            .position(|slot| slot.is_some_and(|slot| slot.id == id))
+            .map(|index| PadPort::ALL[index])
     }
 
     /// Assign pads that were already connected when `gilrs` opened.
@@ -126,7 +136,10 @@ impl Gamepads {
             id,
             held: [false; 8],
         });
-        log::info!("gamepad: {name} connected as controller {:?}", PORTS[index]);
+        log::info!(
+            "gamepad: {name} connected as controller {:?}",
+            PadPort::ALL[index]
+        );
     }
 
     /// Release every NES button the pad held, then free its port.
@@ -141,7 +154,7 @@ impl Gamepads {
         let Some(slot) = self.slots[index].take() else {
             return;
         };
-        let port = PORTS[index];
+        let port = PadPort::ALL[index];
         for (button_index, held) in slot.held.into_iter().enumerate() {
             if held {
                 edges.push(PadEdge::Release(port, BUTTONS[button_index]));

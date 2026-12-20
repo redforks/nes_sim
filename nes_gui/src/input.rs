@@ -161,15 +161,52 @@ pub(crate) fn captured_key(events: &[egui::Event]) -> Option<Key> {
 
 /// The slot index of `button` in [`BUTTONS`] order.
 pub(crate) fn button_index(button: Button) -> usize {
-    match button {
-        Button::A => 0,
-        Button::B => 1,
-        Button::Select => 2,
-        Button::Start => 3,
-        Button::Up => 4,
-        Button::Down => 5,
-        Button::Left => 6,
-        Button::Right => 7,
+    BUTTONS
+        .iter()
+        .position(|known| *known == button)
+        .expect("every NES button is in BUTTONS")
+}
+
+/// A pad button press this pass, tagged with the port of the pad that sent
+/// it. A pad drives only its own controller, so capture compares ports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PadPress {
+    pub(crate) port: PadPort,
+    pub(crate) button: gilrs::Button,
+}
+
+/// The first digital button pressed this pass on each port, indexed by
+/// [`PadPort::index`].
+pub(crate) type PadPresses = [Option<PadPress>; PadPort::ALL.len()];
+
+/// The button an armed capture on `target` consumes: only a press from the
+/// pad on the target's own port counts. A press from the other port is
+/// ignored, so one pad never binds the other controller.
+pub(crate) fn captured_pad_button(
+    target: BindingTarget,
+    presses: PadPresses,
+) -> Option<gilrs::Button> {
+    presses[target.port.index()].map(|press| press.button)
+}
+
+/// How one controller port's pad slot is described in the input window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PadStatus<'a> {
+    /// gilrs could not initialize; the message is the failure reason.
+    Unavailable(&'a str),
+    /// A pad is connected on this port.
+    Connected(&'a str),
+    /// The subsystem works but this port has no pad.
+    Waiting,
+}
+
+/// Describe one port's pad slot: an initialization failure outranks a
+/// missing pad, and a connected pad's name is shown as-is.
+pub(crate) fn pad_status<'a>(name: Option<&'a str>, error: Option<&'a str>) -> PadStatus<'a> {
+    match (error, name) {
+        (Some(error), _) => PadStatus::Unavailable(error),
+        (None, Some(name)) => PadStatus::Connected(name),
+        (None, None) => PadStatus::Waiting,
     }
 }
 
@@ -410,9 +447,6 @@ impl InputConfig {
     }
 
     /// The NES button `button` drives on `port`, if any.
-    // The input window (#261) is the first caller; the model ships before
-    // its UI.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn gamepad_button(&self, port: PadPort, button: gilrs::Button) -> Option<Button> {
         self.ports[port.index()]
             .gamepad
@@ -606,39 +640,71 @@ struct VersionProbe {
     version: u32,
 }
 
-/// Serde adapter for the keyboard slots: persist egui's stable key names and
-/// read them back leniently. Unknown names, non-string entries and a short or
-/// long array all degrade to unbound slots instead of failing the whole file.
-mod keyboard_slots {
-    use eframe::egui::Key;
+/// Shared lenient slot encoding behind [`keyboard_slots`] and
+/// [`gamepad_slots`].
+///
+/// A slot array persists as an array of names. Reading is deliberately
+/// forgiving: a non-array container, non-string entries, unknown names and a
+/// short or long array all degrade to unbound slots instead of failing the
+/// whole config file.
+mod slots {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    pub(super) fn serialize<S: Serializer>(
-        slots: &[Option<Key>; 8],
+    pub(super) fn serialize<S, T, const N: usize>(
+        slots: &[Option<T>; N],
         serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let names: Vec<Option<&str>> = slots.iter().map(|slot| slot.map(Key::name)).collect();
+        name: impl Fn(T) -> Option<&'static str>,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: Copy,
+    {
+        let names: Vec<Option<&str>> = slots.iter().map(|slot| slot.and_then(&name)).collect();
         names.serialize(serializer)
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(super) fn deserialize<'de, D, T, const N: usize>(
         deserializer: D,
-    ) -> Result<[Option<Key>; 8], D::Error> {
-        let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
-        let mut slots = [None; 8];
-        for (slot, value) in slots.iter_mut().zip(values) {
-            *slot = value.as_str().and_then(Key::from_name);
+        parse: impl Fn(&str) -> Option<T>,
+    ) -> Result<[Option<T>; N], D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Copy,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let mut slots = [None; N];
+        if let Some(values) = value.as_array() {
+            for (slot, value) in slots.iter_mut().zip(values) {
+                *slot = value.as_str().and_then(&parse);
+            }
         }
         Ok(slots)
     }
 }
 
-/// Serde adapter for the gamepad slots, mirroring [`keyboard_slots`]: persist
-/// stable button names and degrade unknown names or malformed entries to
-/// unbound.
+/// Serde adapter for the keyboard slots: persist egui's stable key names.
+mod keyboard_slots {
+    use eframe::egui::Key;
+    use serde::{Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        slots: &[Option<Key>; 8],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        super::slots::serialize(slots, serializer, |key| Some(Key::name(key)))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<[Option<Key>; 8], D::Error> {
+        super::slots::deserialize(deserializer, Key::from_name)
+    }
+}
+
+/// Serde adapter for the gamepad slots: persist stable button names.
 mod gamepad_slots {
     use gilrs::Button;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserializer, Serializer};
 
     use super::{gamepad_button_from_name, gamepad_button_name};
 
@@ -646,22 +712,13 @@ mod gamepad_slots {
         slots: &[Option<Button>; 8],
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let names: Vec<Option<&str>> = slots
-            .iter()
-            .map(|slot| slot.and_then(gamepad_button_name))
-            .collect();
-        names.serialize(serializer)
+        super::slots::serialize(slots, serializer, gamepad_button_name)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<[Option<Button>; 8], D::Error> {
-        let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
-        let mut slots = [None; 8];
-        for (slot, value) in slots.iter_mut().zip(values) {
-            *slot = value.as_str().and_then(gamepad_button_from_name);
-        }
-        Ok(slots)
+        super::slots::deserialize(deserializer, gamepad_button_from_name)
     }
 }
 
@@ -914,6 +971,52 @@ mod tests {
     }
 
     #[test]
+    fn capture_only_consumes_a_press_from_the_target_ports_pad() {
+        let from_a = PadPress {
+            port: PadPort::A,
+            button: gilrs::Button::South,
+        };
+        let from_b = PadPress {
+            port: PadPort::B,
+            button: gilrs::Button::East,
+        };
+        let target_b = BindingTarget::new(PadPort::B, Button::A);
+
+        assert_eq!(
+            captured_pad_button(target_b, [Some(from_a), None]),
+            None,
+            "a press on port A never binds port B's cell"
+        );
+        assert_eq!(
+            captured_pad_button(target_b, [Some(from_a), Some(from_b)]),
+            Some(gilrs::Button::East),
+            "the target port's own press wins"
+        );
+        assert_eq!(
+            captured_pad_button(
+                BindingTarget::new(PadPort::A, Button::B),
+                [Some(from_a), Some(from_b)]
+            ),
+            Some(gilrs::Button::South)
+        );
+    }
+
+    #[test]
+    fn pad_status_prefers_the_initialization_error_over_a_missing_pad() {
+        assert_eq!(pad_status(None, None), PadStatus::Waiting);
+        assert_eq!(pad_status(Some("Pad"), None), PadStatus::Connected("Pad"));
+        assert_eq!(
+            pad_status(None, Some("no device")),
+            PadStatus::Unavailable("no device")
+        );
+        assert_eq!(
+            pad_status(Some("Pad"), Some("no device")),
+            PadStatus::Unavailable("no device"),
+            "the failure reason is distinct from a padless system"
+        );
+    }
+
+    #[test]
     fn unknown_key_names_and_invalid_entries_load_as_unbound() {
         let store = write_store(
             "unknown",
@@ -940,6 +1043,50 @@ mod tests {
             port(&config, PadPort::B).keyboard,
             [None; 8],
             "short array pads"
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_malformed_slot_container_unbinds_only_its_field() {
+        let store = write_store(
+            "malformed_container",
+            r#"{"version": 1, "ports": [
+                {"keyboard": null, "gamepad": ["South", 7, "East", null, null, null, null, null]},
+                {"keyboard": ["K", null, null, null, null, null, null, null], "gamepad": 42}
+            ]}"#,
+        );
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(
+            port(&config, PadPort::A).keyboard,
+            [None; 8],
+            "a null keyboard container degrades to unbound"
+        );
+        assert_eq!(
+            port(&config, PadPort::A).gamepad[0],
+            Some(gilrs::Button::South),
+            "the rest of the file survives"
+        );
+        assert_eq!(
+            port(&config, PadPort::A).gamepad[1],
+            None,
+            "a non-string entry unbinds only its slot"
+        );
+        assert_eq!(
+            port(&config, PadPort::A).gamepad[2],
+            Some(gilrs::Button::East)
+        );
+        assert_eq!(
+            port(&config, PadPort::B).keyboard[0],
+            Some(Key::K),
+            "the other port's bindings survive"
+        );
+        assert_eq!(
+            port(&config, PadPort::B).gamepad,
+            [None; 8],
+            "a non-array gamepad container degrades to unbound, not defaults"
         );
         cleanup(&store);
     }
