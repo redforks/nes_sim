@@ -11,7 +11,7 @@ An NES (Nintendo Entertainment System) emulator implemented in Rust with a modul
 | `nes_cpu_test/` | CLI tool for running CPU test ROMs with exit code detection | [nes_cpu_test/AGENTS.md](nes_cpu_test/AGENTS.md) |
 | `nes_web/` | WebAssembly build for browser-based emulation | - (no dedicated doc; see `nes_web/src/` and `www/`) |
 | `nescli/` | CLI tools with wgpu/winit display and terminal output (wgpu presenter and winit front end under `nescli/src/wgpu/`, shared frame driver in `nescli/src/frame_driver.rs`, windowless loop in `nescli/src/run_loop.rs`) | [nescli/AGENTS.md](nescli/AGENTS.md) |
-| `nes_gui/` | eframe GUI crate (File > Load/Recent ROMs/Exit, keyboard Player-1 input, live cpal audio) | - (no dedicated doc; see `nes_gui/src/`) |
+| `nes_gui/` | eframe GUI crate (File > Load/Recent ROMs/Exit, Config > Input mapping for keyboard and gamepad on both controller ports, live cpal audio) | - (no dedicated doc; see `nes_gui/src/`) |
 | `www/` | Frontend for WASM build | - |
 
 Read the crate's `AGENTS.md` before touching that crate.
@@ -23,6 +23,8 @@ Read the crate's `AGENTS.md` before touching that crate.
 ```bash
 cargo build --release              # Build all crates in release mode
 ```
+
+On Linux, `nes_gui` needs ALSA development headers (`cpal`) and `libudev` development files plus `pkg-config` (`gilrs`, which is unconditional there; see ADR 0035).
 
 ### Testing
 
