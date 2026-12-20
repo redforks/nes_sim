@@ -2801,6 +2801,8 @@ dependencies = [
  "nes_audio",
  "nes_core",
  "rfd",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
