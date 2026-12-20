@@ -1,9 +1,10 @@
 //! eframe front end for the NES emulator.
 //!
 //! The crate is the GUI shell around [`nes_core`]: it owns the window, the
-//! File menu, ROM loading, keyboard translation and frame presentation. All
-//! emulation policy stays in `nes_core`; this crate only drives it.
+//! File menu, ROM loading, per-port input translation and frame presentation.
+//! All emulation policy stays in `nes_core`; this crate only drives it.
 
+mod input;
 mod recent;
 
 use std::path::Path;
@@ -11,17 +12,13 @@ use std::time::{Duration, Instant};
 
 use eframe::App;
 use eframe::egui::{
-    self, CentralPanel, Color32, ColorImage, Image, Key, MenuBar, Panel, TextureHandle,
-    TextureOptions, Ui, ViewportCommand,
+    self, CentralPanel, Color32, ColorImage, Image, MenuBar, Panel, TextureHandle, TextureOptions,
+    Ui, ViewportCommand,
 };
 use nes_audio::{AudioOutput, CpalAudioSink};
-use nes_core::{
-    EmptyPlugin, ExecuteResult,
-    ines::INesFile,
-    nes::{NesMcu, controller::Button},
-    nes_machine::NesMachine,
-};
+use nes_core::{EmptyPlugin, ExecuteResult, ines::INesFile, nes::NesMcu, nes_machine::NesMachine};
 
+use input::{InputConfig, PadEdge, PadPort};
 use recent::RecentRoms;
 
 /// Width of the NES visible frame in pixels.
@@ -76,41 +73,6 @@ impl FramePacer {
 
 /// The machine this front end drives: `nes_core` with no plugin.
 type NesGuiMachine = NesMachine<EmptyPlugin<NesMcu>>;
-
-/// egui key to NES controller button (port A), adopting `nescli`'s table.
-fn button_for_key(key: Key) -> Option<Button> {
-    match key {
-        Key::Z | Key::M => Some(Button::A),
-        Key::X | Key::W => Some(Button::B),
-        Key::Space => Some(Button::Select),
-        Key::Enter => Some(Button::Start),
-        Key::ArrowUp | Key::E => Some(Button::Up),
-        Key::ArrowDown | Key::J => Some(Button::Down),
-        Key::ArrowLeft | Key::Q => Some(Button::Left),
-        Key::ArrowRight | Key::K => Some(Button::Right),
-        _ => None,
-    }
-}
-
-/// One controller edge produced by a key event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PadEdge {
-    Press(Button),
-    Release(Button),
-}
-
-/// Translate one egui key event into a controller edge.
-///
-/// Presses act only on the first event (OS key repeats are ignored);
-/// releases always release. Non-pad keys produce nothing.
-fn pad_edge(key: Key, pressed: bool, repeat: bool) -> Option<PadEdge> {
-    let button = button_for_key(key)?;
-    match (pressed, repeat) {
-        (true, false) => Some(PadEdge::Press(button)),
-        (true, true) => None,
-        (false, _) => Some(PadEdge::Release(button)),
-    }
-}
 
 /// Read and parse a `.nes` ROM.
 ///
@@ -252,13 +214,16 @@ impl LoadState {
         matches!(self, Self::Running { halt: None, .. })
     }
 
-    /// Press/release this pass's controller edges on the running machine.
+    /// Press/release this pass's controller edges on the running machine,
+    /// dispatching each edge to the port it names.
     fn forward_pad_edges(&mut self, edges: impl IntoIterator<Item = PadEdge>) {
         if let Self::Running { machine, .. } = self {
             for edge in edges {
                 match edge {
-                    PadEdge::Press(button) => machine.press_controller_a(button),
-                    PadEdge::Release(button) => machine.release_controller_a(button),
+                    PadEdge::Press(PadPort::A, button) => machine.press_controller_a(button),
+                    PadEdge::Press(PadPort::B, button) => machine.press_controller_b(button),
+                    PadEdge::Release(PadPort::A, button) => machine.release_controller_a(button),
+                    PadEdge::Release(PadPort::B, button) => machine.release_controller_b(button),
                 }
             }
         }
@@ -401,10 +366,11 @@ fn open_cpal_audio() -> Result<AudioOutput, String> {
         .map_err(|error| format!("audio unavailable: {error:#}"))
 }
 
-/// Collect this pass's controller edges from egui's key events.
-fn key_edges(ui: &Ui) -> Vec<PadEdge> {
-    ui.input(|input| {
-        input
+/// Collect this pass's controller edges from egui's key events, translated
+/// through the active per-port mapping.
+fn key_edges(ui: &Ui, input: &InputConfig) -> Vec<PadEdge> {
+    ui.input(|state| {
+        state
             .events
             .iter()
             .filter_map(|event| match event {
@@ -413,9 +379,10 @@ fn key_edges(ui: &Ui) -> Vec<PadEdge> {
                     pressed,
                     repeat,
                     ..
-                } => pad_edge(*key, *pressed, *repeat),
+                } => Some(input.keyboard_edges(*key, *pressed, *repeat)),
                 _ => None,
             })
+            .flatten()
             .collect()
     })
 }
@@ -430,6 +397,8 @@ pub struct NesGuiApp {
     audio: GuiAudio,
     /// Wall-clock frame pacing, so repaints do not set the emulation rate.
     pacer: FramePacer,
+    /// Per-port keyboard mapping, persisted beside the Recent ROMs list.
+    input: InputConfig,
 }
 
 impl NesGuiApp {
@@ -441,6 +410,7 @@ impl NesGuiApp {
             recent: RecentRoms::load(),
             audio: GuiAudio::new(),
             pacer: FramePacer::new(Instant::now()),
+            input: InputConfig::load(),
         }
     }
 
@@ -546,7 +516,7 @@ impl App for NesGuiApp {
         self.show_menu(ui);
 
         // Keyboard edges land before the machine steps.
-        self.load.forward_pad_edges(key_edges(ui));
+        self.load.forward_pad_edges(key_edges(ui, &self.input));
 
         // Repaints are event- and display-driven; the pacer decides how many
         // emulated frames are actually due so audio production matches the
@@ -577,7 +547,7 @@ mod tests {
     use super::*;
     use eframe::egui::{Color32, ColorImage, Context, Key, TextureHandle, TextureOptions};
     use nes_audio::{AudioOutput, LiveAudio};
-    use nes_core::{ines::INesFile, nes::controller::Button};
+    use nes_core::{SystemClock, ines::INesFile, mcu::Mcu, nes::controller::Button};
     use std::{cell::RefCell, rc::Rc};
 
     fn test_texture() -> TextureHandle {
@@ -716,42 +686,92 @@ mod tests {
     }
 
     #[test]
-    fn every_key_and_alias_maps_to_its_button() {
+    fn default_keys_map_to_port_one_and_not_port_two() {
+        let input = InputConfig::default();
         let table = [
             (Key::Z, Button::A),
-            (Key::M, Button::A),
             (Key::X, Button::B),
-            (Key::W, Button::B),
             (Key::Space, Button::Select),
             (Key::Enter, Button::Start),
             (Key::ArrowUp, Button::Up),
-            (Key::E, Button::Up),
             (Key::ArrowDown, Button::Down),
-            (Key::J, Button::Down),
             (Key::ArrowLeft, Button::Left),
-            (Key::Q, Button::Left),
             (Key::ArrowRight, Button::Right),
-            (Key::K, Button::Right),
         ];
         for (key, button) in table {
-            assert_eq!(button_for_key(key), Some(button), "key {key:?}");
+            assert_eq!(
+                input.keyboard_button(PadPort::A, key),
+                Some(button),
+                "key {key:?}"
+            );
+            assert_eq!(input.keyboard_button(PadPort::B, key), None, "key {key:?}");
         }
-        assert_eq!(button_for_key(Key::F2), None);
-        assert_eq!(button_for_key(Key::Escape), None);
+        // The old hardcoded aliases are no longer bound: the config defaults
+        // replaced that table.
+        for key in [Key::M, Key::W, Key::E, Key::J, Key::Q, Key::K] {
+            assert_eq!(
+                input.keyboard_button(PadPort::A, key),
+                None,
+                "alias {key:?}"
+            );
+        }
+        assert_eq!(input.keyboard_button(PadPort::A, Key::F2), None);
+        assert_eq!(input.keyboard_button(PadPort::A, Key::Escape), None);
     }
 
     #[test]
     fn repeats_do_not_press_but_release_always_releases() {
+        let input = InputConfig::default();
+
         assert_eq!(
-            pad_edge(Key::Z, true, false),
-            Some(PadEdge::Press(Button::A))
+            input.keyboard_edges(Key::Z, true, false),
+            vec![PadEdge::Press(PadPort::A, Button::A)]
         );
-        assert_eq!(pad_edge(Key::Z, true, true), None);
+        assert!(input.keyboard_edges(Key::Z, true, true).is_empty());
         assert_eq!(
-            pad_edge(Key::Z, false, false),
-            Some(PadEdge::Release(Button::A))
+            input.keyboard_edges(Key::Z, false, false),
+            vec![PadEdge::Release(PadPort::A, Button::A)]
         );
-        assert_eq!(pad_edge(Key::F2, true, false), None);
+        assert!(input.keyboard_edges(Key::F2, true, false).is_empty());
+    }
+
+    /// The A-button line of both pads, sampled through the controller strobe.
+    fn a_button_held(state: &mut LoadState) -> (bool, bool) {
+        let LoadState::Running { machine, .. } = state else {
+            panic!("expected a running machine");
+        };
+        let clock = SystemClock::default();
+        machine.mcu_mut().write(0x4016, 1, clock);
+        let pads = (
+            machine.mcu().peek(0x4016) & 0x01 == 0x01,
+            machine.mcu().peek(0x4017) & 0x01 == 0x01,
+        );
+        machine.mcu_mut().write(0x4016, 0, clock);
+        pads
+    }
+
+    #[test]
+    fn pad_edges_reach_the_controller_port_they_name() {
+        let mut state = running_state();
+
+        state.forward_pad_edges([
+            PadEdge::Press(PadPort::A, Button::A),
+            PadEdge::Press(PadPort::B, Button::A),
+        ]);
+        assert_eq!(a_button_held(&mut state), (true, true));
+
+        state.forward_pad_edges([PadEdge::Release(PadPort::A, Button::A)]);
+        assert_eq!(
+            a_button_held(&mut state),
+            (false, true),
+            "port B stays held"
+        );
+
+        state.forward_pad_edges([PadEdge::Release(PadPort::B, Button::A)]);
+        assert_eq!(a_button_held(&mut state), (false, false));
+
+        state.forward_pad_edges([PadEdge::Press(PadPort::B, Button::A)]);
+        assert_eq!(a_button_held(&mut state), (false, true), "only port B");
     }
 
     #[test]

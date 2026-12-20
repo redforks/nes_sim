@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::input::config_dir;
+
 /// How many recent ROM paths the list keeps.
 const MAX_RECENT_ROMS: usize = 10;
 
@@ -93,11 +95,6 @@ impl RecentRoms {
             log::warn!("cannot write recent ROMs {}: {error}", store.display());
         }
     }
-}
-
-/// The platform app config dir, when the platform has one.
-fn config_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("", "", "nes_gui").map(|dirs| dirs.config_dir().to_path_buf())
 }
 
 /// Read one path per line, ignoring blank lines.
