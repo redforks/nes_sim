@@ -22,10 +22,10 @@ use nes_core::{
     nes_machine::NesMachine,
 };
 
-use gamepad::Gamepads;
+use gamepad::{ConnectedPad, Gamepads};
 use input::{
-    BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPort, PadStatus, button_name,
-    captured_key, captured_pad_button, gamepad_button_name, pad_status,
+    BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadStatus,
+    button_name, captured_key, captured_pad_button, gamepad_button_name, pad_status,
 };
 use recent::RecentRoms;
 
@@ -427,6 +427,8 @@ pub struct NesGuiApp {
     capture: Option<Capture>,
     /// Why the last capture was refused, shown beside its cell.
     capture_notice: Option<(BindingTarget, String)>,
+    /// Why the last Pad Pin change was refused, shown under that port.
+    pin_notice: Option<(PadPort, String)>,
     /// Physical pads on the two controller ports; `None` when gilrs cannot
     /// initialize, which leaves keyboard input working.
     gamepads: Option<Gamepads>,
@@ -452,6 +454,7 @@ impl NesGuiApp {
             input_window_open: false,
             capture: None,
             capture_notice: None,
+            pin_notice: None,
             gamepads,
             gamepad_error,
         }
@@ -640,6 +643,11 @@ impl NesGuiApp {
             .as_ref()
             .map(Gamepads::pad_names)
             .unwrap_or([None, None]);
+        let connected_pads = self
+            .gamepads
+            .as_ref()
+            .map(Gamepads::connected_pads)
+            .unwrap_or_default();
         let gamepad_error = self.gamepad_error.clone();
         egui::Window::new("Input")
             .open(&mut open)
@@ -648,17 +656,26 @@ impl NesGuiApp {
             .show(ui.ctx(), |ui| {
                 for port in PadPort::ALL {
                     ui.heading(format!("Controller {}", port.number()));
-                    match pad_status(pad_names[port.index()].as_deref(), gamepad_error.as_deref()) {
+                    let pinned_name = self.input.pin(port).map(|pin| pin.name.clone());
+                    match pad_status(
+                        pad_names[port.index()].as_deref(),
+                        gamepad_error.as_deref(),
+                        pinned_name.as_deref(),
+                    ) {
                         PadStatus::Unavailable(error) => {
                             ui.colored_label(Color32::RED, format!("Gamepad unavailable: {error}"));
                         }
                         PadStatus::Connected(name) => {
                             ui.label(format!("Gamepad: {name}"));
                         }
+                        PadStatus::WaitingFor(name) => {
+                            ui.weak(format!("Waiting for {name}"));
+                        }
                         PadStatus::Waiting => {
                             ui.weak("No gamepad connected");
                         }
                     }
+                    self.pin_selector(ui, port, &connected_pads);
                     for button in BUTTONS {
                         self.binding_row(ui, port, button, &pad_names);
                     }
@@ -669,6 +686,7 @@ impl NesGuiApp {
                         self.input.reset_defaults();
                         self.capture = None;
                         self.capture_notice = None;
+                        self.pin_notice = None;
                     }
                     if ui.button("Close").clicked() {
                         close_requested = true;
@@ -679,6 +697,81 @@ impl NesGuiApp {
             open = false;
         }
         self.input_window_open = open;
+    }
+
+    /// The Pad Pin dropdown for one controller: Automatic, every connected
+    /// pad, and the current pin's label even while that pad is absent.
+    fn pin_selector(&mut self, ui: &mut Ui, port: PadPort, connected: &[ConnectedPad]) {
+        let current = self.input.pin(port).cloned();
+        let selected_text = current.as_ref().map_or_else(
+            || "Automatic".to_owned(),
+            |pin| {
+                if pin.name.is_empty() {
+                    pin.uuid.to_hex()
+                } else {
+                    pin.name.clone()
+                }
+            },
+        );
+        ui.horizontal(|ui| {
+            ui.label("Pad:");
+            egui::ComboBox::from_id_salt(("pad_pin", port.index()))
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(current.is_none(), "Automatic")
+                        .clicked()
+                    {
+                        self.change_pin(port, None);
+                    }
+                    for pad in connected {
+                        let selected = current.as_ref().is_some_and(|pin| pin.uuid == pad.uuid);
+                        let name = if pad.name.is_empty() {
+                            pad.uuid.to_hex()
+                        } else {
+                            pad.name.clone()
+                        };
+                        let label = match pad.port {
+                            Some(assigned) if assigned != port => {
+                                format!("{name} (Controller {})", assigned.number())
+                            }
+                            _ => name,
+                        };
+                        if ui.selectable_label(selected, label).clicked() {
+                            self.change_pin(
+                                port,
+                                Some(PadPin {
+                                    uuid: pad.uuid,
+                                    name: pad.name.clone(),
+                                }),
+                            );
+                        }
+                    }
+                });
+        });
+        if let Some((notice_port, message)) = &self.pin_notice
+            && *notice_port == port
+        {
+            ui.colored_label(Color32::RED, message);
+        }
+    }
+
+    /// Apply one pin change, keeping the refusal next to the port it was made
+    /// on. The adapter reconciles on the next poll, which reserves or frees
+    /// the slot.
+    fn change_pin(&mut self, port: PadPort, pin: Option<PadPin>) {
+        match self.input.set_pin(port, pin) {
+            Ok(()) => self.pin_notice = None,
+            Err(owner) => {
+                self.pin_notice = Some((
+                    port,
+                    format!(
+                        "That gamepad is already assigned to Controller {}.",
+                        owner.number()
+                    ),
+                ));
+            }
+        }
     }
 
     /// One NES button's row: name, keyboard cell, gamepad cell.
@@ -793,6 +886,7 @@ impl App for NesGuiApp {
             self.pacer = FramePacer::new(Instant::now());
             self.capture = None;
             self.capture_notice = None;
+            self.pin_notice = None;
         }
 
         if !input_open {

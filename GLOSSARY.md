@@ -385,15 +385,19 @@ One semantic input event shared by every front end (`Quit`, `SoftReset`, `SaveSt
 _Avoid_: event (the native event belongs to the front end), command (movie entries use `Command`)
 
 **Gamepad**:
-A physical controller read through `gilrs`. In `nescli` it sits behind the default-on `gamepad` Cargo feature; in `nes_gui` it is unconditional, because that front end is desktop-only and its input configuration is baseline (ADR 0035). The first connected pad drives NES controller A, the second controller B; hotplug reassigns free ports, and the left stick emulates the D-Pad past a 0.5 deadzone. Distinct from the movie's per-frame `GamepadInput` replay state, which remains a `nes_core` value.
+A physical controller read through `gilrs`. In `nescli` it sits behind the default-on `gamepad` Cargo feature; in `nes_gui` it is unconditional, because that front end is desktop-only and its input configuration is baseline (ADR 0035). By default the first connected pad drives NES controller A and the second controller B; hotplug reassigns free ports, unless a **Pad Pin** reserves a port for a specific pad. The left stick emulates the D-Pad past a 0.5 deadzone. Distinct from the movie's per-frame `GamepadInput` replay state, which remains a `nes_core` value.
 _Avoid_: joystick, controller (the NES side is the controller port; a gamepad is the host device feeding it)
 
 **Pad Port** (`PadPort`):
-The NES controller port an **Action** targets: `A` (port 1, `$4016`) or `B` (port 2, `$4017`). A **Gamepad** claims the first free port. In `nescli` keyboard input always targets A; in `nes_gui` keyboard and gamepad **Bindings** are configured per port through the **Input Mapping** (port 2 keyboard starts unbound). It is not a player identity: connection order decides the port.
+The NES controller port an **Action** targets: `A` (port 1, `$4016`) or `B` (port 2, `$4017`). A **Gamepad** claims the first free port unless a **Pad Pin** reserves one. In `nescli` keyboard input always targets A; in `nes_gui` keyboard and gamepad **Bindings** are configured per port through the **Input Mapping** (port 2 keyboard starts unbound), and one keyboard can hold bindings for both ports. It is not a player identity: connection order or an explicit Pad Pin decides the port.
 _Avoid_: player number, joypad index
 
+**Pad Pin**:
+A persisted assignment of one **Gamepad**, identified by its stable `gilrs` UUID rather than its display name, to one **Pad Port**. A pinned port waits for that pad when it is absent instead of handing the port to another pad, and a pad can be pinned to at most one port. Both ports default to Automatic, which keeps connection-order assignment; the pad name is only a label in the UI.
+_Avoid_: pad binding (that is a button **Binding**), controller selection
+
 **Input Mapping**:
-The per-port binding model in `nes_gui/src/input.rs`: each **Pad Port** holds eight keyboard slots and eight gamepad slots indexed by NES button in canonical order (A, B, Select, Start, Up, Down, Left, Right). It owns the defaults (port 1 keyboard `Z`/`X`/`Space`/`Enter` plus the arrows, port 2 keyboard unbound, both ports the conventional pad layout), conflict checks, sanitizing and pure edge translation, and persists to `input.json` in the app config directory as a versioned JSON document (`version` plus two port profiles). A missing, corrupt or unsupported-version file loads defaults with a warning; one unknown **Binding** name degrades to unbound rather than failing the file.
+The per-port binding model in `nes_gui/src/input.rs`: each **Pad Port** holds eight keyboard slots and eight gamepad slots indexed by NES button in canonical order (A, B, Select, Start, Up, Down, Left, Right). It owns the defaults (port 1 keyboard `Z`/`X`/`Space`/`Enter` plus the arrows, port 2 keyboard unbound, both ports the conventional pad layout), conflict checks, sanitizing and pure edge translation, and persists to `input.json` in the app config directory as a versioned JSON document (`version` plus two port profiles with their **Pad Pins**). A missing, corrupt or unsupported-version file loads defaults with a warning; one unknown **Binding** name degrades to unbound rather than failing the file.
 _Avoid_: keymap, controller config (the NES-side hardware is the controller; this is the host mapping)
 
 **Binding**:
