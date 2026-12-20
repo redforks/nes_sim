@@ -25,7 +25,8 @@ use nes_core::{
 use gamepad::{ConnectedPad, Gamepads};
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadStatus,
-    PadUuid, button_name, captured_key, captured_pad_button, gamepad_button_name, pad_status,
+    PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, button_name, captured_key, captured_pad_button,
+    gamepad_button_name, pad_status, turbo_index,
 };
 use recent::RecentRoms;
 
@@ -383,24 +384,38 @@ fn pad_label(name: &str, uuid: PadUuid) -> String {
     }
 }
 
+/// This pass's keyboard controller edges and Turbo toggles.
+struct KeyInput {
+    edges: Vec<PadEdge>,
+    turbo: Vec<(PadPort, Button)>,
+}
+
 /// Collect this pass's controller edges from egui's key events, translated
-/// through the active per-port mapping.
-fn key_edges(ui: &Ui, input: &InputConfig) -> Vec<PadEdge> {
+/// through the active per-port mapping, plus fresh Turbo trigger presses.
+fn key_input(ui: &Ui, input: &InputConfig) -> KeyInput {
     ui.input(|state| {
-        state
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                egui::Event::Key {
-                    key,
-                    pressed,
-                    repeat,
-                    ..
-                } => Some(input.keyboard_edges(*key, *pressed, *repeat)),
-                _ => None,
-            })
-            .flatten()
-            .collect()
+        let mut edges = Vec::new();
+        let mut turbo = Vec::new();
+        for event in &state.events {
+            let egui::Event::Key {
+                key,
+                pressed,
+                repeat,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            edges.extend(input.keyboard_edges(*key, *pressed, *repeat));
+            if *pressed && !*repeat {
+                for port in PadPort::ALL {
+                    if let Some(button) = input.turbo_keyboard_button(port, *key) {
+                        turbo.push((port, button));
+                    }
+                }
+            }
+        }
+        KeyInput { edges, turbo }
     })
 }
 
@@ -442,6 +457,8 @@ pub struct NesGuiApp {
     /// input. Replayed on close so a pad that moved or disconnected cannot
     /// leave a button stuck on the paused machine.
     pending_pad_releases: Vec<PadEdge>,
+    /// Latched Turbo A/B state and the combined A/B resolver.
+    turbo: TurboState,
     /// Physical pads on the two controller ports; `None` when gilrs cannot
     /// initialize, which leaves keyboard input working.
     gamepads: Option<Gamepads>,
@@ -469,6 +486,7 @@ impl NesGuiApp {
             capture_notice: None,
             pin_notice: None,
             pending_pad_releases: Vec::new(),
+            turbo: TurboState::default(),
             gamepads,
             gamepad_error,
         }
@@ -488,8 +506,9 @@ impl NesGuiApp {
         // the stream once and keeps it across later reloads and halts.
         if loaded {
             self.audio.ensure_open(open_cpal_audio);
-            // A load is a fresh start: do not replay the idle gap since the
-            // last frame.
+            // A load is a fresh start: no Turbo latch survives it, and the
+            // pacing gap since the last frame is not replayed.
+            self.turbo = TurboState::default();
             self.pacer = FramePacer::new(Instant::now());
         }
     }
@@ -508,6 +527,26 @@ impl NesGuiApp {
             self.recent.record(path);
         } else {
             self.recent.remove(path);
+        }
+    }
+
+    /// Feed normal A/B edges to the Turbo resolver; queue every other edge to
+    /// forward unchanged.
+    fn feed_edges(
+        &mut self,
+        edges: impl IntoIterator<Item = PadEdge>,
+        immediate: &mut Vec<PadEdge>,
+    ) {
+        for edge in edges {
+            match edge {
+                PadEdge::Press(port, button) if turbo_index(button).is_some() => {
+                    self.turbo.press(port, button);
+                }
+                PadEdge::Release(port, button) if turbo_index(button).is_some() => {
+                    self.turbo.release(port, button);
+                }
+                other => immediate.push(other),
+            }
         }
     }
 
@@ -603,7 +642,7 @@ impl NesGuiApp {
                             "{} is already bound to Controller {} {}.",
                             key.name(),
                             owner.port.number(),
-                            button_name(owner.button)
+                            owner.label()
                         ),
                     ));
                 }
@@ -639,7 +678,7 @@ impl NesGuiApp {
                     format!(
                         "{name} is already bound to Controller {} {}.",
                         owner.port.number(),
-                        button_name(owner.button)
+                        owner.label()
                     ),
                 ));
             }
@@ -691,7 +730,12 @@ impl NesGuiApp {
                     }
                     self.pin_selector(ui, port, &connected_pads);
                     for button in BUTTONS {
-                        self.binding_row(ui, port, button, &pad_names);
+                        self.binding_row(ui, port, button, false, &pad_names);
+                    }
+                    ui.add_space(4.0);
+                    ui.label("Turbo");
+                    for button in TURBO_BUTTONS {
+                        self.binding_row(ui, port, button, true, &pad_names);
                     }
                     ui.separator();
                 }
@@ -778,17 +822,28 @@ impl NesGuiApp {
         }
     }
 
-    /// One NES button's row: name, keyboard cell, gamepad cell.
+    /// One NES button's row: name, keyboard cell, gamepad cell. Turbo rows
+    /// reuse the cells for the Turbo slots.
     fn binding_row(
         &mut self,
         ui: &mut Ui,
         port: PadPort,
         button: Button,
+        turbo: bool,
         pad_names: &[Option<String>; PadPort::ALL.len()],
     ) {
-        let target = BindingTarget::new(port, button);
+        let target = if turbo {
+            BindingTarget::turbo(port, button)
+        } else {
+            BindingTarget::new(port, button)
+        };
         ui.horizontal(|ui| {
-            ui.add_sized([64.0, 20.0], egui::Label::new(button_name(button)));
+            let label = if turbo {
+                format!("Turbo {}", button_name(button))
+            } else {
+                button_name(button).to_owned()
+            };
+            ui.add_sized([64.0, 20.0], egui::Label::new(label));
             self.binding_cell(ui, target, BindingKind::Keyboard, pad_names);
             self.binding_cell(ui, target, BindingKind::Gamepad, pad_names);
             if let Some((notice_target, message)) = &self.capture_notice
@@ -810,30 +865,52 @@ impl NesGuiApp {
     ) {
         let armed = self.capture == Some(Capture { target, kind });
         let has_pad = pad_names[target.port.index()].is_some();
+        let bound = match (kind, target.turbo) {
+            (BindingKind::Keyboard, false) => self
+                .input
+                .keyboard_binding(target.port, target.button)
+                .map(|key| key.name().to_owned()),
+            (BindingKind::Keyboard, true) => self
+                .input
+                .turbo_keyboard_binding(target.port, target.button)
+                .map(|key| key.name().to_owned()),
+            (BindingKind::Gamepad, false) => self
+                .input
+                .gamepad_binding(target.port, target.button)
+                .and_then(gamepad_button_name)
+                .map(str::to_owned),
+            (BindingKind::Gamepad, true) => self
+                .input
+                .turbo_gamepad_binding(target.port, target.button)
+                .and_then(gamepad_button_name)
+                .map(str::to_owned),
+        };
         let cell = match kind {
             BindingKind::Keyboard if armed => "Press a key... (Esc cancels)".to_owned(),
             BindingKind::Gamepad if armed && !has_pad => {
                 "No gamepad on this controller; connect one (Esc cancels)".to_owned()
             }
             BindingKind::Gamepad if armed => "Press a pad button... (Esc cancels)".to_owned(),
-            BindingKind::Keyboard => self
-                .input
-                .keyboard_binding(target.port, target.button)
-                .map_or_else(|| "Unbound".to_owned(), |key| key.name().to_owned()),
-            BindingKind::Gamepad => self
-                .input
-                .gamepad_binding(target.port, target.button)
-                .and_then(gamepad_button_name)
-                .map_or_else(|| "Unbound".to_owned(), str::to_owned),
+            _ => bound.unwrap_or_else(|| "Unbound".to_owned()),
         };
         if ui.selectable_label(armed, cell).clicked() {
             self.capture = Some(Capture { target, kind });
             self.capture_notice = None;
         }
         if ui.small_button("Clear").clicked() {
-            match kind {
-                BindingKind::Keyboard => self.input.clear_keyboard(target.port, target.button),
-                BindingKind::Gamepad => self.input.clear_gamepad(target.port, target.button),
+            match (kind, target.turbo) {
+                (BindingKind::Keyboard, false) => {
+                    self.input.clear_keyboard(target.port, target.button)
+                }
+                (BindingKind::Keyboard, true) => {
+                    self.input.clear_turbo_keyboard(target.port, target.button)
+                }
+                (BindingKind::Gamepad, false) => {
+                    self.input.clear_gamepad(target.port, target.button)
+                }
+                (BindingKind::Gamepad, true) => {
+                    self.input.clear_turbo_gamepad(target.port, target.button)
+                }
             }
             if armed {
                 self.capture = None;
@@ -854,6 +931,24 @@ impl App for NesGuiApp {
             self.handle_key_capture(ui);
         }
 
+        // Opening the window clears every Turbo latch; the releases replay when
+        // it closes.
+        if !input_was_open && self.input_window_open {
+            let releases = self.turbo.clear_all();
+            self.pending_pad_releases.extend(releases);
+        }
+
+        // A window that lost focus may never deliver the key/pad releases
+        // behind a latch; drop them rather than fire unseen.
+        if !ui.ctx().input(|state| state.focused) && self.turbo.any_active() {
+            let releases = self.turbo.clear_all();
+            if self.input_window_open {
+                self.pending_pad_releases.extend(releases);
+            } else {
+                self.load.forward_pad_edges(releases);
+            }
+        }
+
         // Poll pads once per pass while a machine is loaded or the input
         // window is open (capture needs fresh pad state). Held-state diffing,
         // hotplug and disconnect releases all happen in the adapter; while the
@@ -863,14 +958,16 @@ impl App for NesGuiApp {
             .capture
             .is_some_and(|capture| capture.kind == BindingKind::Gamepad);
         let mut pad_edges = Vec::new();
+        let mut turbo_edges = Vec::new();
         if (self.input_window_open || matches!(self.load, LoadState::Running { .. }))
             && let Some(gamepads) = &mut self.gamepads
         {
-            let (edges, presses) = gamepads.poll(&self.input, capturing_pad);
-            pad_edges = edges;
+            let poll = gamepads.poll(&self.input, capturing_pad);
+            pad_edges = poll.edges;
+            turbo_edges = poll.turbo;
             if capturing_pad
                 && let Some(target) = self.capture.map(|capture| capture.target)
-                && let Some(button) = captured_pad_button(target, presses)
+                && let Some(button) = captured_pad_button(target, poll.presses)
             {
                 self.handle_gamepad_capture(button);
             }
@@ -889,6 +986,12 @@ impl App for NesGuiApp {
                     .into_iter()
                     .filter(|edge| matches!(edge, PadEdge::Release(..))),
             );
+            for edge in turbo_edges {
+                if let TurboEdge::Cancel(port) = edge {
+                    let releases = self.turbo.clear_port(port);
+                    self.pending_pad_releases.extend(releases);
+                }
+            }
             // Continuous repaint keeps a gamepad/key capture responsive.
             ui.ctx().request_repaint();
         } else {
@@ -902,19 +1005,38 @@ impl App for NesGuiApp {
                 if let Some(gamepads) = &mut self.gamepads {
                     gamepads.forget_held();
                 }
+                let releases = self.turbo.clear_all();
+                self.pending_pad_releases.extend(releases);
             }
-            self.load
-                .forward_pad_edges(std::mem::take(&mut self.pending_pad_releases));
-            self.load.forward_pad_edges(pad_edges);
-            // Keyboard edges land before the machine steps.
-            self.load.forward_pad_edges(key_edges(ui, &self.input));
+
+            let key_input = key_input(ui, &self.input);
+            let mut immediate = Vec::new();
+            let pending = std::mem::take(&mut self.pending_pad_releases);
+            self.feed_edges(pending, &mut immediate);
+            self.feed_edges(pad_edges, &mut immediate);
+            for edge in turbo_edges {
+                match edge {
+                    TurboEdge::Press(port, button) => self.turbo.toggle(port, button),
+                    TurboEdge::Cancel(port) => immediate.extend(self.turbo.clear_port(port)),
+                }
+            }
+            self.feed_edges(key_input.edges, &mut immediate);
+            for (port, button) in key_input.turbo {
+                self.turbo.toggle(port, button);
+            }
+            self.load.forward_pad_edges(immediate);
 
             // Repaints are event- and display-driven; the pacer decides how many
             // emulated frames are actually due so audio production matches the
-            // device consuming it.
+            // device consuming it. Turbo resolves per frame, never per repaint.
             let now = Instant::now();
             for _ in 0..self.pacer.steps(now) {
+                self.load.forward_pad_edges(self.turbo.step_frame());
                 self.load.step_frame(self.audio.output_mut());
+            }
+            if self.load.is_halted() {
+                let releases = self.turbo.clear_all();
+                self.load.forward_pad_edges(releases);
             }
         }
 
@@ -922,7 +1044,11 @@ impl App for NesGuiApp {
         // its status during the step, and the halted pass requests no further
         // repaint, so drawing it earlier would leave the old text on screen.
         Panel::bottom("status_bar").show(ui, |ui| {
-            ui.label(self.audio.status_text(self.load.status_text()));
+            let mut status = self.audio.status_text(self.load.status_text());
+            if let Some(suffix) = self.turbo.status_suffix() {
+                status.push_str(&suffix);
+            }
+            ui.label(status);
         });
 
         self.show_frame(ui);
