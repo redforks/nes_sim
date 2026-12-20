@@ -2797,6 +2797,7 @@ version = "0.1.0"
 dependencies = [
  "directories",
  "eframe",
+ "gilrs",
  "log",
  "nes_audio",
  "nes_core",

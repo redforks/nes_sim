@@ -4,6 +4,7 @@
 //! File menu, ROM loading, per-port input translation and frame presentation.
 //! All emulation policy stays in `nes_core`; this crate only drives it.
 
+mod gamepad;
 mod input;
 mod recent;
 
@@ -18,6 +19,7 @@ use eframe::egui::{
 use nes_audio::{AudioOutput, CpalAudioSink};
 use nes_core::{EmptyPlugin, ExecuteResult, ines::INesFile, nes::NesMcu, nes_machine::NesMachine};
 
+use gamepad::Gamepads;
 use input::{InputConfig, PadEdge, PadPort};
 use recent::RecentRoms;
 
@@ -399,6 +401,9 @@ pub struct NesGuiApp {
     pacer: FramePacer,
     /// Per-port keyboard mapping, persisted beside the Recent ROMs list.
     input: InputConfig,
+    /// Physical pads on the two controller ports; `None` when gilrs cannot
+    /// initialize, which leaves keyboard input working.
+    gamepads: Option<Gamepads>,
 }
 
 impl NesGuiApp {
@@ -411,6 +416,7 @@ impl NesGuiApp {
             audio: GuiAudio::new(),
             pacer: FramePacer::new(Instant::now()),
             input: InputConfig::load(),
+            gamepads: Gamepads::open(),
         }
     }
 
@@ -517,6 +523,15 @@ impl App for NesGuiApp {
 
         // Keyboard edges land before the machine steps.
         self.load.forward_pad_edges(key_edges(ui, &self.input));
+
+        // Poll pads once per pass while a machine is loaded: the adapter owns
+        // hotplug, held-state diffing and disconnect releases.
+        if matches!(self.load, LoadState::Running { .. })
+            && let Some(gamepads) = &mut self.gamepads
+        {
+            let edges = gamepads.poll(&self.input);
+            self.load.forward_pad_edges(edges);
+        }
 
         // Repaints are event- and display-driven; the pacer decides how many
         // emulated frames are actually due so audio production matches the
