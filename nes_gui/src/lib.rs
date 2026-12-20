@@ -24,8 +24,8 @@ use nes_core::{
 
 use gamepad::Gamepads;
 use input::{
-    BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPort, button_name,
-    captured_key, gamepad_button_name,
+    BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPort, PadStatus, button_name,
+    captured_key, captured_pad_button, gamepad_button_name, pad_status,
 };
 use recent::RecentRoms;
 
@@ -430,12 +430,19 @@ pub struct NesGuiApp {
     /// Physical pads on the two controller ports; `None` when gilrs cannot
     /// initialize, which leaves keyboard input working.
     gamepads: Option<Gamepads>,
+    /// Why the gamepad subsystem failed to open, shown in the input window so
+    /// it is distinct from a working system with no pad connected.
+    gamepad_error: Option<String>,
 }
 
 impl NesGuiApp {
     /// Build the app. No texture is created until the first ROM loads, and no
     /// audio device is opened until the first load succeeds.
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let (gamepads, gamepad_error) = match Gamepads::open() {
+            Ok(gamepads) => (Some(gamepads), None),
+            Err(error) => (None, Some(error)),
+        };
         Self {
             load: LoadState::empty(),
             recent: RecentRoms::load(),
@@ -445,7 +452,8 @@ impl NesGuiApp {
             input_window_open: false,
             capture: None,
             capture_notice: None,
-            gamepads: Gamepads::open(),
+            gamepads,
+            gamepad_error,
         }
     }
 
@@ -632,6 +640,7 @@ impl NesGuiApp {
             .as_ref()
             .map(Gamepads::pad_names)
             .unwrap_or([None, None]);
+        let gamepad_error = self.gamepad_error.clone();
         egui::Window::new("Input")
             .open(&mut open)
             .collapsible(false)
@@ -639,16 +648,19 @@ impl NesGuiApp {
             .show(ui.ctx(), |ui| {
                 for port in PadPort::ALL {
                     ui.heading(format!("Controller {}", port.number()));
-                    match &pad_names[port.index()] {
-                        Some(name) => {
+                    match pad_status(pad_names[port.index()].as_deref(), gamepad_error.as_deref()) {
+                        PadStatus::Unavailable(error) => {
+                            ui.colored_label(Color32::RED, format!("Gamepad unavailable: {error}"));
+                        }
+                        PadStatus::Connected(name) => {
                             ui.label(format!("Gamepad: {name}"));
                         }
-                        None => {
+                        PadStatus::Waiting => {
                             ui.weak("No gamepad connected");
                         }
                     }
                     for button in BUTTONS {
-                        self.binding_row(ui, port, button);
+                        self.binding_row(ui, port, button, &pad_names);
                     }
                     ui.separator();
                 }
@@ -670,12 +682,18 @@ impl NesGuiApp {
     }
 
     /// One NES button's row: name, keyboard cell, gamepad cell.
-    fn binding_row(&mut self, ui: &mut Ui, port: PadPort, button: Button) {
+    fn binding_row(
+        &mut self,
+        ui: &mut Ui,
+        port: PadPort,
+        button: Button,
+        pad_names: &[Option<String>; PadPort::ALL.len()],
+    ) {
         let target = BindingTarget::new(port, button);
         ui.horizontal(|ui| {
             ui.add_sized([64.0, 20.0], egui::Label::new(button_name(button)));
-            self.binding_cell(ui, target, BindingKind::Keyboard);
-            self.binding_cell(ui, target, BindingKind::Gamepad);
+            self.binding_cell(ui, target, BindingKind::Keyboard, pad_names);
+            self.binding_cell(ui, target, BindingKind::Gamepad, pad_names);
             if let Some((notice_target, message)) = &self.capture_notice
                 && *notice_target == target
             {
@@ -684,17 +702,21 @@ impl NesGuiApp {
         });
     }
 
-    /// One editable binding cell: click to arm capture, Clear to unbind.
-    fn binding_cell(&mut self, ui: &mut Ui, target: BindingTarget, kind: BindingKind) {
+    /// One editable binding cell: click to arm capture, Clear to unbind. A
+    /// gamepad cell only offers capture when the target port has a pad.
+    fn binding_cell(
+        &mut self,
+        ui: &mut Ui,
+        target: BindingTarget,
+        kind: BindingKind,
+        pad_names: &[Option<String>; PadPort::ALL.len()],
+    ) {
         let armed = self.capture == Some(Capture { target, kind });
-        let has_pad = self
-            .gamepads
-            .as_ref()
-            .is_some_and(|gamepads| gamepads.pad_names().iter().any(Option::is_some));
+        let has_pad = pad_names[target.port.index()].is_some();
         let cell = match kind {
             BindingKind::Keyboard if armed => "Press a key... (Esc cancels)".to_owned(),
             BindingKind::Gamepad if armed && !has_pad => {
-                "No gamepad connected; plug one in (Esc cancels)".to_owned()
+                "No gamepad on this controller; connect one (Esc cancels)".to_owned()
             }
             BindingKind::Gamepad if armed => "Press a pad button... (Esc cancels)".to_owned(),
             BindingKind::Keyboard => self
@@ -747,9 +769,12 @@ impl App for NesGuiApp {
         if (self.input_window_open || matches!(self.load, LoadState::Running { .. }))
             && let Some(gamepads) = &mut self.gamepads
         {
-            let (edges, captured) = gamepads.poll(&self.input, capturing_pad);
+            let (edges, presses) = gamepads.poll(&self.input, capturing_pad);
             pad_edges = edges;
-            if let Some(button) = captured {
+            if capturing_pad
+                && let Some(target) = self.capture.map(|capture| capture.target)
+                && let Some(button) = captured_pad_button(target, presses)
+            {
                 self.handle_gamepad_capture(button);
             }
         }
