@@ -21,7 +21,7 @@ The Eframe Front End (`nes_gui`) accepted only a hardcoded keyboard layout and f
 
 - **Copy `nescli`'s feature gate into `nes_gui`.** Rejected: `nes_gui` has no headless or cross-compile path to protect, and the input window is a baseline feature, so an optional gamepad would only add an untested feature combination.
 - **Extract a shared input crate now.** Rejected: the two front ends keep their own native key vocabulary (winit vs egui) and the GUI's model is serde-backed and per-port, so the shared surface would be thin; the spec keeps the change scoped to `nes_gui`.
-- **Pin a pad to a port by name or UUID.** Rejected: connection order is predictable enough for two pads and needs no identity persistence.
+- **Pin a pad to a port by name or UUID.** Rejected: connection order is predictable enough for two pads and needs no identity persistence. Superseded by ADR 0036, which adds Pad Pins keyed on the pad's UUID.
 - **Persist only on Apply or window close.** Rejected: a crash or a force-closed window would lose the configuration; immediate writes make the file the source of truth.
 - **Fail startup on a corrupt config.** Rejected: settings must never block the emulator from running; defaults plus a warning is always recoverable.
 - **Bind analog axes and triggers.** Rejected: the NES pad is digital, and axis binding would demand calibration and a deadzone UI.

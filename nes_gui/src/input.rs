@@ -513,12 +513,12 @@ impl InputConfig {
                     *slot = None;
                 }
             }
-            if profile
-                .pin
-                .as_ref()
-                .is_some_and(|pin| !seen_pins.insert(pin.uuid))
-            {
-                profile.pin = None;
+            if let Some(pin) = &profile.pin {
+                if seen_pins.contains(&pin.uuid) {
+                    profile.pin = None;
+                } else {
+                    seen_pins.insert(pin.uuid);
+                }
             }
         }
     }
