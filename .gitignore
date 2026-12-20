@@ -18,3 +18,6 @@ nesdev-wiki
 .scratch/
 @.scratch/
 
+
+# Local cargo config
+.cargo/config.toml
