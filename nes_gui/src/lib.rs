@@ -1,8 +1,9 @@
 //! eframe front end for the NES emulator.
 //!
 //! The crate is the GUI shell around [`nes_core`]: it owns the window, the
-//! File menu, ROM loading, per-port input translation and frame presentation.
-//! All emulation policy stays in `nes_core`; this crate only drives it.
+//! File and Control menus, ROM loading, per-port input translation and frame
+//! presentation. All emulation policy stays in `nes_core`; this crate only
+//! drives it.
 
 mod gamepad;
 mod input;
@@ -151,7 +152,29 @@ enum LoadState {
     },
 }
 
+/// One kind of reset offered by the Control menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResetKind {
+    /// Power cycle (`NesMachine::hard_reset`).
+    Hard,
+    /// Front-panel RESET (`NesMachine::soft_reset`).
+    Soft,
+}
+
 impl LoadState {
+    /// Apply a Control-menu reset to the running machine and clear any halt,
+    /// so stepping and repaints resume. A no-op with nothing loaded.
+    fn apply_reset(&mut self, kind: ResetKind) {
+        let Self::Running { machine, halt, .. } = self else {
+            return;
+        };
+        match kind {
+            ResetKind::Hard => machine.hard_reset(),
+            ResetKind::Soft => machine.soft_reset(),
+        }
+        *halt = None;
+    }
+
     /// Nothing loaded, no error.
     fn empty() -> Self {
         Self::Empty { message: None }
@@ -589,6 +612,24 @@ impl NesGuiApp {
 
                     if ui.button("Exit").clicked() {
                         ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                    }
+                });
+
+                ui.menu_button("Control", |ui| {
+                    let enabled = matches!(&self.load, LoadState::Running { .. });
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("Hard Reset"))
+                        .clicked()
+                    {
+                        self.load.apply_reset(ResetKind::Hard);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("Soft Reset"))
+                        .clicked()
+                    {
+                        self.load.apply_reset(ResetKind::Soft);
+                        ui.close();
                     }
                 });
 
@@ -1383,6 +1424,50 @@ mod tests {
             LoadState::Running { machine, .. } => assert_eq!(machine.clock_cycles(), clock),
             LoadState::Empty { .. } => panic!("expected the machine to survive a cancel"),
         }
+    }
+
+    #[test]
+    fn hard_reset_clears_the_halt_and_restarts_the_clock() {
+        let mut state =
+            LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture);
+        if let LoadState::Running { machine, .. } = &mut state {
+            let _ = machine.tick();
+        }
+        state.record_frame_result(ExecuteResult::Stop(3));
+        assert!(state.is_halted());
+
+        state.apply_reset(ResetKind::Hard);
+
+        assert!(!state.is_halted());
+        assert!(state.wants_repaint());
+        match &state {
+            LoadState::Running { machine, .. } => assert_eq!(machine.clock_cycles(), 0),
+            LoadState::Empty { .. } => panic!("expected a running machine"),
+        }
+    }
+
+    #[test]
+    fn soft_reset_clears_the_halt_and_keeps_running() {
+        let mut state =
+            LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture);
+        state.record_frame_result(ExecuteResult::Halt);
+        assert!(state.is_halted());
+
+        state.apply_reset(ResetKind::Soft);
+
+        assert!(!state.is_halted());
+        assert!(state.wants_repaint());
+        assert_eq!(state.status_text(), "Loaded: game.nes");
+    }
+
+    #[test]
+    fn reset_with_nothing_loaded_changes_nothing() {
+        let mut state = LoadState::empty();
+
+        state.apply_reset(ResetKind::Soft);
+
+        assert!(matches!(state, LoadState::Empty { .. }));
+        assert_eq!(state.status_text(), "No ROM loaded");
     }
 
     #[test]
