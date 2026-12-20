@@ -1433,6 +1433,14 @@ mod tests {
         if let LoadState::Running { machine, .. } = &mut state {
             let _ = machine.tick();
         }
+        let clock = match &state {
+            LoadState::Running { machine, .. } => machine.clock_cycles(),
+            LoadState::Empty { .. } => panic!("expected a running machine"),
+        };
+        assert!(
+            clock > 0,
+            "the tick must advance the clock for this test to bite"
+        );
         state.record_frame_result(ExecuteResult::Stop(3));
         assert!(state.is_halted());
 
@@ -1450,6 +1458,17 @@ mod tests {
     fn soft_reset_clears_the_halt_and_keeps_running() {
         let mut state =
             LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture);
+        if let LoadState::Running { machine, .. } = &mut state {
+            let _ = machine.tick();
+        }
+        let clock = match &state {
+            LoadState::Running { machine, .. } => machine.clock_cycles(),
+            LoadState::Empty { .. } => panic!("expected a running machine"),
+        };
+        assert!(
+            clock > 0,
+            "the tick must advance the clock for this test to bite"
+        );
         state.record_frame_result(ExecuteResult::Halt);
         assert!(state.is_halted());
 
@@ -1458,6 +1477,10 @@ mod tests {
         assert!(!state.is_halted());
         assert!(state.wants_repaint());
         assert_eq!(state.status_text(), "Loaded: game.nes");
+        match &state {
+            LoadState::Running { machine, .. } => assert_eq!(machine.clock_cycles(), clock),
+            LoadState::Empty { .. } => panic!("expected a running machine"),
+        }
     }
 
     #[test]
