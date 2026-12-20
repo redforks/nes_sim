@@ -25,7 +25,7 @@ use nes_core::{
 use gamepad::{ConnectedPad, Gamepads};
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadStatus,
-    button_name, captured_key, captured_pad_button, gamepad_button_name, pad_status,
+    PadUuid, button_name, captured_key, captured_pad_button, gamepad_button_name, pad_status,
 };
 use recent::RecentRoms;
 
@@ -374,6 +374,15 @@ fn open_cpal_audio() -> Result<AudioOutput, String> {
         .map_err(|error| format!("audio unavailable: {error:#}"))
 }
 
+/// A pad's display label: its name, or the UUID when gilrs reports no name.
+fn pad_label(name: &str, uuid: PadUuid) -> String {
+    if name.is_empty() {
+        uuid.to_hex()
+    } else {
+        name.to_owned()
+    }
+}
+
 /// Collect this pass's controller edges from egui's key events, translated
 /// through the active per-port mapping.
 fn key_edges(ui: &Ui, input: &InputConfig) -> Vec<PadEdge> {
@@ -429,6 +438,10 @@ pub struct NesGuiApp {
     capture_notice: Option<(BindingTarget, String)>,
     /// Why the last Pad Pin change was refused, shown under that port.
     pin_notice: Option<(PadPort, String)>,
+    /// Release edges produced while the Input window suppressed controller
+    /// input. Replayed on close so a pad that moved or disconnected cannot
+    /// leave a button stuck on the paused machine.
+    pending_pad_releases: Vec<PadEdge>,
     /// Physical pads on the two controller ports; `None` when gilrs cannot
     /// initialize, which leaves keyboard input working.
     gamepads: Option<Gamepads>,
@@ -455,6 +468,7 @@ impl NesGuiApp {
             capture: None,
             capture_notice: None,
             pin_notice: None,
+            pending_pad_releases: Vec::new(),
             gamepads,
             gamepad_error,
         }
@@ -705,13 +719,7 @@ impl NesGuiApp {
         let current = self.input.pin(port).cloned();
         let selected_text = current.as_ref().map_or_else(
             || "Automatic".to_owned(),
-            |pin| {
-                if pin.name.is_empty() {
-                    pin.uuid.to_hex()
-                } else {
-                    pin.name.clone()
-                }
-            },
+            |pin| pad_label(&pin.name, pin.uuid),
         );
         ui.horizontal(|ui| {
             ui.label("Pad:");
@@ -726,11 +734,7 @@ impl NesGuiApp {
                     }
                     for pad in connected {
                         let selected = current.as_ref().is_some_and(|pin| pin.uuid == pad.uuid);
-                        let name = if pad.name.is_empty() {
-                            pad.uuid.to_hex()
-                        } else {
-                            pad.name.clone()
-                        };
+                        let name = pad_label(&pad.name, pad.uuid);
                         let label = match pad.port {
                             Some(assigned) if assigned != port => {
                                 format!("{name} (Controller {})", assigned.number())
@@ -878,22 +882,31 @@ impl App for NesGuiApp {
 
         let input_open = self.input_window_open;
         if input_open {
+            // Suppressed input still changes pad held state. Keep the release
+            // edges so closing the window cannot strand a pressed button.
+            self.pending_pad_releases.extend(
+                pad_edges
+                    .into_iter()
+                    .filter(|edge| matches!(edge, PadEdge::Release(..))),
+            );
             // Continuous repaint keeps a gamepad/key capture responsive.
             ui.ctx().request_repaint();
-        } else if input_was_open {
-            // Closing resumes: re-arm pacing so the paused span is not
-            // replayed as a catch-up burst, and drop the capture state.
-            self.pacer = FramePacer::new(Instant::now());
-            self.capture = None;
-            self.capture_notice = None;
-            self.pin_notice = None;
-        }
-
-        if !input_open {
+        } else {
+            if input_was_open {
+                // Closing resumes: re-arm pacing so the paused span is not
+                // replayed as a catch-up burst, and drop the capture state.
+                self.pacer = FramePacer::new(Instant::now());
+                self.capture = None;
+                self.capture_notice = None;
+                self.pin_notice = None;
+                if let Some(gamepads) = &mut self.gamepads {
+                    gamepads.forget_held();
+                }
+            }
+            self.load
+                .forward_pad_edges(std::mem::take(&mut self.pending_pad_releases));
             self.load.forward_pad_edges(pad_edges);
-            // Keyboard edges land before the machine steps. While the input
-            // window is open this branch does not run, so every controller
-            // edge (and any hotkey) is suppressed.
+            // Keyboard edges land before the machine steps.
             self.load.forward_pad_edges(key_edges(ui, &self.input));
 
             // Repaints are event- and display-driven; the pacer decides how many

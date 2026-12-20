@@ -19,6 +19,13 @@ struct Slot {
     held: [bool; 8],
 }
 
+/// One pad gilrs reports right now, for reconciliation and the pin selector.
+struct PadInfo {
+    id: GamepadId,
+    uuid: PadUuid,
+    name: String,
+}
+
 /// One pad gilrs reports right now, for the pin selector.
 pub(crate) struct ConnectedPad {
     pub(crate) uuid: PadUuid,
@@ -62,12 +69,24 @@ impl Gamepads {
     /// Every pad gilrs reports right now, with the port it drives. Used by the
     /// Pad Pin dropdown, which must also list pads that drive no port.
     pub(crate) fn connected_pads(&self) -> Vec<ConnectedPad> {
+        self.pads()
+            .into_iter()
+            .map(|pad| ConnectedPad {
+                uuid: pad.uuid,
+                name: pad.name,
+                port: self.port_of(pad.id),
+            })
+            .collect()
+    }
+
+    /// Every connected pad in gilrs' stable id order.
+    fn pads(&self) -> Vec<PadInfo> {
         self.gilrs
             .gamepads()
-            .map(|(id, gamepad)| ConnectedPad {
+            .map(|(id, gamepad)| PadInfo {
+                id,
                 uuid: PadUuid::new(gamepad.uuid()),
                 name: gamepad.name().to_owned(),
-                port: self.port_of(id),
             })
             .collect()
     }
@@ -137,16 +156,12 @@ impl Gamepads {
     /// changes port (or leaves) releases every NES button it held first, so no
     /// button sticks and the new port starts from a clean held state.
     fn reconcile(&mut self, input: &InputConfig, edges: &mut Vec<PadEdge>) {
-        let connected: Vec<(GamepadId, PadUuid, String)> = self
-            .gilrs
-            .gamepads()
-            .map(|(id, gamepad)| (id, PadUuid::new(gamepad.uuid()), gamepad.name().to_owned()))
-            .collect();
-        let uuids: Vec<PadUuid> = connected.iter().map(|(_, uuid, _)| *uuid).collect();
+        let connected = self.pads();
+        let uuids: Vec<PadUuid> = connected.iter().map(|pad| pad.uuid).collect();
         let assignment = input.pad_assignment(&uuids);
 
         for port in PadPort::ALL {
-            let desired = assignment[port.index()].map(|index| connected[index].0);
+            let desired = assignment[port.index()].map(|index| connected[index].id);
             if self.slots[port.index()].map(|slot| slot.id) == desired {
                 continue;
             }
@@ -163,12 +178,21 @@ impl Gamepads {
             if self.slots[port.index()].is_some() {
                 continue;
             }
-            let (id, _, name) = &connected[index];
+            let (id, name) = (&connected[index].id, &connected[index].name);
             self.slots[port.index()] = Some(Slot {
                 id: *id,
                 held: [false; 8],
             });
             log::info!("gamepad: {name} assigned to Controller {}", port.number());
+        }
+    }
+
+    /// Mark every held button as up without emitting edges. Called after the
+    /// suppressed releases are replayed on window close, so the next poll
+    /// re-presses whatever is still physically held.
+    pub(crate) fn forget_held(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            slot.held = [false; 8];
         }
     }
 }
