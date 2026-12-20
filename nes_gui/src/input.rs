@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 /// Schema version written by this build. Version 1 files are migrated on
 /// load; any other version is treated as unreadable and replaced by defaults.
-pub(crate) const INPUT_CONFIG_VERSION: u32 = 2;
+pub(crate) const INPUT_CONFIG_VERSION: u32 = 3;
 
 /// File name under the app config dir, beside the Recent ROMs list.
 const INPUT_CONFIG_FILE: &str = "input.json";
@@ -121,16 +121,39 @@ pub(crate) fn button_name(button: Button) -> &'static str {
     }
 }
 
-/// One cell a capture can bind: a NES button on a port.
+/// One cell a capture can bind: a NES button on a port, normal or Turbo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BindingTarget {
     pub(crate) port: PadPort,
     pub(crate) button: Button,
+    /// The Turbo cell rather than the normal one.
+    pub(crate) turbo: bool,
 }
 
 impl BindingTarget {
     pub(crate) fn new(port: PadPort, button: Button) -> Self {
-        Self { port, button }
+        Self {
+            port,
+            button,
+            turbo: false,
+        }
+    }
+
+    pub(crate) fn turbo(port: PadPort, button: Button) -> Self {
+        Self {
+            port,
+            button,
+            turbo: true,
+        }
+    }
+
+    /// The cell name shown to the user: `A` or `Turbo A`.
+    pub(crate) fn label(self) -> String {
+        if self.turbo {
+            format!("Turbo {}", button_name(self.button))
+        } else {
+            button_name(self.button).to_owned()
+        }
     }
 }
 
@@ -166,6 +189,14 @@ pub(crate) fn button_index(button: Button) -> usize {
         .iter()
         .position(|known| *known == button)
         .expect("every NES button is in BUTTONS")
+}
+
+/// The NES buttons Turbo can drive, in latch order.
+pub(crate) const TURBO_BUTTONS: [Button; 2] = [Button::A, Button::B];
+
+/// The Turbo slot index of `button`, if it has one.
+pub(crate) fn turbo_index(button: Button) -> Option<usize> {
+    TURBO_BUTTONS.iter().position(|known| *known == button)
 }
 
 /// A pad button press this pass, tagged with the port of the pad that sent
@@ -224,6 +255,15 @@ pub(crate) fn pad_status<'a>(
 pub(crate) enum PadEdge {
     Press(PadPort, Button),
     Release(PadPort, Button),
+}
+
+/// A Turbo trigger edge from a gamepad, or a port losing its pad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurboEdge {
+    /// A fresh Turbo A/B trigger press.
+    Press(PadPort, Button),
+    /// The pad left this port: clear its Turbo latches.
+    Cancel(PadPort),
 }
 
 /// Whether the left stick deflects far enough to press `button`. Only the
@@ -297,17 +337,29 @@ pub(crate) struct PadPin {
     pub(crate) name: String,
 }
 
+/// One Turbo cell's host bindings: an optional keyboard key and gamepad
+/// button that latch the same NES button.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TurboBinding {
+    pub(crate) keyboard: Option<Key>,
+    pub(crate) gamepad: Option<gilrs::Button>,
+}
+
 /// One port's bindings: eight keyboard slots indexed by [`BUTTONS`] order.
 ///
 /// #260 adds the gamepad slots beside `keyboard`; keeping the profile a
 /// struct (rather than parallel arrays on the root) makes that an additive
-/// serde field with a default.
+/// serde field with a default. Turbo adds two more slots, one per
+/// [`TURBO_BUTTONS`] entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PortProfile {
     #[serde(default, with = "keyboard_slots")]
     pub(crate) keyboard: [Option<Key>; 8],
     #[serde(default = "default_gamepad_slots", with = "gamepad_slots")]
     pub(crate) gamepad: [Option<gilrs::Button>; 8],
+    /// Turbo A/B triggers: optional keyboard key and gamepad button each.
+    #[serde(default = "default_turbo_slots", with = "turbo_slots")]
+    pub(crate) turbo: [TurboBinding; 2],
     /// Pad Pin: the gamepad reserved for this port, if any.
     #[serde(default, with = "pin_slot")]
     pub(crate) pin: Option<PadPin>,
@@ -318,6 +370,7 @@ impl Default for PortProfile {
         Self {
             keyboard: [None; 8],
             gamepad: default_gamepad_slots(),
+            turbo: default_turbo_slots(),
             pin: None,
         }
     }
@@ -341,6 +394,21 @@ fn default_gamepad_slots() -> [Option<gilrs::Button>; 8] {
         slots[button_index(button)] = Some(pad_button);
     }
     slots
+}
+
+/// Turbo defaults shared by both ports: left trigger fires A, right trigger
+/// fires B, and no keyboard turbo key is bound.
+fn default_turbo_slots() -> [TurboBinding; 2] {
+    [
+        TurboBinding {
+            keyboard: None,
+            gamepad: Some(gilrs::Button::LeftTrigger),
+        },
+        TurboBinding {
+            keyboard: None,
+            gamepad: Some(gilrs::Button::RightTrigger),
+        },
+    ]
 }
 
 impl PortProfile {
@@ -441,10 +509,10 @@ impl InputConfig {
                     }
                 }
             }
-            Ok(probe) if probe.version == 1 => {
-                // Version 2 added Pad Pins; every version 1 field still parses
-                // into the current shape, and a missing pin defaults to
-                // Automatic.
+            Ok(probe) if probe.version >= 1 && probe.version < INPUT_CONFIG_VERSION => {
+                // Older files keep every field they share with the current
+                // shape; missing fields (Pad Pins in version 1, Turbo in
+                // version 2) take their serde defaults.
                 match serde_json::from_str::<Self>(body) {
                     Ok(mut config) => {
                         config.version = INPUT_CONFIG_VERSION;
@@ -492,8 +560,14 @@ impl InputConfig {
     /// (the first binding in port then canonical order wins). Duplicates must
     /// never make one key press two controllers.
     pub(crate) fn sanitize(&mut self) {
+        self.sanitize_keyboard();
+        self.sanitize_gamepads_and_pins();
+    }
+
+    /// Keyboard conflicts are global: normal cells across both ports win
+    /// before any Turbo cell, and `Escape` is reserved for capture cancel.
+    fn sanitize_keyboard(&mut self) {
         let mut seen = std::collections::HashSet::new();
-        let mut seen_pins = std::collections::HashSet::new();
         for profile in &mut self.ports {
             for slot in &mut profile.keyboard {
                 if *slot == Some(Key::Escape) {
@@ -505,12 +579,39 @@ impl InputConfig {
                     *slot = None;
                 }
             }
+        }
+        for profile in &mut self.ports {
+            for slot in &mut profile.turbo {
+                if slot.keyboard == Some(Key::Escape) {
+                    slot.keyboard = None;
+                }
+                if let Some(key) = slot.keyboard
+                    && !seen.insert(key)
+                {
+                    slot.keyboard = None;
+                }
+            }
+        }
+    }
+
+    /// Gamepad conflicts are per port (normal cells win before Turbo), and a
+    /// pad is pinned to at most one port.
+    fn sanitize_gamepads_and_pins(&mut self) {
+        let mut seen_pins = std::collections::HashSet::new();
+        for profile in &mut self.ports {
             let mut seen_gamepad = std::collections::HashSet::new();
             for slot in &mut profile.gamepad {
                 if let Some(button) = *slot
                     && !seen_gamepad.insert(button)
                 {
                     *slot = None;
+                }
+            }
+            for slot in &mut profile.turbo {
+                if let Some(button) = slot.gamepad
+                    && !seen_gamepad.insert(button)
+                {
+                    slot.gamepad = None;
                 }
             }
             if let Some(pin) = &profile.pin {
@@ -602,8 +703,8 @@ impl InputConfig {
     }
 
     /// The port and NES button that already own `button` on `port`. Gamepad
-    /// conflicts are per port: the same physical button may drive another
-    /// controller.
+    /// conflicts are per port and span normal and Turbo cells: the same
+    /// physical button may drive another controller.
     pub(crate) fn gamepad_owner(
         &self,
         port: PadPort,
@@ -611,6 +712,10 @@ impl InputConfig {
     ) -> Option<BindingTarget> {
         self.gamepad_button(port, button)
             .map(|owned| BindingTarget::new(port, owned))
+            .or_else(|| {
+                self.turbo_gamepad_button(port, button)
+                    .map(|owned| BindingTarget::turbo(port, owned))
+            })
     }
 
     /// Bind `button` (or unbind with `None`) to one NES button and persist.
@@ -642,7 +747,11 @@ impl InputConfig {
             }
             return CaptureResult::Assigned;
         }
-        self.set_gamepad(target.port, target.button, Some(pad_button));
+        if target.turbo {
+            self.set_turbo_gamepad(target.port, target.button, Some(pad_button));
+        } else {
+            self.set_gamepad(target.port, target.button, Some(pad_button));
+        }
         CaptureResult::Assigned
     }
 
@@ -697,13 +806,16 @@ impl InputConfig {
         self.ports[port.index()].keyboard[button_index(button)]
     }
 
-    /// The port and NES button that already own `key`, across both ports: a
-    /// keyboard key may drive only one controller.
+    /// The port and NES button that already own `key`, across both ports and
+    /// normal/Turbo cells: a keyboard key may drive only one cell.
     pub(crate) fn keyboard_owner(&self, key: Key) -> Option<BindingTarget> {
-        PadPort::ALL.into_iter().find_map(|port| {
-            self.keyboard_button(port, key)
-                .map(|button| BindingTarget::new(port, button))
-        })
+        PadPort::ALL
+            .into_iter()
+            .find_map(|port| {
+                self.keyboard_button(port, key)
+                    .map(|button| BindingTarget::new(port, button))
+            })
+            .or_else(|| self.turbo_keyboard_owner(key))
     }
 
     /// Bind `key` (or unbind with `None`) to one button and persist.
@@ -718,7 +830,8 @@ impl InputConfig {
     }
 
     /// Resolve one captured key: `Escape` cancels, a key owned by another
-    /// cell is refused, and anything else binds and persists.
+    /// cell (normal or Turbo) is refused, and anything else binds and
+    /// persists.
     pub(crate) fn capture_key(&mut self, target: BindingTarget, key: Key) -> CaptureResult {
         if key == Key::Escape {
             return CaptureResult::Cancelled;
@@ -729,8 +842,87 @@ impl InputConfig {
             }
             return CaptureResult::Assigned;
         }
-        self.set_keyboard(target.port, target.button, Some(key));
+        if target.turbo {
+            self.set_turbo_keyboard(target.port, target.button, Some(key));
+        } else {
+            self.set_keyboard(target.port, target.button, Some(key));
+        }
         CaptureResult::Assigned
+    }
+
+    /// The NES button `key` turbo-latches on `port`, if any.
+    pub(crate) fn turbo_keyboard_button(&self, port: PadPort, key: Key) -> Option<Button> {
+        self.ports[port.index()]
+            .turbo
+            .iter()
+            .position(|slot| slot.keyboard == Some(key))
+            .map(|index| TURBO_BUTTONS[index])
+    }
+
+    /// The keyboard key bound to one Turbo cell, if any.
+    pub(crate) fn turbo_keyboard_binding(&self, port: PadPort, button: Button) -> Option<Key> {
+        turbo_index(button).and_then(|index| self.ports[port.index()].turbo[index].keyboard)
+    }
+
+    /// The port and Turbo cell that already own `key`, across both ports.
+    pub(crate) fn turbo_keyboard_owner(&self, key: Key) -> Option<BindingTarget> {
+        PadPort::ALL.into_iter().find_map(|port| {
+            self.turbo_keyboard_button(port, key)
+                .map(|button| BindingTarget::turbo(port, button))
+        })
+    }
+
+    /// Bind `key` (or unbind with `None`) to one Turbo cell and persist.
+    pub(crate) fn set_turbo_keyboard(&mut self, port: PadPort, button: Button, key: Option<Key>) {
+        if let Some(index) = turbo_index(button) {
+            self.ports[port.index()].turbo[index].keyboard = key;
+            self.save();
+        }
+    }
+
+    /// Unbind one Turbo keyboard cell and persist.
+    pub(crate) fn clear_turbo_keyboard(&mut self, port: PadPort, button: Button) {
+        self.set_turbo_keyboard(port, button, None);
+    }
+
+    /// The NES button `pad_button` turbo-latches on `port`, if any.
+    pub(crate) fn turbo_gamepad_button(
+        &self,
+        port: PadPort,
+        pad_button: gilrs::Button,
+    ) -> Option<Button> {
+        self.ports[port.index()]
+            .turbo
+            .iter()
+            .position(|slot| slot.gamepad == Some(pad_button))
+            .map(|index| TURBO_BUTTONS[index])
+    }
+
+    /// The gamepad button bound to one Turbo cell, if any.
+    pub(crate) fn turbo_gamepad_binding(
+        &self,
+        port: PadPort,
+        button: Button,
+    ) -> Option<gilrs::Button> {
+        turbo_index(button).and_then(|index| self.ports[port.index()].turbo[index].gamepad)
+    }
+
+    /// Bind `pad_button` (or unbind with `None`) to one Turbo cell and persist.
+    pub(crate) fn set_turbo_gamepad(
+        &mut self,
+        port: PadPort,
+        button: Button,
+        pad_button: Option<gilrs::Button>,
+    ) {
+        if let Some(index) = turbo_index(button) {
+            self.ports[port.index()].turbo[index].gamepad = pad_button;
+            self.save();
+        }
+    }
+
+    /// Unbind one Turbo gamepad cell and persist.
+    pub(crate) fn clear_turbo_gamepad(&mut self, port: PadPort, button: Button) {
+        self.set_turbo_gamepad(port, button, None);
     }
 
     /// Restore the documented defaults for both ports and persist them.
@@ -863,6 +1055,64 @@ mod gamepad_slots {
     }
 }
 
+/// Serde adapter for the Turbo slots: one object per A/B cell with an
+/// optional keyboard key name and gamepad button name. Like the other slots,
+/// a malformed entry degrades to unbound instead of failing the file.
+mod turbo_slots {
+    use eframe::egui::Key;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{TurboBinding, gamepad_button_from_name, gamepad_button_name};
+
+    #[derive(Serialize, Deserialize, Default)]
+    struct PersistedTurbo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keyboard: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gamepad: Option<String>,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        slots: &[TurboBinding; 2],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let persisted: Vec<PersistedTurbo> = slots
+            .iter()
+            .map(|slot| PersistedTurbo {
+                keyboard: slot.keyboard.map(Key::name).map(str::to_owned),
+                gamepad: slot
+                    .gamepad
+                    .and_then(gamepad_button_name)
+                    .map(str::to_owned),
+            })
+            .collect();
+        persisted.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<[TurboBinding; 2], D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let mut slots = [TurboBinding::default(); 2];
+        if let Some(values) = value.as_array() {
+            for (slot, value) in slots.iter_mut().zip(values) {
+                let Some(object) = value.as_object() else {
+                    continue;
+                };
+                slot.keyboard = object
+                    .get("keyboard")
+                    .and_then(|keyboard| keyboard.as_str())
+                    .and_then(Key::from_name);
+                slot.gamepad = object
+                    .get("gamepad")
+                    .and_then(|gamepad| gamepad.as_str())
+                    .and_then(gamepad_button_from_name);
+            }
+        }
+        Ok(slots)
+    }
+}
+
 /// Lenient Pad Pin encoding: an object with a hex `uuid` and a display
 /// `name`. A malformed entry degrades to Automatic instead of failing the
 /// whole config file.
@@ -910,6 +1160,154 @@ mod pin_slot {
             .unwrap_or_default()
             .to_owned();
         Ok(Some(PadPin { uuid, name }))
+    }
+}
+
+/// One Turbo latch's runtime state: whether it is latched and where it is
+/// in the six-frame on/off phase.
+#[derive(Debug, Clone, Copy, Default)]
+struct TurboLatch {
+    active: bool,
+    phase: u8,
+}
+
+/// The runtime Turbo latches and the combined A/B state resolved each frame.
+///
+/// Normal presses are counted rather than stored as one flag: a keyboard and
+/// a gamepad can hold the same NES button, and the shared controller bit must
+/// stay set until every source lets go. Turbo contributes one more source,
+/// so `resolved = normal > 0 OR turbo phase ON`.
+#[derive(Debug)]
+pub(crate) struct TurboState {
+    latches: [[TurboLatch; 2]; PadPort::ALL.len()],
+    normal: [[u8; 2]; PadPort::ALL.len()],
+    resolved: [[bool; 2]; PadPort::ALL.len()],
+}
+
+impl Default for TurboState {
+    fn default() -> Self {
+        Self {
+            latches: [[TurboLatch::default(); 2]; PadPort::ALL.len()],
+            normal: [[0; 2]; PadPort::ALL.len()],
+            resolved: [[false; 2]; PadPort::ALL.len()],
+        }
+    }
+}
+
+impl TurboState {
+    /// Frames the ON phase lasts: six-frame period, 50% duty, ten state
+    /// changes per second at the NES frame rate.
+    const ON_FRAMES: u8 = 3;
+    const PERIOD_FRAMES: u8 = 6;
+
+    /// A normal A/B press: counts the source and clears that Turbo latch.
+    pub(crate) fn press(&mut self, port: PadPort, button: Button) {
+        let Some(button_slot) = turbo_index(button) else {
+            return;
+        };
+        let port_slot = port.index();
+        self.normal[port_slot][button_slot] = self.normal[port_slot][button_slot].saturating_add(1);
+        self.latches[port_slot][button_slot] = TurboLatch::default();
+    }
+
+    /// A normal A/B release: one source lets go.
+    pub(crate) fn release(&mut self, port: PadPort, button: Button) {
+        let Some(button_slot) = turbo_index(button) else {
+            return;
+        };
+        let port_slot = port.index();
+        self.normal[port_slot][button_slot] = self.normal[port_slot][button_slot].saturating_sub(1);
+    }
+
+    /// A fresh Turbo trigger press: toggles the latch unless the normal
+    /// button is held. A new latch starts in the ON phase.
+    pub(crate) fn toggle(&mut self, port: PadPort, button: Button) {
+        let Some(button_slot) = turbo_index(button) else {
+            return;
+        };
+        let port_slot = port.index();
+        if self.normal[port_slot][button_slot] > 0 {
+            return;
+        }
+        let latch = &mut self.latches[port_slot][button_slot];
+        latch.active = !latch.active;
+        latch.phase = 0;
+    }
+
+    /// Advance one emulated frame and return the A/B edges the combined
+    /// state changed by.
+    pub(crate) fn step_frame(&mut self) -> Vec<PadEdge> {
+        let mut edges = Vec::new();
+        for port in PadPort::ALL {
+            for (button_slot, button) in TURBO_BUTTONS.into_iter().enumerate() {
+                let port_slot = port.index();
+                let latch = &mut self.latches[port_slot][button_slot];
+                let turbo_on = latch.active && latch.phase < Self::ON_FRAMES;
+                let resolved = self.normal[port_slot][button_slot] > 0 || turbo_on;
+                if resolved != self.resolved[port_slot][button_slot] {
+                    self.resolved[port_slot][button_slot] = resolved;
+                    edges.push(if resolved {
+                        PadEdge::Press(port, button)
+                    } else {
+                        PadEdge::Release(port, button)
+                    });
+                }
+                if latch.active {
+                    latch.phase = (latch.phase + 1) % Self::PERIOD_FRAMES;
+                }
+            }
+        }
+        edges
+    }
+
+    /// Clear every latch, keeping a button held by normal input held, and
+    /// return the releases the clear itself needs.
+    pub(crate) fn clear_all(&mut self) -> Vec<PadEdge> {
+        self.clear(PadPort::ALL)
+    }
+
+    /// Clear one port's latches (its pad left) and return needed releases.
+    pub(crate) fn clear_port(&mut self, port: PadPort) -> Vec<PadEdge> {
+        self.clear([port])
+    }
+
+    fn clear(&mut self, ports: impl IntoIterator<Item = PadPort>) -> Vec<PadEdge> {
+        let mut edges = Vec::new();
+        for port in ports {
+            for (button_slot, button) in TURBO_BUTTONS.into_iter().enumerate() {
+                let port_slot = port.index();
+                self.latches[port_slot][button_slot] = TurboLatch::default();
+                if self.resolved[port_slot][button_slot] && self.normal[port_slot][button_slot] == 0
+                {
+                    self.resolved[port_slot][button_slot] = false;
+                    edges.push(PadEdge::Release(port, button));
+                }
+            }
+        }
+        edges
+    }
+
+    /// Whether any latch is active.
+    pub(crate) fn any_active(&self) -> bool {
+        self.latches.iter().flatten().any(|latch| latch.active)
+    }
+
+    /// The status-bar suffix while any latch is active, in port then A/B
+    /// order: ` | Turbo: P1 A, P2 B`.
+    pub(crate) fn status_suffix(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        for port in PadPort::ALL {
+            for (button_slot, button) in TURBO_BUTTONS.into_iter().enumerate() {
+                if self.latches[port.index()][button_slot].active {
+                    parts.push(format!("P{} {}", port.number(), button_name(button)));
+                }
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!(" | Turbo: {}", parts.join(", ")))
+        }
     }
 }
 
@@ -1936,5 +2334,292 @@ mod tests {
             Some(gilrs::Button::East)
         );
         cleanup(&store);
+    }
+
+    #[test]
+    fn turbo_defaults_are_triggers_and_unbound_keyboard() {
+        let config = InputConfig::default();
+
+        for port in PadPort::ALL {
+            assert_eq!(
+                config.turbo_gamepad_binding(port, Button::A),
+                Some(gilrs::Button::LeftTrigger)
+            );
+            assert_eq!(
+                config.turbo_gamepad_binding(port, Button::B),
+                Some(gilrs::Button::RightTrigger)
+            );
+            assert_eq!(config.turbo_keyboard_binding(port, Button::A), None);
+            assert_eq!(config.turbo_keyboard_binding(port, Button::B), None);
+        }
+        assert_eq!(
+            config.turbo_gamepad_binding(PadPort::A, Button::Start),
+            None,
+            "Turbo has slots only for A and B"
+        );
+    }
+
+    #[test]
+    fn a_version_two_file_migrates_with_turbo_defaults() {
+        let store = write_store(
+            "migrate_turbo",
+            r#"{"version": 2, "ports": [
+                {"keyboard": ["Z", null, null, null, null, null, null, null],
+                 "gamepad": ["South", null, null, null, null, null, null, null]},
+                {"keyboard": [], "gamepad": []}
+            ]}"#,
+        );
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.version, INPUT_CONFIG_VERSION);
+        assert_eq!(config.keyboard_button(PadPort::A, Key::Z), Some(Button::A));
+        assert_eq!(
+            config.turbo_gamepad_binding(PadPort::A, Button::A),
+            Some(gilrs::Button::LeftTrigger),
+            "the missing Turbo field takes its default"
+        );
+        assert_eq!(
+            config.turbo_gamepad_binding(PadPort::B, Button::B),
+            Some(gilrs::Button::RightTrigger)
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn turbo_bindings_round_trip_through_the_store() {
+        let store = temp_store("turbo_roundtrip");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        config.set_turbo_keyboard(PadPort::A, Button::A, Some(Key::Q));
+        config.set_turbo_gamepad(PadPort::B, Button::B, Some(gilrs::Button::RightTrigger2));
+
+        let reloaded = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(reloaded, config);
+        assert_eq!(
+            reloaded.turbo_keyboard_binding(PadPort::A, Button::A),
+            Some(Key::Q)
+        );
+        assert_eq!(
+            reloaded.turbo_gamepad_binding(PadPort::B, Button::B),
+            Some(gilrs::Button::RightTrigger2)
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn turbo_bindings_share_the_normal_conflict_namespace() {
+        let mut config = InputConfig::default();
+        let normal_a = BindingTarget::new(PadPort::A, Button::A);
+        let turbo_a = BindingTarget::turbo(PadPort::A, Button::A);
+        let turbo_b = BindingTarget::turbo(PadPort::A, Button::B);
+
+        assert_eq!(
+            config.capture_key(normal_a, Key::Q),
+            CaptureResult::Assigned
+        );
+        assert_eq!(
+            config.capture_key(turbo_b, Key::Q),
+            CaptureResult::Conflict(normal_a),
+            "a turbo cell cannot steal a normal key"
+        );
+        assert_eq!(
+            config.capture_key(turbo_a, Key::Q),
+            CaptureResult::Conflict(normal_a),
+            "the same key on the same NES button is still a different cell"
+        );
+        assert_eq!(config.capture_key(turbo_a, Key::K), CaptureResult::Assigned);
+        assert_eq!(
+            config.keyboard_owner(Key::K),
+            Some(turbo_a),
+            "the owner carries the Turbo flag"
+        );
+
+        assert_eq!(
+            config.capture_gamepad(normal_a, gilrs::Button::South),
+            CaptureResult::Assigned
+        );
+        assert_eq!(
+            config.capture_gamepad(turbo_b, gilrs::Button::South),
+            CaptureResult::Conflict(normal_a)
+        );
+        assert_eq!(
+            config.capture_gamepad(
+                BindingTarget::turbo(PadPort::B, Button::A),
+                gilrs::Button::North
+            ),
+            CaptureResult::Assigned,
+            "gamepad conflicts stay per port"
+        );
+    }
+
+    #[test]
+    fn sanitize_keeps_normal_bindings_over_turbo_duplicates() {
+        let store = write_store(
+            "turbo_duplicates",
+            r#"{"version": 3, "ports": [
+                {"keyboard": ["Z", null, null, null, null, null, null, null],
+                 "gamepad": ["South", null, null, null, null, null, null, null],
+                 "turbo": [{"keyboard": "Z", "gamepad": "South"},
+                           {"keyboard": "X", "gamepad": "East"}]},
+                {"keyboard": [], "gamepad": [],
+                 "turbo": [{"keyboard": "Escape", "gamepad": null}, {}]}
+            ]}"#,
+        );
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.turbo_keyboard_binding(PadPort::A, Button::A), None);
+        assert_eq!(config.turbo_gamepad_binding(PadPort::A, Button::A), None);
+        assert_eq!(
+            config.turbo_keyboard_binding(PadPort::A, Button::B),
+            Some(Key::X)
+        );
+        assert_eq!(
+            config.turbo_gamepad_binding(PadPort::A, Button::B),
+            Some(gilrs::Button::East)
+        );
+        assert_eq!(
+            config.turbo_keyboard_binding(PadPort::B, Button::A),
+            None,
+            "Escape stays reserved"
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_turbo_latch_fires_three_frames_on_and_three_off() {
+        let mut turbo = TurboState::default();
+        turbo.toggle(PadPort::A, Button::A);
+
+        assert_eq!(turbo.status_suffix().as_deref(), Some(" | Turbo: P1 A"));
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)]
+        );
+        assert!(turbo.step_frame().is_empty(), "second ON frame");
+        assert!(turbo.step_frame().is_empty(), "third ON frame");
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)]
+        );
+        assert!(turbo.step_frame().is_empty(), "second OFF frame");
+        assert!(turbo.step_frame().is_empty(), "third OFF frame");
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)],
+            "the six-frame period repeats"
+        );
+
+        turbo.toggle(PadPort::A, Button::A);
+        assert_eq!(turbo.status_suffix(), None);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)]
+        );
+    }
+
+    #[test]
+    fn a_normal_press_clears_the_latch_without_dropping_the_button() {
+        let mut turbo = TurboState::default();
+        turbo.toggle(PadPort::A, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)]
+        );
+
+        turbo.press(PadPort::A, Button::A);
+
+        assert_eq!(turbo.status_suffix(), None, "the latch is released");
+        assert!(
+            turbo.step_frame().is_empty(),
+            "the normal press keeps the button held"
+        );
+
+        turbo.release(PadPort::A, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)]
+        );
+    }
+
+    #[test]
+    fn a_turbo_press_is_ignored_while_the_normal_button_is_held() {
+        let mut turbo = TurboState::default();
+        turbo.press(PadPort::A, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)]
+        );
+
+        turbo.toggle(PadPort::A, Button::A);
+
+        assert_eq!(turbo.status_suffix(), None);
+        turbo.release(PadPort::A, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)]
+        );
+    }
+
+    #[test]
+    fn normal_holds_from_two_sources_are_counted() {
+        let mut turbo = TurboState::default();
+        turbo.press(PadPort::A, Button::B);
+        turbo.press(PadPort::A, Button::B);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::B)]
+        );
+
+        turbo.release(PadPort::A, Button::B);
+        assert!(turbo.step_frame().is_empty(), "one source still holds");
+
+        turbo.release(PadPort::A, Button::B);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::B)]
+        );
+    }
+
+    #[test]
+    fn clear_all_releases_latched_buttons() {
+        let mut turbo = TurboState::default();
+        turbo.toggle(PadPort::B, Button::B);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::B, Button::B)]
+        );
+
+        assert_eq!(
+            turbo.clear_all(),
+            vec![PadEdge::Release(PadPort::B, Button::B)]
+        );
+        assert!(!turbo.any_active());
+        assert!(turbo.step_frame().is_empty());
+    }
+
+    #[test]
+    fn status_suffix_lists_latches_in_port_then_button_order() {
+        let mut turbo = TurboState::default();
+        turbo.toggle(PadPort::B, Button::B);
+        turbo.toggle(PadPort::A, Button::B);
+        turbo.toggle(PadPort::A, Button::A);
+
+        assert_eq!(
+            turbo.status_suffix().as_deref(),
+            Some(" | Turbo: P1 A, P1 B, P2 B")
+        );
+    }
+
+    #[test]
+    fn turbo_ignores_buttons_other_than_a_and_b() {
+        let mut turbo = TurboState::default();
+
+        turbo.toggle(PadPort::A, Button::Up);
+        turbo.press(PadPort::A, Button::Up);
+
+        assert_eq!(turbo.status_suffix(), None);
+        assert!(turbo.step_frame().is_empty());
     }
 }
