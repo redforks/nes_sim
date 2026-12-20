@@ -14,8 +14,9 @@ use eframe::egui::Key;
 use nes_core::nes::controller::Button;
 use serde::{Deserialize, Serialize};
 
-/// Schema version written by this build. Version 1 files are migrated on
-/// load; any other version is treated as unreadable and replaced by defaults.
+/// Schema version written by this build. Older files (versions 1 and 2) are
+/// migrated on load; any other version is treated as unreadable and replaced
+/// by defaults.
 pub(crate) const INPUT_CONFIG_VERSION: u32 = 3;
 
 /// File name under the app config dir, beside the Recent ROMs list.
@@ -1064,7 +1065,7 @@ mod turbo_slots {
 
     use super::{TurboBinding, gamepad_button_from_name, gamepad_button_name};
 
-    #[derive(Serialize, Deserialize, Default)]
+    #[derive(Serialize, Default)]
     struct PersistedTurbo {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keyboard: Option<String>,
@@ -2597,6 +2598,25 @@ mod tests {
         );
         assert!(!turbo.any_active());
         assert!(turbo.step_frame().is_empty());
+    }
+
+    #[test]
+    fn a_cleared_latch_does_not_reemit_its_release() {
+        let mut turbo = TurboState::default();
+        turbo.toggle(PadPort::A, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)]
+        );
+
+        assert_eq!(
+            turbo.clear_all(),
+            vec![PadEdge::Release(PadPort::A, Button::A)]
+        );
+        assert!(
+            turbo.step_frame().is_empty(),
+            "the clear's release must be forwarded, not replayed through the resolver"
+        );
     }
 
     #[test]
