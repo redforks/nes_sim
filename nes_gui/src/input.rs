@@ -1,5 +1,6 @@
-//! The front end's input mapping: per-[`PadPort`] keyboard bindings, their
-//! defaults, JSON persistence and pure key-edge translation.
+//! The front end's input mapping: per-[`PadPort`] keyboard and gamepad
+//! bindings, Pad Pins, their defaults, JSON persistence and pure edge
+//! translation.
 //!
 //! The model is deliberately free of window and device state so the mapping
 //! rules (defaults, sanitizing, lookup, repeat suppression) are unit-tested
@@ -13,9 +14,9 @@ use eframe::egui::Key;
 use nes_core::nes::controller::Button;
 use serde::{Deserialize, Serialize};
 
-/// Schema version written by this build. A file with any other version is
-/// treated as unreadable and replaced by defaults.
-pub(crate) const INPUT_CONFIG_VERSION: u32 = 1;
+/// Schema version written by this build. Version 1 files are migrated on
+/// load; any other version is treated as unreadable and replaced by defaults.
+pub(crate) const INPUT_CONFIG_VERSION: u32 = 2;
 
 /// File name under the app config dir, beside the Recent ROMs list.
 const INPUT_CONFIG_FILE: &str = "input.json";
@@ -196,17 +197,25 @@ pub(crate) enum PadStatus<'a> {
     Unavailable(&'a str),
     /// A pad is connected on this port.
     Connected(&'a str),
+    /// The port is pinned to a pad that is not connected.
+    WaitingFor(&'a str),
     /// The subsystem works but this port has no pad.
     Waiting,
 }
 
 /// Describe one port's pad slot: an initialization failure outranks a
-/// missing pad, and a connected pad's name is shown as-is.
-pub(crate) fn pad_status<'a>(name: Option<&'a str>, error: Option<&'a str>) -> PadStatus<'a> {
-    match (error, name) {
-        (Some(error), _) => PadStatus::Unavailable(error),
-        (None, Some(name)) => PadStatus::Connected(name),
-        (None, None) => PadStatus::Waiting,
+/// missing pad, a connected pad's name is shown as-is, and an absent pinned
+/// pad is named so the wait is explicit.
+pub(crate) fn pad_status<'a>(
+    name: Option<&'a str>,
+    error: Option<&'a str>,
+    pinned: Option<&'a str>,
+) -> PadStatus<'a> {
+    match (error, name, pinned) {
+        (Some(error), _, _) => PadStatus::Unavailable(error),
+        (None, Some(name), _) => PadStatus::Connected(name),
+        (None, None, Some(name)) => PadStatus::WaitingFor(name),
+        (None, None, None) => PadStatus::Waiting,
     }
 }
 
@@ -252,6 +261,42 @@ pub(crate) fn changed_edges(
     edges
 }
 
+/// A gamepad's stable identity: the 16-byte UUID `gilrs` reports. Pins key on
+/// this, never on the display name, so reconnecting a pad returns it to its
+/// port even when two pads share a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PadUuid([u8; 16]);
+
+impl PadUuid {
+    pub(crate) fn new(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// Lowercase hex, the persisted form.
+    pub(crate) fn to_hex(self) -> String {
+        self.0.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn from_hex(text: &str) -> Option<Self> {
+        if text.len() != 32 {
+            return None;
+        }
+        let mut bytes = [0u8; 16];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
+        }
+        Some(Self(bytes))
+    }
+}
+
+/// A persisted reservation of one **Pad Port** for one gamepad. The UUID is
+/// the identity; the name is only the label shown while the pad is absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PadPin {
+    pub(crate) uuid: PadUuid,
+    pub(crate) name: String,
+}
+
 /// One port's bindings: eight keyboard slots indexed by [`BUTTONS`] order.
 ///
 /// #260 adds the gamepad slots beside `keyboard`; keeping the profile a
@@ -263,6 +308,9 @@ pub(crate) struct PortProfile {
     pub(crate) keyboard: [Option<Key>; 8],
     #[serde(default = "default_gamepad_slots", with = "gamepad_slots")]
     pub(crate) gamepad: [Option<gilrs::Button>; 8],
+    /// Pad Pin: the gamepad reserved for this port, if any.
+    #[serde(default, with = "pin_slot")]
+    pub(crate) pin: Option<PadPin>,
 }
 
 impl Default for PortProfile {
@@ -270,6 +318,7 @@ impl Default for PortProfile {
         Self {
             keyboard: [None; 8],
             gamepad: default_gamepad_slots(),
+            pin: None,
         }
     }
 }
@@ -392,6 +441,26 @@ impl InputConfig {
                     }
                 }
             }
+            Ok(probe) if probe.version == 1 => {
+                // Version 2 added Pad Pins; every version 1 field still parses
+                // into the current shape, and a missing pin defaults to
+                // Automatic.
+                match serde_json::from_str::<Self>(body) {
+                    Ok(mut config) => {
+                        config.version = INPUT_CONFIG_VERSION;
+                        config.store = Some(store);
+                        config.sanitize();
+                        config
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "cannot migrate input config {} ({error}); using defaults",
+                            store.display()
+                        );
+                        Self::defaults_at(store)
+                    }
+                }
+            }
             Ok(probe) => {
                 log::warn!(
                     "unsupported input config version {} in {}; using defaults",
@@ -424,6 +493,7 @@ impl InputConfig {
     /// never make one key press two controllers.
     pub(crate) fn sanitize(&mut self) {
         let mut seen = std::collections::HashSet::new();
+        let mut seen_pins = std::collections::HashSet::new();
         for profile in &mut self.ports {
             for slot in &mut profile.keyboard {
                 if *slot == Some(Key::Escape) {
@@ -443,7 +513,78 @@ impl InputConfig {
                     *slot = None;
                 }
             }
+            if profile
+                .pin
+                .as_ref()
+                .is_some_and(|pin| !seen_pins.insert(pin.uuid))
+            {
+                profile.pin = None;
+            }
         }
+    }
+
+    /// The pad pinned to `port`, if any.
+    pub(crate) fn pin(&self, port: PadPort) -> Option<&PadPin> {
+        self.ports[port.index()].pin.as_ref()
+    }
+
+    /// The port that already pins `uuid`, if any.
+    pub(crate) fn pin_owner(&self, uuid: PadUuid) -> Option<PadPort> {
+        PadPort::ALL
+            .into_iter()
+            .find(|port| self.pin(*port).is_some_and(|pin| pin.uuid == uuid))
+    }
+
+    /// Pin a pad to one port (or clear it with `None`) and persist. A pad may
+    /// be pinned to only one port: the owning port is returned and nothing
+    /// changes when another port already has it.
+    pub(crate) fn set_pin(&mut self, port: PadPort, pin: Option<PadPin>) -> Result<(), PadPort> {
+        if let Some(pin) = &pin
+            && let Some(owner) = self.pin_owner(pin.uuid)
+            && owner != port
+        {
+            return Err(owner);
+        }
+        self.ports[port.index()].pin = pin;
+        self.save();
+        Ok(())
+    }
+
+    /// Assign connected pads to ports: a pinned pad takes its port even when it
+    /// is not first in connection order, a pinned port with no matching pad
+    /// stays reserved, and the remaining pads fill the remaining ports in
+    /// connection order. The result indexes into `connected`.
+    pub(crate) fn pad_assignment(
+        &self,
+        connected: &[PadUuid],
+    ) -> [Option<usize>; PadPort::ALL.len()] {
+        let mut assignment = [None; PadPort::ALL.len()];
+        let mut reserved = [false; PadPort::ALL.len()];
+        let mut used = vec![false; connected.len()];
+        let mut pinned = std::collections::HashSet::new();
+        for port in PadPort::ALL {
+            let Some(pin) = self.pin(port) else {
+                continue;
+            };
+            if !pinned.insert(pin.uuid) {
+                continue;
+            }
+            reserved[port.index()] = true;
+            if let Some(index) = connected.iter().position(|uuid| *uuid == pin.uuid) {
+                assignment[port.index()] = Some(index);
+                used[index] = true;
+            }
+        }
+        for port in PadPort::ALL {
+            if reserved[port.index()] {
+                continue;
+            }
+            if let Some(index) = used.iter().position(|used| !*used) {
+                assignment[port.index()] = Some(index);
+                used[index] = true;
+            }
+        }
+        assignment
     }
 
     /// The NES button `button` drives on `port`, if any.
@@ -722,6 +863,56 @@ mod gamepad_slots {
     }
 }
 
+/// Lenient Pad Pin encoding: an object with a hex `uuid` and a display
+/// `name`. A malformed entry degrades to Automatic instead of failing the
+/// whole config file.
+mod pin_slot {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{PadPin, PadUuid};
+
+    #[derive(Serialize, Deserialize)]
+    struct PersistedPin {
+        uuid: String,
+        #[serde(default)]
+        name: String,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        pin: &Option<PadPin>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        pin.as_ref()
+            .map(|pin| PersistedPin {
+                uuid: pin.uuid.to_hex(),
+                name: pin.name.clone(),
+            })
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<PadPin>, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let Some(object) = value.as_object() else {
+            return Ok(None);
+        };
+        let Some(uuid) = object
+            .get("uuid")
+            .and_then(|uuid| uuid.as_str())
+            .and_then(PadUuid::from_hex)
+        else {
+            return Ok(None);
+        };
+        let name = object
+            .get("name")
+            .and_then(|name| name.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        Ok(Some(PadPin { uuid, name }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,6 +1019,115 @@ mod tests {
             reloaded.gamepad_button(PadPort::B, gilrs::Button::West),
             Some(Button::A)
         );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn pad_pins_round_trip_through_the_store() {
+        let store = temp_store("pin_roundtrip");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        let uuid = PadUuid::new([0xab; 16]);
+
+        assert_eq!(config.pin(PadPort::A), None, "automatic by default");
+        assert_eq!(
+            config.set_pin(
+                PadPort::A,
+                Some(PadPin {
+                    uuid,
+                    name: "Pad A".to_owned(),
+                })
+            ),
+            Ok(())
+        );
+
+        let reloaded = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(reloaded.pin(PadPort::A).map(|pin| pin.uuid), Some(uuid));
+        assert_eq!(
+            reloaded.pin(PadPort::A).map(|pin| pin.name.as_str()),
+            Some("Pad A")
+        );
+        assert_eq!(reloaded.pin(PadPort::B), None);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_version_one_file_migrates_its_bindings_and_defaults_pins_to_automatic() {
+        let store = write_store(
+            "migrate_pins",
+            r#"{"version": 1, "ports": [
+                {"keyboard": ["Z", null, null, null, null, null, null, null],
+                 "gamepad": ["South", null, null, null, null, null, null, null]},
+                {"keyboard": [], "gamepad": []}
+            ]}"#,
+        );
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.version, INPUT_CONFIG_VERSION);
+        assert_eq!(config.pin(PadPort::A), None);
+        assert_eq!(config.pin(PadPort::B), None);
+        assert_eq!(config.keyboard_button(PadPort::A, Key::Z), Some(Button::A));
+        assert_eq!(
+            config.gamepad_button(PadPort::A, gilrs::Button::South),
+            Some(Button::A)
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn the_same_pad_pinned_to_both_ports_is_cleared_from_the_second() {
+        let uuid = PadUuid::new([0xab; 16]).to_hex();
+        let store = write_store(
+            "pin_duplicate",
+            &format!(
+                r#"{{"version": 2, "ports": [
+                    {{"pin": {{"uuid": "{uuid}", "name": "Pad"}}}},
+                    {{"pin": {{"uuid": "{uuid}", "name": "Pad"}}}}
+                ]}}"#
+            ),
+        );
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(
+            config.pin(PadPort::A).map(|pin| pin.uuid),
+            Some(PadUuid::new([0xab; 16]))
+        );
+        assert_eq!(config.pin(PadPort::B), None, "first port keeps the pin");
+        cleanup(&store);
+    }
+
+    #[test]
+    fn pinning_a_pad_owned_by_another_port_is_refused() {
+        let store = temp_store("pin_conflict");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        let pin = PadPin {
+            uuid: PadUuid::new([0xcd; 16]),
+            name: "Pad".to_owned(),
+        };
+
+        assert_eq!(config.set_pin(PadPort::A, Some(pin.clone())), Ok(()));
+        assert_eq!(config.set_pin(PadPort::B, Some(pin)), Err(PadPort::A));
+
+        assert_eq!(config.pin(PadPort::B), None);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn an_invalid_pin_entry_loads_as_automatic() {
+        let store = write_store(
+            "invalid_pin",
+            r#"{"version": 2, "ports": [
+                {"pin": {"uuid": "not-hex", "name": "Bad"}},
+                {"pin": 42}
+            ]}"#,
+        );
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.pin(PadPort::A), None);
+        assert_eq!(config.pin(PadPort::B), None);
         cleanup(&store);
     }
 
@@ -1003,16 +1303,98 @@ mod tests {
 
     #[test]
     fn pad_status_prefers_the_initialization_error_over_a_missing_pad() {
-        assert_eq!(pad_status(None, None), PadStatus::Waiting);
-        assert_eq!(pad_status(Some("Pad"), None), PadStatus::Connected("Pad"));
+        assert_eq!(pad_status(None, None, None), PadStatus::Waiting);
         assert_eq!(
-            pad_status(None, Some("no device")),
+            pad_status(Some("Pad"), None, None),
+            PadStatus::Connected("Pad")
+        );
+        assert_eq!(
+            pad_status(None, Some("no device"), None),
             PadStatus::Unavailable("no device")
         );
         assert_eq!(
-            pad_status(Some("Pad"), Some("no device")),
+            pad_status(Some("Pad"), Some("no device"), None),
             PadStatus::Unavailable("no device"),
             "the failure reason is distinct from a padless system"
+        );
+    }
+
+    #[test]
+    fn pad_status_names_the_pinned_pad_while_it_is_absent() {
+        assert_eq!(
+            pad_status(None, None, Some("Pinned Pad")),
+            PadStatus::WaitingFor("Pinned Pad")
+        );
+        assert_eq!(
+            pad_status(Some("Live Pad"), None, Some("Pinned Pad")),
+            PadStatus::Connected("Live Pad"),
+            "a connected pad wins over the pin label"
+        );
+        assert_eq!(
+            pad_status(None, Some("no device"), Some("Pinned Pad")),
+            PadStatus::Unavailable("no device"),
+        );
+    }
+
+    #[test]
+    fn pad_assignment_follows_pins_then_connection_order() {
+        let a = PadUuid::new([0x0a; 16]);
+        let b = PadUuid::new([0x0b; 16]);
+        let absent = PadUuid::new([0xff; 16]);
+        let mut config = InputConfig::default();
+
+        assert_eq!(config.pad_assignment(&[a, b]), [Some(0), Some(1)]);
+        assert_eq!(config.pad_assignment(&[a]), [Some(0), None]);
+
+        config
+            .set_pin(
+                PadPort::A,
+                Some(PadPin {
+                    uuid: b,
+                    name: "B".to_owned(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            config.pad_assignment(&[a, b]),
+            [Some(1), Some(0)],
+            "the pinned pad takes A even when it connected second"
+        );
+
+        config
+            .set_pin(
+                PadPort::A,
+                Some(PadPin {
+                    uuid: absent,
+                    name: "Gone".to_owned(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            config.pad_assignment(&[a, b]),
+            [None, Some(0)],
+            "A stays reserved for the absent pin; B takes the first pad"
+        );
+    }
+
+    #[test]
+    fn a_duplicate_pin_does_not_reserve_the_second_port() {
+        let a = PadUuid::new([0x0a; 16]);
+        let b = PadUuid::new([0x0b; 16]);
+        let mut config = InputConfig::default();
+        config.ports[PadPort::A.index()].pin = Some(PadPin {
+            uuid: a,
+            name: "A".to_owned(),
+        });
+        config.ports[PadPort::B.index()].pin = Some(PadPin {
+            uuid: a,
+            name: "A again".to_owned(),
+        });
+
+        assert_eq!(
+            config.pad_assignment(&[a, b]),
+            [Some(0), Some(1)],
+            "the second port falls back to connection order"
         );
     }
 
