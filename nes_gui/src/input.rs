@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 
+use eframe::egui;
 use eframe::egui::Key;
 use nes_core::nes::controller::Button;
 use serde::{Deserialize, Serialize};
@@ -98,6 +99,64 @@ impl PadPort {
             Self::B => 1,
         }
     }
+
+    /// The controller number shown to the user (1 or 2).
+    pub(crate) fn number(self) -> usize {
+        self.index() + 1
+    }
+}
+
+/// The user-facing name of an NES button, in canonical order.
+pub(crate) fn button_name(button: Button) -> &'static str {
+    match button {
+        Button::A => "A",
+        Button::B => "B",
+        Button::Select => "Select",
+        Button::Start => "Start",
+        Button::Up => "Up",
+        Button::Down => "Down",
+        Button::Left => "Left",
+        Button::Right => "Right",
+    }
+}
+
+/// One cell a capture can bind: a NES button on a port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BindingTarget {
+    pub(crate) port: PadPort,
+    pub(crate) button: Button,
+}
+
+impl BindingTarget {
+    pub(crate) fn new(port: PadPort, button: Button) -> Self {
+        Self { port, button }
+    }
+}
+
+/// What one captured key did to the mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureResult {
+    /// The key now drives the target (already did, or was just bound).
+    Assigned,
+    /// `Escape`: nothing changed.
+    Cancelled,
+    /// Another cell already owns the key; nothing changed.
+    Conflict(BindingTarget),
+}
+
+/// The first non-repeat key press in `events`: the one a capture consumes.
+/// Releases and OS key repeats are ignored, so holding a key does not
+/// retrigger a capture.
+pub(crate) fn captured_key(events: &[egui::Event]) -> Option<Key> {
+    events.iter().find_map(|event| match event {
+        egui::Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            ..
+        } => Some(*key),
+        _ => None,
+    })
 }
 
 /// The slot index of `button` in [`BUTTONS`] order.
@@ -408,19 +467,51 @@ impl InputConfig {
         edges
     }
 
+    /// The key bound to one button, if any.
+    pub(crate) fn keyboard_binding(&self, port: PadPort, button: Button) -> Option<Key> {
+        self.ports[port.index()].keyboard[button_index(button)]
+    }
+
+    /// The port and NES button that already own `key`, across both ports: a
+    /// keyboard key may drive only one controller.
+    pub(crate) fn keyboard_owner(&self, key: Key) -> Option<BindingTarget> {
+        PadPort::ALL.into_iter().find_map(|port| {
+            self.keyboard_button(port, key)
+                .map(|button| BindingTarget::new(port, button))
+        })
+    }
+
     /// Bind `key` (or unbind with `None`) to one button and persist.
-    // The input window (#261) is the first caller; the model ships before
-    // its UI.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_keyboard(&mut self, port: PadPort, button: Button, key: Option<Key>) {
         self.ports[port.index()].keyboard[button_index(button)] = key;
         self.save();
     }
 
     /// Unbind one button and persist.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn clear_keyboard(&mut self, port: PadPort, button: Button) {
         self.set_keyboard(port, button, None);
+    }
+
+    /// Resolve one captured key: `Escape` cancels, a key owned by another
+    /// cell is refused, and anything else binds and persists.
+    pub(crate) fn capture_key(&mut self, target: BindingTarget, key: Key) -> CaptureResult {
+        if key == Key::Escape {
+            return CaptureResult::Cancelled;
+        }
+        if let Some(owner) = self.keyboard_owner(key) {
+            if owner != target {
+                return CaptureResult::Conflict(owner);
+            }
+            return CaptureResult::Assigned;
+        }
+        self.set_keyboard(target.port, target.button, Some(key));
+        CaptureResult::Assigned
+    }
+
+    /// Restore the documented defaults for both ports and persist them.
+    pub(crate) fn reset_defaults(&mut self) {
+        self.ports = Self::default().ports;
+        self.save();
     }
 
     /// Write the mapping back. Failures are logged, not surfaced: the
@@ -1016,5 +1107,148 @@ mod tests {
         ] {
             assert_eq!(Key::from_name(key.name()), Some(key), "key {key:?}");
         }
+    }
+
+    fn key_event(key: Key, pressed: bool, repeat: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    #[test]
+    fn capture_consumes_the_first_non_repeat_press_only() {
+        let events = [
+            key_event(Key::A, false, false),
+            key_event(Key::B, true, true),
+            key_event(Key::C, true, false),
+            key_event(Key::D, true, false),
+        ];
+
+        assert_eq!(captured_key(&events), Some(Key::C));
+        assert_eq!(captured_key(&[]), None);
+        assert_eq!(
+            captured_key(&[key_event(Key::B, true, true)]),
+            None,
+            "a repeat is not a new capture"
+        );
+    }
+
+    #[test]
+    fn capture_escape_cancels_without_changing_the_mapping() {
+        let mut config = InputConfig::default();
+        let target = BindingTarget::new(PadPort::B, Button::B);
+
+        assert_eq!(
+            config.capture_key(target, Key::Escape),
+            CaptureResult::Cancelled
+        );
+        assert_eq!(config.keyboard_binding(PadPort::B, Button::B), None);
+        assert_eq!(config.keyboard_binding(PadPort::A, Button::A), Some(Key::Z));
+    }
+
+    #[test]
+    fn capture_assigns_and_persists_a_free_key() {
+        let store = temp_store("capture");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        let target = BindingTarget::new(PadPort::B, Button::Start);
+
+        assert_eq!(config.capture_key(target, Key::K), CaptureResult::Assigned);
+        assert_eq!(
+            config.keyboard_binding(PadPort::B, Button::Start),
+            Some(Key::K)
+        );
+        assert_eq!(
+            InputConfig::load_from(Some(store.clone())).keyboard_binding(PadPort::B, Button::Start),
+            Some(Key::K)
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn capture_refuses_a_key_owned_by_another_button_in_the_same_port() {
+        let mut config = InputConfig::default();
+        let target = BindingTarget::new(PadPort::A, Button::B);
+
+        assert_eq!(
+            config.capture_key(target, Key::Z),
+            CaptureResult::Conflict(BindingTarget::new(PadPort::A, Button::A))
+        );
+        assert_eq!(
+            config.keyboard_binding(PadPort::A, Button::B),
+            Some(Key::X),
+            "the target keeps its old binding"
+        );
+    }
+
+    #[test]
+    fn capture_refuses_a_key_owned_by_the_other_port() {
+        let mut config = InputConfig::default();
+        config.ports[PadPort::B.index()].keyboard[button_index(Button::Down)] = Some(Key::K);
+        let target = BindingTarget::new(PadPort::A, Button::Up);
+
+        assert_eq!(
+            config.capture_key(target, Key::K),
+            CaptureResult::Conflict(BindingTarget::new(PadPort::B, Button::Down))
+        );
+        assert_eq!(
+            config.keyboard_binding(PadPort::A, Button::Up),
+            Some(Key::ArrowUp),
+            "the target keeps its old binding"
+        );
+        assert_eq!(
+            config.keyboard_binding(PadPort::B, Button::Down),
+            Some(Key::K),
+            "the owner keeps its binding"
+        );
+    }
+
+    #[test]
+    fn capture_of_the_key_already_on_the_target_is_a_no_op_success() {
+        let mut config = InputConfig::default();
+        let target = BindingTarget::new(PadPort::A, Button::A);
+
+        assert_eq!(config.capture_key(target, Key::Z), CaptureResult::Assigned);
+        assert_eq!(config.keyboard_binding(PadPort::A, Button::A), Some(Key::Z));
+    }
+
+    #[test]
+    fn clear_unbinds_only_the_named_cell_and_persists() {
+        let store = temp_store("clear");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+
+        config.clear_keyboard(PadPort::A, Button::A);
+
+        assert_eq!(config.keyboard_binding(PadPort::A, Button::A), None);
+        assert_eq!(config.keyboard_binding(PadPort::A, Button::B), Some(Key::X));
+        let reloaded = InputConfig::load_from(Some(store.clone()));
+        assert_eq!(reloaded.keyboard_binding(PadPort::A, Button::A), None);
+        assert_eq!(
+            reloaded.keyboard_binding(PadPort::A, Button::B),
+            Some(Key::X)
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn reset_defaults_restores_both_ports_and_persists() {
+        let store = temp_store("reset");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        config.clear_keyboard(PadPort::A, Button::A);
+        config.set_keyboard(PadPort::B, Button::Start, Some(Key::K));
+
+        config.reset_defaults();
+
+        assert_eq!(config, InputConfig::default());
+        assert_eq!(config.keyboard_binding(PadPort::A, Button::A), Some(Key::Z));
+        assert_eq!(config.keyboard_binding(PadPort::B, Button::Start), None);
+        assert_eq!(
+            InputConfig::load_from(Some(store.clone())),
+            InputConfig::default()
+        );
+        cleanup(&store);
     }
 }

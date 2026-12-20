@@ -17,10 +17,15 @@ use eframe::egui::{
     Ui, ViewportCommand,
 };
 use nes_audio::{AudioOutput, CpalAudioSink};
-use nes_core::{EmptyPlugin, ExecuteResult, ines::INesFile, nes::NesMcu, nes_machine::NesMachine};
+use nes_core::{
+    EmptyPlugin, ExecuteResult, ines::INesFile, nes::NesMcu, nes::controller::Button,
+    nes_machine::NesMachine,
+};
 
 use gamepad::Gamepads;
-use input::{InputConfig, PadEdge, PadPort};
+use input::{
+    BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPort, button_name, captured_key,
+};
 use recent::RecentRoms;
 
 /// Width of the NES visible frame in pixels.
@@ -401,6 +406,12 @@ pub struct NesGuiApp {
     pacer: FramePacer,
     /// Per-port keyboard mapping, persisted beside the Recent ROMs list.
     input: InputConfig,
+    /// Config > Input... is showing; emulation pauses and input is suppressed.
+    input_window_open: bool,
+    /// The cell waiting for the next key, if a capture is armed.
+    capture: Option<BindingTarget>,
+    /// Why the last capture was refused, shown beside its cell.
+    capture_notice: Option<(BindingTarget, String)>,
     /// Physical pads on the two controller ports; `None` when gilrs cannot
     /// initialize, which leaves keyboard input working.
     gamepads: Option<Gamepads>,
@@ -416,6 +427,9 @@ impl NesGuiApp {
             audio: GuiAudio::new(),
             pacer: FramePacer::new(Instant::now()),
             input: InputConfig::load(),
+            input_window_open: false,
+            capture: None,
+            capture_notice: None,
             gamepads: Gamepads::open(),
         }
     }
@@ -497,6 +511,15 @@ impl NesGuiApp {
                         ui.ctx().send_viewport_cmd(ViewportCommand::Close);
                     }
                 });
+
+                ui.menu_button("Config", |ui| {
+                    if ui.button("Input...").clicked() {
+                        self.input_window_open = true;
+                        self.capture = None;
+                        self.capture_notice = None;
+                        ui.close();
+                    }
+                });
             });
         });
     }
@@ -515,30 +538,156 @@ impl NesGuiApp {
             }
         });
     }
+
+    /// Feed one key event to the armed capture. Only called on a pass that
+    /// started with the window open, so the key that opened it is not eaten.
+    fn handle_capture(&mut self, ui: &Ui) {
+        let Some(target) = self.capture else {
+            return;
+        };
+        let Some(key) = ui.input(|state| captured_key(&state.events)) else {
+            return;
+        };
+        match self.input.capture_key(target, key) {
+            CaptureResult::Assigned | CaptureResult::Cancelled => {
+                self.capture = None;
+                self.capture_notice = None;
+            }
+            CaptureResult::Conflict(owner) => {
+                self.capture_notice = Some((
+                    target,
+                    format!(
+                        "{} is already bound to Controller {} {}.",
+                        key.name(),
+                        owner.port.number(),
+                        button_name(owner.button)
+                    ),
+                ));
+            }
+        }
+    }
+
+    /// The Config > Input... window: one section per controller, one row per
+    /// NES button. Each row keeps its gamepad cell beside the keyboard cell
+    /// (gamepad editing arrives with #262).
+    fn show_input_window(&mut self, ui: &mut Ui) {
+        let mut open = self.input_window_open;
+        let mut close_requested = false;
+        egui::Window::new("Input")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ui.ctx(), |ui| {
+                for port in PadPort::ALL {
+                    ui.heading(format!("Controller {}", port.number()));
+                    for button in BUTTONS {
+                        self.keyboard_row(ui, port, button);
+                    }
+                    ui.separator();
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Reset Defaults").clicked() {
+                        self.input.reset_defaults();
+                        self.capture = None;
+                        self.capture_notice = None;
+                    }
+                    if ui.button("Close").clicked() {
+                        close_requested = true;
+                    }
+                });
+            });
+        if close_requested {
+            open = false;
+        }
+        self.input_window_open = open;
+    }
+
+    /// One NES button's row: name, keyboard cell, Clear.
+    fn keyboard_row(&mut self, ui: &mut Ui, port: PadPort, button: Button) {
+        let target = BindingTarget::new(port, button);
+        ui.horizontal(|ui| {
+            ui.add_sized([64.0, 20.0], egui::Label::new(button_name(button)));
+            let armed = self.capture == Some(target);
+            let cell = if armed {
+                "Press a key... (Esc cancels)".to_owned()
+            } else {
+                self.input
+                    .keyboard_binding(port, button)
+                    .map_or_else(|| "Unbound".to_owned(), |key| key.name().to_owned())
+            };
+            if ui.selectable_label(armed, cell).clicked() {
+                self.capture = Some(target);
+                self.capture_notice = None;
+            }
+            if ui.small_button("Clear").clicked() {
+                self.input.clear_keyboard(port, button);
+                if armed {
+                    self.capture = None;
+                }
+                self.capture_notice = None;
+            }
+            if let Some((notice_target, message)) = &self.capture_notice
+                && *notice_target == target
+            {
+                ui.colored_label(Color32::RED, message);
+            }
+        });
+    }
 }
 
 impl App for NesGuiApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // Capture only feeds from a pass that started with the window open:
+        // the click/key that opened it must not also arm or bind a cell.
+        let input_was_open = self.input_window_open;
         self.show_menu(ui);
 
-        // Keyboard edges land before the machine steps.
-        self.load.forward_pad_edges(key_edges(ui, &self.input));
+        if input_was_open {
+            self.handle_capture(ui);
+        }
+        if self.input_window_open {
+            self.show_input_window(ui);
+        }
 
-        // Poll pads once per pass while a machine is loaded: the adapter owns
-        // hotplug, held-state diffing and disconnect releases.
-        if matches!(self.load, LoadState::Running { .. })
+        let input_open = self.input_window_open;
+        if input_open {
+            // Continuous repaint keeps a gamepad/key capture responsive.
+            ui.ctx().request_repaint();
+        } else if input_was_open {
+            // Closing resumes: re-arm pacing so the paused span is not
+            // replayed as a catch-up burst, and drop the capture state.
+            self.pacer = FramePacer::new(Instant::now());
+            self.capture = None;
+            self.capture_notice = None;
+        }
+
+        // Poll pads once per pass while a machine is loaded or the input
+        // window is open (capture needs fresh pad state). Held-state diffing,
+        // hotplug and disconnect releases all happen in the adapter; while the
+        // window is open its edges are generated but suppressed with all other
+        // emulator input.
+        if (input_open || matches!(self.load, LoadState::Running { .. }))
             && let Some(gamepads) = &mut self.gamepads
         {
             let edges = gamepads.poll(&self.input);
-            self.load.forward_pad_edges(edges);
+            if !input_open {
+                self.load.forward_pad_edges(edges);
+            }
         }
 
-        // Repaints are event- and display-driven; the pacer decides how many
-        // emulated frames are actually due so audio production matches the
-        // device consuming it.
-        let now = Instant::now();
-        for _ in 0..self.pacer.steps(now) {
-            self.load.step_frame(self.audio.output_mut());
+        if !input_open {
+            // Keyboard edges land before the machine steps. While the input
+            // window is open this branch does not run, so every controller
+            // edge (and any hotkey) is suppressed.
+            self.load.forward_pad_edges(key_edges(ui, &self.input));
+
+            // Repaints are event- and display-driven; the pacer decides how many
+            // emulated frames are actually due so audio production matches the
+            // device consuming it.
+            let now = Instant::now();
+            for _ in 0..self.pacer.steps(now) {
+                self.load.step_frame(self.audio.output_mut());
+            }
         }
 
         // The status bar is drawn after stepping: a `Stop`/`Halt` result sets
@@ -550,7 +699,7 @@ impl App for NesGuiApp {
 
         self.show_frame(ui);
 
-        if self.load.wants_repaint() {
+        if self.load.wants_repaint() && !self.input_window_open {
             ui.ctx()
                 .request_repaint_after(self.pacer.time_until_next(Instant::now()));
         }
