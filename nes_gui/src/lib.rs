@@ -24,7 +24,8 @@ use nes_core::{
 
 use gamepad::Gamepads;
 use input::{
-    BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPort, button_name, captured_key,
+    BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPort, button_name,
+    captured_key, gamepad_button_name,
 };
 use recent::RecentRoms;
 
@@ -394,6 +395,20 @@ fn key_edges(ui: &Ui, input: &InputConfig) -> Vec<PadEdge> {
     })
 }
 
+/// Which kind of binding a capture is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindingKind {
+    Keyboard,
+    Gamepad,
+}
+
+/// The cell waiting for the next key or pad button, if a capture is armed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Capture {
+    target: BindingTarget,
+    kind: BindingKind,
+}
+
 /// The eframe application: menu, load slot, presentation, live audio.
 pub struct NesGuiApp {
     load: LoadState,
@@ -408,8 +423,8 @@ pub struct NesGuiApp {
     input: InputConfig,
     /// Config > Input... is showing; emulation pauses and input is suppressed.
     input_window_open: bool,
-    /// The cell waiting for the next key, if a capture is armed.
-    capture: Option<BindingTarget>,
+    /// The cell waiting for the next key or pad button, if a capture is armed.
+    capture: Option<Capture>,
     /// Why the last capture was refused, shown beside its cell.
     capture_notice: Option<(BindingTarget, String)>,
     /// Physical pads on the two controller ports; `None` when gilrs cannot
@@ -541,24 +556,63 @@ impl NesGuiApp {
 
     /// Feed one key event to the armed capture. Only called on a pass that
     /// started with the window open, so the key that opened it is not eaten.
-    fn handle_capture(&mut self, ui: &Ui) {
-        let Some(target) = self.capture else {
+    /// A gamepad capture only reacts to `Escape`; other keys belong to the
+    /// keyboard cell.
+    fn handle_key_capture(&mut self, ui: &Ui) {
+        let Some(capture) = self.capture else {
             return;
         };
         let Some(key) = ui.input(|state| captured_key(&state.events)) else {
             return;
         };
-        match self.input.capture_key(target, key) {
+        match capture.kind {
+            BindingKind::Keyboard => match self.input.capture_key(capture.target, key) {
+                CaptureResult::Assigned | CaptureResult::Cancelled => {
+                    self.capture = None;
+                    self.capture_notice = None;
+                }
+                CaptureResult::Conflict(owner) => {
+                    self.capture_notice = Some((
+                        capture.target,
+                        format!(
+                            "{} is already bound to Controller {} {}.",
+                            key.name(),
+                            owner.port.number(),
+                            button_name(owner.button)
+                        ),
+                    ));
+                }
+            },
+            BindingKind::Gamepad => {
+                if key == egui::Key::Escape {
+                    self.capture = None;
+                    self.capture_notice = None;
+                }
+            }
+        }
+    }
+
+    /// Feed the first pad button pressed this pass to the armed gamepad
+    /// capture. A conflict is refused per port and names the owning NES
+    /// button.
+    fn handle_gamepad_capture(&mut self, pad_button: gilrs::Button) {
+        let Some(capture) = self.capture else {
+            return;
+        };
+        if capture.kind != BindingKind::Gamepad {
+            return;
+        }
+        match self.input.capture_gamepad(capture.target, pad_button) {
             CaptureResult::Assigned | CaptureResult::Cancelled => {
                 self.capture = None;
                 self.capture_notice = None;
             }
             CaptureResult::Conflict(owner) => {
+                let name = gamepad_button_name(pad_button).unwrap_or("That button");
                 self.capture_notice = Some((
-                    target,
+                    capture.target,
                     format!(
-                        "{} is already bound to Controller {} {}.",
-                        key.name(),
+                        "{name} is already bound to Controller {} {}.",
                         owner.port.number(),
                         button_name(owner.button)
                     ),
@@ -568,11 +622,16 @@ impl NesGuiApp {
     }
 
     /// The Config > Input... window: one section per controller, one row per
-    /// NES button. Each row keeps its gamepad cell beside the keyboard cell
-    /// (gamepad editing arrives with #262).
+    /// NES button. Each port section names its connected pad and each row has
+    /// a keyboard and a gamepad cell.
     fn show_input_window(&mut self, ui: &mut Ui) {
         let mut open = self.input_window_open;
         let mut close_requested = false;
+        let pad_names = self
+            .gamepads
+            .as_ref()
+            .map(Gamepads::pad_names)
+            .unwrap_or([None, None]);
         egui::Window::new("Input")
             .open(&mut open)
             .collapsible(false)
@@ -580,8 +639,16 @@ impl NesGuiApp {
             .show(ui.ctx(), |ui| {
                 for port in PadPort::ALL {
                     ui.heading(format!("Controller {}", port.number()));
+                    match &pad_names[port.index()] {
+                        Some(name) => {
+                            ui.label(format!("Gamepad: {name}"));
+                        }
+                        None => {
+                            ui.weak("No gamepad connected");
+                        }
+                    }
                     for button in BUTTONS {
-                        self.keyboard_row(ui, port, button);
+                        self.binding_row(ui, port, button);
                     }
                     ui.separator();
                 }
@@ -602,36 +669,58 @@ impl NesGuiApp {
         self.input_window_open = open;
     }
 
-    /// One NES button's row: name, keyboard cell, Clear.
-    fn keyboard_row(&mut self, ui: &mut Ui, port: PadPort, button: Button) {
+    /// One NES button's row: name, keyboard cell, gamepad cell.
+    fn binding_row(&mut self, ui: &mut Ui, port: PadPort, button: Button) {
         let target = BindingTarget::new(port, button);
         ui.horizontal(|ui| {
             ui.add_sized([64.0, 20.0], egui::Label::new(button_name(button)));
-            let armed = self.capture == Some(target);
-            let cell = if armed {
-                "Press a key... (Esc cancels)".to_owned()
-            } else {
-                self.input
-                    .keyboard_binding(port, button)
-                    .map_or_else(|| "Unbound".to_owned(), |key| key.name().to_owned())
-            };
-            if ui.selectable_label(armed, cell).clicked() {
-                self.capture = Some(target);
-                self.capture_notice = None;
-            }
-            if ui.small_button("Clear").clicked() {
-                self.input.clear_keyboard(port, button);
-                if armed {
-                    self.capture = None;
-                }
-                self.capture_notice = None;
-            }
+            self.binding_cell(ui, target, BindingKind::Keyboard);
+            self.binding_cell(ui, target, BindingKind::Gamepad);
             if let Some((notice_target, message)) = &self.capture_notice
                 && *notice_target == target
             {
                 ui.colored_label(Color32::RED, message);
             }
         });
+    }
+
+    /// One editable binding cell: click to arm capture, Clear to unbind.
+    fn binding_cell(&mut self, ui: &mut Ui, target: BindingTarget, kind: BindingKind) {
+        let armed = self.capture == Some(Capture { target, kind });
+        let has_pad = self
+            .gamepads
+            .as_ref()
+            .is_some_and(|gamepads| gamepads.pad_names().iter().any(Option::is_some));
+        let cell = match kind {
+            BindingKind::Keyboard if armed => "Press a key... (Esc cancels)".to_owned(),
+            BindingKind::Gamepad if armed && !has_pad => {
+                "No gamepad connected; plug one in (Esc cancels)".to_owned()
+            }
+            BindingKind::Gamepad if armed => "Press a pad button... (Esc cancels)".to_owned(),
+            BindingKind::Keyboard => self
+                .input
+                .keyboard_binding(target.port, target.button)
+                .map_or_else(|| "Unbound".to_owned(), |key| key.name().to_owned()),
+            BindingKind::Gamepad => self
+                .input
+                .gamepad_binding(target.port, target.button)
+                .and_then(gamepad_button_name)
+                .map_or_else(|| "Unbound".to_owned(), str::to_owned),
+        };
+        if ui.selectable_label(armed, cell).clicked() {
+            self.capture = Some(Capture { target, kind });
+            self.capture_notice = None;
+        }
+        if ui.small_button("Clear").clicked() {
+            match kind {
+                BindingKind::Keyboard => self.input.clear_keyboard(target.port, target.button),
+                BindingKind::Gamepad => self.input.clear_gamepad(target.port, target.button),
+            }
+            if armed {
+                self.capture = None;
+            }
+            self.capture_notice = None;
+        }
     }
 }
 
@@ -643,8 +732,28 @@ impl App for NesGuiApp {
         self.show_menu(ui);
 
         if input_was_open {
-            self.handle_capture(ui);
+            self.handle_key_capture(ui);
         }
+
+        // Poll pads once per pass while a machine is loaded or the input
+        // window is open (capture needs fresh pad state). Held-state diffing,
+        // hotplug and disconnect releases all happen in the adapter; while the
+        // window is open its edges are generated but suppressed with all other
+        // emulator input.
+        let capturing_pad = self
+            .capture
+            .is_some_and(|capture| capture.kind == BindingKind::Gamepad);
+        let mut pad_edges = Vec::new();
+        if (self.input_window_open || matches!(self.load, LoadState::Running { .. }))
+            && let Some(gamepads) = &mut self.gamepads
+        {
+            let (edges, captured) = gamepads.poll(&self.input, capturing_pad);
+            pad_edges = edges;
+            if let Some(button) = captured {
+                self.handle_gamepad_capture(button);
+            }
+        }
+
         if self.input_window_open {
             self.show_input_window(ui);
         }
@@ -661,21 +770,8 @@ impl App for NesGuiApp {
             self.capture_notice = None;
         }
 
-        // Poll pads once per pass while a machine is loaded or the input
-        // window is open (capture needs fresh pad state). Held-state diffing,
-        // hotplug and disconnect releases all happen in the adapter; while the
-        // window is open its edges are generated but suppressed with all other
-        // emulator input.
-        if (input_open || matches!(self.load, LoadState::Running { .. }))
-            && let Some(gamepads) = &mut self.gamepads
-        {
-            let edges = gamepads.poll(&self.input);
-            if !input_open {
-                self.load.forward_pad_edges(edges);
-            }
-        }
-
         if !input_open {
+            self.load.forward_pad_edges(pad_edges);
             // Keyboard edges land before the machine steps. While the input
             // window is open this branch does not run, so every controller
             // edge (and any hotkey) is suppressed.

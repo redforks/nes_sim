@@ -46,15 +46,35 @@ impl Gamepads {
         }
     }
 
-    /// Drain device events and return this pass's controller edges. Hotplug is
-    /// handled first: a disconnected pad releases everything it held, and the
-    /// next connected pad takes the freed slot.
-    pub(crate) fn poll(&mut self, input: &InputConfig) -> Vec<PadEdge> {
+    /// The connected pad name for each port, in slot order. A pad is named by
+    /// the port it drives, so the window can list Controller 1 then 2.
+    pub(crate) fn pad_names(&self) -> [Option<String>; PORTS.len()] {
+        self.slots.map(|slot| {
+            slot.and_then(|slot| self.gilrs.connected_gamepad(slot.id))
+                .map(|gamepad| gamepad.name().to_owned())
+        })
+    }
+
+    /// Drain device events and return this pass's controller edges, plus the
+    /// first digital button press when `capture` is set. Hotplug is handled
+    /// first: a disconnected pad releases everything it held, and the next
+    /// connected pad takes the freed slot.
+    pub(crate) fn poll(
+        &mut self,
+        input: &InputConfig,
+        capture: bool,
+    ) -> (Vec<PadEdge>, Option<gilrs::Button>) {
         let mut edges = Vec::new();
+        let mut captured = None;
         while let Some(event) = self.gilrs.next_event() {
             match event.event {
                 EventType::Connected => self.connect(event.id),
                 EventType::Disconnected => self.disconnect(event.id, &mut edges),
+                EventType::ButtonPressed(button, _)
+                    if capture && captured.is_none() && button != gilrs::Button::Unknown =>
+                {
+                    captured = Some(button);
+                }
                 _ => {}
             }
         }
@@ -76,7 +96,7 @@ impl Gamepads {
             );
             edges.extend(changed_edges(port, &mut slot.held, pressed));
         }
-        edges
+        (edges, captured)
     }
 
     /// Assign pads that were already connected when `gilrs` opened.

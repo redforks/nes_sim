@@ -421,6 +421,56 @@ impl InputConfig {
             .map(|index| BUTTONS[index])
     }
 
+    /// The gamepad button bound to one NES button, if any.
+    pub(crate) fn gamepad_binding(&self, port: PadPort, button: Button) -> Option<gilrs::Button> {
+        self.ports[port.index()].gamepad[button_index(button)]
+    }
+
+    /// The port and NES button that already own `button` on `port`. Gamepad
+    /// conflicts are per port: the same physical button may drive another
+    /// controller.
+    pub(crate) fn gamepad_owner(
+        &self,
+        port: PadPort,
+        button: gilrs::Button,
+    ) -> Option<BindingTarget> {
+        self.gamepad_button(port, button)
+            .map(|owned| BindingTarget::new(port, owned))
+    }
+
+    /// Bind `button` (or unbind with `None`) to one NES button and persist.
+    pub(crate) fn set_gamepad(
+        &mut self,
+        port: PadPort,
+        button: Button,
+        pad_button: Option<gilrs::Button>,
+    ) {
+        self.ports[port.index()].gamepad[button_index(button)] = pad_button;
+        self.save();
+    }
+
+    /// Unbind one gamepad cell and persist.
+    pub(crate) fn clear_gamepad(&mut self, port: PadPort, button: Button) {
+        self.set_gamepad(port, button, None);
+    }
+
+    /// Resolve one captured gamepad button: a button already owned by another
+    /// cell in this port is refused; anything else binds and persists.
+    pub(crate) fn capture_gamepad(
+        &mut self,
+        target: BindingTarget,
+        pad_button: gilrs::Button,
+    ) -> CaptureResult {
+        if let Some(owner) = self.gamepad_owner(target.port, pad_button) {
+            if owner != target {
+                return CaptureResult::Conflict(owner);
+            }
+            return CaptureResult::Assigned;
+        }
+        self.set_gamepad(target.port, target.button, Some(pad_button));
+        CaptureResult::Assigned
+    }
+
     /// The NES pad state `port` should see this pass: each bound digital
     /// button that is pressed, plus the left stick as a D-Pad extra.
     pub(crate) fn gamepad_pressed(
@@ -1248,6 +1298,113 @@ mod tests {
         assert_eq!(
             InputConfig::load_from(Some(store.clone())),
             InputConfig::default()
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn gamepad_capture_assigns_a_free_button_and_persists() {
+        let store = temp_store("gamepad_capture");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        let target = BindingTarget::new(PadPort::B, Button::Start);
+
+        assert_eq!(
+            config.capture_gamepad(target, gilrs::Button::West),
+            CaptureResult::Assigned
+        );
+        assert_eq!(
+            config.gamepad_binding(PadPort::B, Button::Start),
+            Some(gilrs::Button::West)
+        );
+        assert_eq!(
+            InputConfig::load_from(Some(store.clone())).gamepad_binding(PadPort::B, Button::Start),
+            Some(gilrs::Button::West)
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn gamepad_capture_refuses_a_button_owned_in_the_same_port() {
+        let mut config = InputConfig::default();
+        let target = BindingTarget::new(PadPort::A, Button::B);
+
+        assert_eq!(
+            config.capture_gamepad(target, gilrs::Button::South),
+            CaptureResult::Conflict(BindingTarget::new(PadPort::A, Button::A))
+        );
+        assert_eq!(
+            config.gamepad_binding(PadPort::A, Button::B),
+            Some(gilrs::Button::East),
+            "the target keeps its old binding"
+        );
+    }
+
+    #[test]
+    fn the_same_gamepad_button_may_bind_on_another_port() {
+        let mut config = InputConfig::default();
+        config.set_gamepad(PadPort::A, Button::A, Some(gilrs::Button::West));
+
+        assert_eq!(
+            config.capture_gamepad(
+                BindingTarget::new(PadPort::B, Button::A),
+                gilrs::Button::West
+            ),
+            CaptureResult::Assigned
+        );
+        assert_eq!(
+            config.gamepad_binding(PadPort::A, Button::A),
+            Some(gilrs::Button::West)
+        );
+        assert_eq!(
+            config.gamepad_binding(PadPort::B, Button::A),
+            Some(gilrs::Button::West)
+        );
+    }
+
+    #[test]
+    fn gamepad_owner_is_scoped_to_one_port() {
+        let mut config = InputConfig::default();
+        config.set_gamepad(PadPort::B, Button::Down, Some(gilrs::Button::West));
+
+        assert_eq!(
+            config.gamepad_owner(PadPort::B, gilrs::Button::West),
+            Some(BindingTarget::new(PadPort::B, Button::Down))
+        );
+        assert_eq!(config.gamepad_owner(PadPort::A, gilrs::Button::West), None);
+    }
+
+    #[test]
+    fn capture_of_the_gamepad_button_already_on_the_target_is_a_no_op_success() {
+        let mut config = InputConfig::default();
+        let target = BindingTarget::new(PadPort::A, Button::A);
+
+        assert_eq!(
+            config.capture_gamepad(target, gilrs::Button::South),
+            CaptureResult::Assigned
+        );
+        assert_eq!(
+            config.gamepad_binding(PadPort::A, Button::A),
+            Some(gilrs::Button::South)
+        );
+    }
+
+    #[test]
+    fn clear_gamepad_unbinds_only_the_named_cell_and_persists() {
+        let store = temp_store("clear_gamepad");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+
+        config.clear_gamepad(PadPort::A, Button::A);
+
+        assert_eq!(config.gamepad_binding(PadPort::A, Button::A), None);
+        assert_eq!(
+            config.gamepad_binding(PadPort::A, Button::B),
+            Some(gilrs::Button::East)
+        );
+        let reloaded = InputConfig::load_from(Some(store.clone()));
+        assert_eq!(reloaded.gamepad_binding(PadPort::A, Button::A), None);
+        assert_eq!(
+            reloaded.gamepad_binding(PadPort::A, Button::B),
+            Some(gilrs::Button::East)
         );
         cleanup(&store);
     }
