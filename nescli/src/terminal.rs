@@ -2,7 +2,7 @@
 //!
 //! Sixel is raw palette + RLE escapes, kitty is a PNG (via `image`)
 //! plus `base64` crate SIMD writer (needs x86-64-v3 for AVX2).
-//! Pixels come from stdout only; all status lines stay on stderr (`eprintln!`).
+//! Pixels come from stdout only; all status lines are log records on stderr.
 //! `NesRender` feeds terminal screens the clean frame (no gamepad overlay);
 //! the overlay composites only into the `--output` recording scratch.
 
