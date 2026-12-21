@@ -18,9 +18,11 @@ menu.control: "Control"
 menu.control.mute: "Mute"
 menu.control.hard_reset: "Hard Reset"
 menu.control.soft_reset: "Soft Reset"
+# Shared banners.
+common.precedence_banner: "Controller Bindings win for unmodified keys; keys with Ctrl, Alt, Shift or Cmd are reserved for hotkeys and are not sent to the controller."
+
 # Input window (ticket #286).
 input.title: "Input"
-input.precedence_banner: "Controller Bindings win for unmodified keys; keys with Ctrl, Alt, Shift or Cmd are reserved for hotkeys and are not sent to the controller."
 input.controller: "Controller %{port}"
 input.gamepad_unavailable: "Gamepad unavailable: %{error}"
 input.gamepad: "Gamepad: %{name}"
@@ -46,7 +48,6 @@ input.notice.pad_pinned: "That gamepad is already assigned to Controller %{port}
 # Hotkeys window (ticket #287). Command names are labels; hotkeys.json keeps
 # its own stable English names. Key and modifier names stay untranslated.
 hotkeys.title: "Hotkeys"
-hotkeys.precedence_banner: "Controller Bindings win for unmodified keys; keys with Ctrl, Alt, Shift or Cmd are reserved for hotkeys and are not sent to the controller."
 hotkeys.press_a_key: "Press a key... (Esc cancels)"
 hotkeys.unbound: "Unbound"
 hotkeys.clear: "Clear"
