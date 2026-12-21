@@ -353,6 +353,8 @@ struct GuiAudio {
     output: Option<AudioOutput>,
     /// Why the device could not open, appended to the status line.
     error: Option<String>,
+    /// Control > Mute: drop frame samples instead of queueing them.
+    muted: bool,
 }
 
 impl GuiAudio {
@@ -360,6 +362,7 @@ impl GuiAudio {
         Self {
             output: None,
             error: None,
+            muted: false,
         }
     }
 
@@ -379,7 +382,11 @@ impl GuiAudio {
     }
 
     fn output_mut(&mut self) -> Option<&mut AudioOutput> {
-        self.output.as_mut()
+        if self.muted {
+            None
+        } else {
+            self.output.as_mut()
+        }
     }
 
     /// `base` plus the device-open reason, when there is one.
@@ -616,6 +623,10 @@ impl NesGuiApp {
                 });
 
                 ui.menu_button("Control", |ui| {
+                    if ui.checkbox(&mut self.audio.muted, "Mute").clicked() {
+                        ui.close();
+                    }
+                    ui.separator();
                     let enabled = matches!(&self.load, LoadState::Running { .. });
                     if ui
                         .add_enabled(enabled, egui::Button::new("Hard Reset"))
@@ -1196,6 +1207,21 @@ mod tests {
 
         assert_eq!(*opens.borrow(), 1, "the stream opens only once");
         assert!(audio.output_mut().is_some());
+    }
+
+    #[test]
+    fn mute_withholds_the_audio_output() {
+        let mut audio = GuiAudio::new();
+        audio.ensure_open(|| {
+            let (output, _sink) = audio_output();
+            Ok(output)
+        });
+
+        audio.muted = true;
+        assert!(audio.output_mut().is_none(), "muted audio is not fed");
+
+        audio.muted = false;
+        assert!(audio.output_mut().is_some(), "unmuting resumes the stream");
     }
 
     #[test]
