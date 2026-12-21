@@ -55,15 +55,15 @@ impl ConvertAction {
 /// Warn when the supplied ROM does not match the FM2's `romChecksum`.
 fn warn_if_rom_mismatch(path: &std::path::Path, bytes: &[u8], fm2: &movie::Fm2File) {
     let Ok(ines) = INesFile::new(bytes.to_vec()) else {
-        eprintln!("warning: {} is not a valid iNES file", path.display());
+        log::warn!("warning: {} is not a valid iNES file", path.display());
         return;
     };
     match fm2.valid_rom_file(&ines) {
         Ok(true) => {}
-        Ok(false) => eprintln!(
+        Ok(false) => log::warn!(
             "warning: {} does not match the ROM checksum in the FM2 file",
             path.display()
         ),
-        Err(error) => eprintln!("warning: cannot verify the FM2 ROM checksum: {error}"),
+        Err(error) => log::warn!("warning: cannot verify the FM2 ROM checksum: {error}"),
     }
 }

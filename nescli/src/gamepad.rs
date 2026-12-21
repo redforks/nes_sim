@@ -55,7 +55,7 @@ impl Gamepads {
                 Some(gamepads)
             }
             Err(error) => {
-                eprintln!("gamepad input disabled: {error}");
+                log::warn!("gamepad input disabled: {error}");
                 None
             }
         }
