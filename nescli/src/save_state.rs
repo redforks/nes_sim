@@ -13,29 +13,33 @@ pub fn state_path_for_rom(rom_path: &Path) -> PathBuf {
     rom_path.with_extension("state")
 }
 
-/// Success line for stderr. The text is fixed by spec #184.
+/// Success message, logged at info by the caller. The text is fixed by
+/// spec #184.
 pub fn save_success_message(path: &Path) -> String {
     format!("saved state to {}", path.display())
 }
 
-/// Success line for stderr. The text is fixed by spec #184.
+/// Success message, logged at info by the caller. The text is fixed by
+/// spec #184.
 pub fn load_success_message(path: &Path) -> String {
     format!("loaded state from {}", path.display())
 }
 
-/// Missing-file line for stderr. The text is fixed by spec #184.
+/// Missing-file message, logged at warn by the caller. The text is fixed
+/// by spec #184.
 pub fn missing_state_message(path: &Path) -> String {
     format!("no save state at {}", path.display())
 }
 
-/// Failure line for stderr. Spec #184 fixes no exact save-write text, so
-/// this follows the same stderr-and-continue pattern as the F7 texts.
+/// Failure message, logged at warn by the caller. Spec #184 fixes no exact
+/// save-write text, so this follows the same log-and-continue pattern as the
+/// F7 texts.
 pub fn save_error_message(path: &Path, reason: &str) -> String {
     format!("cannot save state to {}: {reason}", path.display())
 }
 
 /// Serialize `machine` and write it to `path`, overwriting silently.
-/// Returns the exact stderr line to print on success or failure.
+/// Returns the exact message to log on success or failure.
 pub fn save_machine_to_path<P>(machine: &NesMachine<P>, path: &Path) -> Result<String, String>
 where
     P: Plugin<NesMcu>,
@@ -50,8 +54,8 @@ where
 /// is built). Takes an explicit path plus machine so `--load-state` (#197)
 /// reuses this same code path. All validation runs inside
 /// `nes_core::snapshot::load_state_json` before any mutation, so a failed
-/// load leaves the machine untouched. Returns the exact stderr line to
-/// print on success or failure; the failure texts are fixed by spec #184.
+/// load leaves the machine untouched. Returns the exact message to log on
+/// success or failure; the failure texts are fixed by spec #184.
 pub fn load_machine_from_path<P>(machine: &mut NesMachine<P>, path: &Path) -> Result<String, String>
 where
     P: Plugin<NesMcu>,

@@ -16,6 +16,7 @@ Shared live audio output for the desktop front ends. Read this file when touchin
 - `LiveAudio` is the seam: `AudioOutput` sees only `push(&[f32])`, so chunking stays backend-independent and a fake sink can test it.
 - `AudioOutput::push_samples` feeds one frame's mono samples at 44.1 kHz; `flush_frame` releases the staged partial tail at frame end. Front ends call both each frame (see `nes_core/AGENTS.md` drain contract).
 - Queue policy (half-second bounded channel, drop the newest chunk on pressure, silence on underrun, 44.1 kHz preference and linear resampling) lives in the cpal sink; the rationale is ADR-0028 and ADR-0034.
+- cpal stream errors are reported through the `log` facade (`log` is a normal, non-optional dependency), per ADR-0045.
 
 ## Tests
 
