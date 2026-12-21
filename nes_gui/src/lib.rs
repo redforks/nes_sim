@@ -5,6 +5,7 @@
 //! presentation. All emulation policy stays in `nes_core`; this crate only
 //! drives it.
 
+mod config;
 mod font;
 mod gamepad;
 mod input;
@@ -498,12 +499,11 @@ pub struct NesGuiApp {
     system_fonts: Option<font::SystemFonts>,
     /// Filter text for the family list; UI-only, never persisted.
     font_filter: String,
-    /// Family last handed to egui (`None` is the built-in font), so font
-    /// definitions are reinstalled only when the preview changes.
-    installed_family: Option<String>,
-    /// Whether definitions were installed at all: `installed_family` alone
-    /// cannot tell "built-in installed" from "nothing installed yet".
-    font_installed: bool,
+    /// Family last handed to egui: the outer `None` means definitions were
+    /// never installed, `Some(None)` the built-in font and `Some(Some(name))`
+    /// a system family. One field, so "not installed yet" cannot be confused
+    /// with "the built-in font is installed".
+    applied_family: Option<Option<String>>,
     /// The cell waiting for the next key or pad button, if a capture is armed.
     capture: Option<Capture>,
     /// Why the last capture was refused, shown beside its cell.
@@ -538,7 +538,6 @@ impl NesGuiApp {
         // it is still installed); with no saved family, discovery waits for
         // the picker.
         let family = font.family().map(str::to_owned);
-        let font_installed = family.is_none();
         let mut app = Self {
             load: LoadState::empty(),
             recent: RecentRoms::load(),
@@ -550,8 +549,7 @@ impl NesGuiApp {
             font_window: FontWindow::default(),
             system_fonts: None,
             font_filter: String::new(),
-            installed_family: None,
-            font_installed,
+            applied_family: family.is_none().then_some(None),
             capture: None,
             capture_notice: None,
             pin_notice: None,
@@ -560,33 +558,42 @@ impl NesGuiApp {
             gamepads,
             gamepad_error,
         };
-        if !font_installed {
-            app.sync_font(&cc.egui_ctx, family);
+        if let Some(family) = &family {
+            app.install_font(&cc.egui_ctx, Some(family));
         }
         app
     }
 
     /// The cached system font database, scanned on first use.
-    fn installed_fonts(&mut self) -> &font::SystemFonts {
+    fn system_fonts(&mut self) -> &font::SystemFonts {
         self.system_fonts
             .get_or_insert_with(font::SystemFonts::load)
     }
 
-    /// Install the previewed family into egui when it changed since the last
-    /// pass. A family that is no longer installed resolves to no face, which
-    /// silently installs the built-in font; the saved name is kept by
-    /// [`FontConfig`] regardless.
-    fn sync_font(&mut self, ctx: &egui::Context, family: Option<String>) {
-        if self.font_installed && self.installed_family == family {
+    /// Install the previewed family when it changed since the last pass.
+    ///
+    /// The comparison borrows the preview, so an unchanged pass allocates
+    /// nothing; only a change copies the family name.
+    fn sync_preview_font(&mut self, ctx: &egui::Context) {
+        let family = self.font_window.preview_family(self.font.family());
+        if self
+            .applied_family
+            .as_ref()
+            .is_some_and(|applied| applied.as_deref() == family)
+        {
             return;
         }
-        let face = match family.as_deref() {
-            Some(name) => self.installed_fonts().face(name),
-            None => None,
-        };
+        let family = family.map(str::to_owned);
+        self.install_font(ctx, family.as_deref());
+    }
+
+    /// Install one family into egui. A family that is no longer installed
+    /// resolves to no face, which silently installs the built-in font; the
+    /// saved name is kept by [`FontConfig`] regardless.
+    fn install_font(&mut self, ctx: &egui::Context, family: Option<&str>) {
+        let face = family.and_then(|name| self.system_fonts().face(name));
         ctx.set_fonts(font::definitions(face));
-        self.installed_family = family;
-        self.font_installed = true;
+        self.applied_family = Some(family.map(str::to_owned));
         // `set_fonts` takes effect on the next pass.
         ctx.request_repaint();
     }
@@ -896,11 +903,11 @@ impl NesGuiApp {
         }
         // Discovery is lazy: it runs the first time the window is shown and
         // the database stays cached on the app afterwards.
-        let families = self.installed_fonts().families();
+        let families = self.system_fonts().families();
         let mut open = true;
         let mut cancel_requested = false;
         let mut accept_requested = false;
-        let mut chosen_family: Option<Option<String>> = None;
+        let mut chosen_family: Option<String> = None;
         egui::Window::new("Font")
             .open(&mut open)
             .collapsible(false)
@@ -926,15 +933,6 @@ impl NesGuiApp {
                 egui::ScrollArea::vertical()
                     .max_height(180.0)
                     .show(ui, |ui| {
-                        if ui
-                            .selectable_label(
-                                self.font_window.draft().family.is_none(),
-                                "Built-in (default)",
-                            )
-                            .clicked()
-                        {
-                            chosen_family = Some(None);
-                        }
                         for family in families
                             .iter()
                             .filter(|family| font::matches_filter(family, &self.font_filter))
@@ -942,7 +940,7 @@ impl NesGuiApp {
                             let selected =
                                 self.font_window.draft().family.as_deref() == Some(family.as_str());
                             if ui.selectable_label(selected, family).clicked() {
-                                chosen_family = Some(Some(family.clone()));
+                                chosen_family = Some(family.clone());
                             }
                         }
                     });
@@ -963,7 +961,7 @@ impl NesGuiApp {
                 });
             });
         if let Some(family) = chosen_family {
-            self.font_window.choose_family(family);
+            self.font_window.choose_family(Some(family));
             ui.ctx().request_repaint();
         }
         // The title bar's close button behaves like Cancel: a draft is never
@@ -972,7 +970,7 @@ impl NesGuiApp {
             self.font_window.cancel();
             ui.ctx().request_repaint();
         } else if accept_requested && let Some(accepted) = self.font_window.accept() {
-            self.font.set(accepted.size, accepted.family);
+            self.font.set(accepted);
             ui.ctx().request_repaint();
         }
     }
@@ -1145,8 +1143,7 @@ impl App for NesGuiApp {
             ui.ctx(),
             self.font_window.preview_size(self.font.base_size()),
         );
-        let family = self.font_window.preview_family(self.font.family());
-        self.sync_font(ui.ctx(), family);
+        self.sync_preview_font(ui.ctx());
 
         // Capture only feeds from a pass that started with the window open:
         // the click/key that opened it must not also arm or bind a cell.

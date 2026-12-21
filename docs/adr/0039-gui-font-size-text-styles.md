@@ -12,8 +12,10 @@ with separately cloned styles, and egui keeps a dark and a light style.
 ## Decision
 
 - One global base size controls the whole GUI. `Body`, `Button` and
-  `Monospace` use it directly, `Small` is 3/4 of it and `Heading` 7/5,
-  matching egui's default proportions.
+  `Monospace` use it directly, `Small` is 9/13 of it and `Heading` 18/13:
+  exactly egui's default proportions (9px small and 18px heading against a
+  13px body). The default base size is 13.0, egui's own body size, so a first
+  run looks unchanged.
 - Only text styles change; `pixels_per_point` is never touched, so the
   emulator image and the layout keep their size.
 - The derived styles are installed with `Context::all_styles_mut`, so both
@@ -24,13 +26,17 @@ with separately cloned styles, and egui keeps a dark and a light style.
   `input.json`. The schema already carries an optional `family` field with a
   serde default, so the later family picker (#266) needs no version bump.
   A missing, corrupt or unsupported-version file falls back to the default
-  size (14.0) with a logged warning, and the store is kept so the next change
+  size (13.0) with a logged warning, and the store is kept so the next change
   repairs the file.
 - Config > Font... previews live; Cancel restores the size in effect when the
   window opened and persists nothing, Accept persists the draft.
 
 ## Considered Options
 
+- **Default to 14.0 (`FontId::default`).** Rejected: egui's text styles
+  default to 13px body, 9px small and 18px heading, so 14.0 would enlarge
+  every label on first launch. The user story is that nothing changes until
+  the setting is touched.
 - **Scale `pixels_per_point`.** Rejected: it enlarges the emulator image and
   the layout along with the text, which the spec explicitly rules out.
 - **Style each surface separately.** Rejected: three places to keep in sync,
