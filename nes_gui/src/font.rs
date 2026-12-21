@@ -119,7 +119,7 @@ impl FontConfig {
     /// A missing file or section yields defaults; an invalid section defaults
     /// only itself with a logged warning. The store is kept so the next
     /// change writes the file.
-    fn load_from(store: Option<PathBuf>) -> Self {
+    pub(crate) fn load_from(store: Option<PathBuf>) -> Self {
         let store = Store::at(store);
         let mut config = store
             .read_section::<Self>(&["font"], "font config")
