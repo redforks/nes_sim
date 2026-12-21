@@ -1011,26 +1011,12 @@ impl Cpu {
     }
 
     /// Return true if just execute current instruction
-    // Marker costs one call per tick; pay it only when profiling.
-    #[cfg_attr(
-        any(
-            feature = "hotpath",
-            feature = "hotpath-cpu",
-            feature = "hotpath-callgrind"
-        ),
-        hotpath::measure(impl_type = "Cpu")
-    )]
     #[inline]
     pub(crate) fn tick<P: Plugin<M>, M: Mcu>(
         &mut self,
         bus: &mut Bus<M>,
         plugin: &mut P,
     ) -> ExecuteResult {
-        crate::hotpath_cpu::hotpath_cpu_alias!(
-            Self,
-            concat!(module_path!(), "::Cpu::tick"),
-            "tick"
-        );
         // One check instead of two: `None` (normal) is the common case.
         if let Some(reason) = self.frozen_reason {
             return if reason.frozen {

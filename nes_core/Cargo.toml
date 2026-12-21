@@ -7,12 +7,6 @@ edition = "2024"
 doctest = false
 
 [features]
-hotpath = ["dep:hotpath", "hotpath/hotpath"]
-hotpath-cpu = ["dep:hotpath", "hotpath/hotpath-cpu"]
-# Callgrind instruction counts for this crate's measures (icount rows only
-# appear when the process runs under valgrind --tool=callgrind); natively the
-# marker functions cost one extra call per measured invocation.
-hotpath-callgrind = ["hotpath", "hotpath/hotpath-callgrind"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -34,7 +28,6 @@ sha2 = { workspace = true }
 crc32fast = { workspace = true }
 serde_json = { workspace = true }
 serde = { version = "1", features = ["derive"] }
-hotpath = { version = "0.30", optional = true }
 
 [[bench]]
 name = "frame"

@@ -1263,15 +1263,6 @@ impl Ppu {
         self.refresh_nmi_level();
     }
 
-    // Marker costs one call per dot; pay it only when profiling.
-    #[cfg_attr(
-        any(
-            feature = "hotpath",
-            feature = "hotpath-cpu",
-            feature = "hotpath-callgrind"
-        ),
-        hotpath::measure(impl_type = "Ppu")
-    )]
     /// Folded advance of three quiet dots (no fetch, pixel, eval, or flag
     /// work): cycle/dot clocking, the sticky overflow latch, and the
     /// hblank dot-257 reloads. The caller (`NesMachine` quiet path)
@@ -1517,11 +1508,6 @@ impl Ppu {
     #[inline]
     pub(crate) fn tick_dot(&mut self, cartridge: &mut Cartridge) {
         self.cycle += 1;
-        crate::hotpath_cpu::hotpath_cpu_alias!(
-            Self,
-            concat!(module_path!(), "::Ppu::tick"),
-            "tick"
-        );
         self.sprite.update_ctrl_status(&mut self.registers.status);
 
         // Fast-path dispatch: visible lines are 240 of 262 scanlines, so

@@ -202,15 +202,6 @@ impl NesMcu {
     }
 
     #[inline(always)]
-    // Marker costs one call per CPU cycle; pay it only when profiling.
-    #[cfg_attr(
-        any(
-            feature = "hotpath",
-            feature = "hotpath-cpu",
-            feature = "hotpath-callgrind"
-        ),
-        hotpath::measure(impl_type = "NesMcu")
-    )]
     pub(super) fn tick_apu(&mut self, clock: SystemClock) {
         // Expansion audio (MMC5 `$5000-$5015`) advances on the same CPU
         // cycle and its levels reach the APU mixer before the tick emits:
