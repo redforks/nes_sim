@@ -1,0 +1,9 @@
+_version: 1
+
+# Config menu (ticket #284). Later tickets add the other menus and windows.
+menu.config: "Config"
+menu.config.input: "Input..."
+menu.config.hotkeys: "Hotkeys..."
+menu.config.font: "Font..."
+menu.config.language: "Language"
+menu.config.apu_monitor: "APU Monitor..."
