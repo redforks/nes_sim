@@ -18,8 +18,10 @@ monitor must show what each channel outputs before the mixer, not an estimate.
   sample.
 - Each channel ring holds 4096 `u8` samples (~93 ms at the fixed 44.1 kHz
   rate) and reads back as two chronological slices. Drawing never copies or
-  allocates. `ApuTraceChannel` names the channels so the GUI loops instead of
-  hard-coding call sites.
+  allocates. `ApuTraceChannel` names the five APU channels (pulse 1, pulse 2,
+  triangle, noise, DMC) so the GUI loops instead of hard-coding call sites;
+  pulse/triangle/noise carry 4-bit levels (0-15) and DMC the 7-bit DAC level
+  (0-127). Expansion audio has no channel.
 - `FrameOutput` carries `trace: Option<&ApuTrace>` alongside the frame and
   mixed audio. The GUI reads channels without re-borrowing the machine; web
   and CLI consumers ignore the field.
@@ -60,5 +62,5 @@ monitor must show what each channel outputs before the mixer, not an estimate.
   other front ends compile unchanged.
 - The trace is a boxed pointer in `Apu`, so the disabled struct stays small.
 - v1 is a read-only scope: no zoom, trigger or channel toggles, and expansion
-  audio is out of scope. Later tickets add the remaining channels, the mixed
-  graph, decimation and freeze.
+  audio is out of scope. All five APU channels are traced; later tickets add
+  the mixed graph, decimation and freeze.

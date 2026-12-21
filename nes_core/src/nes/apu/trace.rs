@@ -11,16 +11,31 @@
 pub const TRACE_CAPACITY: usize = 4096;
 
 /// A raw APU channel level the trace tap can record, before the mixer.
+///
+/// Expansion audio is deliberately absent: the trace is APU-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApuTraceChannel {
     /// Pulse 1 output (0-15: envelope gated by duty, length and sweep).
     Pulse1,
+    /// Pulse 2 output (0-15: envelope gated by duty, length and sweep).
+    Pulse2,
+    /// Triangle output (0-15: stepped sequencer gated by length and linear counter).
+    Triangle,
+    /// Noise output (0-15: envelope gated by the LFSR bit and length).
+    Noise,
+    /// DMC output (0-127: the 7-bit DAC level).
+    Dmc,
 }
 
 impl ApuTraceChannel {
-    /// Every channel the tap records, in display order. Grows with the
-    /// monitor's channel set (spec #272, ticket #274).
-    pub const ALL: [Self; 1] = [Self::Pulse1];
+    /// Every channel the tap records, in display order.
+    pub const ALL: [Self; 5] = [
+        Self::Pulse1,
+        Self::Pulse2,
+        Self::Triangle,
+        Self::Noise,
+        Self::Dmc,
+    ];
 
     /// Number of traceable channels.
     pub const COUNT: usize = Self::ALL.len();
@@ -29,19 +44,28 @@ impl ApuTraceChannel {
     pub fn name(self) -> &'static str {
         match self {
             Self::Pulse1 => "Pulse 1",
+            Self::Pulse2 => "Pulse 2",
+            Self::Triangle => "Triangle",
+            Self::Noise => "Noise",
+            Self::Dmc => "DMC",
         }
     }
 
     /// Highest raw level this channel can output (its label's upper bound).
     pub fn max_level(self) -> u8 {
         match self {
-            Self::Pulse1 => 15,
+            Self::Pulse1 | Self::Pulse2 | Self::Triangle | Self::Noise => 15,
+            Self::Dmc => 127,
         }
     }
 
     fn index(self) -> usize {
         match self {
             Self::Pulse1 => 0,
+            Self::Pulse2 => 1,
+            Self::Triangle => 2,
+            Self::Noise => 3,
+            Self::Dmc => 4,
         }
     }
 }
@@ -145,6 +169,29 @@ mod tests {
         for channel in ApuTraceChannel::ALL {
             assert!(!channel.name().is_empty());
             assert!(channel.max_level() > 0);
+        }
+    }
+
+    #[test]
+    fn the_display_set_is_the_five_apu_channels() {
+        assert_eq!(ApuTraceChannel::COUNT, 5);
+        assert_eq!(
+            ApuTraceChannel::ALL,
+            [
+                ApuTraceChannel::Pulse1,
+                ApuTraceChannel::Pulse2,
+                ApuTraceChannel::Triangle,
+                ApuTraceChannel::Noise,
+                ApuTraceChannel::Dmc,
+            ]
+        );
+        for channel in ApuTraceChannel::ALL {
+            let max = channel.max_level();
+            if channel == ApuTraceChannel::Dmc {
+                assert_eq!(max, 127, "DMC is a 7-bit DAC level");
+            } else {
+                assert_eq!(max, 15, "{channel:?} is a 4-bit level");
+            }
         }
     }
 }
