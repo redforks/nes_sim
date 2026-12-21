@@ -41,9 +41,10 @@ monitor must show what each channel outputs before the mixer, not an estimate.
 - Graphs share one horizontal time window and keep independent vertical
   scales, labelled with their raw ranges. Channel traces are sample-and-hold
   steps, the mixed trace is a polyline fixed to the mixer's +/-1.0 range, and
-  all are painted with egui's painter without per-frame allocation: no
-  plotting dependency is added. Each graph is decimated to one min/max pair
-  per pixel column by a pure, egui-independent helper, so drawing cost
+  all are painted with egui's painter: no plotting dependency is added. The
+  Min/Max readout formats a short `String` per frame, while the rings and
+  decimation still allocate nothing. Each graph is decimated to one min/max
+  pair per pixel column by a pure, egui-independent helper, so drawing cost
   follows the graph width rather than the 4096-sample history; taking the
   extremes of every column keeps an isolated single-sample spike visible.
 - The trace is excluded from save states, like the audio buffer. Hard reset

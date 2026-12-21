@@ -44,6 +44,14 @@ impl MixedRing {
         self.len
     }
 
+    /// Signed extremes over every sample currently held, oldest first.
+    /// `None` when the ring is empty, so an empty readout never fakes a
+    /// zero pair. Measures the whole ring, not decimated pixel columns.
+    pub fn extremes(&self) -> Option<MinMax<f32>> {
+        let (oldest, newest) = self.slices();
+        MinMax::of(oldest.iter().chain(newest).copied())
+    }
+
     fn clear(&mut self) {
         self.write = 0;
         self.len = 0;
@@ -127,6 +135,38 @@ pub struct MinMax<T> {
     pub max: T,
 }
 
+impl<T: Copy + PartialOrd> MinMax<T> {
+    /// Fold an iterator into its signed extremes; `None` when it is empty.
+    /// The one seed-then-compare fold shared by the whole-ring readout and
+    /// per-column decimation.
+    pub fn of<I: IntoIterator<Item = T>>(samples: I) -> Option<Self> {
+        let mut samples = samples.into_iter();
+        let first = samples.next()?;
+        let mut pair = Self {
+            min: first,
+            max: first,
+        };
+        for value in samples {
+            if value < pair.min {
+                pair.min = value;
+            }
+            if value > pair.max {
+                pair.max = value;
+            }
+        }
+        Some(pair)
+    }
+}
+
+/// Render the mixed-output readout: signed three-decimal extremes, or
+/// dashes while the ring is empty.
+pub fn format_extremes(pair: Option<MinMax<f32>>) -> String {
+    match pair {
+        Some(pair) => format!("Min {:+.3}  Max {:+.3}", pair.min, pair.max),
+        None => "Min --  Max --".to_owned(),
+    }
+}
+
 /// Reduce a two-slice trace to one min/max pair per pixel column.
 ///
 /// The graph width bounds the output: once the history is longer than the
@@ -184,21 +224,7 @@ impl<T: Copy + PartialOrd> Iterator for Decimated<'_, T> {
         let end = (self.next + 1) * self.total / self.columns;
         self.next += 1;
 
-        let first = self.sample(start);
-        let mut pair = MinMax {
-            min: first,
-            max: first,
-        };
-        for index in start + 1..end {
-            let value = self.sample(index);
-            if value < pair.min {
-                pair.min = value;
-            }
-            if value > pair.max {
-                pair.max = value;
-            }
-        }
-        Some(pair)
+        MinMax::of((start..end).map(|index| self.sample(index)))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -329,6 +355,95 @@ mod tests {
     fn decimation_of_nothing_is_empty() {
         assert_eq!(decimate::<u8>(&[], &[], 10).count(), 0);
         assert_eq!(decimate(&[1u8, 2], &[], 0).count(), 0);
+    }
+
+    #[test]
+    fn mixed_extremes_of_a_short_ring() {
+        let mut ring = MixedRing::new();
+        ring.push_slice(&[0.25, -0.5, 1.0]);
+
+        assert_eq!(
+            ring.extremes(),
+            Some(MinMax {
+                min: -0.5,
+                max: 1.0
+            })
+        );
+    }
+
+    #[test]
+    fn mixed_extremes_span_the_wrap() {
+        let mut ring = MixedRing::new();
+        let mut first = vec![0.0f32; TRACE_CAPACITY];
+        first[0] = 100.0; // overwritten by the extra samples below
+        first[10] = -50.0; // stays in the oldest slice
+        ring.push_slice(&first);
+        let extra = 10; // not a multiple of the capacity, so write stays non-zero
+        let mut second = vec![0.0f32; extra];
+        second[5] = 50.0; // lands in the newest slice
+        ring.push_slice(&second);
+
+        assert_ne!(ring.write, 0, "the ring wrapped past capacity");
+        let (oldest, newest) = ring.slices();
+        assert!(
+            !oldest.is_empty() && !newest.is_empty(),
+            "both slices are live"
+        );
+        assert_eq!(
+            ring.extremes(),
+            Some(MinMax {
+                min: -50.0,
+                max: 50.0
+            }),
+            "the extremes span both slices and the wrapped-out spike no longer counts"
+        );
+    }
+
+    #[test]
+    fn empty_ring_has_no_extremes_and_renders_dashes() {
+        let ring = MixedRing::new();
+
+        assert_eq!(ring.extremes(), None);
+        assert_eq!(format_extremes(None), "Min --  Max --");
+    }
+
+    #[test]
+    fn extremes_are_formatted_signed_with_three_decimals() {
+        let pair = MinMax {
+            min: -0.62,
+            max: 0.812,
+        };
+
+        assert_eq!(format_extremes(Some(pair)), "Min -0.620  Max +0.812");
+    }
+
+    #[test]
+    fn frozen_monitor_holds_its_extremes() {
+        let mut monitor = ApuMonitor::new();
+        monitor.set_open(true);
+        monitor.push_mixed(&[1.0, -1.0]);
+        monitor.set_frozen(true);
+        monitor.push_mixed(&[5.0, -5.0]);
+
+        assert_eq!(
+            monitor.mixed().extremes(),
+            Some(MinMax {
+                min: -1.0,
+                max: 1.0
+            }),
+            "a frozen ring keeps the picture it held"
+        );
+    }
+
+    #[test]
+    fn clearing_history_resets_extremes() {
+        let mut monitor = ApuMonitor::new();
+        monitor.set_open(true);
+        monitor.push_mixed(&[1.0, -1.0]);
+
+        monitor.clear_history();
+
+        assert_eq!(monitor.mixed().extremes(), None);
     }
 
     #[test]
