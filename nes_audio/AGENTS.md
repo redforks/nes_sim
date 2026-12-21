@@ -13,9 +13,11 @@ Shared live audio output for the desktop front ends. Read this file when touchin
 
 ## Key Contracts
 
-- `LiveAudio` is the seam: `AudioOutput` sees only `push(&[f32])`, so chunking stays backend-independent and a fake sink can test it.
+- `LiveAudio` is the seam: `AudioOutput` sees only `push(&[f32])`, `set_muted(bool)` and `set_stereo_width(f32)`, so chunking stays backend-independent and a fake sink can test it. Both setters default to a no-op; the cpal sink overrides them.
 - `AudioOutput::push_samples` feeds one frame's mono samples at 44.1 kHz; `flush_frame` releases the staged partial tail at frame end. Front ends call both each frame (see `nes_core/AGENTS.md` drain contract).
 - Queue policy (half-second bounded channel, drop the newest chunk on pressure, silence on underrun, 44.1 kHz preference and linear resampling) lives in the cpal sink; the rationale is ADR-0028 and ADR-0034.
+- The Stereo Widener runs in the cpal callback, after resampling, so its 4 ms delay and 400 Hz one-pole high-pass are computed from the device sample rate. `DEFAULT_STEREO_WIDTH` is the GUI setting default; the sink itself starts at width 0 so front ends that never set a width keep the plain mono duplication. Width 0 is bit-identical to that duplication for in-range input on a stereo device.
+- Widener channel mapping: one channel bypasses the widener (clamped mono sample), two or more channels fill the first pair with L/R and leave the rest silent, and every written channel is clamped to `-1.0..=1.0`. Muted frames still drain the feeder and advance the widener state, but write zero. The delay line is allocated when the stream is built, never in the callback.
 - cpal stream errors are reported through the `log` facade (`log` is a normal, non-optional dependency), per ADR-0045.
 
 ## Tests
