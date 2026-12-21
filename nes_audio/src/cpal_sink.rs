@@ -6,7 +6,9 @@
 //! count, converts to the device sample format, and linearly resamples when
 //! the device rate differs from [`AUDIO_SAMPLE_RATE`].
 
-use crate::{AUDIO_CHUNK_SAMPLES, AUDIO_SAMPLE_RATE, LiveAudio};
+use crate::{
+    AUDIO_CHUNK_SAMPLES, AUDIO_SAMPLE_RATE, LiveAudio, MIN_STEREO_WIDTH, clamp_stereo_width,
+};
 use anyhow::{Context as _, Result};
 use cpal::{
     Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
@@ -29,20 +31,49 @@ const QUEUE_CHUNKS: usize = (AUDIO_SAMPLE_RATE as usize) / 2 / AUDIO_CHUNK_SAMPL
 const WIDENER_DELAY_MS: f32 = 4.0;
 /// Corner of the one-pole high-pass that keeps bass centered.
 const WIDENER_HIGH_PASS_HZ: f32 = 400.0;
-/// Default Stereo Width for the GUI setting. The sink itself starts at width
-/// zero so front ends that never set it keep the plain mono duplication.
-pub const DEFAULT_STEREO_WIDTH: f32 = 0.5;
+
+/// The playback settings the UI thread sets and the audio callback reads.
+/// Grouped so the opener and the callback pass one value instead of a
+/// growing parameter list.
+#[derive(Clone)]
+struct PlaybackControls {
+    muted: Arc<AtomicBool>,
+    stereo_width: Arc<AtomicU32>,
+}
+
+impl PlaybackControls {
+    fn new() -> Self {
+        Self {
+            muted: Arc::new(AtomicBool::new(false)),
+            stereo_width: Arc::new(AtomicU32::new(MIN_STEREO_WIDTH.to_bits())),
+        }
+    }
+
+    fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    fn set_stereo_width(&self, width: f32) {
+        self.stereo_width
+            .store(clamp_stereo_width(width).to_bits(), Ordering::Relaxed);
+    }
+
+    fn muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
+    fn stereo_width(&self) -> f32 {
+        f32::from_bits(self.stereo_width.load(Ordering::Relaxed))
+    }
+}
 
 /// Live cpal output stream.
 pub struct CpalAudioSink {
     /// Dropping the stream stops playback; the field only keeps it alive.
     _stream: Stream,
     tx: SyncSender<Vec<f32>>,
-    /// Read by the audio callback; set by [`LiveAudio::set_muted`].
-    muted: Arc<AtomicBool>,
-    /// Stereo Width as f32 bits, read by the audio callback; set by
-    /// [`LiveAudio::set_stereo_width`].
-    stereo_width: Arc<AtomicU32>,
+    /// The playback settings shared with the audio callback.
+    controls: PlaybackControls,
 }
 
 impl CpalAudioSink {
@@ -65,23 +96,15 @@ impl CpalAudioSink {
             .context("no default cpal output device")?;
         let config = choose_output_config(&device, request)?;
         let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
-        let muted = Arc::new(AtomicBool::new(false));
-        let stereo_width = Arc::new(AtomicU32::new(0.0f32.to_bits()));
-        let stream = build_stream(
-            &device,
-            &config,
-            rx,
-            Arc::clone(&muted),
-            Arc::clone(&stereo_width),
-        )?;
+        let controls = PlaybackControls::new();
+        let stream = build_stream(&device, &config, rx, controls.clone())?;
         stream
             .play()
             .context("failed to start cpal output stream")?;
         Ok(Self {
             _stream: stream,
             tx,
-            muted,
-            stereo_width,
+            controls,
         })
     }
 }
@@ -95,16 +118,11 @@ impl LiveAudio for CpalAudioSink {
     }
 
     fn set_muted(&mut self, muted: bool) {
-        self.muted.store(muted, Ordering::Relaxed);
+        self.controls.set_muted(muted);
     }
 
     fn set_stereo_width(&mut self, width: f32) {
-        let width = if width.is_finite() {
-            width.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.stereo_width.store(width.to_bits(), Ordering::Relaxed);
+        self.controls.set_stereo_width(width);
     }
 }
 
@@ -175,125 +193,66 @@ fn preferred_44100(
         })
 }
 
-/// Formats `build_stream` can drive; others fall back to the default config
-/// (or a clear error there).
-fn is_supported_sample_format(format: SampleFormat) -> bool {
-    matches!(
-        format,
+/// Rank of a sample format `build_stream` can drive, best first; `None` for a
+/// format it cannot. The one list of supported formats: the config choice and
+/// the stream dispatch both read it.
+fn sample_format_rank(format: SampleFormat) -> Option<u8> {
+    match format {
+        SampleFormat::F32 => Some(0),
+        SampleFormat::I16 => Some(1),
+        SampleFormat::U16 => Some(2),
         SampleFormat::I8
-            | SampleFormat::I16
-            | SampleFormat::I32
-            | SampleFormat::I64
-            | SampleFormat::U8
-            | SampleFormat::U16
-            | SampleFormat::U32
-            | SampleFormat::U64
-            | SampleFormat::F32
-            | SampleFormat::F64
-    )
+        | SampleFormat::I32
+        | SampleFormat::I64
+        | SampleFormat::U8
+        | SampleFormat::U32
+        | SampleFormat::U64
+        | SampleFormat::F64 => Some(3),
+        _ => None,
+    }
 }
 
-fn sample_format_rank(format: SampleFormat) -> u8 {
-    match format {
-        SampleFormat::F32 => 0,
-        SampleFormat::I16 => 1,
-        SampleFormat::U16 => 2,
-        _ => 3,
-    }
+/// Whether `build_stream` has an arm for `format`.
+fn is_supported_sample_format(format: SampleFormat) -> bool {
+    sample_format_rank(format).is_some()
 }
 
 fn build_stream(
     device: &Device,
     config: &SupportedStreamConfig,
     rx: Receiver<Vec<f32>>,
-    muted: Arc<AtomicBool>,
-    stereo_width: Arc<AtomicU32>,
+    controls: PlaybackControls,
 ) -> Result<Stream> {
     let stream_config = config.config();
     let error_callback = |error: cpal::Error| log::error!("cpal stream error: {error}");
+    // One arm per format the sink can drive, so the argument list is written
+    // once instead of ten times.
+    macro_rules! build {
+        ($sample:ty) => {
+            build_typed_stream::<$sample>(device, stream_config, rx, error_callback, controls)
+        };
+    }
     match config.sample_format() {
-        SampleFormat::F32 => build_typed_stream::<f32>(
-            device,
-            stream_config,
-            rx,
-            error_callback,
-            muted,
-            Arc::clone(&stereo_width),
-        ),
-        SampleFormat::I16 => build_typed_stream::<i16>(
-            device,
-            stream_config,
-            rx,
-            error_callback,
-            muted,
-            Arc::clone(&stereo_width),
-        ),
-        SampleFormat::U16 => build_typed_stream::<u16>(
-            device,
-            stream_config,
-            rx,
-            error_callback,
-            muted,
-            Arc::clone(&stereo_width),
-        ),
-        SampleFormat::I8 => build_typed_stream::<i8>(
-            device,
-            stream_config,
-            rx,
-            error_callback,
-            muted,
-            Arc::clone(&stereo_width),
-        ),
-        SampleFormat::I32 => build_typed_stream::<i32>(
-            device,
-            stream_config,
-            rx,
-            error_callback,
-            muted,
-            Arc::clone(&stereo_width),
-        ),
-        SampleFormat::I64 => build_typed_stream::<i64>(
-            device,
-            stream_config,
-            rx,
-            error_callback,
-            muted,
-            Arc::clone(&stereo_width),
-        ),
-        SampleFormat::U8 => build_typed_stream::<u8>(
-            device,
-            stream_config,
-            rx,
-            error_callback,
-            muted,
-            Arc::clone(&stereo_width),
-        ),
-        SampleFormat::U32 => build_typed_stream::<u32>(
-            device,
-            stream_config,
-            rx,
-            error_callback,
-            muted,
-            Arc::clone(&stereo_width),
-        ),
-        SampleFormat::U64 => build_typed_stream::<u64>(
-            device,
-            stream_config,
-            rx,
-            error_callback,
-            muted,
-            Arc::clone(&stereo_width),
-        ),
-        SampleFormat::F64 => build_typed_stream::<f64>(
-            device,
-            stream_config,
-            rx,
-            error_callback,
-            muted,
-            Arc::clone(&stereo_width),
-        ),
+        SampleFormat::F32 => build!(f32),
+        SampleFormat::I16 => build!(i16),
+        SampleFormat::U16 => build!(u16),
+        SampleFormat::I8 => build!(i8),
+        SampleFormat::I32 => build!(i32),
+        SampleFormat::I64 => build!(i64),
+        SampleFormat::U8 => build!(u8),
+        SampleFormat::U32 => build!(u32),
+        SampleFormat::U64 => build!(u64),
+        SampleFormat::F64 => build!(f64),
         other => anyhow::bail!("unsupported cpal sample format {other}"),
     }
+}
+
+/// The callback's per-stream state: the current playback settings plus the
+/// widener's running delay/high-pass state.
+struct PlaybackState {
+    muted: bool,
+    width: f32,
+    widener: StereoWidener,
 }
 
 fn build_typed_stream<T>(
@@ -301,8 +260,7 @@ fn build_typed_stream<T>(
     config: StreamConfig,
     rx: Receiver<Vec<f32>>,
     error_callback: impl FnMut(cpal::Error) + Send + 'static,
-    muted: Arc<AtomicBool>,
-    stereo_width: Arc<AtomicU32>,
+    controls: PlaybackControls,
 ) -> Result<Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -311,20 +269,18 @@ where
     let mut feeder = SampleFeeder::new(rx, config.sample_rate);
     // The delay length and high-pass coefficient depend on the device rate,
     // after resampling; allocate the delay line here, never in the callback.
-    let mut widener = StereoWidener::new(config.sample_rate);
+    let mut state = PlaybackState {
+        muted: false,
+        width: MIN_STEREO_WIDTH,
+        widener: StereoWidener::new(config.sample_rate),
+    };
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                let width = f32::from_bits(stereo_width.load(Ordering::Relaxed));
-                fill_output(
-                    data,
-                    channels,
-                    &mut feeder,
-                    muted.load(Ordering::Relaxed),
-                    &mut widener,
-                    width,
-                );
+                state.muted = controls.muted();
+                state.width = controls.stereo_width();
+                fill_output(data, channels, &mut feeder, &mut state);
             },
             error_callback,
             None,
@@ -343,9 +299,7 @@ fn fill_output<T>(
     data: &mut [T],
     channels: usize,
     feeder: &mut SampleFeeder,
-    muted: bool,
-    widener: &mut StereoWidener,
-    width: f32,
+    state: &mut PlaybackState,
 ) where
     T: Sample + FromSample<f32>,
 {
@@ -355,17 +309,17 @@ fn fill_output<T>(
         // its delay line and high-pass state stay in step with the stream, so
         // unmuting resumes instead of replaying a stale burst.
         let (left, right) = if channels >= 2 {
-            let side = widener.side(sample);
+            let side = state.widener.next_side(sample);
             (
-                (sample + width * side).clamp(-1.0, 1.0),
-                (sample - width * side).clamp(-1.0, 1.0),
+                (sample + state.width * side).clamp(-1.0, 1.0),
+                (sample - state.width * side).clamp(-1.0, 1.0),
             )
         } else {
             let mono = sample.clamp(-1.0, 1.0);
             (mono, mono)
         };
         for (channel, slot) in frame.iter_mut().enumerate() {
-            let value = if muted {
+            let value = if state.muted {
                 0.0
             } else if channel == 0 {
                 left
@@ -389,7 +343,7 @@ struct StereoWidener {
     delay: Vec<f32>,
     index: usize,
     /// One-pole high-pass coefficient for the device rate.
-    high_pass: f32,
+    high_pass_coeff: f32,
     high_pass_prev: f32,
     delayed_prev: f32,
 }
@@ -398,25 +352,27 @@ impl StereoWidener {
     fn new(sample_rate: u32) -> Self {
         let rate = sample_rate.max(1) as f32;
         let delay_len = ((WIDENER_DELAY_MS / 1000.0) * rate).round().max(1.0) as usize;
-        let high_pass = 1.0 / (1.0 + 2.0 * std::f32::consts::PI * WIDENER_HIGH_PASS_HZ / rate);
+        let high_pass_coeff =
+            1.0 / (1.0 + 2.0 * std::f32::consts::PI * WIDENER_HIGH_PASS_HZ / rate);
         Self {
             delay: vec![0.0; delay_len],
             index: 0,
-            high_pass,
+            high_pass_coeff,
             high_pass_prev: 0.0,
             delayed_prev: 0.0,
         }
     }
 
-    /// Feed one mono sample and return the high-passed delayed side signal.
-    fn side(&mut self, input: f32) -> f32 {
+    /// Feed one mono sample, advance the delay/high-pass state and return
+    /// the high-passed delayed side signal.
+    fn next_side(&mut self, input: f32) -> f32 {
         let delayed = self.delay[self.index];
         self.delay[self.index] = input;
         self.index += 1;
         if self.index == self.delay.len() {
             self.index = 0;
         }
-        let side = self.high_pass * (self.high_pass_prev + delayed - self.delayed_prev);
+        let side = self.high_pass_coeff * (self.high_pass_prev + delayed - self.delayed_prev);
         self.high_pass_prev = side;
         self.delayed_prev = delayed;
         side
@@ -566,20 +522,31 @@ mod tests {
         StereoWidener::new(AUDIO_SAMPLE_RATE as u32)
     }
 
+    fn playback_state(width: f32) -> PlaybackState {
+        PlaybackState {
+            muted: false,
+            width,
+            widener: widener(),
+        }
+    }
+
     fn render(samples: &[f32], channels: usize, width: f32) -> Vec<f32> {
         let mut feeder = feeder_with(samples, AUDIO_SAMPLE_RATE as u32);
-        let mut widener = widener();
+        let mut state = playback_state(width);
         let mut out = vec![0.0f32; samples.len() * channels];
-        fill_output(&mut out, channels, &mut feeder, false, &mut widener, width);
+        fill_output(&mut out, channels, &mut feeder, &mut state);
         out
     }
 
     #[test]
-    fn width_zero_duplicates_mono_into_a_stereo_pair() {
+    fn width_zero_is_bit_identical_for_in_range_mono_on_a_stereo_device() {
+        // The acceptance criterion is narrowed to in-range input on a
+        // two-channel device: the clamp and the explicit channel mapping own
+        // the out-of-range and multi-channel cases (see the tests below).
         let mut feeder = feeder_with(&[0.25, -0.5], AUDIO_SAMPLE_RATE as u32);
-        let mut widener = widener();
+        let mut state = playback_state(0.0);
         let mut out = [0.0f32; 4];
-        fill_output(&mut out, 2, &mut feeder, false, &mut widener, 0.0);
+        fill_output(&mut out, 2, &mut feeder, &mut state);
         assert_eq!(out, [0.25, 0.25, -0.5, -0.5]);
     }
 
@@ -627,18 +594,18 @@ mod tests {
     #[test]
     fn each_channel_is_clamped_to_the_unit_range() {
         let mut feeder = feeder_with(&[2.0, -2.0], AUDIO_SAMPLE_RATE as u32);
-        let mut widener = widener();
+        let mut state = playback_state(0.0);
         let mut out = [0.0f32; 4];
-        fill_output(&mut out, 2, &mut feeder, false, &mut widener, 0.0);
+        fill_output(&mut out, 2, &mut feeder, &mut state);
         assert_eq!(out, [1.0, 1.0, -1.0, -1.0]);
     }
 
     #[test]
     fn a_mono_device_bypasses_the_widener() {
         let mut feeder = feeder_with(&[0.5, -0.25], AUDIO_SAMPLE_RATE as u32);
-        let mut widener = widener();
+        let mut state = playback_state(1.0);
         let mut out = [0.0f32; 2];
-        fill_output(&mut out, 1, &mut feeder, false, &mut widener, 1.0);
+        fill_output(&mut out, 1, &mut feeder, &mut state);
         assert_eq!(out, [0.5, -0.25]);
     }
 
@@ -648,18 +615,19 @@ mod tests {
         // the explicit channel-mapping rule wins: only the first pair carries
         // audio and the remaining channels stay silent.
         let mut feeder = feeder_with(&[0.5, -0.5], AUDIO_SAMPLE_RATE as u32);
-        let mut widener = widener();
+        let mut state = playback_state(0.0);
         let mut out = [0.0f32; 8];
-        fill_output(&mut out, 4, &mut feeder, false, &mut widener, 0.0);
+        fill_output(&mut out, 4, &mut feeder, &mut state);
         assert_eq!(out, [0.5, 0.5, 0.0, 0.0, -0.5, -0.5, 0.0, 0.0]);
     }
 
     #[test]
     fn muted_output_is_silence_but_still_drains_the_queue() {
         let mut feeder = feeder_with(&[1.0, 2.0], AUDIO_SAMPLE_RATE as u32);
-        let mut widener = widener();
+        let mut state = playback_state(0.0);
+        state.muted = true;
         let mut out = [0.0f32; 2];
-        fill_output(&mut out, 1, &mut feeder, true, &mut widener, 0.0);
+        fill_output(&mut out, 1, &mut feeder, &mut state);
         assert_eq!(out, [0.0, 0.0]);
         assert_eq!(
             feeder.next_raw(),
@@ -668,28 +636,52 @@ mod tests {
         );
     }
 
-    #[test]
-    fn muting_still_advances_the_widener_state() {
+    /// The unmuted tail after a muted block of `delay` frames, run twice:
+    /// once letting the muted frames advance the widener, once draining the
+    /// same samples without touching it. The impulse echo is only consumed in
+    /// the first run, so the second must replay it.
+    fn after_muted_block(advance_while_muted: bool) -> Vec<f32> {
         let delay = widener().delay.len();
-        // One impulse followed by silence: after `delay` samples it sits at
-        // the head of the delay line, ready to be read.
+        // One impulse followed by silence.
         let mut samples = vec![0.0; 3 * delay];
         samples[0] = 1.0;
-        let (tx, rx) = mpsc::sync_channel(4);
-        tx.send(samples).unwrap();
-        let mut feeder = SampleFeeder::new(rx, AUDIO_SAMPLE_RATE as u32);
-        let mut widener = widener();
+        let mut feeder = feeder_with(&samples, AUDIO_SAMPLE_RATE as u32);
+        let mut state = playback_state(1.0);
 
+        // Just short of the echo: it is still at the head of the delay line.
         let mut before = vec![0.0f32; delay * 2];
-        fill_output(&mut before, 2, &mut feeder, false, &mut widener, 1.0);
-        let mut muted = vec![0.0f32; delay * 2];
-        fill_output(&mut muted, 2, &mut feeder, true, &mut widener, 1.0);
+        fill_output(&mut before, 2, &mut feeder, &mut state);
+
+        if advance_while_muted {
+            state.muted = true;
+            let mut muted = vec![0.0f32; delay * 2];
+            fill_output(&mut muted, 2, &mut feeder, &mut state);
+            state.muted = false;
+        } else {
+            // What the next block would see if muted frames skipped the
+            // widener: the feeder drains but its state stands still.
+            for _ in 0..delay {
+                let _ = feeder.next_sample();
+            }
+        }
+
         let mut after = vec![0.0f32; delay * 2];
-        fill_output(&mut after, 2, &mut feeder, false, &mut widener, 1.0);
+        fill_output(&mut after, 2, &mut feeder, &mut state);
+        after
+    }
+
+    #[test]
+    fn muting_still_advances_the_widener_state() {
+        let advanced = after_muted_block(true);
+        let control = after_muted_block(false);
 
         assert!(
-            after.iter().all(|value| value.abs() < 0.01),
-            "the muted impulse replayed after unmuting: {after:?}"
+            advanced.iter().all(|value| value.abs() < 0.01),
+            "the muted echo replayed after unmuting: {advanced:?}"
+        );
+        assert!(
+            control.iter().any(|value| value.abs() > 0.5),
+            "the control must replay the echo, so the test can fail: {control:?}"
         );
     }
 
@@ -700,7 +692,7 @@ mod tests {
         let echo_at = |rate: u32| {
             let mut widener = StereoWidener::new(rate);
             (0..400)
-                .find(|&n| widener.side(if n == 0 { 1.0 } else { 0.0 }) != 0.0)
+                .find(|&n| widener.next_side(if n == 0 { 1.0 } else { 0.0 }) != 0.0)
                 .expect("the delayed impulse returns")
         };
         assert_eq!(echo_at(44_100), 176);
