@@ -40,9 +40,8 @@ menu hints, while keeping controller input working unchanged for plain keys.
   Hotkeys `Ctrl+K`, Exit `Ctrl+Q`. F5 and F7 stay free for future save/load
   state commands. `Escape` is reserved (capture cancel, then window close) and
   sanitizing clears it from every row.
-- Bindings persist to `[hotkeys.<Command>]` tables in the shared
-  `settings.toml` in the app config directory (ADR for the one-file
-  consolidation). A missing, corrupt or unsupported-version file
+- Bindings persist to `hotkeys.json` beside `input.json` in the app config
+  directory as versioned JSON. A missing, corrupt or unsupported-version file
   loads defaults with a warning; an unknown command name is ignored and an
   unknown key name degrades that row to unbound. Duplicate exact combinations
   are cleared on load with the first command winning.
@@ -95,3 +94,6 @@ menu hints, while keeping controller input working unchanged for plain keys.
   or unbound rows with a logged warning.
 - A Mac Cmd binding loaded on another platform stays inert rather than being
   silently reinterpreted.
+
+_Persistence update: ADR 0045 (one GUI settings file) supersedes the hotkey
+persistence decision above; the rest of this record stands._
