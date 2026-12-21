@@ -25,6 +25,10 @@ pub use nes_core::audio_chunk::AUDIO_CHUNK_SAMPLES;
 /// chunking stays backend-independent and testable with a fake sink.
 pub trait LiveAudio {
     fn push(&mut self, chunk: &[f32]);
+
+    /// Silence playback without stopping the stream. The default is a no-op
+    /// for sinks that do not buffer; a buffered sink overrides it.
+    fn set_muted(&mut self, _muted: bool) {}
 }
 
 /// One live sink fed at the shared desktop chunk cadence.
@@ -57,23 +61,36 @@ impl AudioOutput {
         let Self { sink, chunker } = self;
         chunker.flush(|chunk| sink.push(chunk));
     }
+
+    /// Mute or unmute the sink without dropping the stream.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.sink.set_muted(muted);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     /// Records emitted chunks through shared state, so a test can inspect
     /// them after the [`AudioOutput`] call returns.
     #[derive(Clone, Default)]
     struct FakeSink {
         chunks: Rc<RefCell<Vec<Vec<f32>>>>,
+        muted: Rc<Cell<bool>>,
     }
 
     impl LiveAudio for FakeSink {
         fn push(&mut self, chunk: &[f32]) {
             self.chunks.borrow_mut().push(chunk.to_vec());
+        }
+
+        fn set_muted(&mut self, muted: bool) {
+            self.muted.set(muted);
         }
     }
 
@@ -123,6 +140,17 @@ mod tests {
         output.push_samples(&[]);
         output.flush_frame();
         assert!(sink.chunks.borrow().is_empty());
+    }
+
+    #[test]
+    fn set_muted_reaches_the_sink() {
+        let (mut output, sink) = output();
+
+        output.set_muted(true);
+        assert!(sink.muted.get());
+
+        output.set_muted(false);
+        assert!(!sink.muted.get());
     }
 
     #[test]

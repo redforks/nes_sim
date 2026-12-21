@@ -353,7 +353,7 @@ The `--video-out` value selecting where presented frames go: `wgpu` (winit-owned
 _Avoid_: display backend, renderer (`NesRender` is the host-side frame consumer, not the sink choice)
 
 **Audio Sink**:
-The destination for live sound in a front end: in `nescli`, the `--audio-out` value (`cpal` cross-platform output stream, or `none` for muted live output while `--output` recording keeps its track); in `nes_gui`, the always-on cpal output opened after the first successful ROM load, with no mute or volume controls. Independent of the **Video Sink**: every combination is allowed. The cpal backend is gated by its Cargo feature; without it the CLI value still parses and is rejected at runtime with a rebuild hint.
+The destination for live sound in a front end: in `nescli`, the `--audio-out` value (`cpal` cross-platform output stream, or `none` for muted live output while `--output` recording keeps its track); in `nes_gui`, the always-on cpal output opened after the first successful ROM load, with a runtime-only Control > Mute toggle and no volume control. Independent of the **Video Sink**: every combination is allowed. The cpal backend is gated by its Cargo feature; without it the CLI value still parses and is rejected at runtime with a rebuild hint.
 _Avoid_: sound backend, audio device (the sink is the choice, not the hardware)
 
 **Wgpu Sink**:
