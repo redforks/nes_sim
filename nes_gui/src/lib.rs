@@ -5,6 +5,7 @@
 //! presentation. All emulation policy stays in `nes_core`; this crate only
 //! drives it.
 
+mod font;
 mod gamepad;
 mod input;
 mod recent;
@@ -23,6 +24,7 @@ use nes_core::{
     nes_machine::NesMachine,
 };
 
+use font::{FontConfig, FontWindow};
 use gamepad::{ConnectedPad, Gamepads};
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadStatus,
@@ -487,6 +489,10 @@ pub struct NesGuiApp {
     input: InputConfig,
     /// Config > Input... is showing; emulation pauses and input is suppressed.
     input_window_open: bool,
+    /// Global UI font size, persisted beside the input mapping.
+    font: FontConfig,
+    /// Config > Font... is showing; its draft previews live.
+    font_window: FontWindow,
     /// The cell waiting for the next key or pad button, if a capture is armed.
     capture: Option<Capture>,
     /// Why the last capture was refused, shown beside its cell.
@@ -510,11 +516,13 @@ pub struct NesGuiApp {
 impl NesGuiApp {
     /// Build the app. No texture is created until the first ROM loads, and no
     /// audio device is opened until the first load succeeds.
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (gamepads, gamepad_error) = match Gamepads::open() {
             Ok(gamepads) => (Some(gamepads), None),
             Err(error) => (None, Some(error)),
         };
+        let font = FontConfig::load();
+        font::apply(&cc.egui_ctx, font.base_size());
         Self {
             load: LoadState::empty(),
             recent: RecentRoms::load(),
@@ -522,6 +530,8 @@ impl NesGuiApp {
             pacer: FramePacer::new(Instant::now()),
             input: InputConfig::load(),
             input_window_open: false,
+            font,
+            font_window: FontWindow::default(),
             capture: None,
             capture_notice: None,
             pin_notice: None,
@@ -661,6 +671,10 @@ impl NesGuiApp {
                         self.input_window_open = true;
                         self.capture = None;
                         self.capture_notice = None;
+                        ui.close();
+                    }
+                    if ui.button("Font...").clicked() {
+                        self.font_window.begin(self.font.base_size());
                         ui.close();
                     }
                 });
@@ -820,6 +834,60 @@ impl NesGuiApp {
             open = false;
         }
         self.input_window_open = open;
+    }
+
+    /// The Config > Font... window: a size slider, preview text drawn with
+    /// each derived style, and Cancel/Accept. The draft restyles the whole UI
+    /// live; only Accept persists it.
+    fn show_font_window(&mut self, ui: &mut Ui) {
+        if !self.font_window.is_open() {
+            return;
+        }
+        let mut open = true;
+        let mut cancel_requested = false;
+        let mut accept_requested = false;
+        egui::Window::new("Font")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ui.ctx(), |ui| {
+                let mut size = self.font_window.draft();
+                if ui
+                    .add(
+                        egui::Slider::new(&mut size, font::MIN_BASE_SIZE..=font::MAX_BASE_SIZE)
+                            .text("Size"),
+                    )
+                    .changed()
+                {
+                    self.font_window.choose(size);
+                    // The styles are applied at the start of the next pass.
+                    ui.ctx().request_repaint();
+                }
+                ui.separator();
+                ui.label("Preview");
+                ui.heading("Heading");
+                ui.label("Body text: The quick brown fox jumps over the lazy dog.");
+                ui.small("Small text: 0123456789");
+                ui.monospace("Monospace: 0123456789");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel_requested = true;
+                    }
+                    if ui.button("Accept").clicked() {
+                        accept_requested = true;
+                    }
+                });
+            });
+        // The title bar's close button behaves like Cancel: a draft is never
+        // persisted by merely closing the window.
+        if !open || cancel_requested {
+            self.font_window.cancel();
+            ui.ctx().request_repaint();
+        } else if accept_requested && let Some(size) = self.font_window.accept() {
+            self.font.set_base_size(size);
+            ui.ctx().request_repaint();
+        }
     }
 
     /// The Pad Pin dropdown for one controller: Automatic, every connected
@@ -982,6 +1050,15 @@ impl NesGuiApp {
 
 impl App for NesGuiApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // Derive every text style from one size before drawing: the menu bar,
+        // the Font window and the status bar are separate Uis, so only a
+        // global style reaches all of them. The draft previews while the Font
+        // window is open; otherwise the accepted size applies.
+        font::apply(
+            ui.ctx(),
+            self.font_window.preview_size(self.font.base_size()),
+        );
+
         // Capture only feeds from a pass that started with the window open:
         // the click/key that opened it must not also arm or bind a cell.
         let input_was_open = self.input_window_open;
@@ -1033,6 +1110,7 @@ impl App for NesGuiApp {
         if self.input_window_open {
             self.show_input_window(ui);
         }
+        self.show_font_window(ui);
 
         let input_open = self.input_window_open;
         if input_open {
