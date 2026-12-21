@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use eframe::egui::Key;
 use serde::{Deserialize, Serialize};
 
-use crate::input::config_dir;
+use crate::config::config_dir;
 
 /// Schema version written by this build. Any other version is treated as
 /// unreadable and replaced by defaults.
