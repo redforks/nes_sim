@@ -47,11 +47,23 @@ pub struct CpalAudioSink {
 
 impl CpalAudioSink {
     pub fn open() -> Result<Self> {
+        Self::open_request(ChannelRequest::MonoPreferred)
+    }
+
+    /// Open a stream that can carry the Stereo Widener's left/right pair: a
+    /// two-channel config at 44.1 kHz when the device offers one, else its
+    /// two-channel default. A device with no two-channel config fails instead
+    /// of silently playing mono.
+    pub fn open_stereo() -> Result<Self> {
+        Self::open_request(ChannelRequest::Stereo)
+    }
+
+    fn open_request(request: ChannelRequest) -> Result<Self> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
             .context("no default cpal output device")?;
-        let config = choose_output_config(&device)?;
+        let config = choose_output_config(&device, request)?;
         let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
         let muted = Arc::new(AtomicBool::new(false));
         let stereo_width = Arc::new(AtomicU32::new(0.0f32.to_bits()));
@@ -96,11 +108,33 @@ impl LiveAudio for CpalAudioSink {
     }
 }
 
+/// What the opener needs from the device's channel count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelRequest {
+    /// No stereo stage in play: keep the existing fewest-channels (mono)
+    /// preference.
+    MonoPreferred,
+    /// The Stereo Widener is on: only a two-channel config can carry L/R.
+    Stereo,
+}
+
+impl ChannelRequest {
+    /// Whether a range with this channel count can serve the request.
+    fn accepts(self, channels: u16) -> bool {
+        match self {
+            Self::MonoPreferred => true,
+            Self::Stereo => channels == 2,
+        }
+    }
+}
+
 /// The device's default config, or a 44100 Hz variant when one is offered.
 ///
 /// 44.1 kHz avoids resampling (the NES rate); among 44100-capable ranges we
-/// prefer f32, then i16/u16, then the fewest channels.
-fn choose_output_config(device: &Device) -> Result<SupportedStreamConfig> {
+/// prefer f32, then i16/u16, then (for a mono request) the fewest channels.
+/// A stereo request never falls back to a mono default: it fails, so the
+/// caller can report the device and revert the toggle.
+fn choose_output_config(device: &Device, request: ChannelRequest) -> Result<SupportedStreamConfig> {
     let default = device
         .default_output_config()
         .context("failed to query cpal default output config")?;
@@ -108,14 +142,30 @@ fn choose_output_config(device: &Device) -> Result<SupportedStreamConfig> {
         .supported_output_configs()
         .context("failed to query cpal output configs")?
         .collect();
-    Ok(preferred_44100(&ranges).unwrap_or(default))
+    if let Some(config) = preferred_44100(&ranges, request) {
+        return Ok(config);
+    }
+    match request {
+        ChannelRequest::MonoPreferred => Ok(default),
+        ChannelRequest::Stereo if default.channels() == 2 => Ok(default),
+        ChannelRequest::Stereo => anyhow::bail!(
+            "no two-channel cpal output config (the default has {} channel{})",
+            default.channels(),
+            if default.channels() == 1 { "" } else { "s" }
+        ),
+    }
 }
 
-/// The best 44100 Hz config across `ranges`, if any range covers it.
-fn preferred_44100(ranges: &[SupportedStreamConfigRange]) -> Option<SupportedStreamConfig> {
+/// The best 44100 Hz config across `ranges` for `request`, if any range
+/// covers it.
+fn preferred_44100(
+    ranges: &[SupportedStreamConfigRange],
+    request: ChannelRequest,
+) -> Option<SupportedStreamConfig> {
     ranges
         .iter()
         .filter(|range| is_supported_sample_format(range.sample_format()))
+        .filter(|range| request.accepts(range.channels()))
         .filter_map(|range| range.try_with_sample_rate(AUDIO_SAMPLE_RATE as u32))
         .min_by_key(|config| {
             (
@@ -664,7 +714,8 @@ mod tests {
             range(2, SampleFormat::F32),
             range(1, SampleFormat::I16),
         ];
-        let chosen = preferred_44100(&ranges).expect("44100 is supported");
+        let chosen =
+            preferred_44100(&ranges, ChannelRequest::MonoPreferred).expect("44100 is supported");
         assert_eq!(chosen.sample_format(), SampleFormat::F32);
         assert_eq!(chosen.channels(), 2);
         assert_eq!(chosen.sample_rate(), AUDIO_SAMPLE_RATE as u32);
@@ -673,7 +724,8 @@ mod tests {
     #[test]
     fn prefers_mono_among_equal_formats() {
         let ranges = [range(2, SampleFormat::F32), range(1, SampleFormat::F32)];
-        let chosen = preferred_44100(&ranges).expect("44100 is supported");
+        let chosen =
+            preferred_44100(&ranges, ChannelRequest::MonoPreferred).expect("44100 is supported");
         assert_eq!(chosen.channels(), 1);
     }
 
@@ -686,12 +738,45 @@ mod tests {
             SupportedBufferSize::Unknown,
             SampleFormat::F32,
         );
-        assert_eq!(preferred_44100(&[range]), None);
+        assert_eq!(
+            preferred_44100(&[range], ChannelRequest::MonoPreferred),
+            None
+        );
+    }
+
+    #[test]
+    fn a_stereo_request_selects_the_two_channel_config() {
+        let ranges = [
+            range(1, SampleFormat::F32),
+            range(6, SampleFormat::F32),
+            range(2, SampleFormat::F32),
+        ];
+        let chosen =
+            preferred_44100(&ranges, ChannelRequest::Stereo).expect("44100 stereo is supported");
+        assert_eq!(chosen.channels(), 2);
+        assert_eq!(chosen.sample_rate(), AUDIO_SAMPLE_RATE as u32);
+    }
+
+    #[test]
+    fn a_stereo_request_finds_no_config_among_mono_ranges() {
+        let ranges = [range(1, SampleFormat::F32), range(1, SampleFormat::I16)];
+        assert_eq!(preferred_44100(&ranges, ChannelRequest::Stereo), None);
+    }
+
+    #[test]
+    fn a_stereo_request_still_prefers_f32_among_two_channel_ranges() {
+        let ranges = [range(2, SampleFormat::I16), range(2, SampleFormat::F32)];
+        let chosen =
+            preferred_44100(&ranges, ChannelRequest::Stereo).expect("44100 stereo is supported");
+        assert_eq!(chosen.sample_format(), SampleFormat::F32);
     }
 
     #[test]
     fn skips_sample_formats_the_stream_cannot_build() {
         let range = range(1, SampleFormat::I24);
-        assert_eq!(preferred_44100(&[range]), None);
+        assert_eq!(
+            preferred_44100(&[range], ChannelRequest::MonoPreferred),
+            None
+        );
     }
 }

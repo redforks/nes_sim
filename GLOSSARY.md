@@ -358,6 +358,14 @@ _Avoid_: oscilloscope (no trigger or zoom), spectrum analyzer (time domain)
 The `nes_gui` playback multiplier applied to the mixed mono samples on their way to the live audio sink: linear, `0.0..=4.0`, default `1.0`, persisted as `[audio] gain` in `settings.toml` and applied even while the APU Monitor is closed. It scales the sink path only, after the monitor tap, so the APU Trace Tap, the mixed ring, the graphs and the Min/Max readout stay at the ROM's raw levels; the scaled sample is then clamped to `-1.0..=1.0`. Mute still silences the sink. ADR 0043 owns the contract.
 _Avoid_: volume (it is a linear multiplier, not a level control), dB (there is no decibel scale)
 
+**Stereo Widener**:
+The optional `nes_gui` live-playback effect that spreads the mono mix across the device's first channel pair with a complementary comb: a 4 ms delayed copy is high-passed (one-pole at 400 Hz) into a side signal, added to the left channel and subtracted from the right, so the mono sum stays the original mix and bass stays centered. Off by default, toggled in the APU Monitor window, and persisted as `[audio.stereo_widener] enabled` in `settings.toml`. It runs only in the cpal sink after the monitor tap, so the APU Trace Tap, graphs, trace, recording and core output stay mono and unchanged. Toggling reopens the stream with a two-channel config; a failed reopen keeps the old stream and reverts the toggle. ADR 0046 owns the contract.
+_Avoid_: pseudo-stereo, stereoizer, chorus (it is a widener, not a modulated effect)
+
+**Stereo Width**:
+The Stereo Widener's strength, `0.0..=1.0`, default `0.5`, persisted as `[audio.stereo_widener] width` and clamped on load; a `NaN` falls back to the default. Zero is no widening (bit-identical to plain mono duplication on a two-channel device); one is the full high-passed side signal. It has no effect while the Stereo Widener is off. The APU Monitor's slider shows it beside Output Gain.
+_Avoid_: stereo (the widener is the effect), pan (it widens the image; it does not place a source)
+
 ## Language — Video Sinks and Frame Driving
 
 Core domain for choosing where frames go and the per-frame policy every front end shares.
