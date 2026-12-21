@@ -877,8 +877,9 @@ impl InputConfig {
     fn persisted(&self) -> (PersistedInput, Vec<Vec<&'static str>>) {
         let mut removals = Vec::new();
         let ports = ["port1", "port2"];
-        let port1 = persisted_port(&self.ports[0], ports[0], &mut removals);
-        let port2 = persisted_port(&self.ports[1], ports[1], &mut removals);
+        let defaults = [PortProfile::player_one(), PortProfile::default()];
+        let port1 = persisted_port(&self.ports[0], &defaults[0], ports[0], &mut removals);
+        let port2 = persisted_port(&self.ports[1], &defaults[1], ports[1], &mut removals);
         (PersistedInput { port1, port2 }, removals)
     }
 }
@@ -909,6 +910,10 @@ struct PersistedButtons {
 }
 
 impl PersistedButtons {
+    fn is_empty(&self) -> bool {
+        BUTTONS.iter().all(|button| self.slot(*button).is_none())
+    }
+
     fn slot(&self, button: Button) -> &Option<String> {
         match button {
             Button::A => &self.a,
@@ -968,6 +973,10 @@ struct PersistedTurbo {
 }
 
 impl PersistedTurbo {
+    fn is_empty(&self) -> bool {
+        self.a.is_none() && self.b.is_none()
+    }
+
     fn cell_mut(&mut self, button: Button) -> &mut Option<PersistedTurboCell> {
         match button {
             Button::A => &mut self.a,
@@ -1080,32 +1089,42 @@ impl PersistedInput {
 
 /// Snapshot one port into its named-table shape, recording every known leaf
 /// it no longer holds so the save can delete it.
+///
+/// A group table is written when it holds a binding or differs from the
+/// port's default. A present table is authoritative on load, so an omitted
+/// cell inside it is unbound and an empty table records "all unbound"; an
+/// absent table means the default. That is how clearing the last binding
+/// survives a reload.
 fn persisted_port(
     profile: &PortProfile,
+    default: &PortProfile,
     port: &'static str,
     removals: &mut Vec<Vec<&'static str>>,
 ) -> Option<PersistedPort> {
     let mut persisted = PersistedPort::default();
+    let mut keyboard = PersistedButtons::default();
+    let mut gamepad = PersistedButtons::default();
     for button in BUTTONS {
         let index = button_index(button);
         let key = button_key(button);
 
         match profile.keyboard[index] {
-            Some(binding) => persisted
-                .keyboard
-                .get_or_insert_default()
-                .set(button, binding.name().to_owned()),
+            Some(binding) => keyboard.set(button, binding.name().to_owned()),
             None => removals.push(vec![port, "keyboard", key]),
         }
         match profile.gamepad[index].and_then(gamepad_button_name) {
-            Some(binding) => persisted
-                .gamepad
-                .get_or_insert_default()
-                .set(button, binding.to_owned()),
+            Some(binding) => gamepad.set(button, binding.to_owned()),
             None => removals.push(vec![port, "gamepad", key]),
         }
     }
+    if !keyboard.is_empty() || profile.keyboard != default.keyboard {
+        persisted.keyboard = Some(keyboard);
+    }
+    if !gamepad.is_empty() || profile.gamepad != default.gamepad {
+        persisted.gamepad = Some(gamepad);
+    }
 
+    let mut turbo = PersistedTurbo::default();
     for (slot, button) in TURBO_BUTTONS.into_iter().enumerate() {
         let binding = profile.turbo[slot];
         let key = button_key(button);
@@ -1117,9 +1136,7 @@ fn persisted_port(
         let has_keyboard = keyboard.is_some();
         let has_gamepad = gamepad.is_some();
         if has_keyboard || has_gamepad {
-            persisted
-                .turbo
-                .get_or_insert_default()
+            turbo
                 .cell_mut(button)
                 .replace(PersistedTurboCell { keyboard, gamepad });
         }
@@ -1129,6 +1146,9 @@ fn persisted_port(
         if !has_gamepad {
             removals.push(vec![port, "turbo", key, "gamepad"]);
         }
+    }
+    if !turbo.is_empty() || profile.turbo != default.turbo {
+        persisted.turbo = Some(turbo);
     }
 
     match &profile.pin {
@@ -1474,6 +1494,72 @@ mod tests {
     }
 
     #[test]
+    fn clearing_a_keyboard_table_round_trips_on_both_ports() {
+        let store = temp_store("clear_keyboard");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        for pad_port in PadPort::ALL {
+            for button in BUTTONS {
+                config.clear_keyboard(pad_port, button);
+            }
+        }
+
+        let reloaded = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(reloaded, config);
+        for pad_port in PadPort::ALL {
+            assert_eq!(
+                port(&reloaded, pad_port).keyboard,
+                [None; 8],
+                "{pad_port:?}"
+            );
+        }
+        cleanup(&store);
+    }
+
+    #[test]
+    fn clearing_a_gamepad_table_round_trips_on_both_ports() {
+        let store = temp_store("clear_gamepad_table");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        for pad_port in PadPort::ALL {
+            for button in BUTTONS {
+                config.clear_gamepad(pad_port, button);
+            }
+        }
+
+        let reloaded = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(reloaded, config);
+        for pad_port in PadPort::ALL {
+            assert_eq!(port(&reloaded, pad_port).gamepad, [None; 8], "{pad_port:?}");
+        }
+        cleanup(&store);
+    }
+
+    #[test]
+    fn clearing_a_turbo_table_round_trips_on_both_ports() {
+        let store = temp_store("clear_turbo_table");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        for pad_port in PadPort::ALL {
+            for button in TURBO_BUTTONS {
+                config.clear_turbo_keyboard(pad_port, button);
+                config.clear_turbo_gamepad(pad_port, button);
+            }
+        }
+
+        let reloaded = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(reloaded, config);
+        for pad_port in PadPort::ALL {
+            assert_eq!(
+                port(&reloaded, pad_port).turbo,
+                [TurboBinding::default(); 2],
+                "{pad_port:?}"
+            );
+        }
+        cleanup(&store);
+    }
+
+    #[test]
     fn named_tables_load_keyboard_gamepad_turbo_and_pins() {
         let uuid = PadUuid::new([0xab; 16]).to_hex();
         let store = write_store(
@@ -1535,10 +1621,15 @@ name = "Pad A"
         }
 
         let body = std::fs::read_to_string(&store).unwrap();
-        assert!(!body.contains("[input.port1"), "{body}");
-        assert!(!body.contains("[input.port2"), "{body}");
-        assert!(!body.contains("turbo"), "{body}");
+        assert!(
+            !body.contains(" = "),
+            "no cell, Turbo field or pin is written: {body}"
+        );
         assert!(!body.contains("pin"), "{body}");
+        // A group that differs from its default stays as an empty table: a
+        // present table means "explicitly unbound", which is how a clear
+        // survives a reload.
+        assert_eq!(InputConfig::load_from(Some(store.clone())), config);
         cleanup(&store);
     }
 
