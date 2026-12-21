@@ -287,6 +287,28 @@ mod tests {
     }
 
     #[test]
+    fn repeated_switching_keeps_the_last_choice() {
+        let store = temp_store("switching");
+        let mut config = LanguageConfig::load_from(Some(store.clone()));
+        for language in [
+            Language::SimplifiedChinese,
+            Language::English,
+            Language::SimplifiedChinese,
+        ] {
+            config.set(language);
+        }
+
+        let reloaded = LanguageConfig::load_from(Some(store.clone()));
+        assert_eq!(reloaded.saved(), Some(Language::SimplifiedChinese));
+        // A restart on a different OS locale does not override the choice.
+        assert_eq!(
+            Language::resolve(reloaded.saved(), Some("en-US")),
+            Language::SimplifiedChinese
+        );
+        cleanup(&store);
+    }
+
+    #[test]
     fn an_older_file_without_the_language_field_has_no_saved_choice() {
         let store = write_store("older", r#"{"version":1}"#);
 
@@ -351,6 +373,12 @@ mod tests {
                 assert!(
                     !value.trim().is_empty(),
                     "{name}.yml has an empty value for {key}"
+                );
+                assert!(
+                    !["TODO", "TBD", "FIXME"]
+                        .iter()
+                        .any(|marker| value.contains(marker)),
+                    "{name}.yml still has a placeholder for {key}: {value}"
                 );
             }
         }
