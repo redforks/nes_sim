@@ -368,12 +368,14 @@ impl GuiAudio {
 
     /// Open the device when no stream is live yet; once open it is kept, so a
     /// stream survives reloads. A failed open is retried on the next call.
+    /// A successful open inherits the current mute state.
     fn ensure_open(&mut self, open: impl FnOnce() -> Result<AudioOutput, String>) {
         if self.output.is_some() {
             return;
         }
         match open() {
-            Ok(output) => {
+            Ok(mut output) => {
+                output.set_muted(self.muted);
                 self.output = Some(output);
                 self.error = None;
             }
@@ -382,10 +384,18 @@ impl GuiAudio {
     }
 
     fn output_mut(&mut self) -> Option<&mut AudioOutput> {
-        if self.muted {
-            None
-        } else {
-            self.output.as_mut()
+        self.output.as_mut()
+    }
+
+    fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    /// Mute the live sink too, so queued audio goes silent immediately.
+    fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if let Some(output) = self.output.as_mut() {
+            output.set_muted(muted);
         }
     }
 
@@ -623,7 +633,9 @@ impl NesGuiApp {
                 });
 
                 ui.menu_button("Control", |ui| {
-                    if ui.checkbox(&mut self.audio.muted, "Mute").clicked() {
+                    let mut muted = self.audio.is_muted();
+                    if ui.checkbox(&mut muted, "Mute").clicked() {
+                        self.audio.set_muted(muted);
                         ui.close();
                     }
                     ui.separator();
@@ -1111,7 +1123,10 @@ mod tests {
     use eframe::egui::{Color32, ColorImage, Context, Key, TextureHandle, TextureOptions};
     use nes_audio::{AudioOutput, LiveAudio};
     use nes_core::{SystemClock, ines::INesFile, mcu::Mcu, nes::controller::Button};
-    use std::{cell::RefCell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     fn test_texture() -> TextureHandle {
         Context::default().load_texture(
@@ -1140,11 +1155,16 @@ mod tests {
     #[derive(Clone, Default)]
     struct RecordingSink {
         chunks: Rc<RefCell<Vec<Vec<f32>>>>,
+        muted: Rc<Cell<bool>>,
     }
 
     impl LiveAudio for RecordingSink {
         fn push(&mut self, chunk: &[f32]) {
             self.chunks.borrow_mut().push(chunk.to_vec());
+        }
+
+        fn set_muted(&mut self, muted: bool) {
+            self.muted.set(muted);
         }
     }
 
@@ -1210,18 +1230,18 @@ mod tests {
     }
 
     #[test]
-    fn mute_withholds_the_audio_output() {
+    fn mute_reaches_the_open_sink_and_survives_reopening() {
         let mut audio = GuiAudio::new();
-        audio.ensure_open(|| {
-            let (output, _sink) = audio_output();
-            Ok(output)
-        });
+        audio.set_muted(true);
 
-        audio.muted = true;
-        assert!(audio.output_mut().is_none(), "muted audio is not fed");
+        let (output, sink) = audio_output();
+        audio.ensure_open(|| Ok(output));
 
-        audio.muted = false;
-        assert!(audio.output_mut().is_some(), "unmuting resumes the stream");
+        assert!(sink.muted.get(), "opening applies the current mute state");
+        assert!(audio.output_mut().is_some(), "the stream stays available");
+
+        audio.set_muted(false);
+        assert!(!sink.muted.get(), "unmuting reaches the sink");
     }
 
     #[test]

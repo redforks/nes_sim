@@ -1,5 +1,7 @@
 # Shared nes_audio crate and GUI live audio
 
+> The no-mute decision is superseded by [ADR 0038](0038-gui-mute-toggle.md). The rest stands.
+
 ## Context
 
 The cpal sink, the 1024-sample chunker, the bounded queue and the resampler lived inside `nescli` (ADR-0028). `nes_gui` emulated and drew NES games but drained each frame's samples by dropping them, so the desktop GUI was silent. Giving it audio by copying `nescli`'s sink would leave two implementations of the queue policy that could silently drift.

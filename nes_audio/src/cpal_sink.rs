@@ -15,7 +15,11 @@ use cpal::{
 };
 use std::{
     collections::VecDeque,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
 };
 
 /// Half a second of audio in chunks: the queue-pressure budget.
@@ -26,6 +30,8 @@ pub struct CpalAudioSink {
     /// Dropping the stream stops playback; the field only keeps it alive.
     _stream: Stream,
     tx: SyncSender<Vec<f32>>,
+    /// Read by the audio callback; set by [`LiveAudio::set_muted`].
+    muted: Arc<AtomicBool>,
 }
 
 impl CpalAudioSink {
@@ -36,13 +42,15 @@ impl CpalAudioSink {
             .context("no default cpal output device")?;
         let config = choose_output_config(&device)?;
         let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
-        let stream = build_stream(&device, &config, rx)?;
+        let muted = Arc::new(AtomicBool::new(false));
+        let stream = build_stream(&device, &config, rx, Arc::clone(&muted))?;
         stream
             .play()
             .context("failed to start cpal output stream")?;
         Ok(Self {
             _stream: stream,
             tx,
+            muted,
         })
     }
 }
@@ -53,6 +61,10 @@ impl LiveAudio for CpalAudioSink {
         // pressure. A disconnected receiver means the stream is gone; there
         // is nothing left to feed.
         let _ = self.tx.try_send(chunk.to_vec());
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
     }
 }
 
@@ -116,20 +128,41 @@ fn build_stream(
     device: &Device,
     config: &SupportedStreamConfig,
     rx: Receiver<Vec<f32>>,
+    muted: Arc<AtomicBool>,
 ) -> Result<Stream> {
     let stream_config = config.config();
     let error_callback = |error: cpal::Error| eprintln!("cpal stream error: {error}");
     match config.sample_format() {
-        SampleFormat::F32 => build_typed_stream::<f32>(device, stream_config, rx, error_callback),
-        SampleFormat::I16 => build_typed_stream::<i16>(device, stream_config, rx, error_callback),
-        SampleFormat::U16 => build_typed_stream::<u16>(device, stream_config, rx, error_callback),
-        SampleFormat::I8 => build_typed_stream::<i8>(device, stream_config, rx, error_callback),
-        SampleFormat::I32 => build_typed_stream::<i32>(device, stream_config, rx, error_callback),
-        SampleFormat::I64 => build_typed_stream::<i64>(device, stream_config, rx, error_callback),
-        SampleFormat::U8 => build_typed_stream::<u8>(device, stream_config, rx, error_callback),
-        SampleFormat::U32 => build_typed_stream::<u32>(device, stream_config, rx, error_callback),
-        SampleFormat::U64 => build_typed_stream::<u64>(device, stream_config, rx, error_callback),
-        SampleFormat::F64 => build_typed_stream::<f64>(device, stream_config, rx, error_callback),
+        SampleFormat::F32 => {
+            build_typed_stream::<f32>(device, stream_config, rx, error_callback, muted)
+        }
+        SampleFormat::I16 => {
+            build_typed_stream::<i16>(device, stream_config, rx, error_callback, muted)
+        }
+        SampleFormat::U16 => {
+            build_typed_stream::<u16>(device, stream_config, rx, error_callback, muted)
+        }
+        SampleFormat::I8 => {
+            build_typed_stream::<i8>(device, stream_config, rx, error_callback, muted)
+        }
+        SampleFormat::I32 => {
+            build_typed_stream::<i32>(device, stream_config, rx, error_callback, muted)
+        }
+        SampleFormat::I64 => {
+            build_typed_stream::<i64>(device, stream_config, rx, error_callback, muted)
+        }
+        SampleFormat::U8 => {
+            build_typed_stream::<u8>(device, stream_config, rx, error_callback, muted)
+        }
+        SampleFormat::U32 => {
+            build_typed_stream::<u32>(device, stream_config, rx, error_callback, muted)
+        }
+        SampleFormat::U64 => {
+            build_typed_stream::<u64>(device, stream_config, rx, error_callback, muted)
+        }
+        SampleFormat::F64 => {
+            build_typed_stream::<f64>(device, stream_config, rx, error_callback, muted)
+        }
         other => anyhow::bail!("unsupported cpal sample format {other}"),
     }
 }
@@ -139,6 +172,7 @@ fn build_typed_stream<T>(
     config: StreamConfig,
     rx: Receiver<Vec<f32>>,
     error_callback: impl FnMut(cpal::Error) + Send + 'static,
+    muted: Arc<AtomicBool>,
 ) -> Result<Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -149,7 +183,7 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                fill_output(data, channels, &mut feeder);
+                fill_output(data, channels, &mut feeder, muted.load(Ordering::Relaxed));
             },
             error_callback,
             None,
@@ -159,12 +193,15 @@ where
 
 /// Fill interleaved `data` from the mono feeder, duplicating each sample
 /// across the device's channels.
-fn fill_output<T>(data: &mut [T], channels: usize, feeder: &mut SampleFeeder)
+fn fill_output<T>(data: &mut [T], channels: usize, feeder: &mut SampleFeeder, muted: bool)
 where
     T: Sample + FromSample<f32>,
 {
     for frame in data.chunks_mut(channels) {
-        let value = T::from_sample(feeder.next_sample());
+        let sample = feeder.next_sample();
+        // Still drain the feeder while muted: queued audio is discarded, so
+        // unmuting resumes with fresh samples instead of a stale burst.
+        let value = T::from_sample(if muted { 0.0 } else { sample });
         for sample in frame.iter_mut() {
             *sample = value;
         }
@@ -314,8 +351,21 @@ mod tests {
     fn mono_is_duplicated_across_every_channel() {
         let mut feeder = feeder_with(&[1.0, 2.0], AUDIO_SAMPLE_RATE as u32);
         let mut out = [0.0f32; 4];
-        fill_output(&mut out, 2, &mut feeder);
+        fill_output(&mut out, 2, &mut feeder, false);
         assert_eq!(out, [1.0, 1.0, 2.0, 2.0]);
+    }
+
+    #[test]
+    fn muted_output_is_silence_but_still_drains_the_queue() {
+        let mut feeder = feeder_with(&[1.0, 2.0], AUDIO_SAMPLE_RATE as u32);
+        let mut out = [0.0f32; 2];
+        fill_output(&mut out, 1, &mut feeder, true);
+        assert_eq!(out, [0.0, 0.0]);
+        assert_eq!(
+            feeder.next_raw(),
+            None,
+            "muted playback consumed the queued samples"
+        );
     }
 
     #[test]
