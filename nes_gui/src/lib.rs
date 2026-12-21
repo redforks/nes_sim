@@ -5,6 +5,8 @@
 //! presentation. All emulation policy stays in `nes_core`; this crate only
 //! drives it.
 
+mod config;
+mod font;
 mod gamepad;
 mod hotkeys;
 mod input;
@@ -25,6 +27,7 @@ use nes_core::{
     nes_machine::NesMachine,
 };
 
+use font::{FontConfig, FontWindow};
 use gamepad::{ConnectedPad, Gamepads};
 use hotkeys::{
     Hotkey, HotkeyCaptureResult, HotkeyCommand, HotkeyEffect, HotkeyModifiers, HotkeysConfig,
@@ -559,6 +562,20 @@ pub struct NesGuiApp {
     /// The open config surface, its armed capture, and the releases it
     /// suppressed. Emulation pauses and input is suppressed while it is open.
     config: ConfigWindowState<CaptureRequest>,
+    /// Global UI font size, persisted beside the input mapping.
+    font: FontConfig,
+    /// Config > Font... is showing; its draft previews live.
+    font_window: FontWindow,
+    /// Installed font families, discovered the first time the picker needs
+    /// them and cached afterwards, so startup pays nothing.
+    system_fonts: Option<font::SystemFonts>,
+    /// Filter text for the family list; UI-only, never persisted.
+    font_filter: String,
+    /// Family last handed to egui: the outer `None` means definitions were
+    /// never installed, `Some(None)` the built-in font and `Some(Some(name))`
+    /// a system family. One field, so "not installed yet" cannot be confused
+    /// with "the built-in font is installed".
+    applied_family: Option<Option<String>>,
     /// Why the last capture was refused, shown beside its cell.
     capture_notice: Option<(BindingTarget, String)>,
     /// Why the last hotkey capture was refused, shown beside its row.
@@ -581,12 +598,18 @@ pub struct NesGuiApp {
 impl NesGuiApp {
     /// Build the app. No texture is created until the first ROM loads, and no
     /// audio device is opened until the first load succeeds.
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (gamepads, gamepad_error) = match Gamepads::open() {
             Ok(gamepads) => (Some(gamepads), None),
             Err(error) => (None, Some(error)),
         };
-        Self {
+        let font = FontConfig::load();
+        font::apply(&cc.egui_ctx, font.base_size());
+        // A saved family is restored now (that is the only way to know whether
+        // it is still installed); with no saved family, discovery waits for
+        // the picker.
+        let family = font.family().map(str::to_owned);
+        let mut app = Self {
             load: LoadState::empty(),
             recent: RecentRoms::load(),
             audio: GuiAudio::new(),
@@ -594,6 +617,11 @@ impl NesGuiApp {
             input: InputConfig::load(),
             hotkeys: HotkeysConfig::load(),
             config: ConfigWindowState::default(),
+            font,
+            font_window: FontWindow::default(),
+            system_fonts: None,
+            font_filter: String::new(),
+            applied_family: family.is_none().then_some(None),
             capture_notice: None,
             hotkey_notice: None,
             pin_notice: None,
@@ -601,7 +629,45 @@ impl NesGuiApp {
             held_keys: HeldKeys::default(),
             gamepads,
             gamepad_error,
+        };
+        if let Some(family) = &family {
+            app.install_font(&cc.egui_ctx, Some(family));
         }
+        app
+    }
+
+    /// The cached system font database, scanned on first use.
+    fn system_fonts(&mut self) -> &font::SystemFonts {
+        self.system_fonts
+            .get_or_insert_with(font::SystemFonts::load)
+    }
+
+    /// Install the previewed family when it changed since the last pass.
+    ///
+    /// The comparison borrows the preview, so an unchanged pass allocates
+    /// nothing; only a change copies the family name.
+    fn sync_preview_font(&mut self, ctx: &egui::Context) {
+        let family = self.font_window.preview_family(self.font.family());
+        if self
+            .applied_family
+            .as_ref()
+            .is_some_and(|applied| applied.as_deref() == family)
+        {
+            return;
+        }
+        let family = family.map(str::to_owned);
+        self.install_font(ctx, family.as_deref());
+    }
+
+    /// Install one family into egui. A family that is no longer installed
+    /// resolves to no face, which silently installs the built-in font; the
+    /// saved name is kept by [`FontConfig`] regardless.
+    fn install_font(&mut self, ctx: &egui::Context, family: Option<&str>) {
+        let face = family.and_then(|name| self.system_fonts().face(name));
+        ctx.set_fonts(font::definitions(face));
+        self.applied_family = Some(family.map(str::to_owned));
+        // `set_fonts` takes effect on the next pass.
+        ctx.request_repaint();
     }
 
     fn load_rom(&mut self, ctx: &egui::Context, input: LoadInput) {
@@ -795,6 +861,12 @@ impl NesGuiApp {
                     let hint = self.shortcut_hint(HotkeyCommand::OpenHotkeys, is_mac);
                     if command_button(ui, "Hotkeys...", hint, true).clicked() {
                         self.open_config(ConfigWindow::Hotkeys);
+                        ui.close();
+                    }
+                    if ui.button("Font...").clicked() {
+                        self.font_filter.clear();
+                        let current = self.font.choice();
+                        self.font_window.begin(current);
                         ui.close();
                     }
                 });
@@ -1080,6 +1152,87 @@ impl NesGuiApp {
         }
     }
 
+    /// The Config > Font... window: a filter box, the installed family list,
+    /// a size slider, preview text, and Cancel/Accept. The draft restyles the
+    /// whole UI live; only Accept persists it.
+    fn show_font_window(&mut self, ui: &mut Ui) {
+        if !self.font_window.is_open() {
+            return;
+        }
+        // Discovery is lazy: it runs the first time the window is shown and
+        // the database stays cached on the app afterwards.
+        let families = self.system_fonts().families();
+        let mut open = true;
+        let mut cancel_requested = false;
+        let mut accept_requested = false;
+        let mut chosen_family: Option<String> = None;
+        egui::Window::new("Font")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ui.ctx(), |ui| {
+                let mut size = self.font_window.draft().size;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut size, font::MIN_BASE_SIZE..=font::MAX_BASE_SIZE)
+                            .text("Size"),
+                    )
+                    .changed()
+                {
+                    self.font_window.choose_size(size);
+                    // The styles are applied at the start of the next pass.
+                    ui.ctx().request_repaint();
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Family");
+                    ui.text_edit_singleline(&mut self.font_filter);
+                });
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        for family in families
+                            .iter()
+                            .filter(|family| font::matches_filter(family, &self.font_filter))
+                        {
+                            let selected =
+                                self.font_window.draft().family.as_deref() == Some(family.as_str());
+                            if ui.selectable_label(selected, family).clicked() {
+                                chosen_family = Some(family.clone());
+                            }
+                        }
+                    });
+                ui.separator();
+                ui.label("Preview");
+                ui.heading("Heading");
+                ui.label("Body text: The quick brown fox jumps over the lazy dog.");
+                ui.small("Small text: 0123456789");
+                ui.monospace("Monospace: 0123456789");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel_requested = true;
+                    }
+                    if ui.button("Accept").clicked() {
+                        accept_requested = true;
+                    }
+                });
+            });
+        if let Some(family) = chosen_family {
+            self.font_window.choose_family(Some(family));
+            ui.ctx().request_repaint();
+        }
+        // The title bar's close button behaves like Cancel: a draft is never
+        // persisted by merely closing the window.
+        if !open || cancel_requested {
+            self.font_window.cancel();
+            ui.ctx().request_repaint();
+        } else if accept_requested && let Some(accepted) = self.font_window.accept() {
+            self.font.set(accepted);
+            ui.ctx().request_repaint();
+        }
+    }
+
     /// The Pad Pin dropdown for one controller: Automatic, every connected
     /// pad, and the current pin's label even while that pad is absent.
     fn pin_selector(&mut self, ui: &mut Ui, port: PadPort, connected: &[ConnectedPad]) {
@@ -1274,6 +1427,16 @@ fn hotkey_capture_conflict(
 
 impl App for NesGuiApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // Derive every text style from one size before drawing: the menu bar,
+        // the Font window and the status bar are separate Uis, so only a
+        // global style reaches all of them. The draft previews while the Font
+        // window is open; otherwise the accepted size applies.
+        font::apply(
+            ui.ctx(),
+            self.font_window.preview_size(self.font.base_size()),
+        );
+        self.sync_preview_font(ui.ctx());
+
         // Capture only feeds from a pass that started with a config window
         // open: the click/key that opened it must not also arm or bind a cell.
         let config_was_open = self.config.is_open();
@@ -1343,6 +1506,7 @@ impl App for NesGuiApp {
         if self.config.is_showing(ConfigWindow::Hotkeys) {
             self.show_hotkeys_window(ui);
         }
+        self.show_font_window(ui);
 
         let config_open = self.config.is_open();
         if config_open {
