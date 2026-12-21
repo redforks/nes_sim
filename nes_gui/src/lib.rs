@@ -48,7 +48,7 @@ use input::{
     gamepad_button_name, pad_status, turbo_index,
 };
 use language::{Language, LanguageConfig};
-use monitor::{ApuMonitor, MinMax, decimate, format_extremes};
+use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
 use recent::RecentRoms;
 use routing::HeldKeys;
 
@@ -67,8 +67,6 @@ const FRAME_HEIGHT: usize = 240;
 const FRAME_DURATION: Duration = Duration::from_nanos(16_639_357);
 /// Height of one APU Monitor graph, in pixels.
 const MONITOR_GRAPH_HEIGHT: f32 = 70.0;
-/// Static label of the mixed-output graph: name plus its normalized range.
-const MIXED_GRAPH_LABEL: &str = "Mixed  \u{b1}1.0";
 
 /// Converts egui's irregular repaint cadence into the NES frame cadence.
 ///
@@ -1409,7 +1407,7 @@ impl NesGuiApp {
             return;
         }
         let mut open = true;
-        egui::Window::new("APU Monitor")
+        egui::Window::new(t!("apu_monitor.title"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -1417,7 +1415,7 @@ impl NesGuiApp {
             .show(ui.ctx(), |ui| {
                 ui.horizontal(|ui| {
                     let mut frozen = self.monitor.is_frozen();
-                    if ui.checkbox(&mut frozen, "Freeze").changed() {
+                    if ui.checkbox(&mut frozen, t!("apu_monitor.freeze")).changed() {
                         self.monitor.set_frozen(frozen);
                     }
                     // Live while dragging (the in-memory value applies every
@@ -1425,7 +1423,7 @@ impl NesGuiApp {
                     let mut gain = self.audio_config.gain();
                     let response = ui.add(
                         egui::Slider::new(&mut gain, audio::MIN_GAIN..=audio::MAX_GAIN)
-                            .text("Gain")
+                            .text(t!("apu_monitor.gain"))
                             .fixed_decimals(2),
                     );
                     if gain != self.audio_config.gain() {
@@ -1450,7 +1448,7 @@ impl NesGuiApp {
             LoadState::Empty { .. } => None,
         };
         let Some(trace) = trace else {
-            ui.label("No active APU trace (load a ROM to see channel levels)");
+            ui.label(t!("apu_monitor.no_trace"));
             return;
         };
         egui::ScrollArea::vertical()
@@ -1466,7 +1464,13 @@ impl NesGuiApp {
                 let mixed = self.monitor.mixed();
                 let (oldest, newest) = mixed.slices();
                 debug_assert_eq!(oldest.len() + newest.len(), mixed.len());
-                draw_line_graph(ui, MIXED_GRAPH_LABEL, mixed.extremes(), oldest, newest);
+                draw_line_graph(
+                    ui,
+                    &t!("apu_monitor.mixed"),
+                    mixed.extremes(),
+                    oldest,
+                    newest,
+                );
             });
     }
 
@@ -1828,11 +1832,38 @@ impl App for NesGuiApp {
     }
 }
 
+/// The translated channel name. Domain tokens stay untranslated: `DMC` is an
+/// abbreviation, not a word.
+fn channel_label(channel: ApuTraceChannel) -> String {
+    let label = match channel {
+        ApuTraceChannel::Pulse1 => t!("apu_monitor.channel.pulse_1"),
+        ApuTraceChannel::Pulse2 => t!("apu_monitor.channel.pulse_2"),
+        ApuTraceChannel::Triangle => t!("apu_monitor.channel.triangle"),
+        ApuTraceChannel::Noise => t!("apu_monitor.channel.noise"),
+        ApuTraceChannel::Dmc => t!("apu_monitor.channel.dmc"),
+    };
+    label.to_string()
+}
+
+/// The mixed graph's extremes readout: one catalog entry around the fixed
+/// signed three-decimal numbers, so a translation can reorder the words.
+fn extremes_readout(pair: Option<MinMax<f32>>) -> String {
+    match pair {
+        Some(pair) => t!(
+            "apu_monitor.extremes",
+            min = format_extreme(pair.min),
+            max = format_extreme(pair.max)
+        )
+        .to_string(),
+        None => t!("apu_monitor.extremes_empty").to_string(),
+    }
+}
+
 /// Paint one sample-and-hold step graph over the shared rolling window.
 /// Vertical scale is the channel's raw range, horizontal the full ring.
 fn draw_step_graph(ui: &mut Ui, channel: ApuTraceChannel, oldest: &[u8], newest: &[u8]) {
     ui.horizontal(|ui| {
-        ui.label(channel.name());
+        ui.label(channel_label(channel));
         ui.label(channel.level_range());
     });
     let max = channel.max_level().max(1) as f32;
@@ -1860,7 +1891,7 @@ fn draw_line_graph(
 ) {
     ui.horizontal(|ui| {
         ui.label(label);
-        ui.label(format_extremes(extremes));
+        ui.label(extremes_readout(extremes));
     });
     draw_decimated(
         ui,
