@@ -170,6 +170,18 @@ enum ResetKind {
     Soft,
 }
 
+/// Apply a Control-menu reset to both the machine and the monitor history.
+///
+/// A hard reset is a power cycle: the core tap clears and the GUI mixed ring
+/// must not keep older samples. A soft reset keeps the debug history on both
+/// sides, so channel behavior across the reset stays visible.
+fn reset_machine_and_monitor(load: &mut LoadState, monitor: &mut ApuMonitor, kind: ResetKind) {
+    load.apply_reset(kind);
+    if kind == ResetKind::Hard {
+        monitor.clear_history();
+    }
+}
+
 impl LoadState {
     /// Apply a Control-menu reset to the running machine and clear any halt,
     /// so stepping and repaints resume. A no-op with nothing loaded.
@@ -726,17 +738,22 @@ impl NesGuiApp {
                         .add_enabled(enabled, egui::Button::new("Hard Reset"))
                         .clicked()
                     {
-                        self.load.apply_reset(ResetKind::Hard);
-                        // Power cycle: the core tap clears too, so the GUI
-                        // mixed ring must not keep older samples.
-                        self.monitor.clear_history();
+                        reset_machine_and_monitor(
+                            &mut self.load,
+                            &mut self.monitor,
+                            ResetKind::Hard,
+                        );
                         ui.close();
                     }
                     if ui
                         .add_enabled(enabled, egui::Button::new("Soft Reset"))
                         .clicked()
                     {
-                        self.load.apply_reset(ResetKind::Soft);
+                        reset_machine_and_monitor(
+                            &mut self.load,
+                            &mut self.monitor,
+                            ResetKind::Soft,
+                        );
                         ui.close();
                     }
                 });
@@ -1012,7 +1029,13 @@ impl NesGuiApp {
             .collapsible(false)
             .resizable(true)
             .default_size([480.0, 320.0])
-            .show(ui.ctx(), |ui| self.draw_apu_monitor(ui));
+            .show(ui.ctx(), |ui| {
+                let mut frozen = self.monitor.is_frozen();
+                if ui.checkbox(&mut frozen, "Freeze").changed() {
+                    self.monitor.set_frozen(frozen);
+                }
+                self.draw_apu_monitor(ui);
+            });
         if !open {
             self.monitor.set_open(false);
         }
@@ -1026,6 +1049,9 @@ impl NesGuiApp {
         if let LoadState::Running { machine, .. } = &mut self.load {
             if enabled {
                 machine.mcu_mut().enable_apu_trace();
+                machine
+                    .mcu_mut()
+                    .set_apu_trace_frozen(self.monitor.is_frozen());
             } else {
                 machine.mcu_mut().disable_apu_trace();
             }
@@ -1592,6 +1618,12 @@ mod tests {
         }
     }
 
+    fn set_trace_frozen(state: &mut LoadState, frozen: bool) {
+        if let LoadState::Running { machine, .. } = state {
+            machine.mcu_mut().set_apu_trace_frozen(frozen);
+        }
+    }
+
     /// Samples in one channel ring of the active trace, or zero when the tap
     /// is off.
     fn traced_samples(state: &LoadState) -> usize {
@@ -1660,6 +1692,79 @@ mod tests {
             traced_samples(&state),
             0,
             "enabling starts the channel rings empty"
+        );
+    }
+
+    #[test]
+    fn freeze_pauses_both_channel_and_mixed_acquisition() {
+        let mut state = running_state();
+        let mut monitor = ApuMonitor::new();
+        monitor.set_open(true);
+        enable_trace(&mut state);
+        state.step_frame(None, &mut monitor);
+        let channel_samples = traced_samples(&state);
+        let mixed_samples = monitor.mixed().len();
+        assert!(channel_samples > 0 && mixed_samples > 0);
+
+        monitor.set_frozen(true);
+        set_trace_frozen(&mut state, true);
+        for _ in 0..2 {
+            state.step_frame(None, &mut monitor);
+        }
+        assert_eq!(
+            traced_samples(&state),
+            channel_samples,
+            "freeze holds the channel rings"
+        );
+        assert_eq!(
+            monitor.mixed().len(),
+            mixed_samples,
+            "freeze holds the mixed ring"
+        );
+
+        monitor.set_frozen(false);
+        set_trace_frozen(&mut state, false);
+        state.step_frame(None, &mut monitor);
+        assert!(
+            traced_samples(&state) > channel_samples,
+            "unfreeze resumes the channel rings"
+        );
+        assert!(
+            monitor.mixed().len() > mixed_samples,
+            "unfreeze resumes the mixed ring"
+        );
+    }
+
+    #[test]
+    fn hard_reset_clears_both_histories_but_soft_reset_keeps_them() {
+        let mut state = running_state();
+        let mut monitor = ApuMonitor::new();
+        monitor.set_open(true);
+        enable_trace(&mut state);
+        state.step_frame(None, &mut monitor);
+        assert!(traced_samples(&state) > 0 && monitor.mixed().len() > 0);
+
+        reset_machine_and_monitor(&mut state, &mut monitor, ResetKind::Soft);
+        state.step_frame(None, &mut monitor);
+        assert!(
+            traced_samples(&state) > 0,
+            "soft reset keeps the channel history"
+        );
+        assert!(
+            monitor.mixed().len() > 0,
+            "soft reset keeps the mixed history"
+        );
+
+        reset_machine_and_monitor(&mut state, &mut monitor, ResetKind::Hard);
+        assert_eq!(
+            traced_samples(&state),
+            0,
+            "hard reset clears the channel history"
+        );
+        assert_eq!(
+            monitor.mixed().len(),
+            0,
+            "hard reset clears the mixed history"
         );
     }
 
