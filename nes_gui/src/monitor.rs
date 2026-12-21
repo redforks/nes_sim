@@ -105,6 +105,94 @@ impl Default for MixedRing {
     }
 }
 
+/// The extremes one pixel column covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MinMax<T> {
+    pub min: T,
+    pub max: T,
+}
+
+/// Reduce a two-slice trace to one min/max pair per pixel column.
+///
+/// The graph width bounds the work: once the history is longer than the
+/// graph, exactly `columns` pairs are produced, each scanning its own slice
+/// of the trace. A shorter history produces one pair per sample instead, so
+/// early frames still draw every sample. Every sample lands in exactly one
+/// column, so an isolated single-sample spike always reaches its column's
+/// `min`/`max` pair. The returned iterator borrows the slices and allocates
+/// nothing.
+pub fn decimate<'a, T: Copy + PartialOrd>(
+    oldest: &'a [T],
+    newest: &'a [T],
+    columns: usize,
+) -> Decimated<'a, T> {
+    let total = oldest.len() + newest.len();
+    Decimated {
+        oldest,
+        newest,
+        total,
+        columns: columns.min(total),
+        next: 0,
+    }
+}
+
+/// Iterator returned by [`decimate`], yielding one [`MinMax`] per column.
+pub struct Decimated<'a, T> {
+    oldest: &'a [T],
+    newest: &'a [T],
+    total: usize,
+    columns: usize,
+    next: usize,
+}
+
+impl<T: Copy> Decimated<'_, T> {
+    fn sample(&self, index: usize) -> T {
+        if index < self.oldest.len() {
+            self.oldest[index]
+        } else {
+            self.newest[index - self.oldest.len()]
+        }
+    }
+}
+
+impl<T: Copy + PartialOrd> Iterator for Decimated<'_, T> {
+    type Item = MinMax<T>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.columns {
+            return None;
+        }
+        // Integer partition: every sample index belongs to exactly one
+        // column, and no column is empty because columns <= total.
+        let start = self.next * self.total / self.columns;
+        let end = (self.next + 1) * self.total / self.columns;
+        self.next += 1;
+
+        let first = self.sample(start);
+        let mut pair = MinMax {
+            min: first,
+            max: first,
+        };
+        for index in start + 1..end {
+            let value = self.sample(index);
+            if value < pair.min {
+                pair.min = value;
+            }
+            if value > pair.max {
+                pair.max = value;
+            }
+        }
+        Some(pair)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.columns - self.next;
+        (remaining, Some(remaining))
+    }
+}
+
+impl<T: Copy + PartialOrd> ExactSizeIterator for Decimated<'_, T> {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +247,71 @@ mod tests {
         monitor.push_mixed(&[1.0]);
         monitor.set_open(true);
         assert_eq!(monitor.mixed().len(), 1);
+    }
+
+    #[test]
+    fn decimation_returns_one_pair_per_column() {
+        let samples: Vec<u8> = (0..10).collect();
+        let pairs: Vec<MinMax<u8>> = decimate(&samples, &[], 3).collect();
+        assert_eq!(pairs.len(), 3);
+        assert_eq!((pairs[0].min, pairs[0].max), (0, 2));
+        assert_eq!((pairs[1].min, pairs[1].max), (3, 5));
+        assert_eq!((pairs[2].min, pairs[2].max), (6, 9));
+    }
+
+    #[test]
+    fn decimation_cost_is_bounded_by_column_count() {
+        let samples = vec![7u8; 4096];
+        let count = decimate(&samples, &[], 100).count();
+        assert_eq!(count, 100, "4096 samples reduce to the graph width");
+    }
+
+    #[test]
+    fn isolated_spike_survives_in_its_column() {
+        let mut samples = vec![0u8; 4096];
+        samples[2000] = 15;
+        // Column 48 covers 2000 when 4096 samples map to 100 columns.
+        let pairs: Vec<MinMax<u8>> = decimate(&samples, &[], 100).collect();
+        assert_eq!((pairs[48].min, pairs[48].max), (0, 15));
+        assert!(
+            pairs
+                .iter()
+                .enumerate()
+                .all(|(column, pair)| column == 48 || pair.max == 0),
+            "the spike appears in exactly one column"
+        );
+    }
+
+    #[test]
+    fn short_history_gives_one_pair_per_sample() {
+        let pairs: Vec<MinMax<u8>> = decimate(&[5, 9, 1], &[], 10).collect();
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(
+            pairs.iter().map(|p| (p.min, p.max)).collect::<Vec<_>>(),
+            [(5, 5), (9, 9), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn decimation_reads_oldest_then_newest() {
+        let pairs: Vec<MinMax<u8>> = decimate(&[1, 2], &[3, 4], 2).collect();
+        assert_eq!(
+            pairs.iter().map(|p| (p.min, p.max)).collect::<Vec<_>>(),
+            [(1, 2), (3, 4)]
+        );
+    }
+
+    #[test]
+    fn decimation_handles_mixed_negative_samples() {
+        let pairs: Vec<MinMax<f32>> = decimate(&[0.5, -1.0, 0.25], &[-0.25], 2).collect();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!((pairs[0].min, pairs[0].max), (-1.0, 0.5));
+        assert_eq!((pairs[1].min, pairs[1].max), (-0.25, 0.25));
+    }
+
+    #[test]
+    fn decimation_of_nothing_is_empty() {
+        assert_eq!(decimate::<u8>(&[], &[], 10).count(), 0);
+        assert_eq!(decimate(&[1u8, 2], &[], 0).count(), 0);
     }
 }

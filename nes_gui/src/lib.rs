@@ -33,7 +33,7 @@ use input::{
     PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
     gamepad_button_name, pad_status, turbo_index,
 };
-use monitor::ApuMonitor;
+use monitor::{ApuMonitor, decimate};
 use recent::RecentRoms;
 
 /// Width of the NES visible frame in pixels.
@@ -1401,31 +1401,40 @@ fn draw_step_graph(ui: &mut Ui, label: &str, max_level: u8, oldest: &[u8], newes
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, Color32::from_gray(16));
 
-    let total = oldest.len() + newest.len();
-    if total < 2 {
+    // One min/max pair per pixel column bounds the work by the graph width,
+    // not by the 4096-sample history.
+    let decimated = decimate(oldest, newest, rect.width().max(1.0) as usize);
+    let columns = decimated.len();
+    if columns == 0 {
         return;
     }
     let max = max_level.max(1) as f32;
     let stroke = egui::Stroke::new(1.0, Color32::LIGHT_GREEN);
-    let x_at = |index: usize| rect.left() + rect.width() * (index as f32 / (total - 1) as f32);
+    let x_at =
+        |column: usize| rect.left() + rect.width() * ((column as f32 + 0.5) / columns as f32);
     let y_at = |level: u8| rect.bottom() - rect.height() * (level as f32 / max);
 
-    let mut previous: Option<(f32, f32)> = None;
-    for (index, &level) in oldest.iter().chain(newest).enumerate() {
-        let x = x_at(index);
-        let y = y_at(level);
-        if let Some((previous_x, previous_y)) = previous {
-            // Sample-and-hold: hold the old level to the new x, then step.
-            painter.line_segment(
-                [
-                    egui::pos2(previous_x, previous_y),
-                    egui::pos2(x, previous_y),
-                ],
-                stroke,
-            );
-            painter.line_segment([egui::pos2(x, previous_y), egui::pos2(x, y)], stroke);
+    let mut previous: Option<(f32, u8, u8)> = None;
+    for (column, pair) in decimated.enumerate() {
+        let x = x_at(column);
+        // The column's full range keeps an isolated one-sample spike visible.
+        painter.line_segment(
+            [egui::pos2(x, y_at(pair.min)), egui::pos2(x, y_at(pair.max))],
+            stroke,
+        );
+        if let Some((previous_x, previous_min, previous_max)) = previous {
+            // Sample-and-hold: carry both envelope edges into the new column.
+            for level in [previous_min, previous_max] {
+                painter.line_segment(
+                    [
+                        egui::pos2(previous_x, y_at(level)),
+                        egui::pos2(x, y_at(level)),
+                    ],
+                    stroke,
+                );
+            }
         }
-        previous = Some((x, y));
+        previous = Some((x, pair.min, pair.max));
     }
 }
 
@@ -1448,23 +1457,38 @@ fn draw_line_graph(ui: &mut Ui, label: &str, oldest: &[f32], newest: &[f32]) {
         egui::Stroke::new(1.0, Color32::from_gray(48)),
     );
 
-    let total = oldest.len() + newest.len();
-    if total < 2 {
+    // The same width-bounded decimation as the channel graphs.
+    let decimated = decimate(oldest, newest, rect.width().max(1.0) as usize);
+    let columns = decimated.len();
+    if columns == 0 {
         return;
     }
     let stroke = egui::Stroke::new(1.0, Color32::LIGHT_BLUE);
-    let x_at = |index: usize| rect.left() + rect.width() * (index as f32 / (total - 1) as f32);
+    let x_at =
+        |column: usize| rect.left() + rect.width() * ((column as f32 + 0.5) / columns as f32);
     // The mixer clamps to +/-1.0; clamp again so a future change cannot draw
     // outside the graph.
     let y_at = |sample: f32| rect.center().y - sample.clamp(-1.0, 1.0) * rect.height() * 0.5;
 
-    let mut previous: Option<egui::Pos2> = None;
-    for (index, &sample) in oldest.iter().chain(newest).enumerate() {
-        let point = egui::pos2(x_at(index), y_at(sample));
-        if let Some(previous) = previous {
-            painter.line_segment([previous, point], stroke);
+    let mut previous: Option<(f32, f32, f32)> = None;
+    for (column, pair) in decimated.enumerate() {
+        let x = x_at(column);
+        painter.line_segment(
+            [egui::pos2(x, y_at(pair.min)), egui::pos2(x, y_at(pair.max))],
+            stroke,
+        );
+        if let Some((previous_x, previous_min, previous_max)) = previous {
+            for sample in [previous_min, previous_max] {
+                painter.line_segment(
+                    [
+                        egui::pos2(previous_x, y_at(sample)),
+                        egui::pos2(x, y_at(sample)),
+                    ],
+                    stroke,
+                );
+            }
         }
-        previous = Some(point);
+        previous = Some((x, pair.min, pair.max));
     }
 }
 
