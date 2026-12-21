@@ -46,6 +46,8 @@ const FRAME_HEIGHT: usize = 240;
 const FRAME_DURATION: Duration = Duration::from_nanos(16_639_357);
 /// Height of one APU Monitor graph, in pixels.
 const MONITOR_GRAPH_HEIGHT: f32 = 70.0;
+/// Static label of the mixed-output graph: name plus its normalized range.
+const MIXED_GRAPH_LABEL: &str = "Mixed  \u{b1}1.0";
 
 /// Converts egui's irregular repaint cadence into the NES frame cadence.
 ///
@@ -1055,6 +1057,12 @@ impl NesGuiApp {
                         newest,
                     );
                 }
+                // The mixed ring is fed from the same frames as the channel
+                // rings, so all six graphs share one time window.
+                let mixed = self.monitor.mixed();
+                let (oldest, newest) = mixed.slices();
+                debug_assert_eq!(oldest.len() + newest.len(), mixed.len());
+                draw_line_graph(ui, MIXED_GRAPH_LABEL, oldest, newest);
             });
     }
 
@@ -1421,6 +1429,45 @@ fn draw_step_graph(ui: &mut Ui, label: &str, max_level: u8, oldest: &[u8], newes
     }
 }
 
+/// Paint one normalized mixed-output graph as a polyline over the shared
+/// rolling window. The vertical axis is fixed to -1.0..=1.0, the mixer's
+/// clamped range, with a faint zero line.
+fn draw_line_graph(ui: &mut Ui, label: &str, oldest: &[f32], newest: &[f32]) {
+    ui.label(label);
+    let (rect, _response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), MONITOR_GRAPH_HEIGHT),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, Color32::from_gray(16));
+    painter.line_segment(
+        [
+            egui::pos2(rect.left(), rect.center().y),
+            egui::pos2(rect.right(), rect.center().y),
+        ],
+        egui::Stroke::new(1.0, Color32::from_gray(48)),
+    );
+
+    let total = oldest.len() + newest.len();
+    if total < 2 {
+        return;
+    }
+    let stroke = egui::Stroke::new(1.0, Color32::LIGHT_BLUE);
+    let x_at = |index: usize| rect.left() + rect.width() * (index as f32 / (total - 1) as f32);
+    // The mixer clamps to +/-1.0; clamp again so a future change cannot draw
+    // outside the graph.
+    let y_at = |sample: f32| rect.center().y - sample.clamp(-1.0, 1.0) * rect.height() * 0.5;
+
+    let mut previous: Option<egui::Pos2> = None;
+    for (index, &sample) in oldest.iter().chain(newest).enumerate() {
+        let point = egui::pos2(x_at(index), y_at(sample));
+        if let Some(previous) = previous {
+            painter.line_segment([previous, point], stroke);
+        }
+        previous = Some(point);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1518,7 +1565,7 @@ mod tests {
         state.step_frame(None, &mut monitor);
 
         assert!(
-            !monitor.mixed().is_empty(),
+            monitor.mixed().len() > 0,
             "the monitor does not depend on cpal opening"
         );
     }
@@ -1530,7 +1577,112 @@ mod tests {
 
         state.step_frame(None, &mut monitor);
 
-        assert!(monitor.mixed().is_empty());
+        assert_eq!(monitor.mixed().len(), 0);
+    }
+
+    fn enable_trace(state: &mut LoadState) {
+        if let LoadState::Running { machine, .. } = state {
+            machine.mcu_mut().enable_apu_trace();
+        }
+    }
+
+    fn disable_trace(state: &mut LoadState) {
+        if let LoadState::Running { machine, .. } = state {
+            machine.mcu_mut().disable_apu_trace();
+        }
+    }
+
+    /// Samples in one channel ring of the active trace, or zero when the tap
+    /// is off.
+    fn traced_samples(state: &LoadState) -> usize {
+        let LoadState::Running { machine, .. } = state else {
+            return 0;
+        };
+        machine
+            .mcu()
+            .apu()
+            .trace()
+            .map_or(0, |trace| trace.channel(ApuTraceChannel::Pulse1).len())
+    }
+
+    #[test]
+    fn channel_and_mixed_rings_receive_the_same_frames() {
+        let mut state = running_state();
+        let mut monitor = ApuMonitor::new();
+        monitor.set_open(true);
+        enable_trace(&mut state);
+
+        for _ in 0..3 {
+            state.step_frame(None, &mut monitor);
+        }
+
+        let LoadState::Running { machine, .. } = &state else {
+            panic!("expected a running machine");
+        };
+        let trace = machine.mcu().apu().trace().expect("tap is enabled");
+        assert!(monitor.mixed().len() > 0);
+        for channel in ApuTraceChannel::ALL {
+            assert_eq!(
+                trace.channel(channel).len(),
+                monitor.mixed().len(),
+                "{channel:?} and the mixed ring saw the same frames"
+            );
+        }
+    }
+
+    #[test]
+    fn enabling_and_disabling_the_monitor_clears_both_rings() {
+        let mut state = running_state();
+        let mut monitor = ApuMonitor::new();
+        monitor.set_open(true);
+        enable_trace(&mut state);
+        state.step_frame(None, &mut monitor);
+        assert!(monitor.mixed().len() > 0);
+        assert!(traced_samples(&state) > 0);
+
+        monitor.set_open(false);
+        disable_trace(&mut state);
+        assert_eq!(monitor.mixed().len(), 0, "disabling clears the mixed ring");
+        assert_eq!(
+            traced_samples(&state),
+            0,
+            "disabling drops the channel rings"
+        );
+
+        monitor.set_open(true);
+        enable_trace(&mut state);
+        assert_eq!(
+            monitor.mixed().len(),
+            0,
+            "enabling starts the mixed ring empty"
+        );
+        assert_eq!(
+            traced_samples(&state),
+            0,
+            "enabling starts the channel rings empty"
+        );
+    }
+
+    #[test]
+    fn muting_playback_does_not_change_the_mixed_ring() {
+        let mut muted_state = running_state();
+        let mut plain_state = running_state();
+        let mut muted_monitor = ApuMonitor::new();
+        let mut plain_monitor = ApuMonitor::new();
+        muted_monitor.set_open(true);
+        plain_monitor.set_open(true);
+        let (mut muted_audio, _) = audio_output();
+        muted_audio.set_muted(true);
+        let (mut plain_audio, _) = audio_output();
+
+        muted_state.step_frame(Some(&mut muted_audio), &mut muted_monitor);
+        plain_state.step_frame(Some(&mut plain_audio), &mut plain_monitor);
+
+        assert_eq!(
+            muted_monitor.mixed().slices(),
+            plain_monitor.mixed().slices(),
+            "the mixed ring taps before the sink, so mute cannot change it"
+        );
     }
 
     #[test]

@@ -16,7 +16,6 @@ pub struct MixedRing {
     len: usize,
 }
 
-#[allow(dead_code)] // Fed now; the mixed graph in ticket #275 reads it.
 impl MixedRing {
     fn new() -> Self {
         Self {
@@ -46,10 +45,6 @@ impl MixedRing {
 
     pub fn len(&self) -> usize {
         self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     fn clear(&mut self) {
@@ -99,7 +94,6 @@ impl ApuMonitor {
         }
     }
 
-    #[allow(dead_code)] // Read by the mixed graph in ticket #275.
     pub fn mixed(&self) -> &MixedRing {
         &self.mixed
     }
@@ -145,17 +139,17 @@ mod tests {
         assert!(!monitor.is_open());
 
         monitor.push_mixed(&[1.0]);
-        assert!(monitor.mixed().is_empty(), "closed monitor records nothing");
+        assert_eq!(monitor.mixed().len(), 0, "closed monitor records nothing");
 
         monitor.set_open(true);
         monitor.push_mixed(&[1.0, 2.0]);
         assert_eq!(monitor.mixed().len(), 2);
 
         monitor.set_open(false);
-        assert!(monitor.mixed().is_empty(), "closing clears history");
+        assert_eq!(monitor.mixed().len(), 0, "closing clears history");
 
         monitor.set_open(true);
-        assert!(monitor.mixed().is_empty(), "reopening starts fresh");
+        assert_eq!(monitor.mixed().len(), 0, "reopening starts fresh");
     }
 
     #[test]
