@@ -40,7 +40,10 @@ monitor must show what each channel outputs before the mixer, not an estimate.
   scales, labelled with their raw ranges. Channel traces are sample-and-hold
   steps, the mixed trace is a polyline fixed to the mixer's +/-1.0 range, and
   all are painted with egui's painter without per-frame allocation: no
-  plotting dependency is added.
+  plotting dependency is added. Each graph is decimated to one min/max pair
+  per pixel column by a pure, egui-independent helper, so drawing cost
+  follows the graph width rather than the 4096-sample history; taking the
+  extremes of every column keeps an isolated single-sample spike visible.
 - The trace is excluded from save states, like the audio buffer. Hard reset
   and save-state restore clear it (keeping the tap enabled); soft reset keeps
   it. Closing the monitor drops it.
@@ -69,4 +72,4 @@ monitor must show what each channel outputs before the mixer, not an estimate.
 - The trace is a boxed pointer in `Apu`, so the disabled struct stays small.
 - v1 is a read-only scope: no zoom, trigger or channel toggles, and expansion
   audio is out of scope. All five APU channels and the mixed output are
-  graphed; later tickets add decimation and freeze.
+  graphed; decimation bounds drawing cost, and freeze is a later ticket.
