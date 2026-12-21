@@ -153,7 +153,7 @@ pub struct RunAction {
 }
 
 /// Load the `--load-state` file into `machine` before the loop, through the
-/// same shared helper as F7. On success returns the stderr line to print;
+/// same shared helper as F7. On success returns the message to log;
 /// on failure returns the exact #184 error text so the caller can print it
 /// and exit non-zero before the window opens. `None` is a no-op.
 pub(crate) fn apply_load_state<P>(
