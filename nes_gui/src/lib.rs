@@ -11,9 +11,16 @@ mod font;
 mod gamepad;
 mod hotkeys;
 mod input;
+mod language;
 mod monitor;
 mod recent;
 mod routing;
+
+// Catalogs live under the crate root and are embedded at compile time; English
+// is the fallback for any key a translation is missing.
+rust_i18n::i18n!("locales", fallback = "en");
+
+use rust_i18n::t;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -40,6 +47,7 @@ use input::{
     PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
     gamepad_button_name, pad_status, turbo_index,
 };
+use language::{Language, LanguageConfig};
 use monitor::{ApuMonitor, MinMax, decimate, format_extremes};
 use recent::RecentRoms;
 use routing::HeldKeys;
@@ -630,6 +638,17 @@ pub struct NesGuiApp {
     /// a system family. One field, so "not installed yet" cannot be confused
     /// with "the built-in font is installed".
     applied_family: Option<Option<String>>,
+    /// Whether the last installed definitions included the CJK fallback, so a
+    /// language change reinstalls even when the family did not change.
+    applied_cjk: bool,
+    /// Interface language, applied to the i18n runtime and the menu.
+    language: Language,
+    /// Persisted language choice, beside `font.json`.
+    language_config: LanguageConfig,
+    /// The discovered CJK fallback face, cached while Chinese is active: the
+    /// outer `None` means not looked up yet, `Some(None)` that no CJK font is
+    /// installed on this system.
+    cjk_fallback: Option<Option<font::LoadedFace>>,
     /// Why the last capture was refused, shown beside its cell.
     capture_notice: Option<(BindingTarget, String)>,
     /// Why the last hotkey capture was refused, shown beside its row.
@@ -659,10 +678,15 @@ impl NesGuiApp {
         };
         let font = FontConfig::load();
         font::apply(&cc.egui_ctx, font.base_size());
-        // A saved family is restored now (that is the only way to know whether
-        // it is still installed); with no saved family, discovery waits for
-        // the picker.
-        let family = font.family().map(str::to_owned);
+        // An explicit saved choice always wins; otherwise the OS locale decides
+        // once and the result is saved so a later locale change cannot flip it.
+        let mut language_config = LanguageConfig::load();
+        let language =
+            Language::resolve(language_config.saved(), sys_locale::get_locale().as_deref());
+        if language_config.saved().is_none() {
+            language_config.set(language);
+        }
+        rust_i18n::set_locale(language.tag());
         let mut app = Self {
             load: LoadState::empty(),
             recent: RecentRoms::load(),
@@ -677,7 +701,11 @@ impl NesGuiApp {
             font_window: FontWindow::default(),
             system_fonts: None,
             font_filter: String::new(),
-            applied_family: family.is_none().then_some(None),
+            applied_family: None,
+            applied_cjk: false,
+            language,
+            language_config,
+            cjk_fallback: None,
             capture_notice: None,
             hotkey_notice: None,
             pin_notice: None,
@@ -686,9 +714,9 @@ impl NesGuiApp {
             gamepads,
             gamepad_error,
         };
-        if let Some(family) = &family {
-            app.install_font(&cc.egui_ctx, Some(family));
-        }
+        // Restore the saved family (the only way to know whether it is still
+        // installed) and install the CJK fallback when Chinese is active.
+        app.sync_preview_font(&cc.egui_ctx);
         app
     }
 
@@ -704,10 +732,12 @@ impl NesGuiApp {
     /// nothing; only a change copies the family name.
     fn sync_preview_font(&mut self, ctx: &egui::Context) {
         let family = self.font_window.preview_family(self.font.family());
-        if self
-            .applied_family
-            .as_ref()
-            .is_some_and(|applied| applied.as_deref() == family)
+        let cjk = self.language.needs_cjk_fallback();
+        if self.applied_cjk == cjk
+            && self
+                .applied_family
+                .as_ref()
+                .is_some_and(|applied| applied.as_deref() == family)
         {
             return;
         }
@@ -715,15 +745,53 @@ impl NesGuiApp {
         self.install_font(ctx, family.as_deref());
     }
 
-    /// Install one family into egui. A family that is no longer installed
-    /// resolves to no face, which silently installs the built-in font; the
-    /// saved name is kept by [`FontConfig`] regardless.
+    /// The CJK fallback face, discovered once while Chinese is active and
+    /// cached. A system without a CJK font logs a warning and renders tofu:
+    /// no font is bundled with the GUI.
+    fn cjk_fallback(&mut self) -> Option<font::LoadedFace> {
+        if let Some(cached) = &self.cjk_fallback {
+            return cached.clone();
+        }
+        let discovered = self.system_fonts().cjk_fallback();
+        if discovered.is_none() {
+            log::warn!("no CJK-capable system font found; Chinese text may not render");
+        }
+        self.cjk_fallback = Some(discovered.clone());
+        discovered
+    }
+
+    /// Install one family into egui, with the CJK fallback behind it while
+    /// Chinese is active. A family that is no longer installed resolves to no
+    /// face, which silently installs the built-in font; the saved name is
+    /// kept by [`FontConfig`] regardless.
     fn install_font(&mut self, ctx: &egui::Context, family: Option<&str>) {
         let face = family.and_then(|name| self.system_fonts().face(name));
-        ctx.set_fonts(font::definitions(face));
+        let cjk = if self.language.needs_cjk_fallback() {
+            self.cjk_fallback()
+        } else {
+            None
+        };
+        ctx.set_fonts(font::definitions(face, cjk));
         self.applied_family = Some(family.map(str::to_owned));
+        self.applied_cjk = self.language.needs_cjk_fallback();
         // `set_fonts` takes effect on the next pass.
         ctx.request_repaint();
+    }
+
+    /// Switch language live: update the runtime locale, persist the tag and
+    /// reinstall the fonts so a CJK fallback appears or disappears now.
+    fn set_language(&mut self, ctx: &egui::Context, language: Language) {
+        if self.language == language {
+            return;
+        }
+        self.language = language;
+        rust_i18n::set_locale(language.tag());
+        self.language_config.set(language);
+        let family = self
+            .font_window
+            .preview_family(self.font.family())
+            .map(str::to_owned);
+        self.install_font(ctx, family.as_deref());
     }
 
     fn load_rom(&mut self, ctx: &egui::Context, input: LoadInput) {
@@ -919,25 +987,41 @@ impl NesGuiApp {
                     }
                 });
 
-                ui.menu_button("Config", |ui| {
+                ui.menu_button(t!("menu.config"), |ui| {
                     let hint = self.shortcut_hint(HotkeyCommand::OpenInput, is_mac);
-                    if command_button(ui, "Input...", hint, true).clicked() {
+                    if command_button(ui, &t!("menu.config.input"), hint, true).clicked() {
                         self.open_config(ConfigWindow::Input);
                         ui.close();
                     }
                     let hint = self.shortcut_hint(HotkeyCommand::OpenHotkeys, is_mac);
-                    if command_button(ui, "Hotkeys...", hint, true).clicked() {
+                    if command_button(ui, &t!("menu.config.hotkeys"), hint, true).clicked() {
                         self.open_config(ConfigWindow::Hotkeys);
                         ui.close();
                     }
-                    if ui.button("Font...").clicked() {
+                    if ui.button(t!("menu.config.font")).clicked() {
                         self.font_filter.clear();
                         let current = self.font.choice();
                         self.font_window.begin(current);
                         ui.close();
                     }
+                    ui.menu_button(t!("menu.config.language"), |ui| {
+                        for language in Language::ALL {
+                            // Native labels are never translated: each entry
+                            // is written in the language it selects.
+                            if ui
+                                .radio(self.language == language, language.native_label())
+                                .clicked()
+                            {
+                                self.set_language(ui.ctx(), language);
+                                ui.close();
+                            }
+                        }
+                    });
                     let mut monitor_open = self.monitor.is_open();
-                    if ui.checkbox(&mut monitor_open, "APU Monitor...").changed() {
+                    if ui
+                        .checkbox(&mut monitor_open, t!("menu.config.apu_monitor"))
+                        .changed()
+                    {
                         self.monitor.set_open(monitor_open);
                         ui.close();
                     }
