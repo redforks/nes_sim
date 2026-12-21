@@ -71,9 +71,10 @@ fn section_item<'a>(
     Ok(Some(item))
 }
 
-/// The table at `section`, creating missing tables on the way. `None` when an
-/// existing key on the path is not a table: the save refuses rather than
-/// destroying the hand edit.
+/// The table at `section`, creating missing tables on the way. An existing
+/// inline table on the path is rewritten as a regular table, so a nested save
+/// stays standard TOML. `None` when an existing key on the path is not a
+/// table: the save refuses rather than destroying the hand edit.
 fn section_table_mut<'a>(table: &'a mut Table, section: &[&str]) -> Option<&'a mut Table> {
     let Some((key, rest)) = section.split_first() else {
         return Some(table);
@@ -84,7 +85,25 @@ fn section_table_mut<'a>(table: &'a mut Table, section: &[&str]) -> Option<&'a m
         child.set_implicit(!rest.is_empty());
         table.insert(key, Item::Table(child));
     }
-    section_table_mut(table.get_mut(key)?.as_table_mut()?, rest)
+    let (mut key_decor, item) = table.get_key_value_mut(key)?;
+    if let Item::Value(Value::InlineTable(inline)) = item {
+        let mut table = inline.clone().into_table();
+        // The inline form's trailing spacing belongs to the value form; a
+        // table header starts clean, keeping any leading comment.
+        keep_prefix_only(table.decor_mut());
+        keep_prefix_only(key_decor.leaf_decor_mut());
+        *item = Item::Table(table);
+    }
+    section_table_mut(item.as_table_mut()?, rest)
+}
+
+/// Drop a decor's suffix (the spacing around an inline value) and keep its
+/// prefix, where a leading comment lives.
+fn keep_prefix_only(decor: &mut toml_edit::Decor) {
+    *decor = match decor.prefix().cloned() {
+        Some(prefix) => toml_edit::Decor::new(prefix, ""),
+        None => toml_edit::Decor::default(),
+    };
 }
 
 /// Merge `incoming` into `existing` leaf by leaf: keys the value omits keep
@@ -101,16 +120,50 @@ fn merge_table(existing: &mut Table, incoming: Table) {
 }
 
 /// Set one item, recursing into tables and keeping the old value's comment
-/// and spacing when the new one is a value. A changed kind replaces it whole.
+/// and spacing when the new one is a value. A hand-written inline table is
+/// merged as a table and rewritten in table form, so its unknown keys survive
+/// and nested output stays standard TOML. A changed kind replaces it whole.
 fn merge_item(existing: &mut Item, incoming: Item) {
-    match (existing, incoming) {
-        (Item::Table(old), Item::Table(new)) => merge_table(old, new),
-        (old, mut new) => {
-            let decor = old.as_value().map(|value| value.decor().clone());
+    match incoming {
+        Item::Table(new) => match existing {
+            Item::Table(old) => merge_table(old, new),
+            Item::Value(Value::InlineTable(old)) => {
+                let mut table = old.clone().into_table();
+                merge_table(&mut table, new);
+                *existing = Item::Table(table);
+            }
+            _ => *existing = Item::Table(new),
+        },
+        Item::Value(Value::InlineTable(new)) => match existing {
+            Item::Value(Value::InlineTable(old)) => merge_inline_table(old, new),
+            Item::Table(old) => merge_table(old, new.into_table()),
+            _ => *existing = Item::Value(Value::InlineTable(new)),
+        },
+        mut new => {
+            let decor = existing.as_value().map(|value| value.decor().clone());
             if let (Some(decor), Some(value)) = (decor, new.as_value_mut()) {
                 *value.decor_mut() = decor;
             }
-            *old = new;
+            *existing = new;
+        }
+    }
+}
+
+/// [`merge_table`] for a hand-written inline table: unknown keys stay, known
+/// keys are set in place, and nested inline tables merge recursively.
+fn merge_inline_table(existing: &mut InlineTable, incoming: InlineTable) {
+    for (key, value) in incoming {
+        match existing.get_mut(&key) {
+            Some(old) => match (old, value) {
+                (Value::InlineTable(old), Value::InlineTable(new)) => merge_inline_table(old, new),
+                (old, mut new) => {
+                    *new.decor_mut() = old.decor().clone();
+                    *old = new;
+                }
+            },
+            None => {
+                existing.insert(&key, value);
+            }
         }
     }
 }
@@ -564,6 +617,52 @@ mod tests {
         assert_eq!(
             Store::at(Some(store.clone()))
                 .read_section::<Sample>(&["input", "port1", "keyboard"], "test config"),
+            Some(value)
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn merging_into_an_inline_table_keeps_its_unknown_keys() {
+        let store = write_store(
+            "inline-merge",
+            "[hotkeys]\n# mute row\nMute = { key = \"M\", future = \"keep\" }\n",
+        );
+        let value = std::collections::BTreeMap::from([(
+            "Mute",
+            std::collections::BTreeMap::from([("key", "J")]),
+        )]);
+
+        Store::at(Some(store.clone())).update_section(&["hotkeys"], &value, "test config");
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(body.contains("# mute row"), "{body}");
+        assert!(body.contains("future = \"keep\""), "{body}");
+        assert!(body.contains("key = \"J\""), "{body}");
+        assert!(
+            !body.contains('{'),
+            "the row is rewritten as a regular table: {body}"
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn an_inline_section_is_updated_as_a_table() {
+        let store = write_store("inline-section", "font = { size = 12.0 }\n");
+        let value = Sample {
+            tag: Some("Noto Sans".to_owned()),
+            size: Some(14.0),
+        };
+
+        Store::at(Some(store.clone())).update_section(&["font"], &value, "test config");
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(body.contains("[font]"), "{body}");
+        assert!(body.contains("size = 14.0"), "{body}");
+        assert!(body.contains("tag = \"Noto Sans\""), "{body}");
+        assert!(!body.contains("font = {"), "{body}");
+        assert_eq!(
+            Store::at(Some(store.clone())).read_section::<Sample>(&["font"], "test config"),
             Some(value)
         );
         cleanup(&store);
