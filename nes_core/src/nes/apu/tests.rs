@@ -1062,6 +1062,49 @@ fn every_channel_wraps_more_than_once_in_chronological_order() {
     }
 }
 
+#[test]
+fn freezing_the_tap_pauses_acquisition_and_unfreezing_resumes_it() {
+    let mut apu = Apu::new();
+    apu.enable_trace();
+    for _ in 0..5_000 {
+        apu.tick();
+    }
+    let recorded = trace_levels(&apu, ApuTraceChannel::Pulse1);
+    assert!(!recorded.is_empty());
+
+    apu.set_trace_frozen(true);
+    for _ in 0..5_000 {
+        apu.tick();
+    }
+    assert_eq!(
+        trace_levels(&apu, ApuTraceChannel::Pulse1),
+        recorded,
+        "frozen acquisition appends nothing and keeps the held samples"
+    );
+
+    apu.set_trace_frozen(false);
+    for _ in 0..5_000 {
+        apu.tick();
+    }
+    let resumed = trace_levels(&apu, ApuTraceChannel::Pulse1);
+    assert!(
+        resumed.len() > recorded.len(),
+        "unfreezing resumes into the same ring"
+    );
+    assert_eq!(
+        &resumed[..recorded.len()],
+        &recorded[..],
+        "the held prefix survives the freeze"
+    );
+}
+
+#[test]
+fn freezing_a_disabled_tap_is_a_no_op() {
+    let mut apu = Apu::new();
+    apu.set_trace_frozen(true);
+    assert!(apu.trace().is_none(), "freeze cannot create a trace");
+}
+
 fn trace_levels(apu: &Apu, channel: ApuTraceChannel) -> Vec<u8> {
     let ring = apu
         .trace()

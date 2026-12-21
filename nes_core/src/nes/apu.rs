@@ -416,6 +416,14 @@ impl Apu {
         self.trace.as_deref()
     }
 
+    /// Pause or resume the active trace (APU Monitor Freeze). A no-op while
+    /// the tap is disabled; unfreezing resumes into the same rings.
+    pub fn set_trace_frozen(&mut self, frozen: bool) {
+        if let Some(trace) = self.trace.as_mut() {
+            trace.set_frozen(frozen);
+        }
+    }
+
     pub(super) fn read(&mut self, address: u16) -> u8 {
         let value = self.peek(address);
         if address == 0x4015 {
