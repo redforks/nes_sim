@@ -4,7 +4,6 @@ pub mod bus;
 pub mod audio_chunk;
 pub(crate) mod cpu;
 pub(crate) mod dma_bus;
-pub(crate) mod hotpath_cpu;
 pub mod ines;
 
 pub mod machine;

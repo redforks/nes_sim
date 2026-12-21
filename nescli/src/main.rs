@@ -53,7 +53,6 @@ impl Action {
     }
 }
 
-#[hotpath::main]
 fn main() -> AppResult<()> {
     env_logger::init();
     Args::parse().action.run()
