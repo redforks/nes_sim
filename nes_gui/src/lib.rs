@@ -38,7 +38,7 @@ use input::{
     PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
     gamepad_button_name, pad_status, turbo_index,
 };
-use monitor::{ApuMonitor, decimate};
+use monitor::{ApuMonitor, MinMax, decimate, format_extremes};
 use recent::RecentRoms;
 use routing::HeldKeys;
 
@@ -1342,7 +1342,7 @@ impl NesGuiApp {
                 let mixed = self.monitor.mixed();
                 let (oldest, newest) = mixed.slices();
                 debug_assert_eq!(oldest.len() + newest.len(), mixed.len());
-                draw_line_graph(ui, MIXED_GRAPH_LABEL, oldest, newest);
+                draw_line_graph(ui, MIXED_GRAPH_LABEL, mixed.extremes(), oldest, newest);
             });
     }
 
@@ -1721,9 +1721,20 @@ fn draw_step_graph(ui: &mut Ui, channel: ApuTraceChannel, oldest: &[u8], newest:
 
 /// Paint one normalized mixed-output graph over the shared rolling window.
 /// The vertical axis is fixed to -1.0..=1.0, the mixer's clamped range, with
-/// a faint zero line.
-fn draw_line_graph(ui: &mut Ui, label: &str, oldest: &[f32], newest: &[f32]) {
-    ui.label(label);
+/// a faint zero line. The readout beside the label reports the signed extremes
+/// of the whole ring, so it agrees with the samples the graph represents
+/// rather than only the decimated columns.
+fn draw_line_graph(
+    ui: &mut Ui,
+    label: &str,
+    extremes: Option<MinMax<f32>>,
+    oldest: &[f32],
+    newest: &[f32],
+) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.label(format_extremes(extremes));
+    });
     draw_decimated(
         ui,
         oldest,
