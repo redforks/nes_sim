@@ -126,12 +126,16 @@ impl TraceRing {
 /// The per-channel rings behind one enabled trace.
 pub struct ApuTrace {
     rings: [TraceRing; ApuTraceChannel::COUNT],
+    /// While frozen, `record` keeps the rings untouched so the held moment
+    /// stays visible. Unfreezing resumes writing into the same rings.
+    frozen: bool,
 }
 
 impl ApuTrace {
     pub(super) fn new() -> Self {
         Self {
             rings: std::array::from_fn(|_| TraceRing::new()),
+            frozen: false,
         }
     }
 
@@ -140,7 +144,21 @@ impl ApuTrace {
         &self.rings[channel.index()]
     }
 
+    /// Whether acquisition is paused (APU Monitor Freeze).
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// Pause or resume acquisition. Unfreezing resumes into the same rings;
+    /// nothing is cleared either way.
+    pub fn set_frozen(&mut self, frozen: bool) {
+        self.frozen = frozen;
+    }
+
     pub(super) fn record(&mut self, channel: ApuTraceChannel, value: u8) {
+        if self.frozen {
+            return;
+        }
         self.rings[channel.index()].push(value);
     }
 
@@ -162,6 +180,24 @@ mod tests {
         ring.clear();
         assert!(ring.is_empty());
         assert_eq!(ring.slices(), (&[][..], &[][..]));
+    }
+
+    #[test]
+    fn freezing_pauses_recording_and_unfreezing_resumes_in_place() {
+        let mut trace = ApuTrace::new();
+        trace.record(ApuTraceChannel::Pulse1, 3);
+        trace.set_frozen(true);
+        assert!(trace.is_frozen());
+        trace.record(ApuTraceChannel::Pulse1, 4);
+        let ring = trace.channel(ApuTraceChannel::Pulse1);
+        assert_eq!(ring.len(), 1, "frozen acquisition records nothing");
+        assert_eq!(ring.slices(), (&[3][..], &[][..]), "held samples stay");
+
+        trace.set_frozen(false);
+        trace.record(ApuTraceChannel::Pulse1, 5);
+        let ring = trace.channel(ApuTraceChannel::Pulse1);
+        assert_eq!(ring.len(), 2, "unfreezing resumes into the same ring");
+        assert_eq!(ring.slices(), (&[3, 5][..], &[][..]));
     }
 
     #[test]

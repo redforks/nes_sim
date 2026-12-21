@@ -371,6 +371,12 @@ impl NesMcu {
         self.apu.disable_trace();
     }
 
+    /// Pause or resume the runtime APU channel trace (APU Monitor Freeze).
+    /// A no-op while the trace is disabled.
+    pub fn set_apu_trace_frozen(&mut self, frozen: bool) {
+        self.apu.set_trace_frozen(frozen);
+    }
+
     pub(super) fn apu_mut(&mut self) -> &mut Apu {
         &mut self.apu
     }
