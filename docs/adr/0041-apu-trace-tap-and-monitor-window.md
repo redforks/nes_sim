@@ -30,9 +30,12 @@ monitor must show what each channel outputs before the mixer, not an estimate.
   chronological slices. The tap and this ring are enabled, fed and cleared
   together at frame boundaries, so while the monitor is active both hold the
   same frames and expose the same sample count. Opening or closing the
-  monitor clears both sides, so the graphs stay time-aligned. Freeze (a later
-  ticket) pauses both. The open state is runtime-only and is not written to
-  `input.json`.
+  monitor clears both sides and starts unfrozen, so the graphs stay
+  time-aligned and reopening never inherits a held picture. The Freeze
+  checkbox pauses acquisition on both sides (`ApuTrace::set_frozen` and the
+  monitor's own flag); unfreezing resumes into the same rings without
+  clearing them. The open state and the freeze state are runtime-only and
+  are not written to `input.json`.
 - The window is non-modal and does not pause emulation, unlike Config >
   Input...; it works while muted and when the cpal stream failed to open,
   because the mixed ring taps the per-frame audio before the sink.
@@ -72,4 +75,5 @@ monitor must show what each channel outputs before the mixer, not an estimate.
 - The trace is a boxed pointer in `Apu`, so the disabled struct stays small.
 - v1 is a read-only scope: no zoom, trigger or channel toggles, and expansion
   audio is out of scope. All five APU channels and the mixed output are
-  graphed; decimation bounds drawing cost, and freeze is a later ticket.
+  graphed; decimation bounds drawing cost, and the Freeze checkbox pauses
+  acquisition without pausing emulation.
