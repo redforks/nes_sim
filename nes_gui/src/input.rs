@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use eframe::egui;
 use eframe::egui::Key;
 use nes_core::nes::controller::Button;
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, Store, Versioned};
@@ -1224,14 +1225,19 @@ impl TurboState {
         for port in PadPort::ALL {
             for (button_slot, button) in TURBO_BUTTONS.into_iter().enumerate() {
                 if self.latches[port.index()][button_slot].active {
-                    parts.push(format!("P{} {}", port.number(), button_name(button)));
+                    parts.push(t!(
+                        "turbo.button",
+                        port = port.number(),
+                        button = button_name(button)
+                    ));
                 }
             }
         }
         if parts.is_empty() {
             None
         } else {
-            Some(format!(" | Turbo: {}", parts.join(", ")))
+            let separator = t!("turbo.separator");
+            Some(t!("turbo.suffix", buttons = parts.join(&separator)).to_string())
         }
     }
 }
