@@ -49,21 +49,7 @@ impl MixedRing {
     /// zero pair. Measures the whole ring, not decimated pixel columns.
     pub fn extremes(&self) -> Option<MinMax<f32>> {
         let (oldest, newest) = self.slices();
-        let mut samples = oldest.iter().chain(newest).copied();
-        let first = samples.next()?;
-        let mut pair = MinMax {
-            min: first,
-            max: first,
-        };
-        for sample in samples {
-            if sample < pair.min {
-                pair.min = sample;
-            }
-            if sample > pair.max {
-                pair.max = sample;
-            }
-        }
-        Some(pair)
+        MinMax::of(oldest.iter().chain(newest).copied())
     }
 
     fn clear(&mut self) {
@@ -149,6 +135,29 @@ pub struct MinMax<T> {
     pub max: T,
 }
 
+impl<T: Copy + PartialOrd> MinMax<T> {
+    /// Fold an iterator into its signed extremes; `None` when it is empty.
+    /// The one seed-then-compare fold shared by the whole-ring readout and
+    /// per-column decimation.
+    pub fn of<I: IntoIterator<Item = T>>(samples: I) -> Option<Self> {
+        let mut samples = samples.into_iter();
+        let first = samples.next()?;
+        let mut pair = Self {
+            min: first,
+            max: first,
+        };
+        for value in samples {
+            if value < pair.min {
+                pair.min = value;
+            }
+            if value > pair.max {
+                pair.max = value;
+            }
+        }
+        Some(pair)
+    }
+}
+
 /// Render the mixed-output readout: signed three-decimal extremes, or
 /// dashes while the ring is empty.
 pub fn format_extremes(pair: Option<MinMax<f32>>) -> String {
@@ -215,21 +224,7 @@ impl<T: Copy + PartialOrd> Iterator for Decimated<'_, T> {
         let end = (self.next + 1) * self.total / self.columns;
         self.next += 1;
 
-        let first = self.sample(start);
-        let mut pair = MinMax {
-            min: first,
-            max: first,
-        };
-        for index in start + 1..end {
-            let value = self.sample(index);
-            if value < pair.min {
-                pair.min = value;
-            }
-            if value > pair.max {
-                pair.max = value;
-            }
-        }
-        Some(pair)
+        MinMax::of((start..end).map(|index| self.sample(index)))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
