@@ -28,10 +28,12 @@ stream without losing audio on a failed attempt.
   fill the first pair and leave the rest silent. Every written channel is
   clamped to `-1.0..=1.0`. Muted frames still drain the feeder and advance the
   widener state but write zero, so unmuting never replays a stale burst.
-- **Stereo Width** is `0.0..=1.0`, default `0.5`, clamped on load (a `NaN`
-  falls back to the default). It persists as `[audio.stereo_widener] width`
-  beside `enabled`, which defaults to `false`. A missing table means both
-  defaults.
+- **Stereo Width** is `0.0..=1.0`, default `0.5`, clamped on load. The bounds
+  and the clamp live once in `nes_audio` (`MIN_STEREO_WIDTH`,
+  `MAX_STEREO_WIDTH`, `clamp_stereo_width`); a non-finite value (`NaN` or an
+  infinity) collapses to zero, so a corrupt setting never widens. It persists
+  as `[audio.stereo_widener] width` beside `enabled`, which defaults to
+  `false`. A missing table means both defaults.
 - Gain and the widener are read and written as independent tables:
   `[audio]` for gain and `[audio.stereo_widener]` for the widener. A malformed
   widener therefore falls back alone instead of resetting gain. Writes merge

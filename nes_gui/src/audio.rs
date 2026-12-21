@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, Store};
+use nes_audio::{DEFAULT_STEREO_WIDTH, clamp_stereo_width};
 
 /// Unity gain: playback is unchanged until the slider is touched.
 pub(crate) const DEFAULT_GAIN: f32 = 1.0;
@@ -20,17 +21,12 @@ pub(crate) const DEFAULT_GAIN: f32 = 1.0;
 pub(crate) const MIN_GAIN: f32 = 0.0;
 pub(crate) const MAX_GAIN: f32 = 4.0;
 
-/// Default Stereo Width; the slider bounds and the persisted value use them.
-pub(crate) const DEFAULT_WIDTH: f32 = 0.5;
-pub(crate) const MIN_WIDTH: f32 = 0.0;
-pub(crate) const MAX_WIDTH: f32 = 1.0;
-
 fn default_gain() -> f32 {
     DEFAULT_GAIN
 }
 
 fn default_width() -> f32 {
-    DEFAULT_WIDTH
+    DEFAULT_STEREO_WIDTH
 }
 
 /// The `[audio.stereo_widener]` table: whether the effect is on, and how far
@@ -47,7 +43,7 @@ impl Default for StereoWidenerConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            width: DEFAULT_WIDTH,
+            width: DEFAULT_STEREO_WIDTH,
         }
     }
 }
@@ -145,7 +141,7 @@ impl AudioConfig {
 
     /// Change the in-memory width (clamped) without touching the file.
     pub(crate) fn set_stereo_width(&mut self, width: f32) {
-        self.stereo_widener.width = clamp_width(width);
+        self.stereo_widener.width = clamp_stereo_width(width);
     }
 
     /// The width the sink should apply: the configured width only while the
@@ -179,7 +175,7 @@ impl AudioConfig {
     /// non-finite.
     fn sanitize(&mut self) {
         self.gain = clamp_gain(self.gain);
-        self.stereo_widener.width = clamp_width(self.stereo_widener.width);
+        self.stereo_widener.width = clamp_stereo_width(self.stereo_widener.width);
     }
 }
 
@@ -196,16 +192,6 @@ pub(crate) fn clamp_gain(gain: f32) -> f32 {
     }
 }
 
-/// Clamp the Stereo Width to `0.0..=1.0`; a `NaN` falls back to the default
-/// width, the one value with no bound to clamp to.
-pub(crate) fn clamp_width(width: f32) -> f32 {
-    if width.is_nan() {
-        DEFAULT_WIDTH
-    } else {
-        width.clamp(MIN_WIDTH, MAX_WIDTH)
-    }
-}
-
 /// One playback sample after gain: the linear multiplier, clamped to the
 /// mixer's `-1.0..=1.0` range so a boost never sends an over-range value to
 /// the audio device. Zero gain produces silence.
@@ -216,6 +202,7 @@ pub(crate) fn apply_gain(sample: f32, gain: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nes_audio::{MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
     use std::path::Path;
 
     /// A unique settings path under the temp dir, cleaned by the caller.
@@ -454,7 +441,7 @@ mod tests {
     fn stereo_widener_defaults_are_off_and_half_width() {
         let config = AudioConfig::default();
         assert!(!config.stereo_enabled());
-        assert_eq!(config.stereo_width(), DEFAULT_WIDTH);
+        assert_eq!(config.stereo_width(), DEFAULT_STEREO_WIDTH);
         assert_eq!(
             config.effective_width(),
             0.0,
@@ -469,7 +456,7 @@ mod tests {
         let config = AudioConfig::load_from(Some(store.clone()));
         assert_eq!(config.gain(), 2.0);
         assert!(!config.stereo_enabled());
-        assert_eq!(config.stereo_width(), DEFAULT_WIDTH);
+        assert_eq!(config.stereo_width(), DEFAULT_STEREO_WIDTH);
         cleanup(&store);
     }
 
@@ -498,22 +485,25 @@ mod tests {
             (
                 "widener_clamp_high",
                 "[audio.stereo_widener]\nwidth = 9.0\n",
-                MAX_WIDTH,
+                MAX_STEREO_WIDTH,
             ),
             (
                 "widener_clamp_low",
                 "[audio.stereo_widener]\nwidth = -1.0\n",
-                MIN_WIDTH,
+                MIN_STEREO_WIDTH,
             ),
+            // Non-finite values never widen: an infinity is not a huge
+            // width to clamp, it is a corrupt value, so it collapses to zero
+            // like NaN (the one policy, shared with the sink).
             (
                 "widener_clamp_inf",
                 "[audio.stereo_widener]\nwidth = 1e39\n",
-                MAX_WIDTH,
+                MIN_STEREO_WIDTH,
             ),
             (
                 "widener_nan",
                 "[audio.stereo_widener]\nwidth = nan\n",
-                DEFAULT_WIDTH,
+                MIN_STEREO_WIDTH,
             ),
         ] {
             let store = write_store(tag, body);
@@ -530,11 +520,13 @@ mod tests {
     fn set_stereo_width_clamps_and_repairs_non_finite_values() {
         let mut config = AudioConfig::default();
         config.set_stereo_width(9.0);
-        assert_eq!(config.stereo_width(), MAX_WIDTH);
+        assert_eq!(config.stereo_width(), MAX_STEREO_WIDTH);
         config.set_stereo_width(-1.0);
-        assert_eq!(config.stereo_width(), MIN_WIDTH);
+        assert_eq!(config.stereo_width(), MIN_STEREO_WIDTH);
         config.set_stereo_width(f32::NAN);
-        assert_eq!(config.stereo_width(), DEFAULT_WIDTH);
+        assert_eq!(config.stereo_width(), MIN_STEREO_WIDTH);
+        config.set_stereo_width(f32::INFINITY);
+        assert_eq!(config.stereo_width(), MIN_STEREO_WIDTH);
     }
 
     #[test]
@@ -551,7 +543,7 @@ mod tests {
             "the malformed table must not reset gain"
         );
         assert!(!config.stereo_enabled());
-        assert_eq!(config.stereo_width(), DEFAULT_WIDTH);
+        assert_eq!(config.stereo_width(), DEFAULT_STEREO_WIDTH);
         cleanup(&store);
     }
 
@@ -564,7 +556,7 @@ mod tests {
 
         let config = AudioConfig::load_from(Some(store.clone()));
         assert_eq!(config.gain(), 3.0);
-        assert_eq!(config.stereo_width(), DEFAULT_WIDTH);
+        assert_eq!(config.stereo_width(), DEFAULT_STEREO_WIDTH);
         cleanup(&store);
     }
 
