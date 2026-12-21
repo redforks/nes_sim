@@ -1,16 +1,18 @@
-//! The GUI's playback setting: one linear Output Gain, persisted as
-//! `[audio] gain` in the shared `settings.toml`, plus the pure gain-and-clamp
-//! applied to the samples on their way to the live audio sink.
+//! The GUI's playback settings: one linear Output Gain and the optional
+//! Stereo Widener, persisted as `[audio] gain` and `[audio.stereo_widener]` in
+//! the shared `settings.toml`, plus the pure gain-and-clamp applied to the
+//! samples on their way to the live audio sink.
 //!
-//! Gain is an output preference, not monitor state: it scales playback even
-//! while the APU Monitor is closed, and never touches the trace tap, the
-//! mixed ring or the graphs, which stay at the ROM's raw levels.
+//! Both are output preferences, not monitor state: they shape playback even
+//! while the APU Monitor is closed, and never touch the trace tap, the mixed
+//! ring or the graphs, which stay at the ROM's raw levels.
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, Store};
+use nes_audio::{DEFAULT_STEREO_WIDTH, clamp_stereo_width};
 
 /// Unity gain: playback is unchanged until the slider is touched.
 pub(crate) const DEFAULT_GAIN: f32 = 1.0;
@@ -23,13 +25,50 @@ fn default_gain() -> f32 {
     DEFAULT_GAIN
 }
 
-/// The audio setting as persisted in `[audio]`. `store` is where mutations
-/// write; it is not part of the file.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct AudioConfig {
+fn default_width() -> f32 {
+    DEFAULT_STEREO_WIDTH
+}
+
+/// The `[audio.stereo_widener]` table: whether the effect is on, and how far
+/// the high-passed side signal is spread.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StereoWidenerConfig {
+    #[serde(default)]
+    pub(crate) enabled: bool,
+    #[serde(default = "default_width")]
+    pub(crate) width: f32,
+}
+
+impl Default for StereoWidenerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            width: DEFAULT_STEREO_WIDTH,
+        }
+    }
+}
+
+/// The `[audio]` table as this module writes it. Reading it ignores the
+/// nested `stereo_widener` table, which is loaded separately so a malformed
+/// one cannot reset gain.
+#[derive(Debug, Serialize, Deserialize)]
+struct GainSection {
     #[serde(default = "default_gain")]
-    pub(crate) gain: f32,
-    #[serde(skip)]
+    gain: f32,
+}
+
+impl Default for GainSection {
+    fn default() -> Self {
+        Self { gain: DEFAULT_GAIN }
+    }
+}
+
+/// The audio settings in memory. `store` is where mutations write; it is not
+/// part of the file.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AudioConfig {
+    gain: f32,
+    stereo_widener: StereoWidenerConfig,
     store: Store,
 }
 
@@ -37,28 +76,39 @@ impl Default for AudioConfig {
     fn default() -> Self {
         Self {
             gain: DEFAULT_GAIN,
+            stereo_widener: StereoWidenerConfig::default(),
             store: Store::default(),
         }
     }
 }
 
 impl AudioConfig {
-    /// Load `[audio]` from the shared settings file, falling back to defaults.
+    /// Load `[audio]` and `[audio.stereo_widener]` from the shared settings
+    /// file, falling back to defaults independently.
     pub(crate) fn load() -> Self {
         Self::load_from(config::settings_path())
     }
 
     /// The test seam behind [`Self::load`].
     ///
-    /// A missing file, section or key means the default; a stored gain outside
-    /// the slider range is clamped. The store is kept so the next change writes
-    /// the file.
+    /// A missing file, section or key means the default; a stored value
+    /// outside the slider range is clamped. Each table is read on its own, so
+    /// a malformed `stereo_widener` costs only the widener, not gain. The
+    /// store is kept so the next change writes the file.
     pub(crate) fn load_from(store: Option<PathBuf>) -> Self {
         let store = Store::at(store);
-        let mut config = store
-            .read_section::<Self>(&["audio"], "audio config")
+        let gain = store
+            .read_section::<GainSection>(&["audio"], "audio config")
+            .unwrap_or_default()
+            .gain;
+        let stereo_widener = store
+            .read_section::<StereoWidenerConfig>(&["audio", "stereo_widener"], "stereo widener")
             .unwrap_or_default();
-        config.store = store;
+        let mut config = Self {
+            gain,
+            stereo_widener,
+            store,
+        };
         config.sanitize();
         config
     }
@@ -74,16 +124,58 @@ impl AudioConfig {
         self.gain = clamp_gain(gain);
     }
 
-    /// Write the current gain back. Failures are logged, not surfaced: the
-    /// in-memory value still applies for this session.
-    pub(crate) fn save(&self) {
-        self.store.update_section(&["audio"], self, "audio config");
+    /// Whether the Stereo Widener is switched on.
+    pub(crate) fn stereo_enabled(&self) -> bool {
+        self.stereo_widener.enabled
     }
 
-    /// Repair a value the UI cannot honour: outside the slider range or
+    /// The configured Stereo Width, independent of whether the effect is on.
+    pub(crate) fn stereo_width(&self) -> f32 {
+        self.stereo_widener.width
+    }
+
+    /// Change the in-memory toggle without touching the file.
+    pub(crate) fn set_stereo_enabled(&mut self, enabled: bool) {
+        self.stereo_widener.enabled = enabled;
+    }
+
+    /// Change the in-memory width (clamped) without touching the file.
+    pub(crate) fn set_stereo_width(&mut self, width: f32) {
+        self.stereo_widener.width = clamp_stereo_width(width);
+    }
+
+    /// The width the sink should apply: the configured width only while the
+    /// effect is on, otherwise zero (no widening).
+    pub(crate) fn effective_width(&self) -> f32 {
+        if self.stereo_widener.enabled {
+            self.stereo_widener.width
+        } else {
+            0.0
+        }
+    }
+
+    /// Write the current gain back. Failures are logged, not surfaced: the
+    /// in-memory value still applies for this session.
+    pub(crate) fn save_gain(&self) {
+        self.store
+            .update_section(&["audio"], &GainSection { gain: self.gain }, "audio config");
+    }
+
+    /// Write the Stereo Widener table back, leaving gain, comments and
+    /// unknown keys alone.
+    pub(crate) fn save_stereo_widener(&self) {
+        self.store.update_section(
+            &["audio", "stereo_widener"],
+            &self.stereo_widener,
+            "stereo widener",
+        );
+    }
+
+    /// Repair values the UI cannot honour: outside the slider range or
     /// non-finite.
     fn sanitize(&mut self) {
         self.gain = clamp_gain(self.gain);
+        self.stereo_widener.width = clamp_stereo_width(self.stereo_widener.width);
     }
 }
 
@@ -110,6 +202,7 @@ pub(crate) fn apply_gain(sample: f32, gain: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nes_audio::{MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
     use std::path::Path;
 
     /// A unique settings path under the temp dir, cleaned by the caller.
@@ -173,7 +266,7 @@ mod tests {
         // The next change repairs the file, which only works if the store
         // survived the failed load.
         config.set_gain(2.5);
-        config.save();
+        config.save_gain();
         assert_eq!(AudioConfig::load_from(Some(store.clone())).gain(), 2.5);
         cleanup(&store);
     }
@@ -208,7 +301,7 @@ mod tests {
         let store = temp_store("schema");
         let mut config = AudioConfig::load_from(Some(store.clone()));
         config.set_gain(2.0);
-        config.save();
+        config.save_gain();
 
         let body = std::fs::read_to_string(&store).unwrap();
         assert!(body.contains("[audio]"), "{body}");
@@ -225,7 +318,7 @@ mod tests {
         let store = temp_store("roundtrip");
         let mut config = AudioConfig::load_from(Some(store.clone()));
         config.set_gain(3.0);
-        config.save();
+        config.save_gain();
 
         let body = std::fs::read_to_string(&store).unwrap();
         assert!(body.contains("[audio]"), "saved as TOML: {body}");
@@ -292,7 +385,7 @@ mod tests {
         let mut config = AudioConfig::load_from(Some(store.clone()));
 
         config.set_gain(2.0);
-        config.save();
+        config.save_gain();
 
         let body = std::fs::read_to_string(&store).unwrap();
         for kept in [
@@ -318,7 +411,7 @@ mod tests {
         let store = temp_store("isolation");
         let mut config = AudioConfig::load_from(Some(store.clone()));
         config.set_gain(2.5);
-        config.save();
+        config.save_gain();
 
         Store::at(Some(store.clone())).update_section(
             &["language"],
@@ -345,13 +438,192 @@ mod tests {
     }
 
     #[test]
+    fn stereo_widener_defaults_are_off_and_half_width() {
+        let config = AudioConfig::default();
+        assert!(!config.stereo_enabled());
+        assert_eq!(config.stereo_width(), DEFAULT_STEREO_WIDTH);
+        assert_eq!(
+            config.effective_width(),
+            0.0,
+            "width has no effect while off"
+        );
+    }
+
+    #[test]
+    fn a_missing_stereo_widener_section_yields_defaults() {
+        let store = write_store("widener_missing", "[audio]\ngain = 2.0\n");
+
+        let config = AudioConfig::load_from(Some(store.clone()));
+        assert_eq!(config.gain(), 2.0);
+        assert!(!config.stereo_enabled());
+        assert_eq!(config.stereo_width(), DEFAULT_STEREO_WIDTH);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn stereo_widener_round_trips() {
+        let store = temp_store("widener_roundtrip");
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+        config.set_stereo_enabled(true);
+        config.set_stereo_width(0.8);
+        config.save_stereo_widener();
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(body.contains("[audio.stereo_widener]"), "{body}");
+        assert!(body.contains("enabled = true"), "{body}");
+        assert!(body.contains("width = 0.8"), "{body}");
+
+        let reloaded = AudioConfig::load_from(Some(store.clone()));
+        assert!(reloaded.stereo_enabled());
+        assert_eq!(reloaded.stereo_width(), 0.8);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn persisted_width_outside_the_range_is_clamped() {
+        for (tag, body, expected) in [
+            (
+                "widener_clamp_high",
+                "[audio.stereo_widener]\nwidth = 9.0\n",
+                MAX_STEREO_WIDTH,
+            ),
+            (
+                "widener_clamp_low",
+                "[audio.stereo_widener]\nwidth = -1.0\n",
+                MIN_STEREO_WIDTH,
+            ),
+            // Non-finite values never widen: an infinity is not a huge
+            // width to clamp, it is a corrupt value, so it collapses to zero
+            // like NaN (the one policy, shared with the sink).
+            (
+                "widener_clamp_inf",
+                "[audio.stereo_widener]\nwidth = 1e39\n",
+                MIN_STEREO_WIDTH,
+            ),
+            (
+                "widener_nan",
+                "[audio.stereo_widener]\nwidth = nan\n",
+                MIN_STEREO_WIDTH,
+            ),
+        ] {
+            let store = write_store(tag, body);
+            assert_eq!(
+                AudioConfig::load_from(Some(store.clone())).stereo_width(),
+                expected,
+                "{tag}"
+            );
+            cleanup(&store);
+        }
+    }
+
+    #[test]
+    fn set_stereo_width_clamps_and_repairs_non_finite_values() {
+        let mut config = AudioConfig::default();
+        config.set_stereo_width(9.0);
+        assert_eq!(config.stereo_width(), MAX_STEREO_WIDTH);
+        config.set_stereo_width(-1.0);
+        assert_eq!(config.stereo_width(), MIN_STEREO_WIDTH);
+        config.set_stereo_width(f32::NAN);
+        assert_eq!(config.stereo_width(), MIN_STEREO_WIDTH);
+        config.set_stereo_width(f32::INFINITY);
+        assert_eq!(config.stereo_width(), MIN_STEREO_WIDTH);
+    }
+
+    #[test]
+    fn a_malformed_stereo_widener_section_falls_back_alone() {
+        let store = write_store(
+            "widener_malformed",
+            "[audio]\ngain = 2.5\nfuture = \"keep\"\n\n[audio.stereo_widener]\nwidth = \"wide\"\n",
+        );
+
+        let config = AudioConfig::load_from(Some(store.clone()));
+        assert_eq!(
+            config.gain(),
+            2.5,
+            "the malformed table must not reset gain"
+        );
+        assert!(!config.stereo_enabled());
+        assert_eq!(config.stereo_width(), DEFAULT_STEREO_WIDTH);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_non_table_stereo_widener_section_falls_back_alone() {
+        let store = write_store(
+            "widener_not_a_table",
+            "[audio]\ngain = 3.0\nstereo_widener = 5\n",
+        );
+
+        let config = AudioConfig::load_from(Some(store.clone()));
+        assert_eq!(config.gain(), 3.0);
+        assert_eq!(config.stereo_width(), DEFAULT_STEREO_WIDTH);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn saving_gain_keeps_the_stereo_widener_section() {
+        let store = temp_store("widener_isolation");
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+        config.set_stereo_enabled(true);
+        config.set_stereo_width(0.7);
+        config.save_stereo_widener();
+
+        config.set_gain(1.5);
+        config.save_gain();
+
+        let reloaded = AudioConfig::load_from(Some(store.clone()));
+        assert_eq!(reloaded.gain(), 1.5);
+        assert!(reloaded.stereo_enabled());
+        assert_eq!(reloaded.stereo_width(), 0.7);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn saving_the_stereo_widener_keeps_comments_unknown_keys_and_other_sections() {
+        let store = write_store(
+            "widener_preserve",
+            "# my settings\n\n[font]\nsize = 12.0 # big\n\n[audio]\ngain = 0.5 # chosen\nfuture = \"keep\"\n\n[audio.stereo_widener]\nenabled = false # default\nfuture_width = 0.25 # newer build\n\n[language]\ntag = \"en\"\n",
+        );
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+
+        config.set_stereo_enabled(true);
+        config.set_stereo_width(0.75);
+        config.save_stereo_widener();
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        for kept in [
+            "# my settings",
+            "size = 12.0 # big",
+            "[language]",
+            "tag = \"en\"",
+            "gain = 0.5 # chosen",
+            "future = \"keep\"",
+            "enabled = true # default",
+            "future_width = 0.25 # newer build",
+            "width = 0.75",
+        ] {
+            assert!(body.contains(kept), "{kept:?} lost from:\n{body}");
+        }
+        cleanup(&store);
+    }
+
+    #[test]
+    fn the_effective_width_is_zero_while_disabled() {
+        let mut config = AudioConfig::default();
+        config.set_stereo_width(0.8);
+        assert_eq!(config.effective_width(), 0.0);
+        config.set_stereo_enabled(true);
+        assert_eq!(config.effective_width(), 0.8);
+    }
+
+    #[test]
     fn a_refused_save_still_applies_in_memory() {
         let broken = "# keep my notes\n[audio\ngain = 1.0\n";
         let store = write_store("refused", broken);
         let mut config = AudioConfig::load_from(Some(store.clone()));
 
         config.set_gain(2.0);
-        config.save();
+        config.save_gain();
 
         assert_eq!(config.gain(), 2.0);
         assert_eq!(
