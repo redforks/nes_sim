@@ -493,6 +493,17 @@ pub struct NesGuiApp {
     font: FontConfig,
     /// Config > Font... is showing; its draft previews live.
     font_window: FontWindow,
+    /// Installed font families, discovered the first time the picker needs
+    /// them and cached afterwards, so startup pays nothing.
+    system_fonts: Option<font::SystemFonts>,
+    /// Filter text for the family list; UI-only, never persisted.
+    font_filter: String,
+    /// Family last handed to egui (`None` is the built-in font), so font
+    /// definitions are reinstalled only when the preview changes.
+    installed_family: Option<String>,
+    /// Whether definitions were installed at all: `installed_family` alone
+    /// cannot tell "built-in installed" from "nothing installed yet".
+    font_installed: bool,
     /// The cell waiting for the next key or pad button, if a capture is armed.
     capture: Option<Capture>,
     /// Why the last capture was refused, shown beside its cell.
@@ -523,7 +534,12 @@ impl NesGuiApp {
         };
         let font = FontConfig::load();
         font::apply(&cc.egui_ctx, font.base_size());
-        Self {
+        // A saved family is restored now (that is the only way to know whether
+        // it is still installed); with no saved family, discovery waits for
+        // the picker.
+        let family = font.family().map(str::to_owned);
+        let font_installed = family.is_none();
+        let mut app = Self {
             load: LoadState::empty(),
             recent: RecentRoms::load(),
             audio: GuiAudio::new(),
@@ -532,6 +548,10 @@ impl NesGuiApp {
             input_window_open: false,
             font,
             font_window: FontWindow::default(),
+            system_fonts: None,
+            font_filter: String::new(),
+            installed_family: None,
+            font_installed,
             capture: None,
             capture_notice: None,
             pin_notice: None,
@@ -539,7 +559,36 @@ impl NesGuiApp {
             turbo: TurboState::default(),
             gamepads,
             gamepad_error,
+        };
+        if !font_installed {
+            app.sync_font(&cc.egui_ctx, family);
         }
+        app
+    }
+
+    /// The cached system font database, scanned on first use.
+    fn installed_fonts(&mut self) -> &font::SystemFonts {
+        self.system_fonts
+            .get_or_insert_with(font::SystemFonts::load)
+    }
+
+    /// Install the previewed family into egui when it changed since the last
+    /// pass. A family that is no longer installed resolves to no face, which
+    /// silently installs the built-in font; the saved name is kept by
+    /// [`FontConfig`] regardless.
+    fn sync_font(&mut self, ctx: &egui::Context, family: Option<String>) {
+        if self.font_installed && self.installed_family == family {
+            return;
+        }
+        let face = match family.as_deref() {
+            Some(name) => self.installed_fonts().face(name),
+            None => None,
+        };
+        ctx.set_fonts(font::definitions(face));
+        self.installed_family = family;
+        self.font_installed = true;
+        // `set_fonts` takes effect on the next pass.
+        ctx.request_repaint();
     }
 
     fn load_rom(&mut self, ctx: &egui::Context, input: LoadInput) {
@@ -674,7 +723,9 @@ impl NesGuiApp {
                         ui.close();
                     }
                     if ui.button("Font...").clicked() {
-                        self.font_window.begin(self.font.base_size());
+                        self.font_filter.clear();
+                        let current = self.font.choice();
+                        self.font_window.begin(current);
                         ui.close();
                     }
                 });
@@ -836,22 +887,26 @@ impl NesGuiApp {
         self.input_window_open = open;
     }
 
-    /// The Config > Font... window: a size slider, preview text drawn with
-    /// each derived style, and Cancel/Accept. The draft restyles the whole UI
-    /// live; only Accept persists it.
+    /// The Config > Font... window: a filter box, the installed family list,
+    /// a size slider, preview text, and Cancel/Accept. The draft restyles the
+    /// whole UI live; only Accept persists it.
     fn show_font_window(&mut self, ui: &mut Ui) {
         if !self.font_window.is_open() {
             return;
         }
+        // Discovery is lazy: it runs the first time the window is shown and
+        // the database stays cached on the app afterwards.
+        let families = self.installed_fonts().families();
         let mut open = true;
         let mut cancel_requested = false;
         let mut accept_requested = false;
+        let mut chosen_family: Option<Option<String>> = None;
         egui::Window::new("Font")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ui.ctx(), |ui| {
-                let mut size = self.font_window.draft();
+                let mut size = self.font_window.draft().size;
                 if ui
                     .add(
                         egui::Slider::new(&mut size, font::MIN_BASE_SIZE..=font::MAX_BASE_SIZE)
@@ -859,10 +914,38 @@ impl NesGuiApp {
                     )
                     .changed()
                 {
-                    self.font_window.choose(size);
+                    self.font_window.choose_size(size);
                     // The styles are applied at the start of the next pass.
                     ui.ctx().request_repaint();
                 }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Family");
+                    ui.text_edit_singleline(&mut self.font_filter);
+                });
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                self.font_window.draft().family.is_none(),
+                                "Built-in (default)",
+                            )
+                            .clicked()
+                        {
+                            chosen_family = Some(None);
+                        }
+                        for family in families
+                            .iter()
+                            .filter(|family| font::matches_filter(family, &self.font_filter))
+                        {
+                            let selected =
+                                self.font_window.draft().family.as_deref() == Some(family.as_str());
+                            if ui.selectable_label(selected, family).clicked() {
+                                chosen_family = Some(Some(family.clone()));
+                            }
+                        }
+                    });
                 ui.separator();
                 ui.label("Preview");
                 ui.heading("Heading");
@@ -879,13 +962,17 @@ impl NesGuiApp {
                     }
                 });
             });
+        if let Some(family) = chosen_family {
+            self.font_window.choose_family(family);
+            ui.ctx().request_repaint();
+        }
         // The title bar's close button behaves like Cancel: a draft is never
         // persisted by merely closing the window.
         if !open || cancel_requested {
             self.font_window.cancel();
             ui.ctx().request_repaint();
-        } else if accept_requested && let Some(size) = self.font_window.accept() {
-            self.font.set_base_size(size);
+        } else if accept_requested && let Some(accepted) = self.font_window.accept() {
+            self.font.set(accepted.size, accepted.family);
             ui.ctx().request_repaint();
         }
     }
@@ -1058,6 +1145,8 @@ impl App for NesGuiApp {
             ui.ctx(),
             self.font_window.preview_size(self.font.base_size()),
         );
+        let family = self.font_window.preview_family(self.font.family());
+        self.sync_font(ui.ctx(), family);
 
         // Capture only feeds from a pass that started with the window open:
         // the click/key that opened it must not also arm or bind a cell.
