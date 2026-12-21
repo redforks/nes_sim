@@ -1,11 +1,6 @@
-//! Runtime-gated APU channel trace (spec #272).
+//! Runtime-gated APU channel trace for the APU Monitor (spec #272).
 //!
-//! The trace tap records one raw pre-mixer level per channel for every
-//! sample the mixer consumes. It is disabled by default: the APU owns an
-//! `Option<Box<ApuTrace>>`, so the disabled hot path pays one predictable
-//! branch per emitted sample and the APU struct stays small. Each channel
-//! ring holds [`TRACE_CAPACITY`] samples and reads back as two chronological
-//! slices, so drawing never copies or allocates.
+//! See ADR 0041 for the trace contract and `Apu` for the enable/disable API.
 
 /// Samples each channel ring holds: 4096 at the fixed APU rate is ~93 ms.
 pub const TRACE_CAPACITY: usize = 4096;
@@ -27,6 +22,44 @@ pub enum ApuTraceChannel {
     Dmc,
 }
 
+/// Static display facts for one traceable channel.
+struct ChannelInfo {
+    name: &'static str,
+    max_level: u8,
+    /// Text form of the raw level range, for graph labels.
+    level_range: &'static str,
+}
+
+/// Indexed by the enum's discriminant; [`ApuTraceChannel::ALL`] is in the
+/// same order.
+const CHANNEL_INFO: [ChannelInfo; ApuTraceChannel::COUNT] = [
+    ChannelInfo {
+        name: "Pulse 1",
+        max_level: 15,
+        level_range: "0-15",
+    },
+    ChannelInfo {
+        name: "Pulse 2",
+        max_level: 15,
+        level_range: "0-15",
+    },
+    ChannelInfo {
+        name: "Triangle",
+        max_level: 15,
+        level_range: "0-15",
+    },
+    ChannelInfo {
+        name: "Noise",
+        max_level: 15,
+        level_range: "0-15",
+    },
+    ChannelInfo {
+        name: "DMC",
+        max_level: 127,
+        level_range: "0-127",
+    },
+];
+
 impl ApuTraceChannel {
     /// Every channel the tap records, in display order.
     pub const ALL: [Self; 5] = [
@@ -42,31 +75,25 @@ impl ApuTraceChannel {
 
     /// Short channel name for labels.
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Pulse1 => "Pulse 1",
-            Self::Pulse2 => "Pulse 2",
-            Self::Triangle => "Triangle",
-            Self::Noise => "Noise",
-            Self::Dmc => "DMC",
-        }
+        self.info().name
     }
 
     /// Highest raw level this channel can output (its label's upper bound).
     pub fn max_level(self) -> u8 {
-        match self {
-            Self::Pulse1 | Self::Pulse2 | Self::Triangle | Self::Noise => 15,
-            Self::Dmc => 127,
-        }
+        self.info().max_level
+    }
+
+    /// The raw level range as label text (e.g. `"0-15"`), allocation-free.
+    pub fn level_range(self) -> &'static str {
+        self.info().level_range
+    }
+
+    fn info(self) -> &'static ChannelInfo {
+        &CHANNEL_INFO[self.index()]
     }
 
     fn index(self) -> usize {
-        match self {
-            Self::Pulse1 => 0,
-            Self::Pulse2 => 1,
-            Self::Triangle => 2,
-            Self::Noise => 3,
-            Self::Dmc => 4,
-        }
+        self as usize
     }
 }
 
@@ -221,13 +248,19 @@ mod tests {
                 ApuTraceChannel::Dmc,
             ]
         );
-        for channel in ApuTraceChannel::ALL {
+        for (index, channel) in ApuTraceChannel::ALL.into_iter().enumerate() {
+            assert_eq!(channel.index(), index, "{channel:?} keeps display order");
             let max = channel.max_level();
             if channel == ApuTraceChannel::Dmc {
                 assert_eq!(max, 127, "DMC is a 7-bit DAC level");
             } else {
                 assert_eq!(max, 15, "{channel:?} is a 4-bit level");
             }
+            assert_eq!(
+                channel.level_range(),
+                format!("0-{max}"),
+                "{channel:?} label range matches its maximum"
+            );
         }
     }
 }
