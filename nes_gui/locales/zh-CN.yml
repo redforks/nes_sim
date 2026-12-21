@@ -7,3 +7,17 @@ menu.config.hotkeys: "快捷键..."
 menu.config.font: "字体..."
 menu.config.language: "语言"
 menu.config.apu_monitor: "APU 监视器..."
+
+# Status line, notices and empty states (ticket #290).
+status.no_rom_loaded: "未加载 ROM"
+status.loaded: "已加载：%{file}"
+status.failed_to_load: "加载失败：%{error}"
+status.halted_invalid_instruction: "已停止：无效指令"
+status.stopped_with_code: "已停止，代码 %{code}"
+status.audio_unavailable: "音频不可用：%{error}"
+status.with_error: "%{base} | %{error}"
+
+# Turbo status suffix (ticket #290).
+turbo.button: "P%{port} %{button}"
+turbo.suffix: " | 连发：%{buttons}"
+turbo.separator: "、"
