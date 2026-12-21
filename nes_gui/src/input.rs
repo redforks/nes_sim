@@ -151,10 +151,12 @@ impl BindingTarget {
         }
     }
 
-    /// The cell name shown to the user: `A` or `Turbo A`.
+    /// The cell name shown to the user: `A` or `Turbo A`. The button name is a
+    /// NES button name and stays untranslated; the `Turbo` prefix is a catalog
+    /// entry so a translation can put it in its own word order.
     pub(crate) fn label(self) -> String {
         if self.turbo {
-            format!("Turbo {}", button_name(self.button))
+            t!("input.turbo_button", button = button_name(self.button)).into_owned()
         } else {
             button_name(self.button).to_owned()
         }
