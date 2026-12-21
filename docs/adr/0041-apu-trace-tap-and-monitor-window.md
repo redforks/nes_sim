@@ -26,15 +26,21 @@ monitor must show what each channel outputs before the mixer, not an estimate.
   mixed audio. The GUI reads channels without re-borrowing the machine; web
   and CLI consumers ignore the field.
 - The GUI owns the window state and a separate 4096-sample `f32` mixed ring,
-  fed from the existing per-frame audio. Opening or closing the monitor
-  clears both sides, so the graphs stay time-aligned. Freeze (a later ticket)
-  pauses both. The open state is runtime-only and is not written to
+  fed from the existing per-frame audio and read as the same two
+  chronological slices. The tap and this ring are enabled, fed and cleared
+  together at frame boundaries, so while the monitor is active both hold the
+  same frames and expose the same sample count. Opening or closing the
+  monitor clears both sides, so the graphs stay time-aligned. Freeze (a later
+  ticket) pauses both. The open state is runtime-only and is not written to
   `input.json`.
 - The window is non-modal and does not pause emulation, unlike Config >
-  Input...; it works while muted and when the cpal stream failed to open.
+  Input...; it works while muted and when the cpal stream failed to open,
+  because the mixed ring taps the per-frame audio before the sink.
 - Graphs share one horizontal time window and keep independent vertical
   scales, labelled with their raw ranges. Channel traces are sample-and-hold
-  steps, painted with egui's painter: no plotting dependency is added.
+  steps, the mixed trace is a polyline fixed to the mixer's +/-1.0 range, and
+  all are painted with egui's painter without per-frame allocation: no
+  plotting dependency is added.
 - The trace is excluded from save states, like the audio buffer. Hard reset
   and save-state restore clear it (keeping the tap enabled); soft reset keeps
   it. Closing the monitor drops it.
@@ -62,5 +68,5 @@ monitor must show what each channel outputs before the mixer, not an estimate.
   other front ends compile unchanged.
 - The trace is a boxed pointer in `Apu`, so the disabled struct stays small.
 - v1 is a read-only scope: no zoom, trigger or channel toggles, and expansion
-  audio is out of scope. All five APU channels are traced; later tickets add
-  the mixed graph, decimation and freeze.
+  audio is out of scope. All five APU channels and the mixed output are
+  graphed; later tickets add decimation and freeze.
