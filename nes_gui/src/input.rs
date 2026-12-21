@@ -470,7 +470,7 @@ impl InputConfig {
     /// cannot be deserialized logs one warning and yields defaults too;
     /// unknown binding names only unbind their own cell. The store is kept so
     /// the next mutation repairs the file.
-    fn load_from(store: Option<PathBuf>) -> Self {
+    pub(crate) fn load_from(store: Option<PathBuf>) -> Self {
         let store = Store::at(store);
         let mut config = match store.read_section::<PersistedInput>(&["input"], "input config") {
             Some(persisted) => Self {

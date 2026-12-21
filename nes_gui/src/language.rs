@@ -105,7 +105,7 @@ impl LanguageConfig {
     ///
     /// A missing file, a missing section or an unsupported tag means no saved
     /// choice. The store is kept so the next change writes the file.
-    fn load_from(store: Option<PathBuf>) -> Self {
+    pub(crate) fn load_from(store: Option<PathBuf>) -> Self {
         let store = Store::at(store);
         let mut config = store
             .read_section::<Self>(&["language"], "language config")

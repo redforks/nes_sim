@@ -53,7 +53,7 @@ impl AudioConfig {
     /// A missing file, section or key means the default; a stored gain outside
     /// the slider range is clamped. The store is kept so the next change writes
     /// the file.
-    fn load_from(store: Option<PathBuf>) -> Self {
+    pub(crate) fn load_from(store: Option<PathBuf>) -> Self {
         let store = Store::at(store);
         let mut config = store
             .read_section::<Self>(&["audio"], "audio config")

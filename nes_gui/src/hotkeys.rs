@@ -309,7 +309,7 @@ impl HotkeysConfig {
     /// unbound (that is how an unbind persists), and an unknown command name
     /// or malformed row only unbinds its own row. The store is kept so the
     /// next mutation repairs the file.
-    fn load_from(store: Option<PathBuf>) -> Self {
+    pub(crate) fn load_from(store: Option<PathBuf>) -> Self {
         let store = Store::at(store);
         let Some(saved) = store
             .read_section::<BTreeMap<String, serde_json::Value>>(&["hotkeys"], "hotkeys config")
