@@ -13,4 +13,5 @@ cpal = ["dep:cpal", "dep:anyhow"]
 [dependencies]
 anyhow = { workspace = true, optional = true }
 nes_core = { workspace = true }
+log = { workspace = true }
 cpal = { workspace = true, optional = true }

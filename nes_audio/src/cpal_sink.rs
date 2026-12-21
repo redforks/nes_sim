@@ -131,7 +131,7 @@ fn build_stream(
     muted: Arc<AtomicBool>,
 ) -> Result<Stream> {
     let stream_config = config.config();
-    let error_callback = |error: cpal::Error| eprintln!("cpal stream error: {error}");
+    let error_callback = |error: cpal::Error| log::error!("cpal stream error: {error}");
     match config.sample_format() {
         SampleFormat::F32 => {
             build_typed_stream::<f32>(device, stream_config, rx, error_callback, muted)
