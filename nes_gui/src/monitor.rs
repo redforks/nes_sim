@@ -158,13 +158,11 @@ impl<T: Copy + PartialOrd> MinMax<T> {
     }
 }
 
-/// Render the mixed-output readout: signed three-decimal extremes, or
-/// dashes while the ring is empty.
-pub fn format_extremes(pair: Option<MinMax<f32>>) -> String {
-    match pair {
-        Some(pair) => format!("Min {:+.3}  Max {:+.3}", pair.min, pair.max),
-        None => "Min --  Max --".to_owned(),
-    }
+/// One signed extreme in the readout's fixed three-decimal form, e.g.
+/// `-0.620`. The words around it come from the GUI's translated template,
+/// so this module stays free of interface language.
+pub fn format_extreme(value: f32) -> String {
+    format!("{value:+.3}")
 }
 
 /// Reduce a two-slice trace to one min/max pair per pixel column.
@@ -400,21 +398,16 @@ mod tests {
     }
 
     #[test]
-    fn empty_ring_has_no_extremes_and_renders_dashes() {
+    fn empty_ring_has_no_extremes() {
         let ring = MixedRing::new();
 
         assert_eq!(ring.extremes(), None);
-        assert_eq!(format_extremes(None), "Min --  Max --");
     }
 
     #[test]
     fn extremes_are_formatted_signed_with_three_decimals() {
-        let pair = MinMax {
-            min: -0.62,
-            max: 0.812,
-        };
-
-        assert_eq!(format_extremes(Some(pair)), "Min -0.620  Max +0.812");
+        assert_eq!(format_extreme(-0.62), "-0.620");
+        assert_eq!(format_extreme(0.812), "+0.812");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Shared persistence for the GUI's versioned JSON settings files.
 //!
-//! `input.json`, `font.json`, `audio.json` and `hotkeys.json` differ in their
+//! `input.json`, `font.json`, `audio.json`, `hotkeys.json` and
+//! `language.json` differ in their
 //! schema and migration policy but not in how they are read, version-probed
 //! and written, so that scaffolding lives here once.
 
@@ -9,8 +10,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// The platform app config dir, when the platform has one. Every GUI settings
-/// file (`input.json`, `font.json`, `audio.json`, `hotkeys.json`) and the
-/// Recent ROMs list live here.
+/// file (`input.json`, `font.json`, `audio.json`, `hotkeys.json`,
+/// `language.json`) and the Recent ROMs list live here.
 pub(crate) fn config_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "nes_gui").map(|dirs| dirs.config_dir().to_path_buf())
 }
