@@ -18,9 +18,11 @@ menu.control: "控制"
 menu.control.mute: "静音"
 menu.control.hard_reset: "硬复位"
 menu.control.soft_reset: "软复位"
+# Shared banners.
+common.precedence_banner: "控制器绑定优先处理未修饰的按键；带 Ctrl、Alt、Shift 或 Cmd 的按键保留给快捷键，不会发送给控制器。"
+
 # Input window (ticket #286).
 input.title: "输入"
-input.precedence_banner: "控制器绑定优先处理未修饰的按键；带 Ctrl、Alt、Shift 或 Cmd 的按键保留给快捷键，不会发送给控制器。"
 input.controller: "控制器 %{port}"
 input.gamepad_unavailable: "手柄不可用：%{error}"
 input.gamepad: "手柄：%{name}"
@@ -46,7 +48,6 @@ input.notice.pad_pinned: "该手柄已分配给控制器 %{port}。"
 # Hotkeys window (ticket #287). Command names are labels; hotkeys.json keeps
 # its own stable English names. Key and modifier names stay untranslated.
 hotkeys.title: "快捷键"
-hotkeys.precedence_banner: "未加修饰键时，手柄按键绑定优先；带 Ctrl、Alt、Shift 或 Cmd 的按键保留给快捷键，不会发送到手柄。"
 hotkeys.press_a_key: "请按键...（Esc 取消）"
 hotkeys.unbound: "未绑定"
 hotkeys.clear: "清除"
