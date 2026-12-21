@@ -23,8 +23,7 @@ monitor must show what each channel outputs before the mixer, not an estimate.
   pulse/triangle/noise carry 4-bit levels (0-15) and DMC the 7-bit DAC level
   (0-127). Expansion audio has no channel.
 - `FrameOutput` carries `trace: Option<&ApuTrace>` alongside the frame and
-  mixed audio. The GUI reads channels without re-borrowing the machine; web
-  and CLI consumers ignore the field.
+  mixed audio; web and CLI consumers ignore the field.
 - The GUI owns the window state and a separate 4096-sample `f32` mixed ring,
   fed from the existing per-frame audio and read as the same two
   chronological slices. The tap and this ring are enabled, fed and cleared
@@ -75,5 +74,17 @@ monitor must show what each channel outputs before the mixer, not an estimate.
 - The trace is a boxed pointer in `Apu`, so the disabled struct stays small.
 - v1 is a read-only scope: no zoom, trigger or channel toggles, and expansion
   audio is out of scope. All five APU channels and the mixed output are
-  graphed; decimation bounds drawing cost, and the Freeze checkbox pauses
-  acquisition without pausing emulation.
+  graphed; decimation bounds the painted primitives, and the Freeze checkbox
+  pauses acquisition without pausing emulation.
+- The core channel ring and the GUI mixed ring stay separate implementations
+  (different element types and crates); they share only the capacity constant,
+  and both seams have their own tests because the spec asks for both.
+- Min/max decimation still reads every sample once: the width bound is on
+  painted primitives, not on the scan, because a spike-preserving extreme
+  cannot skip a sample.
+- Under that decimation each column paints its min/max span plus hold
+  connectors rather than a literal per-sample polyline; a per-sample polyline
+  would defeat the cost bound.
+- `FrameOutput.trace` is the per-frame public contract tested in core. The GUI
+  draws after the borrow ends from the APU trace, so it cannot hold
+  `FrameOutput`.
