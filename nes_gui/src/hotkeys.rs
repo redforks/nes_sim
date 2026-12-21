@@ -169,6 +169,34 @@ impl Hotkey {
     }
 }
 
+/// What a bound hotkey does once dispatch resolves it. The front end applies
+/// these through the same paths as its menu items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HotkeyEffect {
+    /// Set the audio mute flag to this value (a toggle of the current state).
+    SetMuted(bool),
+    HardReset,
+    SoftReset,
+    OpenInput,
+    OpenHotkeys,
+    Exit,
+}
+
+/// Resolve `command` against the machine and audio state. A reset with no
+/// running machine is unavailable, exactly like its disabled menu item; every
+/// other command works with or without a ROM.
+pub(crate) fn effect(command: HotkeyCommand, running: bool, muted: bool) -> Option<HotkeyEffect> {
+    match command {
+        HotkeyCommand::Mute => Some(HotkeyEffect::SetMuted(!muted)),
+        HotkeyCommand::HardReset if running => Some(HotkeyEffect::HardReset),
+        HotkeyCommand::SoftReset if running => Some(HotkeyEffect::SoftReset),
+        HotkeyCommand::HardReset | HotkeyCommand::SoftReset => None,
+        HotkeyCommand::OpenInput => Some(HotkeyEffect::OpenInput),
+        HotkeyCommand::OpenHotkeys => Some(HotkeyEffect::OpenHotkeys),
+        HotkeyCommand::Exit => Some(HotkeyEffect::Exit),
+    }
+}
+
 /// What one captured key did to the hotkey configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HotkeyCaptureResult {
@@ -193,6 +221,37 @@ pub(crate) fn captured_hotkey(events: &[eframe::egui::Event]) -> Option<(Key, Ho
             ..
         } => Some((*key, HotkeyModifiers::from_egui(*modifiers))),
         _ => None,
+    })
+}
+
+/// Resolve this pass's key events to the one hotkey effect to run.
+///
+/// A suppressed pass (either config window is open, or a capture is armed)
+/// does nothing. OS key repeats never fire, so one press is one action. The
+/// first non-repeat press bound to a command decides.
+pub(crate) fn dispatch(
+    config: &HotkeysConfig,
+    events: &[eframe::egui::Event],
+    suppressed: bool,
+    running: bool,
+    muted: bool,
+) -> Option<HotkeyEffect> {
+    if suppressed {
+        return None;
+    }
+    events.iter().find_map(|event| {
+        let eframe::egui::Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        let command = config.command(*key, HotkeyModifiers::from_egui(*modifiers))?;
+        effect(command, running, muted)
     })
 }
 
@@ -330,12 +389,17 @@ impl HotkeysConfig {
         self.save();
     }
 
-    /// The command already bound to exactly `hotkey`, if any.
-    pub(crate) fn owner(&self, hotkey: Hotkey) -> Option<HotkeyCommand> {
+    /// The command bound to exactly `key` plus `modifiers`, if any.
+    pub(crate) fn command(&self, key: Key, modifiers: HotkeyModifiers) -> Option<HotkeyCommand> {
         HotkeyCommand::ALL.into_iter().find(|command| {
             self.binding(*command)
-                .is_some_and(|bound| bound.matches(hotkey.key, hotkey.modifiers))
+                .is_some_and(|hotkey| hotkey.matches(key, modifiers))
         })
+    }
+
+    /// The command already bound to exactly `hotkey`, if any.
+    pub(crate) fn owner(&self, hotkey: Hotkey) -> Option<HotkeyCommand> {
+        self.command(hotkey.key, hotkey.modifiers)
     }
 
     /// Resolve one captured key: `Escape` cancels, a combination owned by
@@ -553,6 +617,22 @@ mod tests {
 
     fn cleanup(store: &Path) {
         std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+
+    fn key_event(key: Key, modifiers: HotkeyModifiers, repeat: bool) -> eframe::egui::Event {
+        eframe::egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: eframe::egui::Modifiers {
+                ctrl: modifiers.ctrl,
+                alt: modifiers.alt,
+                shift: modifiers.shift,
+                mac_cmd: modifiers.mac_cmd,
+                command: false,
+            },
+        }
     }
 
     #[test]
@@ -891,6 +971,107 @@ mod tests {
         assert_eq!(
             config.binding(HotkeyCommand::Exit),
             Some(Hotkey::new(Key::Q, HotkeyModifiers::CTRL))
+        );
+    }
+
+    #[test]
+    fn reset_effects_require_a_running_machine() {
+        assert_eq!(effect(HotkeyCommand::HardReset, false, false), None);
+        assert_eq!(effect(HotkeyCommand::SoftReset, false, false), None);
+        assert_eq!(
+            effect(HotkeyCommand::HardReset, true, false),
+            Some(HotkeyEffect::HardReset)
+        );
+        assert_eq!(
+            effect(HotkeyCommand::SoftReset, true, false),
+            Some(HotkeyEffect::SoftReset)
+        );
+    }
+
+    #[test]
+    fn mute_effect_toggles_the_current_state_and_works_without_a_rom() {
+        assert_eq!(
+            effect(HotkeyCommand::Mute, false, false),
+            Some(HotkeyEffect::SetMuted(true))
+        );
+        assert_eq!(
+            effect(HotkeyCommand::Mute, false, true),
+            Some(HotkeyEffect::SetMuted(false))
+        );
+    }
+
+    #[test]
+    fn non_reset_effects_do_not_depend_on_a_running_machine() {
+        assert_eq!(
+            effect(HotkeyCommand::OpenInput, false, false),
+            Some(HotkeyEffect::OpenInput)
+        );
+        assert_eq!(
+            effect(HotkeyCommand::OpenHotkeys, false, false),
+            Some(HotkeyEffect::OpenHotkeys)
+        );
+        assert_eq!(
+            effect(HotkeyCommand::Exit, false, false),
+            Some(HotkeyEffect::Exit)
+        );
+    }
+
+    #[test]
+    fn dispatch_fires_a_bound_hotkey_once_on_a_real_press() {
+        let config = HotkeysConfig::default();
+        let press = key_event(Key::M, HotkeyModifiers::NONE, false);
+
+        assert_eq!(
+            dispatch(&config, &[press], false, false, false),
+            Some(HotkeyEffect::SetMuted(true))
+        );
+    }
+
+    #[test]
+    fn dispatch_ignores_os_key_repeats() {
+        let config = HotkeysConfig::default();
+        let repeat = key_event(Key::M, HotkeyModifiers::NONE, true);
+
+        assert_eq!(dispatch(&config, &[repeat], false, false, false), None);
+    }
+
+    #[test]
+    fn dispatch_is_suppressed_while_a_config_window_or_capture_is_open() {
+        let config = HotkeysConfig::default();
+        let press = key_event(Key::M, HotkeyModifiers::NONE, false);
+
+        assert_eq!(dispatch(&config, &[press], true, false, false), None);
+    }
+
+    #[test]
+    fn dispatch_matches_modifiers_exactly() {
+        let config = HotkeysConfig::default();
+        let ctrl_shift_h = key_event(
+            Key::H,
+            HotkeyModifiers {
+                shift: true,
+                ..HotkeyModifiers::CTRL
+            },
+            false,
+        );
+
+        assert_eq!(
+            dispatch(&config, &[ctrl_shift_h], false, true, false),
+            None,
+            "Ctrl+Shift+H must not fire the Ctrl+H hard reset"
+        );
+    }
+
+    #[test]
+    fn dispatch_skips_repeats_before_the_real_press() {
+        let config = HotkeysConfig::default();
+        let repeat = key_event(Key::M, HotkeyModifiers::NONE, true);
+        let press = key_event(Key::M, HotkeyModifiers::NONE, false);
+
+        assert_eq!(
+            dispatch(&config, &[repeat, press], false, false, false),
+            Some(HotkeyEffect::SetMuted(true)),
+            "only the non-repeat press counts"
         );
     }
 }
