@@ -1,7 +1,7 @@
 //! APU Monitor window state (spec #272), kept independent of `egui` so it
 //! is unit-testable.
 //!
-//! See ADR 0041 for the monitor contract: the core owns the channel trace,
+//! See ADR 0042 for the monitor contract: the core owns the channel trace,
 //! this module owns the window state and the mixed-output ring.
 
 use nes_core::nes::apu::TRACE_CAPACITY;

@@ -1,6 +1,6 @@
 //! Runtime-gated APU channel trace for the APU Monitor (spec #272).
 //!
-//! See ADR 0041 for the trace contract and `Apu` for the enable/disable API.
+//! See ADR 0042 for the trace contract and `Apu` for the enable/disable API.
 
 /// Samples each channel ring holds: 4096 at the fixed APU rate is ~93 ms.
 pub const TRACE_CAPACITY: usize = 4096;

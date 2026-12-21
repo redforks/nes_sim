@@ -38,7 +38,7 @@ Core emulation library for the NES emulator. This crate has no std dependency ex
 - `Machine<P, M>` is the generic CPU + address-space harness (used with test MCUs); `NesMachine<P>` is the concrete NES machine with a single plugin generic over `NesMcu`
 - `process_frame()` ticks until the PPU reports entering VBlank (scanline 241, dot 1) via its dedicated vblank-entry event — not the `$2002` flag, so emulated-program reads cannot interfere — consumes that event, and returns at the end of the containing CPU cycle (PPU timing scanline 241, dot 2..=4) with `FrameOutput { status, frame, audio, trace }`
 - Snapshot save/load uses that boundary: `load_state_json()` accepts only scanline 241 and dot 2..=4, and refuses other format versions (ADR 0024)
-- `FrameOutput` is the per-frame read: `frame` is the PPU RGBA bytes (`256*240*4`, row-major), `audio` is the mixed mono `f32` samples for exactly that frame, and `audio_bytes()` is the zero-copy little-endian `f32` byte view of `audio` for encoders; `trace` is the optional APU channel trace (ADR 0041). Consumers that step with `process_frame()` take pixels and samples from here and never re-borrow the machine:
+- `FrameOutput` is the per-frame read: `frame` is the PPU RGBA bytes (`256*240*4`, row-major), `audio` is the mixed mono `f32` samples for exactly that frame, and `audio_bytes()` is the zero-copy little-endian `f32` byte view of `audio` for encoders; `trace` is the optional APU channel trace (ADR 0042). Consumers that step with `process_frame()` take pixels and samples from here and never re-borrow the machine:
 
 ```rust
 let output = machine.process_frame();
@@ -48,7 +48,7 @@ audio.flush_frame();
 // Encoder path: output.audio_bytes() — same samples, no re-borrow.
 ```
 
-- APU channel trace (APU Monitor, ADR 0041): `Apu::enable_trace` / `disable_trace` / `trace()` gate a boxed per-channel ring, disabled by default and excluded from save states; `FrameOutput.trace` carries it per frame. ADR 0041 owns the ring shape and the reset/restore rules.
+- APU channel trace (APU Monitor, ADR 0042): `Apu::enable_trace` / `disable_trace` / `trace()` gate a boxed per-channel ring, disabled by default and excluded from save states; `FrameOutput.trace` carries it per frame. ADR 0042 owns the ring shape and the reset/restore rules.
 - Drain contract (per-frame drain is canonical): the APU buffer is cleared at the start of each `process_frame()`, so every call yields exactly one frame's samples and sinks drain the returned `FrameOutput` the same frame (`nescli` front ends, `nes_gui` through `nes_audio::AudioOutput`, and `nes_web::Machine` all `push_samples(output.audio)` + `flush_frame()` per frame). Tick-stepped capture (`nes_cpu_test --dump-audio`) is the deliberate exception: it steps per dot with `tick()`, never calls `process_frame()`, so the buffer accumulates the whole run for one end-of-run export via `NesMachine::audio_samples()`. Stepping that loop via `process_frame()` without a per-frame drain truncates the dump to the last frame.
 - Reset semantics: soft reset (front-panel RESET) preserves the screen — the PPU keeps running mid-frame and the owned framebuffer is untouched. Hard reset (power cycle) returns the framebuffer to its power-up contents, opaque black `[0, 0, 0, 255]`, while the host color theme is preserved.
 - PPU:CPU ratio of 3:1 (one CPU instruction = 3 PPU ticks)
