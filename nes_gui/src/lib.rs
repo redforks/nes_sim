@@ -30,7 +30,7 @@ use eframe::egui::{
     self, CentralPanel, Color32, ColorImage, Image, MenuBar, Panel, TextureHandle, TextureOptions,
     Ui, ViewportCommand,
 };
-use nes_audio::{AudioOutput, CpalAudioSink};
+use nes_audio::{AudioOutput, CpalAudioSink, MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
 use nes_core::{
     EmptyPlugin, ExecuteResult, ines::INesFile, nes::NesMcu, nes::apu::ApuTraceChannel,
     nes::controller::Button, nes_machine::NesMachine,
@@ -445,7 +445,10 @@ struct GuiAudio {
     /// Control > Mute: drop frame samples instead of queueing them.
     muted: bool,
     /// The Stereo Width currently applied to the sink; zero while the
-    /// widener is off. A failed reopen leaves it unchanged.
+    /// widener is off. A failed reopen leaves it unchanged. This mirrors
+    /// `AudioConfig::effective_width()` deliberately: ADR 0046 keeps the
+    /// applied value separate so a failed reopen never changes what the live
+    /// stream is doing.
     width: f32,
 }
 
@@ -565,6 +568,39 @@ fn push_gained(audio: &mut AudioOutput, samples: &[f32], gain: f32) {
         audio.push_samples(&scaled[..chunk.len()]);
     }
     audio.flush_frame();
+}
+
+/// Apply a Stereo Widener toggle to the live stream: the seam behind
+/// [`NesGuiApp::set_stereo_enabled`], with `open` injected so the lifecycle is
+/// testable.
+///
+/// Enabling or disabling needs a different device config, so an open stream is
+/// reopened through `open`; only a successful swap keeps the new toggle. A
+/// failed reopen reverts it, keeps the old stream and leaves the device reason
+/// in the status line. With no stream open the choice just applies on the next
+/// open. Returns whether the toggle stands and should be persisted.
+fn apply_stereo_toggle(
+    audio: &mut GuiAudio,
+    config: &mut AudioConfig,
+    enabled: bool,
+    open: impl FnOnce() -> Result<AudioOutput, String>,
+) -> bool {
+    let previous = config.stereo_enabled();
+    if enabled == previous {
+        return false;
+    }
+    config.set_stereo_enabled(enabled);
+    let width = config.effective_width();
+    if audio.is_open() {
+        if !audio.reopen(open, width) {
+            config.set_stereo_enabled(previous);
+            return false;
+        }
+    } else {
+        // No stream yet: the choice applies on the next open.
+        audio.set_stereo_width(width);
+    }
+    true
 }
 
 /// Open the GUI's cpal output. `stereo` asks for a two-channel config for the
@@ -1017,22 +1053,10 @@ impl NesGuiApp {
     /// is persisted. A failed reopen reverts the toggle and leaves the device
     /// reason in the status line.
     fn set_stereo_enabled(&mut self, enabled: bool) {
-        let previous = self.audio_config.stereo_enabled();
-        if enabled == previous {
-            return;
+        let open = || open_cpal_audio(enabled);
+        if apply_stereo_toggle(&mut self.audio, &mut self.audio_config, enabled, open) {
+            self.audio_config.save_stereo_widener();
         }
-        self.audio_config.set_stereo_enabled(enabled);
-        let width = self.audio_config.effective_width();
-        if self.audio.is_open() {
-            if !self.audio.reopen(|| open_cpal_audio(enabled), width) {
-                self.audio_config.set_stereo_enabled(previous);
-                return;
-            }
-        } else {
-            // No stream yet: the choice applies on the next open.
-            self.audio.set_stereo_width(width);
-        }
-        self.audio_config.save_stereo_widener();
     }
 
     /// Toggle Control > Mute. The menu item and the Mute hotkey share it.
@@ -1631,7 +1655,7 @@ impl NesGuiApp {
                     let mut width = self.audio_config.stereo_width();
                     let response = ui.add_enabled(
                         self.audio_config.stereo_enabled(),
-                        egui::Slider::new(&mut width, audio::MIN_WIDTH..=audio::MAX_WIDTH)
+                        egui::Slider::new(&mut width, MIN_STEREO_WIDTH..=MAX_STEREO_WIDTH)
                             .text(t!("apu_monitor.stereo_width"))
                             .fixed_decimals(2),
                     );
@@ -2630,6 +2654,60 @@ mod tests {
         assert!(
             !old_sink.chunks.borrow().is_empty(),
             "the old sink is still fed"
+        );
+        assert_eq!(
+            audio.status_text("Loaded: game.nes".to_owned()),
+            "Loaded: game.nes | audio unavailable: no two-channel cpal output config"
+        );
+    }
+
+    #[test]
+    fn enabling_the_widener_reopens_and_reapplies_mute_and_width() {
+        let mut audio = GuiAudio::new();
+        let (old_output, old_sink) = audio_output();
+        audio.ensure_open(|| Ok(old_output));
+        audio.set_muted(true);
+        let mut config = AudioConfig::default();
+
+        let (new_output, new_sink) = audio_output();
+        let applied = apply_stereo_toggle(&mut audio, &mut config, true, || Ok(new_output));
+
+        assert!(applied, "a successful reopen keeps the toggle");
+        assert!(config.stereo_enabled());
+        assert!(new_sink.muted.get(), "Mute is reapplied to the new stream");
+        assert_eq!(
+            new_sink.width.get(),
+            config.effective_width(),
+            "the effective width is forwarded"
+        );
+        audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
+        assert!(!new_sink.chunks.borrow().is_empty());
+        assert!(
+            old_sink.chunks.borrow().is_empty(),
+            "the old stream is dropped"
+        );
+    }
+
+    #[test]
+    fn a_failed_reopen_reverts_the_widener_toggle() {
+        let mut audio = GuiAudio::new();
+        let (old_output, old_sink) = audio_output();
+        audio.ensure_open(|| Ok(old_output));
+        let mut config = AudioConfig::default();
+
+        let applied = apply_stereo_toggle(&mut audio, &mut config, true, || {
+            Err("no two-channel cpal output config".to_owned())
+        });
+
+        assert!(!applied);
+        assert!(
+            !config.stereo_enabled(),
+            "the failed toggle is reverted, not persisted"
+        );
+        audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
+        assert!(
+            !old_sink.chunks.borrow().is_empty(),
+            "the old stream is still fed"
         );
         assert_eq!(
             audio.status_text("Loaded: game.nes".to_owned()),
