@@ -8,6 +8,7 @@ mod mixer;
 mod noise;
 mod pulse;
 pub(crate) mod registers;
+mod trace;
 mod triangle;
 
 pub(crate) use dmc::{DmcDmaRequestState, DmcState};
@@ -17,6 +18,7 @@ pub(crate) use frame_sequencer::{
 pub(crate) use mixer::MixerState;
 pub(crate) use noise::NoiseState;
 pub(crate) use pulse::PulseState;
+pub use trace::{ApuTrace, ApuTraceChannel, TRACE_CAPACITY, TraceRing};
 pub(crate) use triangle::TriangleState;
 
 use crate::{SystemClock, nes::dmc_dma::DmcDmaType};
@@ -96,6 +98,11 @@ pub struct Apu {
     /// [`Self::timer_min_deadline`] gate, and samples are tracked by the
     /// mixer accumulator, which advances every tick, so neither is skipped.
     next_event: u64,
+    /// Runtime-gated channel trace (APU Monitor, spec #272). `None` by
+    /// default: one branch per emitted sample when disabled, and the rings
+    /// live behind the box. Dropped when the monitor closes; excluded from
+    /// save states (like the audio buffer).
+    trace: Option<Box<ApuTrace>>,
 }
 
 impl Default for Apu {
@@ -154,6 +161,10 @@ impl Apu {
         self.mixer.restore_mixer_state(&s.mixer);
         self.expansion = s.expansion;
         self.length_race_clobber = s.length_race_clobber;
+        // Debug history never comes from a snapshot.
+        if let Some(trace) = self.trace.as_mut() {
+            trace.clear();
+        }
         self.refresh_timer_min();
         self.refresh_next_event();
     }
@@ -194,6 +205,7 @@ impl Apu {
             length_race_clobber: [false; 4],
             timer_min_deadline: 0,
             next_event: 0,
+            trace: None,
         };
         apu.refresh_timer_min();
         apu.refresh_next_event();
@@ -246,6 +258,11 @@ impl Apu {
         // Fresh power-up channels anchor their timer deadlines at epoch 0.
         self.tick_count = 0;
         self.length_race_clobber = [false; 4];
+        // Power cycle clears the debug history but keeps the tap enabled:
+        // an open monitor starts over empty instead of going blind.
+        if let Some(trace) = self.trace.as_mut() {
+            trace.clear();
+        }
         self.refresh_timer_min();
         self.refresh_next_event();
     }
@@ -294,6 +311,15 @@ impl Apu {
                 self.dmc.output(),
                 self.expansion,
             );
+            // One entry per emitted sample, at the point the mixer consumes
+            // the channel outputs: the disabled tap is a single branch.
+            if let Some(trace) = self.trace.as_mut() {
+                trace.record(ApuTraceChannel::Pulse1, p1);
+                trace.record(ApuTraceChannel::Pulse2, p2);
+                trace.record(ApuTraceChannel::Triangle, t);
+                trace.record(ApuTraceChannel::Noise, n);
+                trace.record(ApuTraceChannel::Dmc, d);
+            }
             let sample = self.mixer.mix_sample(
                 p1 as u16 + p2 as u16 + expansion.pulse1 as u16 + expansion.pulse2 as u16,
                 t,
@@ -369,6 +395,33 @@ impl Apu {
     /// Drop buffered samples at the start of the next frame.
     pub(super) fn clear_audio_buffer(&mut self) {
         self.audio_buffer.clear();
+    }
+
+    /// Start recording raw channel levels (APU Monitor). Idempotent: an
+    /// enabled tap keeps its history. The rings are dropped by
+    /// [`Self::disable_trace`].
+    pub fn enable_trace(&mut self) {
+        if self.trace.is_none() {
+            self.trace = Some(Box::new(ApuTrace::new()));
+        }
+    }
+
+    /// Stop recording and drop the history, so reopening starts fresh.
+    pub fn disable_trace(&mut self) {
+        self.trace = None;
+    }
+
+    /// The active trace, or `None` while the tap is disabled.
+    pub fn trace(&self) -> Option<&ApuTrace> {
+        self.trace.as_deref()
+    }
+
+    /// Pause or resume the active trace (APU Monitor Freeze). A no-op while
+    /// the tap is disabled; unfreezing resumes into the same rings.
+    pub fn set_trace_frozen(&mut self, frozen: bool) {
+        if let Some(trace) = self.trace.as_mut() {
+            trace.set_frozen(frozen);
+        }
     }
 
     pub(super) fn read(&mut self, address: u16) -> u8 {
