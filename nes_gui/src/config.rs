@@ -422,10 +422,13 @@ impl Store {
             );
             return;
         };
-        merge_table(table, incoming);
+        // Remove first, then merge: a merge can insert a deliberately empty
+        // table (an explicitly unbound group), and a removal of its last old
+        // leaf would otherwise prune it right back away.
         for path in remove {
             remove_leaf(table, path);
         }
+        merge_table(table, incoming);
 
         let body = document.to_string();
         if body == original {
