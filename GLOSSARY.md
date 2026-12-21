@@ -354,6 +354,10 @@ _Avoid_: APU capture, audio recorder (it records channel levels, not the mix)
 The non-modal `nes_gui` Config > APU Monitor... window: a live, read-only scope over the APU Trace Tap plus a GUI-owned mixed-output ring, drawn as stacked graphs sharing one time window. Emulation keeps running while it is open; ADR 0042 owns the contract.
 _Avoid_: oscilloscope (no trigger or zoom), spectrum analyzer (time domain)
 
+**Output Gain**:
+The `nes_gui` playback multiplier applied to the mixed mono samples on their way to the live audio sink: linear, `0.0..=4.0`, default `1.0`, persisted in `audio.json` and applied even while the APU Monitor is closed. It scales the sink path only, after the monitor tap, so the APU Trace Tap, the mixed ring, the graphs and the Min/Max readout stay at the ROM's raw levels; the scaled sample is then clamped to `-1.0..=1.0`. Mute still silences the sink. ADR 0043 owns the contract.
+_Avoid_: volume (it is a linear multiplier, not a level control), dB (there is no decibel scale)
+
 ## Language — Video Sinks and Frame Driving
 
 Core domain for choosing where frames go and the per-frame policy every front end shares.
@@ -363,7 +367,7 @@ The `--video-out` value selecting where presented frames go: `wgpu` (winit-owned
 _Avoid_: display backend, renderer (`NesRender` is the host-side frame consumer, not the sink choice)
 
 **Audio Sink**:
-The destination for live sound in a front end: in `nescli`, the `--audio-out` value (`cpal` cross-platform output stream, or `none` for muted live output while `--output` recording keeps its track); in `nes_gui`, the always-on cpal output opened after the first successful ROM load, with a runtime-only Control > Mute toggle and no volume control. Independent of the **Video Sink**: every combination is allowed. The cpal backend is gated by its Cargo feature; without it the CLI value still parses and is rejected at runtime with a rebuild hint.
+The destination for live sound in a front end: in `nescli`, the `--audio-out` value (`cpal` cross-platform output stream, or `none` for muted live output while `--output` recording keeps its track); in `nes_gui`, the always-on cpal output opened after the first successful ROM load, with a Control > Mute toggle and the persisted **Output Gain** multiplier. Independent of the **Video Sink**: every combination is allowed. The cpal backend is gated by its Cargo feature; without it the CLI value still parses and is rejected at runtime with a rebuild hint.
 _Avoid_: sound backend, audio device (the sink is the choice, not the hardware)
 
 **Wgpu Sink**:

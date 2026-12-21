@@ -49,21 +49,7 @@ impl MixedRing {
     /// zero pair. Measures the whole ring, not decimated pixel columns.
     pub fn extremes(&self) -> Option<MinMax<f32>> {
         let (oldest, newest) = self.slices();
-        let mut samples = oldest.iter().chain(newest).copied();
-        let first = samples.next()?;
-        let mut pair = MinMax {
-            min: first,
-            max: first,
-        };
-        for sample in samples {
-            if sample < pair.min {
-                pair.min = sample;
-            }
-            if sample > pair.max {
-                pair.max = sample;
-            }
-        }
-        Some(pair)
+        MinMax::of(oldest.iter().chain(newest).copied())
     }
 
     fn clear(&mut self) {
@@ -149,6 +135,29 @@ pub struct MinMax<T> {
     pub max: T,
 }
 
+impl<T: Copy + PartialOrd> MinMax<T> {
+    /// Fold an iterator into its signed extremes; `None` when it is empty.
+    /// The one seed-then-compare fold shared by the whole-ring readout and
+    /// per-column decimation.
+    pub fn of<I: IntoIterator<Item = T>>(samples: I) -> Option<Self> {
+        let mut samples = samples.into_iter();
+        let first = samples.next()?;
+        let mut pair = Self {
+            min: first,
+            max: first,
+        };
+        for value in samples {
+            if value < pair.min {
+                pair.min = value;
+            }
+            if value > pair.max {
+                pair.max = value;
+            }
+        }
+        Some(pair)
+    }
+}
+
 /// Render the mixed-output readout: signed three-decimal extremes, or
 /// dashes while the ring is empty.
 pub fn format_extremes(pair: Option<MinMax<f32>>) -> String {
@@ -215,21 +224,7 @@ impl<T: Copy + PartialOrd> Iterator for Decimated<'_, T> {
         let end = (self.next + 1) * self.total / self.columns;
         self.next += 1;
 
-        let first = self.sample(start);
-        let mut pair = MinMax {
-            min: first,
-            max: first,
-        };
-        for index in start + 1..end {
-            let value = self.sample(index);
-            if value < pair.min {
-                pair.min = value;
-            }
-            if value > pair.max {
-                pair.max = value;
-            }
-        }
-        Some(pair)
+        MinMax::of((start..end).map(|index| self.sample(index)))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -380,20 +375,27 @@ mod tests {
     fn mixed_extremes_span_the_wrap() {
         let mut ring = MixedRing::new();
         let mut first = vec![0.0f32; TRACE_CAPACITY];
-        first[0] = 100.0;
+        first[0] = 100.0; // overwritten by the extra samples below
+        first[10] = -50.0; // stays in the oldest slice
         ring.push_slice(&first);
-        let mut second = vec![0.0f32; TRACE_CAPACITY];
-        second[10] = -50.0;
-        second[20] = 50.0;
+        let extra = 10; // not a multiple of the capacity, so write stays non-zero
+        let mut second = vec![0.0f32; extra];
+        second[5] = 50.0; // lands in the newest slice
         ring.push_slice(&second);
 
+        assert_ne!(ring.write, 0, "the ring wrapped past capacity");
+        let (oldest, newest) = ring.slices();
+        assert!(
+            !oldest.is_empty() && !newest.is_empty(),
+            "both slices are live"
+        );
         assert_eq!(
             ring.extremes(),
             Some(MinMax {
                 min: -50.0,
                 max: 50.0
             }),
-            "the wrapped-out spike no longer counts"
+            "the extremes span both slices and the wrapped-out spike no longer counts"
         );
     }
 
