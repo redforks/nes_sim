@@ -53,14 +53,17 @@ impl MixedRing {
     }
 }
 
-/// The Config > APU Monitor... window state: open flag plus the mixed ring.
+/// The Config > APU Monitor... window state: open flag, freeze flag plus
+/// the mixed ring.
 ///
 /// Runtime-only (never persisted). Opening or closing clears the mixed
-/// history, matching the core tap's enable/disable so the graphs stay
-/// time-aligned; closing the window also drops the core trace.
+/// history and starts unfrozen, matching the core tap's enable/disable so
+/// the graphs stay time-aligned; closing the window also drops the core
+/// trace.
 #[derive(Default)]
 pub struct ApuMonitor {
     open: bool,
+    frozen: bool,
     mixed: MixedRing,
 }
 
@@ -74,11 +77,25 @@ impl ApuMonitor {
     }
 
     /// Open or close the monitor, clearing history on a real transition.
+    /// Every transition starts unfrozen, so reopening never inherits a
+    /// held picture.
     pub fn set_open(&mut self, open: bool) {
         if self.open != open {
             self.open = open;
+            self.frozen = false;
             self.mixed.clear();
         }
+    }
+
+    /// Whether acquisition is paused.
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
+    /// Pause or resume acquisition of the mixed ring. Unfreezing resumes
+    /// into the same ring; nothing is cleared either way.
+    pub fn set_frozen(&mut self, frozen: bool) {
+        self.frozen = frozen;
     }
 
     /// Drop the mixed history without changing the open state (ROM load,
@@ -87,9 +104,10 @@ impl ApuMonitor {
         self.mixed.clear();
     }
 
-    /// Feed one frame's mixed samples while the monitor is open.
+    /// Feed one frame's mixed samples while the monitor is open and not
+    /// frozen.
     pub fn push_mixed(&mut self, samples: &[f32]) {
-        if self.open {
+        if self.open && !self.frozen {
             self.mixed.push_slice(samples);
         }
     }
@@ -159,5 +177,41 @@ mod tests {
         monitor.push_mixed(&[1.0]);
         monitor.set_open(true);
         assert_eq!(monitor.mixed().len(), 1);
+    }
+
+    #[test]
+    fn freeze_pauses_the_mixed_ring_and_unfreeze_resumes_in_place() {
+        let mut monitor = ApuMonitor::new();
+        monitor.set_open(true);
+        monitor.push_mixed(&[1.0, 2.0]);
+
+        monitor.set_frozen(true);
+        assert!(monitor.is_frozen());
+        monitor.push_mixed(&[3.0]);
+        assert_eq!(
+            monitor.mixed().len(),
+            2,
+            "frozen acquisition records nothing"
+        );
+        assert_eq!(monitor.mixed().slices(), (&[1.0, 2.0][..], &[][..]));
+
+        monitor.set_frozen(false);
+        monitor.push_mixed(&[3.0]);
+        assert_eq!(monitor.mixed().len(), 3, "unfreezing resumes in place");
+        assert_eq!(monitor.mixed().slices(), (&[1.0, 2.0, 3.0][..], &[][..]));
+    }
+
+    #[test]
+    fn reopening_starts_unfrozen_and_empty() {
+        let mut monitor = ApuMonitor::new();
+        monitor.set_open(true);
+        monitor.push_mixed(&[1.0]);
+        monitor.set_frozen(true);
+
+        monitor.set_open(false);
+        assert!(!monitor.is_frozen(), "closing releases the held picture");
+        monitor.set_open(true);
+        assert!(!monitor.is_frozen(), "reopening starts unfrozen");
+        assert_eq!(monitor.mixed().len(), 0, "reopening starts empty");
     }
 }
