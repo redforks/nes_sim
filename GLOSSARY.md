@@ -411,7 +411,7 @@ A persisted assignment of one **Gamepad**, identified by its stable `gilrs` UUID
 _Avoid_: pad binding (that is a button **Binding**), controller selection
 
 **Input Mapping**:
-The per-port binding model in `nes_gui/src/input.rs`: each **Pad Port** holds eight keyboard slots and eight gamepad slots indexed by NES button in canonical order (A, B, Select, Start, Up, Down, Left, Right), plus two **Turbo** slots (A, B) that each hold an optional keyboard key and an optional gamepad button. It owns the defaults (port 1 keyboard `Z`/`X`/`Space`/`Enter` plus the arrows, port 2 keyboard unbound, both ports the conventional pad layout, gamepad Turbo A/B on the left/right triggers and no keyboard turbo), conflict checks, sanitizing and pure edge translation, and persists to the `[input]` section of `settings.toml` in the app config directory as named tables keyed by lowercase NES button name: `[input.port1.keyboard]`, `[input.port1.gamepad]`, `[input.port1.turbo.a]`/`.b` with optional `keyboard`/`gamepad` fields, and `[input.port1.pin]` with a hex `uuid` and display `name`, for both Pad Ports. Unbound cells, empty Turbo cells, an automatic Pad Pin and an empty port are omitted, so an absent table means unbound or the default. A missing file or section loads defaults; a section that cannot be deserialized logs one warning and loads defaults; one unknown **Binding** name degrades to unbound rather than failing the file.
+The per-port binding model in `nes_gui/src/input.rs`: each **Pad Port** holds eight keyboard slots and eight gamepad slots indexed by NES button in canonical order (A, B, Select, Start, Up, Down, Left, Right), plus two **Turbo** slots (A, B) that each hold an optional keyboard key and an optional gamepad button. It owns the defaults (port 1 keyboard `Z`/`X`/`Space`/`Enter` plus the arrows, port 2 keyboard unbound, both ports the conventional pad layout, gamepad Turbo A/B on the left/right triggers and no keyboard turbo), conflict checks, sanitizing and pure edge translation, and persists to the `[input]` section of `settings.toml` in the app config directory as named tables keyed by lowercase NES button name: `[input.port1.keyboard]`, `[input.port1.gamepad]`, `[input.port1.turbo.a]`/`.b` with optional `keyboard`/`gamepad` fields, and `[input.port1.pin]` with a hex `uuid` and display `name`, for both Pad Ports. Unbound cells, empty Turbo cells and an automatic Pad Pin are omitted. An absent table means the port's default; a present table is authoritative, so an omitted cell inside it is unbound and an empty table records an explicit clear of the whole group. A missing file or section loads defaults; a section that cannot be deserialized logs one warning and loads defaults; one unknown **Binding** name degrades to unbound rather than failing the file.
 _Avoid_: keymap, controller config (the NES-side hardware is the controller; this is the host mapping)
 
 **Binding**:
@@ -499,6 +499,12 @@ _Avoid_: mapper ID (the iNES number, which maps to a tag but is not one)
 **Config**:
 Values set from the ROM header or CLI override that emulation never changes (for example VRC variant, MMC3 IRQ revision, MMC5 WRAM size). Rebuilt on load, never saved.
 _Avoid_: state (config is not saved), settings
+
+## Language — GUI Settings
+
+**Settings file** (`settings.toml`):
+The one TOML document where every persisted `nes_gui` preference lives, in the platform app config directory: `[input]`, `[font]`, `[audio]`, `[hotkeys]` and `[language]` as top-level tables. Missing sections, tables and keys mean defaults; unknown keys are ignored on load and preserved on save; comments and formatting survive a GUI write. The **Recent ROMs** list is not a setting and keeps its own text file. ADR 0045 owns the one-file decision.
+_Avoid_: config.json, per-setting JSON files, settings.json
 
 ## Language — GUI Language
 
