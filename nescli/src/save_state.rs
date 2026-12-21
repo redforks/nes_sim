@@ -2,8 +2,8 @@
 //!
 //! Path rules and `std::fs` live here so `nes_core` stays filesystem-free:
 //! F5 saves to `<rom-dir>/<rom-stem>.state`, silently overwriting any
-//! existing file. Success and failure lines go to stderr via `eprintln!`
-//! at the call site, matching the F2/F4 style.
+//! existing file. Success and failure lines are log records at the call
+//! site, matching the F2/F4 style.
 
 use nes_core::{Plugin, nes::NesMcu, nes_machine::NesMachine, snapshot};
 use std::path::{Path, PathBuf};
