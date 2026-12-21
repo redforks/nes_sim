@@ -1041,17 +1041,21 @@ impl NesGuiApp {
             ui.label("No active APU trace (load a ROM to see channel levels)");
             return;
         };
-        for channel in ApuTraceChannel::ALL {
-            let ring = trace.channel(channel);
-            let (oldest, newest) = ring.slices();
-            draw_step_graph(
-                ui,
-                channel_label(channel),
-                channel.max_level(),
-                oldest,
-                newest,
-            );
-        }
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for channel in ApuTraceChannel::ALL {
+                    let ring = trace.channel(channel);
+                    let (oldest, newest) = ring.slices();
+                    draw_step_graph(
+                        ui,
+                        channel_label(channel),
+                        channel.max_level(),
+                        oldest,
+                        newest,
+                    );
+                }
+            });
     }
 
     /// The Pad Pin dropdown for one controller: Automatic, every connected
@@ -1371,6 +1375,10 @@ impl App for NesGuiApp {
 fn channel_label(channel: ApuTraceChannel) -> &'static str {
     match channel {
         ApuTraceChannel::Pulse1 => "Pulse 1  0-15",
+        ApuTraceChannel::Pulse2 => "Pulse 2  0-15",
+        ApuTraceChannel::Triangle => "Triangle  0-15",
+        ApuTraceChannel::Noise => "Noise  0-15",
+        ApuTraceChannel::Dmc => "DMC  0-127",
     }
 }
 
@@ -1484,6 +1492,21 @@ mod tests {
             !sink.chunks.borrow().is_empty(),
             "the frame's flushed tail reaches the sink"
         );
+    }
+
+    #[test]
+    fn every_channel_graph_label_names_its_channel_and_raw_range() {
+        for channel in ApuTraceChannel::ALL {
+            let label = channel_label(channel);
+            assert!(
+                label.starts_with(channel.name()),
+                "{channel:?} label names the channel: {label}"
+            );
+            assert!(
+                label.contains(&format!("0-{}", channel.max_level())),
+                "{channel:?} label names its raw range: {label}"
+            );
+        }
     }
 
     #[test]
