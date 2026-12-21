@@ -1,5 +1,5 @@
 //! The front end's hotkeys: one keyboard shortcut per GUI command, their
-//! defaults, JSON persistence, sanitizing and capture.
+//! defaults, persistence in the shared `settings.toml`, sanitizing and capture.
 //!
 //! The model is deliberately free of window state so the shortcut rules
 //! (defaults, exact matching, conflicts) are unit-tested without an egui
@@ -7,20 +7,14 @@
 //! flags; the derived `command` flag egui also reports is never persisted or
 //! matched.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use eframe::egui::Key;
 use rust_i18n::t;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use crate::config::config_dir;
-
-/// Schema version written by this build. Any other version is treated as
-/// unreadable and replaced by defaults.
-pub(crate) const HOTKEYS_CONFIG_VERSION: u32 = 1;
-
-/// File name under the app config dir, beside `input.json`.
-const HOTKEYS_CONFIG_FILE: &str = "hotkeys.json";
+use crate::config::{self, Store};
 
 /// One GUI command a hotkey can run, in menu order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -59,7 +53,7 @@ impl HotkeyCommand {
 
     /// The row label's catalog key and the stable persisted name, in one
     /// match so a new command cannot update one and forget the other. The
-    /// name is a file format (`hotkeys.json`): never translate it.
+    /// name is a file format (`[hotkeys.<Name>]`): never translate it.
     fn texts(self) -> (&'static str, &'static str) {
         match self {
             Self::Mute => ("hotkeys.command.mute", "Mute"),
@@ -76,7 +70,7 @@ impl HotkeyCommand {
         t!(self.texts().0).to_string()
     }
 
-    /// The stable name persisted in `hotkeys.json`.
+    /// The stable name persisted as a `[hotkeys.<Name>]` table.
     pub(crate) fn name(self) -> &'static str {
         self.texts().1
     }
@@ -265,15 +259,15 @@ pub(crate) fn dispatch(
     })
 }
 
-/// The persisted hotkey configuration: a version and one slot per
+/// The persisted hotkey configuration: one binding slot per
 /// [`HotkeyCommand`]. `store` is where mutations write; it is not part of the
 /// file.
 #[derive(Debug, Clone)]
 pub(crate) struct HotkeysConfig {
-    pub(crate) version: u32,
     bindings: [Option<Hotkey>; HotkeyCommand::COUNT],
-    /// Where mutations persist; `None` keeps the configuration in memory only.
-    store: Option<PathBuf>,
+    /// Where mutations persist; an empty store keeps the configuration in
+    /// memory only.
+    store: Store,
 }
 
 impl Default for HotkeysConfig {
@@ -290,9 +284,8 @@ impl Default for HotkeysConfig {
             Some(Hotkey::new(Key::K, HotkeyModifiers::CTRL));
         bindings[HotkeyCommand::Exit.index()] = Some(Hotkey::new(Key::Q, HotkeyModifiers::CTRL));
         Self {
-            version: HOTKEYS_CONFIG_VERSION,
             bindings,
-            store: None,
+            store: Store::default(),
         }
     }
 }
@@ -303,76 +296,41 @@ impl HotkeysConfig {
         self.bindings[command.index()]
     }
 
-    /// Load `hotkeys.json` from the app config dir, falling back to defaults.
+    /// Load `[hotkeys]` from the shared settings file, falling back to
+    /// defaults.
     pub(crate) fn load() -> Self {
-        Self::load_from(config_dir().map(|dir| dir.join(HOTKEYS_CONFIG_FILE)))
+        Self::load_from(config::settings_path())
     }
 
     /// The test seam behind [`Self::load`].
     ///
-    /// A missing, unreadable, corrupt or unsupported-version file yields
-    /// defaults with a logged warning; a single bad entry only unbinds its
-    /// row. The store is kept so the next mutation repairs the file.
-    fn load_from(store: Option<PathBuf>) -> Self {
-        let Some(path) = store else {
-            return Self::default();
+    /// A missing file or section yields the documented defaults. Once the
+    /// section exists it is the whole truth: a command without a table is
+    /// unbound (that is how an unbind persists), and an unknown command name
+    /// or malformed row only unbinds its own row. The store is kept so the
+    /// next mutation repairs the file.
+    pub(crate) fn load_from(store: Option<PathBuf>) -> Self {
+        let store = Store::at(store);
+        let Some(saved) = store
+            .read_section::<BTreeMap<String, serde_json::Value>>(&["hotkeys"], "hotkeys config")
+        else {
+            return Self {
+                store,
+                ..Self::default()
+            };
         };
-        let body = match std::fs::read_to_string(&path) {
-            Ok(body) => body,
-            Err(error) => {
-                log::warn!(
-                    "cannot read hotkeys config {} ({error}); using defaults",
-                    path.display()
-                );
-                return Self::defaults_at(path);
-            }
+        let mut config = Self {
+            bindings: [None; HotkeyCommand::COUNT],
+            store,
         };
-        Self::from_json(&body, path)
-    }
-
-    /// Parse a persisted config, degrading to defaults on any failure.
-    fn from_json(body: &str, store: PathBuf) -> Self {
-        match serde_json::from_str::<VersionProbe>(body) {
-            Ok(probe) if probe.version == HOTKEYS_CONFIG_VERSION => {
-                match serde_json::from_str::<Self>(body) {
-                    Ok(mut config) => {
-                        config.store = Some(store);
-                        config.sanitize();
-                        config
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "cannot parse hotkeys config {} ({error}); using defaults",
-                            store.display()
-                        );
-                        Self::defaults_at(store)
-                    }
-                }
-            }
-            Ok(probe) => {
-                log::warn!(
-                    "unsupported hotkeys config version {} in {}; using defaults",
-                    probe.version,
-                    store.display()
-                );
-                Self::defaults_at(store)
-            }
-            Err(error) => {
-                log::warn!(
-                    "cannot parse hotkeys config {} ({error}); using defaults",
-                    store.display()
-                );
-                Self::defaults_at(store)
-            }
+        for (name, row) in saved {
+            let Some(command) = HotkeyCommand::from_name(&name) else {
+                continue;
+            };
+            config.bindings[command.index()] = hotkey_from_row(&row);
         }
-    }
-
-    /// Defaults that still know where to persist the next mutation.
-    fn defaults_at(store: PathBuf) -> Self {
-        Self {
-            store: Some(store),
-            ..Self::default()
-        }
+        config.sanitize();
+        config
     }
 
     /// Clear bindings the rest of the app cannot honour: `Escape` is reserved
@@ -450,31 +408,40 @@ impl HotkeysConfig {
         self.save();
     }
 
-    /// Write the configuration back. Failures are logged, not surfaced: the
-    /// in-memory configuration still applies for this session.
+    /// Write the configuration back to `[hotkeys]`. Every bound command is
+    /// written, and every flag (or whole row) that is no longer set is
+    /// removed, so only true flags remain and an unbound command leaves no
+    /// row. Failures are logged, not surfaced: the in-memory configuration
+    /// still applies for this session.
     pub(crate) fn save(&self) {
-        let Some(store) = &self.store else {
-            return;
-        };
-        if let Some(parent) = store.parent()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
-            log::warn!(
-                "cannot create hotkeys config dir {}: {error}",
-                parent.display()
-            );
-            return;
-        }
-        let body = match serde_json::to_string_pretty(self) {
-            Ok(body) => body,
-            Err(error) => {
-                log::warn!("cannot serialize hotkeys config: {error}");
-                return;
+        let mut bound = BTreeMap::new();
+        let mut remove = Vec::new();
+        for command in HotkeyCommand::ALL {
+            let name = command.name();
+            match self.bindings[command.index()] {
+                Some(hotkey) => {
+                    bound.insert(name, HotkeyRow::from(hotkey));
+                    for (flag, set) in [
+                        ("ctrl", hotkey.modifiers.ctrl),
+                        ("alt", hotkey.modifiers.alt),
+                        ("shift", hotkey.modifiers.shift),
+                        ("mac_cmd", hotkey.modifiers.mac_cmd),
+                    ] {
+                        if !set {
+                            remove.push([name, flag]);
+                        }
+                    }
+                }
+                None => {
+                    remove.extend(
+                        ["key", "ctrl", "alt", "shift", "mac_cmd"].map(|leaf| [name, leaf]),
+                    );
+                }
             }
-        };
-        if let Err(error) = std::fs::write(store, body) {
-            log::warn!("cannot write hotkeys config {}: {error}", store.display());
         }
+        let remove: Vec<&[&str]> = remove.iter().map(|path| path.as_slice()).collect();
+        self.store
+            .update_section_removing(&["hotkeys"], &bound, &remove, "hotkeys config");
     }
 }
 
@@ -482,133 +449,66 @@ impl HotkeysConfig {
 /// is where they live, not what they mean.
 impl PartialEq for HotkeysConfig {
     fn eq(&self, other: &Self) -> bool {
-        self.version == other.version && self.bindings == other.bindings
+        self.bindings == other.bindings
     }
 }
 
 impl Eq for HotkeysConfig {}
 
-/// The on-disk shape: a version plus the bound rows. Unbound commands are
-/// omitted, and `store` never reaches the file.
-#[derive(Serialize, Deserialize)]
-struct PersistedHotkeys {
-    version: u32,
-    #[serde(default, with = "entries")]
-    hotkeys: [Option<Hotkey>; HotkeyCommand::COUNT],
+/// One persisted `[hotkeys.<Command>]` row: the key name plus only the
+/// modifier flags that are set.
+#[derive(Serialize)]
+struct HotkeyRow {
+    key: &'static str,
+    #[serde(skip_serializing_if = "is_false")]
+    ctrl: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    alt: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    shift: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    mac_cmd: bool,
 }
 
-impl Serialize for HotkeysConfig {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        PersistedHotkeys {
-            version: self.version,
-            hotkeys: self.bindings,
+impl From<Hotkey> for HotkeyRow {
+    fn from(hotkey: Hotkey) -> Self {
+        Self {
+            key: hotkey.key.name(),
+            ctrl: hotkey.modifiers.ctrl,
+            alt: hotkey.modifiers.alt,
+            shift: hotkey.modifiers.shift,
+            mac_cmd: hotkey.modifiers.mac_cmd,
         }
-        .serialize(serializer)
     }
 }
 
-impl<'de> Deserialize<'de> for HotkeysConfig {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let persisted = PersistedHotkeys::deserialize(deserializer)?;
-        Ok(Self {
-            version: persisted.version,
-            bindings: persisted.hotkeys,
-            store: None,
-        })
-    }
+fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
-/// Smallest shape needed to decide whether the schema is one we understand.
-#[derive(Deserialize)]
-struct VersionProbe {
-    version: u32,
+/// One row back to a binding, degrading instead of failing: a non-table row,
+/// a missing or unknown key name unbinds the row, and a non-boolean flag counts
+/// as false. Only the raw modifier flags are read; egui's derived `command`
+/// flag is never persisted.
+fn hotkey_from_row(row: &serde_json::Value) -> Option<Hotkey> {
+    let object = row.as_object()?;
+    let key = object.get("key")?.as_str().and_then(Key::from_name)?;
+    Some(Hotkey::new(
+        key,
+        HotkeyModifiers {
+            ctrl: flag(object, "ctrl"),
+            alt: flag(object, "alt"),
+            shift: flag(object, "shift"),
+            mac_cmd: flag(object, "mac_cmd"),
+        },
+    ))
 }
 
-/// Lenient row encoding: an array of `{ command, key, ctrl, alt, shift,
-/// mac_cmd }` objects. Reading degrades a bad row instead of failing the whole
-/// file: a non-array container, a non-object row, an unknown command name or
-/// an unknown key name only affects that row. Only the raw modifier flags are
-/// read; egui's derived `command` flag is never persisted.
-mod entries {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    use super::{Hotkey, HotkeyCommand, HotkeyModifiers, Key};
-
-    #[derive(Serialize)]
-    struct Entry<'a> {
-        command: &'a str,
-        key: &'a str,
-        ctrl: bool,
-        alt: bool,
-        shift: bool,
-        mac_cmd: bool,
-    }
-
-    pub(super) fn serialize<S: Serializer>(
-        bindings: &[Option<Hotkey>; HotkeyCommand::COUNT],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let entries: Vec<Entry<'_>> = HotkeyCommand::ALL
-            .into_iter()
-            .zip(bindings)
-            .filter_map(|(command, binding)| {
-                binding.map(|hotkey| Entry {
-                    command: command.name(),
-                    key: hotkey.key.name(),
-                    ctrl: hotkey.modifiers.ctrl,
-                    alt: hotkey.modifiers.alt,
-                    shift: hotkey.modifiers.shift,
-                    mac_cmd: hotkey.modifiers.mac_cmd,
-                })
-            })
-            .collect();
-        entries.serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<[Option<Hotkey>; HotkeyCommand::COUNT], D::Error> {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let mut bindings = [None; HotkeyCommand::COUNT];
-        let Some(entries) = value.as_array() else {
-            return Ok(bindings);
-        };
-        for entry in entries {
-            let Some(object) = entry.as_object() else {
-                continue;
-            };
-            let Some(command) = object
-                .get("command")
-                .and_then(|value| value.as_str())
-                .and_then(HotkeyCommand::from_name)
-            else {
-                continue;
-            };
-            let key = object
-                .get("key")
-                .and_then(|value| value.as_str())
-                .and_then(Key::from_name);
-            bindings[command.index()] = key.map(|key| {
-                Hotkey::new(
-                    key,
-                    HotkeyModifiers {
-                        ctrl: flag(object, "ctrl"),
-                        alt: flag(object, "alt"),
-                        shift: flag(object, "shift"),
-                        mac_cmd: flag(object, "mac_cmd"),
-                    },
-                )
-            });
-        }
-        Ok(bindings)
-    }
-
-    fn flag(object: &serde_json::Map<String, serde_json::Value>, name: &str) -> bool {
-        object
-            .get(name)
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false)
-    }
+fn flag(object: &serde_json::Map<String, serde_json::Value>, name: &str) -> bool {
+    object
+        .get(name)
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -616,11 +516,11 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    /// A unique store path under the temp dir, cleaned by the caller.
+    /// A unique settings file under the temp dir, cleaned by the caller.
     fn temp_store(tag: &str) -> PathBuf {
         std::env::temp_dir()
             .join(format!("nes_gui_hotkeys_{}_{tag}", std::process::id()))
-            .join(HOTKEYS_CONFIG_FILE)
+            .join(config::SETTINGS_FILE)
     }
 
     fn write_store(tag: &str, body: &str) -> PathBuf {
@@ -651,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn json_round_trips_through_the_store() {
+    fn settings_round_trips_through_the_store() {
         let store = temp_store("roundtrip");
         let mut config = HotkeysConfig::load_from(Some(store.clone()));
         config.set(
@@ -682,17 +582,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_file_loads_defaults() {
-        let store = write_store("corrupt", "{ not json");
-
-        let config = HotkeysConfig::load_from(Some(store.clone()));
-
-        assert_eq!(config, HotkeysConfig::default());
-        cleanup(&store);
-    }
-
-    #[test]
-    fn an_unsupported_version_loads_defaults() {
-        let store = write_store("version", r#"{"version": 99, "hotkeys": []}"#);
+        let store = write_store("corrupt", "[hotkeys\nkey = \"M\"\n");
 
         let config = HotkeysConfig::load_from(Some(store.clone()));
 
@@ -704,11 +594,16 @@ mod tests {
     fn an_unknown_command_name_is_ignored_and_other_rows_still_load() {
         let store = write_store(
             "unknown_command",
-            r#"{"version": 1, "hotkeys": [
-                {"command": "Mute", "key": "M"},
-                {"command": "NotACommand", "key": "X"},
-                {"command": "Exit", "key": "Q", "ctrl": true}
-            ]}"#,
+            r#"[hotkeys.Mute]
+key = "M"
+
+[hotkeys.NotACommand]
+key = "X"
+
+[hotkeys.Exit]
+key = "Q"
+ctrl = true
+"#,
         );
 
         let config = HotkeysConfig::load_from(Some(store.clone()));
@@ -721,7 +616,29 @@ mod tests {
             config.binding(HotkeyCommand::Exit),
             Some(Hotkey::new(Key::Q, HotkeyModifiers::CTRL))
         );
-        assert_eq!(config.version, HOTKEYS_CONFIG_VERSION);
+        assert_eq!(config.binding(HotkeyCommand::SoftReset), None);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_malformed_row_does_not_fail_the_whole_section() {
+        let store = write_store(
+            "malformed_row",
+            r#"[hotkeys]
+Mute = "not a table"
+
+[hotkeys.Exit]
+key = "Q"
+"#,
+        );
+
+        let config = HotkeysConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.binding(HotkeyCommand::Mute), None);
+        assert_eq!(
+            config.binding(HotkeyCommand::Exit),
+            Some(Hotkey::new(Key::Q, HotkeyModifiers::NONE))
+        );
         cleanup(&store);
     }
 
@@ -729,10 +646,14 @@ mod tests {
     fn an_unknown_key_name_degrades_that_row_to_unbound() {
         let store = write_store(
             "unknown_key",
-            r#"{"version": 1, "hotkeys": [
-                {"command": "Mute", "key": "NotAKey", "ctrl": true},
-                {"command": "SoftReset", "key": "F2", "shift": "yes"}
-            ]}"#,
+            r#"[hotkeys.Mute]
+key = "NotAKey"
+ctrl = true
+
+[hotkeys.SoftReset]
+key = "F2"
+shift = "yes"
+"#,
         );
 
         let config = HotkeysConfig::load_from(Some(store.clone()));
@@ -747,17 +668,46 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_section_means_every_command_is_unbound() {
+        let store = write_store("empty_section", "[hotkeys]\n");
+
+        let config = HotkeysConfig::load_from(Some(store.clone()));
+
+        for command in HotkeyCommand::ALL {
+            assert_eq!(config.binding(command), None, "{command:?}");
+        }
+        cleanup(&store);
+    }
+
+    #[test]
     fn sanitize_clears_escape_and_keeps_the_first_duplicate_in_menu_order() {
         let store = write_store(
             "sanitize",
-            r#"{"version": 1, "hotkeys": [
-                {"command": "Mute", "key": "Escape"},
-                {"command": "HardReset", "key": "H", "ctrl": true},
-                {"command": "SoftReset", "key": "H", "ctrl": true},
-                {"command": "OpenInput", "key": "H", "ctrl": true, "shift": true},
-                {"command": "OpenHotkeys", "key": "H", "ctrl": true, "shift": true},
-                {"command": "Exit", "key": "Q", "ctrl": true}
-            ]}"#,
+            r#"[hotkeys.Mute]
+key = "Escape"
+
+[hotkeys.HardReset]
+key = "H"
+ctrl = true
+
+[hotkeys.SoftReset]
+key = "H"
+ctrl = true
+
+[hotkeys.OpenInput]
+key = "H"
+ctrl = true
+shift = true
+
+[hotkeys.OpenHotkeys]
+key = "H"
+ctrl = true
+shift = true
+
+[hotkeys.Exit]
+key = "Q"
+ctrl = true
+"#,
         );
 
         let config = HotkeysConfig::load_from(Some(store.clone()));
@@ -793,6 +743,64 @@ mod tests {
     }
 
     #[test]
+    fn only_true_modifier_flags_are_persisted() {
+        let store = temp_store("flags");
+        let mut config = HotkeysConfig::load_from(Some(store.clone()));
+        config.set(
+            HotkeyCommand::Mute,
+            Some(Hotkey::new(
+                Key::J,
+                HotkeyModifiers {
+                    alt: true,
+                    ..HotkeyModifiers::NONE
+                },
+            )),
+        );
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        let document: toml_edit::DocumentMut = body.parse().unwrap();
+        let mute = document["hotkeys"]["Mute"].as_table().unwrap();
+        assert_eq!(mute["key"].as_str(), Some("J"), "{body}");
+        assert_eq!(mute["alt"].as_bool(), Some(true), "{body}");
+        for flag in ["ctrl", "shift", "mac_cmd"] {
+            assert!(mute.get(flag).is_none(), "{flag} written as false: {body}");
+        }
+        cleanup(&store);
+    }
+
+    #[test]
+    fn unbound_commands_are_omitted() {
+        let store = temp_store("unbound");
+        let mut config = HotkeysConfig::load_from(Some(store.clone()));
+        config.clear(HotkeyCommand::Mute);
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        let document: toml_edit::DocumentMut = body.parse().unwrap();
+        assert!(document["hotkeys"].get("Mute").is_none(), "{body}");
+        assert!(document["hotkeys"].get("Exit").is_some(), "{body}");
+        cleanup(&store);
+    }
+
+    #[test]
+    fn unbinding_every_command_persists_as_an_empty_section() {
+        let store = temp_store("all_unbound");
+        let mut config = HotkeysConfig::load_from(Some(store.clone()));
+        for command in HotkeyCommand::ALL {
+            config.clear(command);
+        }
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        let document: toml_edit::DocumentMut = body.parse().unwrap();
+        assert!(document.get("hotkeys").is_some(), "{body}");
+
+        let reloaded = HotkeysConfig::load_from(Some(store.clone()));
+        for command in HotkeyCommand::ALL {
+            assert_eq!(reloaded.binding(command), None, "{command:?}");
+        }
+        cleanup(&store);
+    }
+
+    #[test]
     fn mac_cmd_persists_and_displays_as_cmd() {
         let store = temp_store("mac_cmd");
         let mut config = HotkeysConfig::load_from(Some(store.clone()));
@@ -820,6 +828,116 @@ mod tests {
             muted.format(false),
             "Cmd+S",
             "an inert Mac binding still shows its real modifier"
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn hotkeys_json_is_not_read() {
+        let store = temp_store("legacy");
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(
+            store.parent().unwrap().join("hotkeys.json"),
+            r#"{"version":1,"hotkeys":[{"command":"Mute","key":"M"}]}"#,
+        )
+        .unwrap();
+
+        let config = HotkeysConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config, HotkeysConfig::default());
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_hotkey_save_keeps_other_sections_comments_and_unknown_keys() {
+        let store = write_store(
+            "preserve",
+            r#"# my settings
+
+[font]
+size = 12.0 # big
+
+[language]
+tag = "en"
+
+[hotkeys.FutureCommand]
+key = "X"
+note = "keep"
+
+[hotkeys.Mute]
+key = "M" # mute key
+future = "keep"
+
+[audio]
+gain = 0.5
+"#,
+        );
+        let mut config = HotkeysConfig::load_from(Some(store.clone()));
+
+        config.set(
+            HotkeyCommand::Mute,
+            Some(Hotkey::new(Key::J, HotkeyModifiers::NONE)),
+        );
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        for kept in [
+            "# my settings",
+            "size = 12.0 # big",
+            "[language]",
+            "tag = \"en\"",
+            "[hotkeys.FutureCommand]",
+            "note = \"keep\"",
+            "[hotkeys.Mute]",
+            "future = \"keep\"",
+            "[audio]",
+            "gain = 0.5",
+        ] {
+            assert!(body.contains(kept), "{kept:?} lost from:\n{body}");
+        }
+        assert!(body.contains("key = \"J\""), "{body}");
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_language_save_does_not_disturb_hotkeys() {
+        let store = write_store("isolation", "[hotkeys.Mute]\nkey = \"M\"\n");
+        let tag = std::collections::BTreeMap::from([("tag", "zh-CN")]);
+
+        Store::at(Some(store.clone())).update_section(&["language"], &tag, "language config");
+
+        let config = HotkeysConfig::load_from(Some(store.clone()));
+        assert_eq!(
+            config.binding(HotkeyCommand::Mute),
+            Some(Hotkey::new(Key::M, HotkeyModifiers::NONE))
+        );
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(body.contains("[language]"), "{body}");
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_refused_save_still_applies_in_memory() {
+        let broken = "# keep my notes\n[hotkeys\nkey = \"M\"\n";
+        let store = write_store("refused", broken);
+        let mut config = HotkeysConfig::load_from(Some(store.clone()));
+
+        config.set(
+            HotkeyCommand::Mute,
+            Some(Hotkey::new(Key::J, HotkeyModifiers::NONE)),
+        );
+
+        assert_eq!(
+            config.binding(HotkeyCommand::Mute),
+            Some(Hotkey::new(Key::J, HotkeyModifiers::NONE))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&store).unwrap(),
+            broken,
+            "an unparseable file is never overwritten"
+        );
+        assert_eq!(
+            HotkeysConfig::load_from(Some(store.clone())),
+            HotkeysConfig::default()
         );
         cleanup(&store);
     }
@@ -1030,7 +1148,7 @@ mod tests {
                 "OpenHotkeys",
                 "Exit"
             ],
-            "hotkeys.json names are a file format"
+            "the [hotkeys.<Name>] names are a file format"
         );
         for command in HotkeyCommand::ALL {
             assert_eq!(HotkeyCommand::from_name(command.name()), Some(command));

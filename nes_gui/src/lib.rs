@@ -704,20 +704,20 @@ pub struct NesGuiApp {
     audio: GuiAudio,
     /// Wall-clock frame pacing, so repaints do not set the emulation rate.
     pacer: FramePacer,
-    /// Per-port keyboard mapping, persisted beside the Recent ROMs list.
+    /// Per-port keyboard mapping, persisted in the shared settings file.
     input: InputConfig,
-    /// GUI command shortcuts, persisted beside `input.json`.
+    /// GUI command shortcuts, persisted in the shared settings file.
     hotkeys: HotkeysConfig,
     /// The open config surface, its armed capture, and the releases it
     /// suppressed. Emulation pauses and input is suppressed while it is open.
     config: ConfigWindowState,
-    /// Output Gain, persisted beside the input mapping. An output setting, not
-    /// monitor state: it scales playback even while the monitor is closed.
+    /// Output Gain, persisted in the shared settings file. An output setting,
+    /// not monitor state: it scales playback even while the monitor is closed.
     audio_config: AudioConfig,
     /// Config > APU Monitor... window state and the GUI-owned mixed ring.
     /// Runtime-only, like the config window's open flag.
     monitor: ApuMonitor,
-    /// Global UI font size, persisted beside the input mapping.
+    /// Global UI font size, persisted in the shared settings file.
     font: FontConfig,
     /// Config > Font... is showing; its draft previews live.
     font_window: FontWindow,
@@ -736,7 +736,7 @@ pub struct NesGuiApp {
     applied_cjk: bool,
     /// Interface language, applied to the i18n runtime and the menu.
     language: Language,
-    /// Persisted language choice, beside `font.json`.
+    /// Persisted language choice, in the shared `settings.toml`.
     language_config: LanguageConfig,
     /// The discovered CJK fallback face, cached while Chinese is active.
     cjk_fallback: CjkFallback,
@@ -2990,6 +2990,82 @@ mod tests {
                 .map(|notice| notice.text()),
             Some("T is already bound to Controller 1 Turbo A.".to_owned())
         );
+    }
+
+    /// A unique settings file under the temp dir, cleaned by the caller.
+    fn temp_settings(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir()
+            .join(format!("nes_gui_cross_{}_{tag}", std::process::id()))
+            .join(config::SETTINGS_FILE)
+    }
+
+    #[test]
+    fn all_five_settings_sections_coexist_in_one_document() {
+        let path = temp_settings("all");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "# my settings\n\n# input stays here\n[input]\nfuture = \"keep\"\n\n# font stays here\n[font]\nfuture = \"keep\"\n\n# audio stays here\n[audio]\nfuture = \"keep\"\n\n# hotkeys stay here\n[hotkeys]\nfuture = \"keep\"\n\n# language stays here\n[language]\nfuture = \"keep\"\n",
+        )
+        .unwrap();
+
+        let mut input = InputConfig::load_from(Some(path.clone()));
+        input.set_keyboard(PadPort::A, Button::A, Some(Key::Z));
+        let mut font = FontConfig::load_from(Some(path.clone()));
+        font.set(font::FontChoice {
+            size: 20.0,
+            family: Some("Cross Family".to_owned()),
+        });
+        let mut audio = AudioConfig::load_from(Some(path.clone()));
+        audio.set_gain(2.0);
+        audio.save();
+        let mut hotkeys = HotkeysConfig::load_from(Some(path.clone()));
+        hotkeys.set(
+            HotkeyCommand::Exit,
+            Some(Hotkey::new(Key::F7, HotkeyModifiers::CTRL)),
+        );
+        let mut language = LanguageConfig::load_from(Some(path.clone()));
+        language.set(Language::SimplifiedChinese);
+
+        // Each section reloads its own value from the shared document.
+        assert_eq!(
+            InputConfig::load_from(Some(path.clone())).keyboard_button(PadPort::A, Key::Z),
+            Some(Button::A)
+        );
+        let font = FontConfig::load_from(Some(path.clone()));
+        assert_eq!(font.base_size(), 20.0);
+        assert_eq!(font.family(), Some("Cross Family"));
+        assert_eq!(AudioConfig::load_from(Some(path.clone())).gain(), 2.0);
+        assert_eq!(
+            HotkeysConfig::load_from(Some(path.clone())).binding(HotkeyCommand::Exit),
+            Some(Hotkey::new(Key::F7, HotkeyModifiers::CTRL))
+        );
+        assert_eq!(
+            LanguageConfig::load_from(Some(path.clone())).saved(),
+            Some(Language::SimplifiedChinese)
+        );
+
+        // ...and every save left the other sections' comments and unknown
+        // keys alone.
+        let body = std::fs::read_to_string(&path).unwrap();
+        for marker in [
+            "# my settings",
+            "# input stays here",
+            "# font stays here",
+            "# audio stays here",
+            "# hotkeys stay here",
+            "# language stays here",
+        ] {
+            assert!(body.contains(marker), "lost {marker:?}: {body}");
+        }
+        for section in ["input", "font", "audio", "hotkeys", "language"] {
+            assert!(
+                body.contains(&format!("[{section}]")),
+                "lost [{section}]: {body}"
+            );
+        }
+        assert_eq!(body.matches("future = \"keep\"").count(), 5, "{body}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

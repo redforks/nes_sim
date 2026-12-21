@@ -1,6 +1,6 @@
 //! The GUI's global font setting: one base text size and an optional system
-//! font family, persisted as `font.json`, plus the pure egui text-style and
-//! font-definition derivations that apply them.
+//! font family, persisted as `[font]` in the shared `settings.toml`, plus the
+//! pure egui text-style and font-definition derivations that apply them.
 //!
 //! Only egui text styles and font definitions are derived. The pixel scale is
 //! never touched, so the emulator image and the layout keep their size while
@@ -13,14 +13,7 @@ use std::sync::Arc;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, TextStyle};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Store, Versioned};
-
-/// Schema version written by this build. The family field shipped with the
-/// first version as an optional default, so the family picker needs no bump.
-pub(crate) const FONT_CONFIG_VERSION: u32 = 1;
-
-/// File name under the app config dir, beside `input.json`.
-const FONT_CONFIG_FILE: &str = "font.json";
+use crate::config::{self, Store};
 
 /// Body text size before any setting is touched: egui's own default body
 /// style, so a first run looks exactly as it did before this setting existed.
@@ -90,17 +83,17 @@ fn default_base_size() -> f32 {
     DEFAULT_BASE_SIZE
 }
 
-/// The versioned font setting as persisted. `store` is where mutations write;
-/// it is not part of the file.
+/// The font setting as persisted in `[font]`. `store` is where mutations
+/// write; it is not part of the file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct FontConfig {
-    pub(crate) version: u32,
-    /// Chosen family; `None` keeps egui's built-in font. Preserved across runs
-    /// so the family picker can adopt it without a schema bump.
-    #[serde(default)]
-    pub(crate) family: Option<String>,
-    #[serde(default = "default_base_size")]
+    /// Base text size, persisted as `size`. Missing takes the default;
+    /// out-of-range and non-finite values are repaired on load.
+    #[serde(rename = "size", default = "default_base_size")]
     pub(crate) base_size: f32,
+    /// Chosen family; `None` (an omitted key) keeps egui's built-in font.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) family: Option<String>,
     #[serde(skip)]
     store: Store,
 }
@@ -108,49 +101,32 @@ pub(crate) struct FontConfig {
 impl Default for FontConfig {
     fn default() -> Self {
         Self {
-            version: FONT_CONFIG_VERSION,
-            family: None,
             base_size: DEFAULT_BASE_SIZE,
+            family: None,
             store: Store::default(),
         }
     }
 }
 
 impl FontConfig {
-    /// Load `font.json` from the app config dir, falling back to defaults.
+    /// Load `[font]` from the shared settings file, falling back to defaults.
     pub(crate) fn load() -> Self {
-        Self::load_from(config::config_dir().map(|dir| dir.join(FONT_CONFIG_FILE)))
+        Self::load_from(config::settings_path())
     }
 
     /// The test seam behind [`Self::load`].
     ///
-    /// A missing, unreadable, corrupt or unsupported-version file yields
-    /// defaults with a logged warning. The store is kept so the next change
-    /// repairs the file.
-    fn load_from(store: Option<PathBuf>) -> Self {
+    /// A missing file or section yields defaults; an invalid section defaults
+    /// only itself with a logged warning. The store is kept so the next
+    /// change writes the file.
+    pub(crate) fn load_from(store: Option<PathBuf>) -> Self {
         let store = Store::at(store);
-        let Some(body) = store.read("font config") else {
-            return Self {
-                store,
-                ..Self::default()
-            };
-        };
-        Self::from_json(&body, store)
-    }
-
-    /// Parse a persisted config, degrading to defaults on any failure.
-    fn from_json(body: &str, store: Store) -> Self {
-        match store.parse_versioned::<Self>(body, "font config", FONT_CONFIG_VERSION) {
-            Versioned::Current(mut config) => {
-                config.store = store;
-                config.sanitize();
-                config
-            }
-            Versioned::Older | Versioned::Unusable => Self {
-                store,
-                ..Self::default()
-            },
-        }
+        let mut config = store
+            .read_section::<Self>(&["font"], "font config")
+            .unwrap_or_default();
+        config.store = store;
+        config.sanitize();
+        config
     }
 
     /// The body size the whole GUI derives from.
@@ -195,7 +171,15 @@ impl FontConfig {
     /// Write the setting back. Failures are logged, not surfaced: the
     /// in-memory size still applies for this session.
     fn save(&self) {
-        self.store.write(self, "font config");
+        // The merge keeps a key the value omits, so choosing the built-in font
+        // must remove the old family explicitly.
+        let remove: &[&[&str]] = if self.family.is_none() {
+            &[&["family"]]
+        } else {
+            &[]
+        };
+        self.store
+            .update_section_removing(&["font"], self, remove, "font config");
     }
 }
 
@@ -498,7 +482,7 @@ mod tests {
     fn temp_store(tag: &str) -> PathBuf {
         std::env::temp_dir()
             .join(format!("nes_gui_font_{}_{tag}", std::process::id()))
-            .join(FONT_CONFIG_FILE)
+            .join("settings.toml")
     }
 
     fn write_store(tag: &str, body: &str) -> PathBuf {
@@ -529,7 +513,6 @@ mod tests {
     fn defaults_are_eguis_body_size_and_the_builtin_family() {
         let config = FontConfig::default();
 
-        assert_eq!(config.version, FONT_CONFIG_VERSION);
         assert_eq!(config.base_size(), 13.0);
         assert_eq!(config.family, None);
     }
@@ -551,18 +534,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_file_yields_defaults() {
-        let store = write_store("corrupt", "{ not json");
-
-        assert_eq!(
-            FontConfig::load_from(Some(store.clone())).base_size(),
-            DEFAULT_BASE_SIZE
-        );
-        cleanup(&store);
-    }
-
-    #[test]
-    fn an_unsupported_version_yields_defaults() {
-        let store = write_store("version", r#"{"version":99,"base_size":20.0}"#);
+        let store = write_store("corrupt", "[font\nsize = 20.0\n");
 
         assert_eq!(
             FontConfig::load_from(Some(store.clone())).base_size(),
@@ -577,10 +549,48 @@ mod tests {
         let mut config = FontConfig::load_from(Some(store.clone()));
         config.set(choice(20.0, Some("Some Installed Family")));
 
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(body.contains("[font]"), "{body}");
+        assert!(body.contains("size = 20.0"), "{body}");
+        assert!(
+            body.contains("family = \"Some Installed Family\""),
+            "{body}"
+        );
         let reloaded = FontConfig::load_from(Some(store.clone()));
-
         assert_eq!(reloaded.base_size(), 20.0);
         assert_eq!(reloaded.family.as_deref(), Some("Some Installed Family"));
+        cleanup(&store);
+    }
+
+    #[test]
+    fn choosing_the_builtin_font_omits_the_family_key() {
+        let store = temp_store("builtin");
+        let mut config = FontConfig::load_from(Some(store.clone()));
+        config.set(choice(20.0, Some("Some Installed Family")));
+
+        config.set(choice(20.0, None));
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(!body.contains("family"), "{body}");
+        assert!(body.contains("size = 20.0"), "{body}");
+        assert_eq!(FontConfig::load_from(Some(store.clone())).family, None);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn font_json_is_not_read() {
+        let store = temp_store("legacy");
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(
+            store.parent().unwrap().join("font.json"),
+            r#"{"version":1,"base_size":22.0,"family":"Alpha"}"#,
+        )
+        .unwrap();
+
+        let config = FontConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.base_size(), DEFAULT_BASE_SIZE);
+        assert_eq!(config.family, None);
         cleanup(&store);
     }
 
@@ -588,14 +598,14 @@ mod tests {
     fn unknown_fields_and_missing_optionals_still_load() {
         let store = write_store(
             "lenient",
-            r#"{"version":1,"base_size":18.0,"from_a_future_build":true}"#,
+            "[font]\nsize = 18.0\nfrom_a_future_build = true\n",
         );
         let config = FontConfig::load_from(Some(store.clone()));
         assert_eq!(config.base_size(), 18.0);
         assert_eq!(config.family, None);
         cleanup(&store);
 
-        let store = write_store("no_size", r#"{"version":1}"#);
+        let store = write_store("no_size", "[font]\n");
         assert_eq!(
             FontConfig::load_from(Some(store.clone())).base_size(),
             DEFAULT_BASE_SIZE,
@@ -606,10 +616,25 @@ mod tests {
 
     #[test]
     fn persisted_sizes_outside_the_range_are_clamped() {
-        let store = write_store("clamp", r#"{"version":1,"base_size":999.0}"#);
+        let store = write_store("clamp", "[font]\nsize = 999.0\n");
         assert_eq!(
             FontConfig::load_from(Some(store.clone())).base_size(),
             MAX_BASE_SIZE
+        );
+        cleanup(&store);
+
+        let store = write_store("clamp-low", "[font]\nsize = -5.0\n");
+        assert_eq!(
+            FontConfig::load_from(Some(store.clone())).base_size(),
+            MIN_BASE_SIZE
+        );
+        cleanup(&store);
+
+        let store = write_store("clamp-nan", "[font]\nsize = nan\n");
+        assert_eq!(
+            FontConfig::load_from(Some(store.clone())).base_size(),
+            DEFAULT_BASE_SIZE,
+            "a non-finite size has no bound to clamp to"
         );
         cleanup(&store);
 
@@ -627,6 +652,10 @@ mod tests {
         config.sanitize();
 
         assert_eq!(config.family, None);
+
+        let store = write_store("blank_family", "[font]\nfamily = \"   \"\n");
+        assert_eq!(FontConfig::load_from(Some(store.clone())).family, None);
+        cleanup(&store);
     }
 
     #[test]
@@ -851,7 +880,7 @@ mod tests {
     fn a_saved_family_that_is_gone_falls_back_silently_and_is_kept() {
         let store = write_store(
             "missing_family",
-            r#"{"version":1,"base_size":16.0,"family":"No Such Family"}"#,
+            "[font]\nsize = 16.0\nfamily = \"No Such Family\"\n",
         );
 
         let config = FontConfig::load_from(Some(store.clone()));
@@ -862,6 +891,53 @@ mod tests {
             FontDefinitions::default(),
             "an uninstalled family installs the built-in font"
         );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_font_save_keeps_other_sections_comments_and_unknown_keys() {
+        let store = write_store(
+            "preserve",
+            "# my settings\n\n[font]\nunknown = \"keep\" # font note\n\n[language]\ntag = \"en\" # chosen\n\n[audio]\ngain = 0.5\n",
+        );
+        let mut config = FontConfig::load_from(Some(store.clone()));
+
+        config.set(choice(20.0, Some("Alpha")));
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        for kept in [
+            "# my settings",
+            "unknown = \"keep\" # font note",
+            "tag = \"en\" # chosen",
+            "[audio]",
+            "gain = 0.5",
+            "size = 20.0",
+            "family = \"Alpha\"",
+        ] {
+            assert!(body.contains(kept), "{kept:?} lost from:\n{body}");
+        }
+        cleanup(&store);
+    }
+
+    #[test]
+    fn another_sections_write_does_not_disturb_the_font() {
+        let store = temp_store("isolation");
+        let mut config = FontConfig::load_from(Some(store.clone()));
+        config.set(choice(20.0, Some("Alpha")));
+
+        #[derive(Serialize)]
+        struct Language {
+            tag: &'static str,
+        }
+        Store::at(Some(store.clone())).update_section(
+            &["language"],
+            &Language { tag: "zh-CN" },
+            "language config",
+        );
+
+        let reloaded = FontConfig::load_from(Some(store.clone()));
+        assert_eq!(reloaded.base_size(), 20.0);
+        assert_eq!(reloaded.family.as_deref(), Some("Alpha"));
         cleanup(&store);
     }
 
@@ -953,7 +1029,7 @@ mod tests {
     fn cancel_leaves_the_store_untouched() {
         let store = write_store(
             "cancel_persists",
-            r#"{"version":1,"base_size":16.0,"family":"Alpha"}"#,
+            "[font]\nsize = 16.0\nfamily = \"Alpha\"\n",
         );
         let before = std::fs::read_to_string(&store).unwrap();
         let config = FontConfig::load_from(Some(store.clone()));
