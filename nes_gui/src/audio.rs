@@ -112,11 +112,15 @@ impl AudioConfig {
 }
 
 /// Clamp to the slider range and repair a non-finite value.
+///
+/// Infinities are outside the range like any other value, so they clamp to
+/// the nearest bound; only `NaN`, which has no bound to clamp to, falls back
+/// to unity.
 pub(crate) fn clamp_gain(gain: f32) -> f32 {
-    if gain.is_finite() {
-        gain.clamp(MIN_GAIN, MAX_GAIN)
-    } else {
+    if gain.is_nan() {
         DEFAULT_GAIN
+    } else {
+        gain.clamp(MIN_GAIN, MAX_GAIN)
     }
 }
 
@@ -201,6 +205,20 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_file_yields_defaults() {
+        // A directory at the store path cannot be read as a file, which is a
+        // portable stand-in for any unreadable path.
+        let store = temp_store("unreadable");
+        std::fs::create_dir_all(&store).unwrap();
+
+        assert_eq!(
+            AudioConfig::load_from(Some(store.clone())).gain(),
+            DEFAULT_GAIN
+        );
+        std::fs::remove_dir_all(&store).unwrap();
+    }
+
+    #[test]
     fn a_corrupt_file_yields_defaults() {
         let store = write_store("corrupt", "{ not json");
 
@@ -223,6 +241,22 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_file_is_version_one_with_only_gain() {
+        let store = temp_store("schema");
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+        config.set_gain(2.0);
+        config.save();
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let object = value.as_object().unwrap();
+        assert_eq!(object.get("version"), Some(&serde_json::json!(1)));
+        assert_eq!(object.get("gain"), Some(&serde_json::json!(2.0)));
+        assert_eq!(object.len(), 2, "gain is the only persisted setting");
+        cleanup(&store);
+    }
+
+    #[test]
     fn round_trip_keeps_gain() {
         let store = temp_store("roundtrip");
         let mut config = AudioConfig::load_from(Some(store.clone()));
@@ -240,6 +274,19 @@ mod tests {
         cleanup(&store);
 
         let store = write_store("clamp_low", r#"{"version":1,"gain":-2.0}"#);
+        assert_eq!(AudioConfig::load_from(Some(store.clone())).gain(), MIN_GAIN);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn persisted_infinite_gain_clamps_to_the_slider_bounds() {
+        // `1e39` overflows f32 to infinity; a hand-edited file must still be
+        // clamped to the bounds rather than silently reset to unity.
+        let store = write_store("clamp_inf_high", r#"{"version":1,"gain":1e39}"#);
+        assert_eq!(AudioConfig::load_from(Some(store.clone())).gain(), MAX_GAIN);
+        cleanup(&store);
+
+        let store = write_store("clamp_inf_low", r#"{"version":1,"gain":-1e39}"#);
         assert_eq!(AudioConfig::load_from(Some(store.clone())).gain(), MIN_GAIN);
         cleanup(&store);
     }
