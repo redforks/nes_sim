@@ -1070,12 +1070,13 @@ impl NesGuiApp {
                             CaptureResult::Conflict(owner) => {
                                 self.capture_notice = Some((
                                     capture.target,
-                                    format!(
-                                        "{} is already bound to Controller {} {}.",
-                                        key.name(),
-                                        owner.port.number(),
-                                        owner.label()
-                                    ),
+                                    t!(
+                                        "input.notice.bound_to_controller",
+                                        name = key.name(),
+                                        port = owner.port.number(),
+                                        button = owner.label()
+                                    )
+                                    .into_owned(),
                                 ));
                             }
                         }
@@ -1153,14 +1154,18 @@ impl NesGuiApp {
                 self.capture_notice = None;
             }
             CaptureResult::Conflict(owner) => {
-                let name = gamepad_button_name(pad_button).unwrap_or("That button");
+                let name = gamepad_button_name(pad_button)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| t!("input.that_button").into_owned());
                 self.capture_notice = Some((
                     capture.target,
-                    format!(
-                        "{name} is already bound to Controller {} {}.",
-                        owner.port.number(),
-                        owner.label()
-                    ),
+                    t!(
+                        "input.notice.bound_to_controller",
+                        name = name,
+                        port = owner.port.number(),
+                        button = owner.label()
+                    )
+                    .into_owned(),
                 ));
             }
         }
@@ -1184,12 +1189,14 @@ impl NesGuiApp {
         self.show_config_window(
             ui,
             ConfigWindow::Input,
-            "Input",
+            &t!("input.title"),
             |app, ui, close_requested| {
-                ui.label(PRECEDENCE_BANNER);
+                // The banner is shared with the Hotkeys window, which keeps the
+                // English constant until its own ticket translates it.
+                ui.label(t!("input.precedence_banner"));
                 ui.separator();
                 for port in PadPort::ALL {
-                    ui.heading(format!("Controller {}", port.number()));
+                    ui.heading(t!("input.controller", port = port.number()));
                     let pinned_name = app.input.pin(port).map(|pin| pin.name.clone());
                     match pad_status(
                         pad_names[port.index()].as_deref(),
@@ -1197,16 +1204,19 @@ impl NesGuiApp {
                         pinned_name.as_deref(),
                     ) {
                         PadStatus::Unavailable(error) => {
-                            ui.colored_label(Color32::RED, format!("Gamepad unavailable: {error}"));
+                            ui.colored_label(
+                                Color32::RED,
+                                t!("input.gamepad_unavailable", error = error),
+                            );
                         }
                         PadStatus::Connected(name) => {
-                            ui.label(format!("Gamepad: {name}"));
+                            ui.label(t!("input.gamepad", name = name));
                         }
                         PadStatus::WaitingFor(name) => {
-                            ui.weak(format!("Waiting for {name}"));
+                            ui.weak(t!("input.waiting_for", name = name));
                         }
                         PadStatus::Waiting => {
-                            ui.weak("No gamepad connected");
+                            ui.weak(t!("input.no_gamepad"));
                         }
                     }
                     app.pin_selector(ui, port, &connected_pads);
@@ -1214,20 +1224,20 @@ impl NesGuiApp {
                         app.binding_row(ui, port, button, false, &pad_names);
                     }
                     ui.add_space(4.0);
-                    ui.label("Turbo");
+                    ui.label(t!("input.turbo"));
                     for button in TURBO_BUTTONS {
                         app.binding_row(ui, port, button, true, &pad_names);
                     }
                     ui.separator();
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Reset Defaults").clicked() {
+                    if ui.button(t!("input.reset_defaults")).clicked() {
                         app.input.reset_defaults();
                         app.config.capture = None;
                         app.capture_notice = None;
                         app.pin_notice = None;
                     }
-                    if ui.button("Close").clicked() {
+                    if ui.button(t!("input.close")).clicked() {
                         *close_requested = true;
                     }
                 });
@@ -1475,16 +1485,16 @@ impl NesGuiApp {
     fn pin_selector(&mut self, ui: &mut Ui, port: PadPort, connected: &[ConnectedPad]) {
         let current = self.input.pin(port).cloned();
         let selected_text = current.as_ref().map_or_else(
-            || "Automatic".to_owned(),
+            || t!("input.automatic").into_owned(),
             |pin| pad_label(&pin.name, pin.uuid),
         );
         ui.horizontal(|ui| {
-            ui.label("Pad:");
+            ui.label(t!("input.pad"));
             egui::ComboBox::from_id_salt(("pad_pin", port.index()))
                 .selected_text(selected_text)
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(current.is_none(), "Automatic")
+                        .selectable_label(current.is_none(), t!("input.automatic"))
                         .clicked()
                     {
                         self.change_pin(port, None);
@@ -1493,9 +1503,12 @@ impl NesGuiApp {
                         let selected = current.as_ref().is_some_and(|pin| pin.uuid == pad.uuid);
                         let name = pad_label(&pad.name, pad.uuid);
                         let label = match pad.port {
-                            Some(assigned) if assigned != port => {
-                                format!("{name} (Controller {})", assigned.number())
-                            }
+                            Some(assigned) if assigned != port => t!(
+                                "input.pad_on_controller",
+                                name = name,
+                                port = assigned.number()
+                            )
+                            .into_owned(),
                             _ => name,
                         };
                         if ui.selectable_label(selected, label).clicked() {
@@ -1526,10 +1539,7 @@ impl NesGuiApp {
             Err(owner) => {
                 self.pin_notice = Some((
                     port,
-                    format!(
-                        "That gamepad is already assigned to Controller {}.",
-                        owner.number()
-                    ),
+                    t!("input.notice.pad_pinned", port = owner.number()).into_owned(),
                 ));
             }
         }
@@ -1594,18 +1604,18 @@ impl NesGuiApp {
                 .map(str::to_owned),
         };
         let cell = match kind {
-            BindingKind::Keyboard if armed => "Press a key... (Esc cancels)".to_owned(),
+            BindingKind::Keyboard if armed => t!("input.press_key").into_owned(),
             BindingKind::Gamepad if armed && !has_pad => {
-                "No gamepad on this controller; connect one (Esc cancels)".to_owned()
+                t!("input.no_gamepad_capture").into_owned()
             }
-            BindingKind::Gamepad if armed => "Press a pad button... (Esc cancels)".to_owned(),
-            _ => bound.unwrap_or_else(|| "Unbound".to_owned()),
+            BindingKind::Gamepad if armed => t!("input.press_pad_button").into_owned(),
+            _ => bound.unwrap_or_else(|| t!("input.unbound").into_owned()),
         };
         if ui.selectable_label(armed, cell).clicked() {
             self.config.capture = Some(CaptureRequest::Input(Capture { target, kind }));
             self.capture_notice = None;
         }
-        if ui.small_button("Clear").clicked() {
+        if ui.small_button(t!("input.clear")).clicked() {
             match (kind, target.turbo) {
                 (BindingKind::Keyboard, false) => {
                     self.input.clear_keyboard(target.port, target.button)
@@ -1632,11 +1642,12 @@ impl NesGuiApp {
 /// the key. Modified hotkeys may share the base key with a controller Binding.
 fn controller_capture_conflict(hotkeys: &HotkeysConfig, key: egui::Key) -> Option<String> {
     hotkeys.unmodified_owner(key).map(|owner| {
-        format!(
-            "{} is already bound to the {} hotkey.",
-            key.name(),
-            owner.label()
+        t!(
+            "input.notice.bound_to_hotkey",
+            key = key.name(),
+            hotkey = owner.label()
         )
+        .into_owned()
     })
 }
 
