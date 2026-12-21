@@ -2,13 +2,11 @@
 //!
 //! Every GUI preference is moving into one `settings.toml`; [`Store`] owns
 //! parsing and writing that document so comments, formatting, unknown keys and
-//! sections a build does not know all survive. The versioned JSON scaffolding
-//! (`read`, `parse_versioned`, `write`) stays until each settings module has
-//! moved off its own `*.json` file.
+//! sections a build does not know all survive.
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, Value};
 
 /// The platform app config dir, when the platform has one. Every GUI setting
@@ -42,27 +40,6 @@ impl PartialEq for Store {
 }
 
 impl Eq for Store {}
-
-/// One versioned config body, classified against the version this build
-/// writes.
-#[derive(Debug)]
-pub(crate) enum Versioned<T> {
-    /// The body is the current schema.
-    Current(T),
-    /// The body is an older schema (version 1 up to the current one) that the
-    /// caller may migrate.
-    Older,
-    /// Unreadable, corrupt or not a version this build can use: take defaults.
-    Unusable,
-}
-
-/// Smallest shape needed to decide whether the schema is one we understand,
-/// so a future version's changed fields still report "unsupported version"
-/// instead of a parse error.
-#[derive(Deserialize)]
-struct VersionProbe {
-    version: u32,
-}
 
 /// The shared settings document as a save sees it. A parse failure is kept
 /// apart from a missing file because a save must never overwrite a file it
@@ -136,8 +113,9 @@ fn merge_item(existing: &mut Item, incoming: Item) {
     }
 }
 
-/// Delete the leaf at `path` from `table`, then every table on the path that
-/// the deletion left empty. Unknown leaves are never touched.
+/// Remove the leaf at `path` under `table`, then drop every table the removal
+/// left empty on the way back up. `table` itself is never removed. Unknown
+/// leaves are never touched. Returns whether something was removed.
 fn remove_leaf(table: &mut Table, path: &[&str]) -> bool {
     let Some((key, rest)) = path.split_first() else {
         return false;
@@ -317,15 +295,15 @@ impl Store {
     }
 
     /// Merge `value` into the table at `section` like [`Self::update_section`],
-    /// then delete each leaf named by `remove`.
+    /// then delete each path in `remove` (relative to `section`) that still
+    /// exists, pruning tables the deletions leave empty.
     ///
     /// A removal path is relative to `section` (`&["Mute", "ctrl"]` removes
-    /// `ctrl` from `[section.Mute]`). Missing paths are ignored, and a table
-    /// left empty by the deletions is removed. Only the named leaves are
-    /// touched, so unknown keys, comments and other sections survive. The
-    /// section itself is kept even when empty, so an "everything unbound"
-    /// save still reads back as empty rather than as a missing section (which
-    /// means defaults).
+    /// `ctrl` from `[section.Mute]`). Missing paths are ignored. Only the named
+    /// leaves are touched, so unknown keys, comments and other sections
+    /// survive. The section itself is kept even when empty, so an "everything
+    /// unbound" save still reads back as empty rather than as a missing
+    /// section (which means defaults).
     pub(crate) fn update_section_removing<T: Serialize + ?Sized>(
         &self,
         section: &[&str],
@@ -353,6 +331,14 @@ impl Store {
         };
         normalize_tables(&mut incoming);
         if incoming.is_empty() && remove.is_empty() {
+            // Nothing to merge or remove: an all-default value must not
+            // create a section (or the file) just to write an empty table.
+            return;
+        }
+        if incoming.is_empty() && !matches!(section_item(document.as_item(), section), Ok(Some(_)))
+        {
+            // A pure removal from a section that is not there changes
+            // nothing, and must not create the section on the way.
             return;
         }
         let Some(table) = section_table_mut(document.as_table_mut(), section) else {
@@ -363,8 +349,8 @@ impl Store {
             return;
         };
         merge_table(table, incoming);
-        for leaf in remove {
-            remove_leaf(table, leaf);
+        for path in remove {
+            remove_leaf(table, path);
         }
 
         let body = document.to_string();
@@ -379,122 +365,6 @@ impl Store {
         }
         if let Err(error) = std::fs::write(path, body) {
             log::warn!("cannot write {name} {}: {error}", path.display());
-        }
-    }
-
-    /// Remove one leaf `key` from the table at `section`, leaving its
-    /// siblings, comments, unknown keys and every other section as they are.
-    ///
-    /// [`Self::update_section`] merges, so a value that disappears from the
-    /// serialized form (an omitted optional field) would keep its old entry.
-    /// This is the smallest explicit counterpart: a missing store, file,
-    /// section or key is a no-op, and an unparseable file is never rewritten.
-    pub(crate) fn remove_section_key(&self, section: &[&str], key: &str, name: &str) {
-        let Some(path) = self.path.as_ref() else {
-            return;
-        };
-        let (mut document, original) = match self.settings(name) {
-            SettingsDocument::Missing => return,
-            SettingsDocument::Loaded(document) => {
-                let original = document.to_string();
-                (document, original)
-            }
-            SettingsDocument::Unusable => return,
-        };
-        let mut table = document.as_table_mut();
-        for part in section {
-            match table.get_mut(part).and_then(Item::as_table_mut) {
-                Some(next) => table = next,
-                None => return,
-            }
-        }
-        if table.remove(key).is_none() {
-            return;
-        }
-        let body = document.to_string();
-        if body == original {
-            return;
-        }
-        if let Err(error) = std::fs::write(path, body) {
-            log::warn!("cannot write {name} {}: {error}", path.display());
-        }
-    }
-
-    /// The file body, or `None` when there is no store or it cannot be read.
-    /// A read failure is logged as `name`.
-    pub(crate) fn read(&self, name: &str) -> Option<String> {
-        let path = self.path.as_ref()?;
-        match std::fs::read_to_string(path) {
-            Ok(body) => Some(body),
-            Err(error) => {
-                log::warn!(
-                    "cannot read {name} {} ({error}); using defaults",
-                    path.display()
-                );
-                None
-            }
-        }
-    }
-
-    /// Parse `body` as version `version` of `T`, logging with `name`.
-    pub(crate) fn parse_versioned<T: DeserializeOwned>(
-        &self,
-        body: &str,
-        name: &str,
-        version: u32,
-    ) -> Versioned<T> {
-        let path = self.path();
-        match serde_json::from_str::<VersionProbe>(body) {
-            Ok(probe) if probe.version == version => match serde_json::from_str::<T>(body) {
-                Ok(value) => Versioned::Current(value),
-                Err(error) => {
-                    log::warn!(
-                        "cannot parse {name} {} ({error}); using defaults",
-                        path.display()
-                    );
-                    Versioned::Unusable
-                }
-            },
-            Ok(probe) if probe.version >= 1 && probe.version < version => Versioned::Older,
-            Ok(probe) => {
-                log::warn!(
-                    "unsupported {name} version {} in {}; using defaults",
-                    probe.version,
-                    path.display()
-                );
-                Versioned::Unusable
-            }
-            Err(error) => {
-                log::warn!(
-                    "cannot parse {name} {} ({error}); using defaults",
-                    path.display()
-                );
-                Versioned::Unusable
-            }
-        }
-    }
-
-    /// Write `value` back. Failures are logged, not surfaced: the in-memory
-    /// value still applies for this session.
-    pub(crate) fn write<T: Serialize>(&self, value: &T, name: &str) {
-        let Some(store) = &self.path else {
-            return;
-        };
-        if let Some(parent) = store.parent()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
-            log::warn!("cannot create {name} dir {}: {error}", parent.display());
-            return;
-        }
-        let body = match serde_json::to_string_pretty(value) {
-            Ok(body) => body,
-            Err(error) => {
-                log::warn!("cannot serialize {name}: {error}");
-                return;
-            }
-        };
-        if let Err(error) = std::fs::write(store, body) {
-            log::warn!("cannot write {name} {}: {error}", store.display());
         }
     }
 }
@@ -748,7 +618,12 @@ mod tests {
             "# top comment\n\n[font]\nsize = 12.0 # keep this\nfamily = \"Alpha\"\nunknown = \"keep\"\n\n[language]\ntag = \"en\"\n",
         );
 
-        Store::at(Some(store.clone())).remove_section_key(&["font"], "family", "test config");
+        Store::at(Some(store.clone())).update_section_removing(
+            &["font"],
+            &Sample::default(),
+            &[&["family"]],
+            "test config",
+        );
 
         let body = std::fs::read_to_string(&store).unwrap();
         assert!(!body.contains("family"), "{body}");
@@ -760,13 +635,35 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_leaf_keeps_unknown_keys_comments_and_other_sections() {
+        let store = write_store(
+            "remove-language",
+            "# my settings\n\n[language]\ntag = \"en\" # chosen\nfuture = \"keep\"\n\n[font]\nsize = 12.0\n",
+        );
+
+        Store::at(Some(store.clone())).update_section_removing(
+            &["language"],
+            &Sample::default(),
+            &[&["tag"]],
+            "test config",
+        );
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(!body.contains("tag = "), "the cleared leaf is gone: {body}");
+        assert!(body.contains("future = \"keep\""), "{body}");
+        assert!(body.contains("# my settings"), "{body}");
+        assert!(body.contains("size = 12.0"), "{body}");
+        cleanup(&store);
+    }
+
+    #[test]
     fn removing_a_missing_key_or_section_writes_nothing() {
         let path = write_store("remove-missing", "[font]\nsize = 12.0\n");
         let before = std::fs::read_to_string(&path).unwrap();
         let store = Store::at(Some(path.clone()));
 
-        store.remove_section_key(&["font"], "family", "test config");
-        store.remove_section_key(&["audio"], "gain", "test config");
+        store.update_section_removing(&["font"], &Sample::default(), &[&["family"]], "test config");
+        store.update_section_removing(&["audio"], &Sample::default(), &[&["gain"]], "test config");
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         cleanup(&path);
@@ -777,9 +674,41 @@ mod tests {
         let broken = "# my notes\n[font\nsize = 12.0\n";
         let path = write_store("remove-refuse", broken);
 
-        Store::at(Some(path.clone())).remove_section_key(&["font"], "family", "test config");
+        Store::at(Some(path.clone())).update_section_removing(
+            &["font"],
+            &Sample::default(),
+            &[&["family"]],
+            "test config",
+        );
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
         cleanup(&path);
+    }
+
+    #[test]
+    fn removing_the_last_leaf_prunes_the_empty_tables_but_not_their_unknown_keys() {
+        let store = write_store(
+            "prune",
+            "[input.port1.keyboard]\na = \"Z\"\n\n[input.port2.keyboard]\nb = \"X\"\nfuture = \"keep\"\n",
+        );
+
+        Store::at(Some(store.clone())).update_section_removing(
+            &["input"],
+            &Sample::default(),
+            &[&["port1", "keyboard", "a"], &["port2", "keyboard", "b"]],
+            "test config",
+        );
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(
+            !body.contains("[input.port1]"),
+            "the empty port is pruned: {body}"
+        );
+        assert!(
+            body.contains("[input.port2.keyboard]"),
+            "a table with an unknown key survives: {body}"
+        );
+        assert!(body.contains("future = \"keep\""), "{body}");
+        cleanup(&store);
     }
 }

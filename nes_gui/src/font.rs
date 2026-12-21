@@ -171,13 +171,15 @@ impl FontConfig {
     /// Write the setting back. Failures are logged, not surfaced: the
     /// in-memory size still applies for this session.
     fn save(&self) {
-        self.store.update_section(&["font"], self, "font config");
-        if self.family.is_none() {
-            // The merge keeps a key the value omits, so choosing the built-in
-            // font must remove the old family explicitly.
-            self.store
-                .remove_section_key(&["font"], "family", "font config");
-        }
+        // The merge keeps a key the value omits, so choosing the built-in font
+        // must remove the old family explicitly.
+        let remove: &[&[&str]] = if self.family.is_none() {
+            &[&["family"]]
+        } else {
+            &[]
+        };
+        self.store
+            .update_section_removing(&["font"], self, remove, "font config");
     }
 }
 
