@@ -13,7 +13,7 @@ use std::sync::Arc;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, TextStyle};
 use serde::{Deserialize, Serialize};
 
-use crate::input::config_dir;
+use crate::config::{self, Store, Versioned};
 
 /// Schema version written by this build. The family field shipped with the
 /// first version as an optional default, so the family picker needs no bump.
@@ -22,8 +22,9 @@ pub(crate) const FONT_CONFIG_VERSION: u32 = 1;
 /// File name under the app config dir, beside `input.json`.
 const FONT_CONFIG_FILE: &str = "font.json";
 
-/// Body text size before any setting is touched (egui's `FontId::default`).
-pub(crate) const DEFAULT_BASE_SIZE: f32 = 14.0;
+/// Body text size before any setting is touched: egui's own default body
+/// style, so a first run looks exactly as it did before this setting existed.
+pub(crate) const DEFAULT_BASE_SIZE: f32 = 13.0;
 
 /// Slider bounds; a persisted size outside them is clamped on load.
 pub(crate) const MIN_BASE_SIZE: f32 = 8.0;
@@ -33,9 +34,9 @@ pub(crate) const MAX_BASE_SIZE: f32 = 32.0;
 pub(crate) const USER_FONT_KEY: &str = "user-font";
 
 /// Small text relative to body: egui's 9px small against its 13px body.
-const SMALL_RATIO: f32 = 0.75;
+const SMALL_RATIO: f32 = 9.0 / 13.0;
 /// Heading relative to body: egui's 18px heading against its 13px body.
-const HEADING_RATIO: f32 = 1.4;
+const HEADING_RATIO: f32 = 18.0 / 13.0;
 
 fn default_base_size() -> f32 {
     DEFAULT_BASE_SIZE
@@ -43,7 +44,7 @@ fn default_base_size() -> f32 {
 
 /// The versioned font setting as persisted. `store` is where mutations write;
 /// it is not part of the file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct FontConfig {
     pub(crate) version: u32,
     /// Chosen family; `None` keeps egui's built-in font. Preserved across runs
@@ -53,7 +54,7 @@ pub(crate) struct FontConfig {
     #[serde(default = "default_base_size")]
     pub(crate) base_size: f32,
     #[serde(skip)]
-    store: Option<PathBuf>,
+    store: Store,
 }
 
 impl Default for FontConfig {
@@ -62,25 +63,15 @@ impl Default for FontConfig {
             version: FONT_CONFIG_VERSION,
             family: None,
             base_size: DEFAULT_BASE_SIZE,
-            store: None,
+            store: Store::default(),
         }
-    }
-}
-
-/// Two configs are equal when their persisted contents are: the store path is
-/// where they live, not what they mean.
-impl PartialEq for FontConfig {
-    fn eq(&self, other: &Self) -> bool {
-        self.version == other.version
-            && self.family == other.family
-            && self.base_size == other.base_size
     }
 }
 
 impl FontConfig {
     /// Load `font.json` from the app config dir, falling back to defaults.
     pub(crate) fn load() -> Self {
-        Self::load_from(config_dir().map(|dir| dir.join(FONT_CONFIG_FILE)))
+        Self::load_from(config::config_dir().map(|dir| dir.join(FONT_CONFIG_FILE)))
     }
 
     /// The test seam behind [`Self::load`].
@@ -89,64 +80,28 @@ impl FontConfig {
     /// defaults with a logged warning. The store is kept so the next change
     /// repairs the file.
     fn load_from(store: Option<PathBuf>) -> Self {
-        let Some(path) = store else {
-            return Self::default();
+        let store = Store::at(store);
+        let Some(body) = store.read("font config") else {
+            return Self {
+                store,
+                ..Self::default()
+            };
         };
-        let body = match std::fs::read_to_string(&path) {
-            Ok(body) => body,
-            Err(error) => {
-                log::warn!(
-                    "cannot read font config {} ({error}); using defaults",
-                    path.display()
-                );
-                return Self::defaults_at(path);
-            }
-        };
-        Self::from_json(&body, path)
+        Self::from_json(&body, store)
     }
 
     /// Parse a persisted config, degrading to defaults on any failure.
-    fn from_json(body: &str, store: PathBuf) -> Self {
-        match serde_json::from_str::<VersionProbe>(body) {
-            Ok(probe) if probe.version == FONT_CONFIG_VERSION => {
-                match serde_json::from_str::<Self>(body) {
-                    Ok(mut config) => {
-                        config.store = Some(store);
-                        config.sanitize();
-                        config
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "cannot parse font config {} ({error}); using defaults",
-                            store.display()
-                        );
-                        Self::defaults_at(store)
-                    }
-                }
+    fn from_json(body: &str, store: Store) -> Self {
+        match store.parse_versioned::<Self>(body, "font config", FONT_CONFIG_VERSION) {
+            Versioned::Current(mut config) => {
+                config.store = store;
+                config.sanitize();
+                config
             }
-            Ok(probe) => {
-                log::warn!(
-                    "unsupported font config version {} in {}; using defaults",
-                    probe.version,
-                    store.display()
-                );
-                Self::defaults_at(store)
-            }
-            Err(error) => {
-                log::warn!(
-                    "cannot parse font config {} ({error}); using defaults",
-                    store.display()
-                );
-                Self::defaults_at(store)
-            }
-        }
-    }
-
-    /// Defaults that still know where to persist the next mutation.
-    fn defaults_at(store: PathBuf) -> Self {
-        Self {
-            store: Some(store),
-            ..Self::default()
+            Versioned::Older | Versioned::Unusable => Self {
+                store,
+                ..Self::default()
+            },
         }
     }
 
@@ -170,9 +125,9 @@ impl FontConfig {
     }
 
     /// Change size and family together and persist once.
-    pub(crate) fn set(&mut self, size: f32, family: Option<String>) {
-        self.base_size = clamp_size(size);
-        self.family = family.filter(|family| !family.trim().is_empty());
+    pub(crate) fn set(&mut self, choice: FontChoice) {
+        self.base_size = clamp_size(choice.size);
+        self.family = choice.family.filter(|family| !family.trim().is_empty());
         self.save();
     }
 
@@ -192,37 +147,8 @@ impl FontConfig {
     /// Write the setting back. Failures are logged, not surfaced: the
     /// in-memory size still applies for this session.
     fn save(&self) {
-        let Some(store) = &self.store else {
-            return;
-        };
-        if let Some(parent) = store.parent()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
-            log::warn!(
-                "cannot create font config dir {}: {error}",
-                parent.display()
-            );
-            return;
-        }
-        let body = match serde_json::to_string_pretty(self) {
-            Ok(body) => body,
-            Err(error) => {
-                log::warn!("cannot serialize font config: {error}");
-                return;
-            }
-        };
-        if let Err(error) = std::fs::write(store, body) {
-            log::warn!("cannot write font config {}: {error}", store.display());
-        }
+        self.store.write(self, "font config");
     }
-}
-
-/// Smallest shape needed to decide whether the schema is one we understand,
-/// so a future version's changed fields still report "unsupported version"
-/// instead of a parse error.
-#[derive(Deserialize)]
-struct VersionProbe {
-    version: u32,
 }
 
 /// Clamp to the slider range and repair a non-finite value.
@@ -235,7 +161,8 @@ fn clamp_size(size: f32) -> f32 {
 }
 
 /// The egui text styles derived from one base size: Body, Button and
-/// Monospace are the base, Small is 3/4 of it and Heading 7/5.
+/// Monospace are the base, Small is 9/13 of it and Heading 18/13, exactly
+/// egui's own proportions.
 pub(crate) fn text_styles(base_size: f32) -> BTreeMap<TextStyle, FontId> {
     let base = clamp_size(base_size);
     BTreeMap::from([
@@ -428,16 +355,19 @@ impl FontWindow {
     /// The size to render the UI with this pass: the draft while the window is
     /// open, otherwise the accepted size.
     pub(crate) fn preview_size(&self, accepted: f32) -> f32 {
-        if self.open { self.draft.size } else { accepted }
+        self.shown(accepted, self.draft.size)
     }
 
-    /// The family to render the UI with this pass, same rule as the size.
-    pub(crate) fn preview_family(&self, accepted: Option<&str>) -> Option<String> {
-        if self.open {
-            self.draft.family.clone()
-        } else {
-            accepted.map(str::to_owned)
-        }
+    /// The family to render the UI with this pass, same rule as the size. It
+    /// borrows instead of cloning, because it runs every pass.
+    pub(crate) fn preview_family<'a>(&'a self, accepted: Option<&'a str>) -> Option<&'a str> {
+        self.shown(accepted, self.draft.family.as_deref())
+    }
+
+    /// What the UI shows this pass: the draft while the window is open,
+    /// otherwise the accepted value.
+    fn shown<T>(&self, accepted: T, draft: T) -> T {
+        if self.open { draft } else { accepted }
     }
 
     /// Open on the current choice; the draft starts equal to it so Cancel has
@@ -509,11 +439,20 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_14_and_the_builtin_family() {
+    fn the_default_size_leaves_egui_looking_unchanged() {
+        assert_eq!(
+            text_styles(DEFAULT_BASE_SIZE),
+            egui::style::default_text_styles(),
+            "a first run must render exactly egui's own text styles"
+        );
+    }
+
+    #[test]
+    fn defaults_are_eguis_body_size_and_the_builtin_family() {
         let config = FontConfig::default();
 
         assert_eq!(config.version, FONT_CONFIG_VERSION);
-        assert_eq!(config.base_size(), 14.0);
+        assert_eq!(config.base_size(), 13.0);
         assert_eq!(config.family, None);
     }
 
@@ -527,7 +466,7 @@ mod tests {
 
         // The next change repairs the file, which only works if the store
         // survived the failed load.
-        config.set(18.0, None);
+        config.set(choice(18.0, None));
         assert_eq!(FontConfig::load_from(Some(store.clone())).base_size(), 18.0);
         cleanup(&store);
     }
@@ -558,7 +497,7 @@ mod tests {
     fn round_trip_keeps_size_and_family() {
         let store = temp_store("roundtrip");
         let mut config = FontConfig::load_from(Some(store.clone()));
-        config.set(20.0, Some("Some Installed Family".to_owned()));
+        config.set(choice(20.0, Some("Some Installed Family")));
 
         let reloaded = FontConfig::load_from(Some(store.clone()));
 
@@ -619,8 +558,8 @@ mod tests {
         assert_eq!(size(&styles, TextStyle::Body), 20.0);
         assert_eq!(size(&styles, TextStyle::Button), 20.0);
         assert_eq!(size(&styles, TextStyle::Monospace), 20.0);
-        assert_eq!(size(&styles, TextStyle::Small), 15.0);
-        assert!((size(&styles, TextStyle::Heading) - 28.0).abs() < 0.001);
+        assert!((size(&styles, TextStyle::Small) - 20.0 * 9.0 / 13.0).abs() < 0.001);
+        assert!((size(&styles, TextStyle::Heading) - 20.0 * 18.0 / 13.0).abs() < 0.001);
         assert_eq!(
             styles[&TextStyle::Body].family,
             egui::FontFamily::Proportional
@@ -651,7 +590,7 @@ mod tests {
         assert_eq!(style.text_styles[&TextStyle::Body].size, 20.0);
         assert_eq!(style.text_styles[&TextStyle::Button].size, 20.0);
         assert_eq!(style.text_styles[&TextStyle::Monospace].size, 20.0);
-        assert_eq!(style.text_styles[&TextStyle::Small].size, 15.0);
+        assert!((style.text_styles[&TextStyle::Small].size - 20.0 * 9.0 / 13.0).abs() < 0.001);
         assert_eq!(ctx.pixels_per_point(), scale, "the image is never scaled");
     }
 
@@ -784,7 +723,7 @@ mod tests {
         assert!(window.is_open());
         assert_eq!(window.draft(), &choice(16.0, Some("Some Family")));
         assert_eq!(window.preview_size(14.0), 16.0);
-        assert_eq!(window.preview_family(None), Some("Some Family".to_owned()));
+        assert_eq!(window.preview_family(None), Some("Some Family"));
     }
 
     #[test]
@@ -797,7 +736,7 @@ mod tests {
 
         assert!(window.is_open());
         assert_eq!(window.preview_size(14.0), 22.0);
-        assert_eq!(window.preview_family(None), Some("Beta".to_owned()));
+        assert_eq!(window.preview_family(None), Some("Beta"));
     }
 
     #[test]
@@ -811,10 +750,7 @@ mod tests {
 
         assert!(!window.is_open());
         assert_eq!(window.preview_size(16.0), 16.0);
-        assert_eq!(
-            window.preview_family(Some("Alpha")),
-            Some("Alpha".to_owned())
-        );
+        assert_eq!(window.preview_family(Some("Alpha")), Some("Alpha"));
         assert_eq!(
             window.cancel(),
             None,
@@ -853,7 +789,7 @@ mod tests {
         window.choose_family(Some("Beta".to_owned()));
 
         if let Some(accepted) = window.accept() {
-            config.set(accepted.size, accepted.family);
+            config.set(accepted);
         }
 
         let reloaded = FontConfig::load_from(Some(store.clone()));

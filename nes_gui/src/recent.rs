@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::input::config_dir;
+use crate::config::config_dir;
 
 /// How many recent ROM paths the list keeps.
 const MAX_RECENT_ROMS: usize = 10;
