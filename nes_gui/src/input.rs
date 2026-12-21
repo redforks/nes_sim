@@ -1,6 +1,6 @@
 //! The front end's input mapping: per-[`PadPort`] keyboard and gamepad
-//! bindings, Pad Pins, their defaults, JSON persistence and pure edge
-//! translation.
+//! bindings, Pad Pins, their defaults, named-table TOML persistence and pure
+//! edge translation.
 //!
 //! The model is deliberately free of window and device state so the mapping
 //! rules (defaults, sanitizing, lookup, repeat suppression) are unit-tested
@@ -15,15 +15,7 @@ use nes_core::nes::controller::Button;
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Store, Versioned};
-
-/// Schema version written by this build. Older files (versions 1 and 2) are
-/// migrated on load; any other version is treated as unreadable and replaced
-/// by defaults.
-pub(crate) const INPUT_CONFIG_VERSION: u32 = 3;
-
-/// File name under the app config dir, beside the Recent ROMs list.
-const INPUT_CONFIG_FILE: &str = "input.json";
+use crate::config::{self, Store};
 
 /// Left-stick deflection that counts as a D-Pad press. gilrs normalizes axes
 /// and Y is positive-up.
@@ -122,6 +114,21 @@ pub(crate) fn button_name(button: Button) -> &'static str {
         Button::Down => "Down",
         Button::Left => "Left",
         Button::Right => "Right",
+    }
+}
+
+/// The stable TOML key for an NES button: its name lowercased (`a`, `b`,
+/// `select`, ...). The keyboard, gamepad and Turbo tables all use it.
+fn button_key(button: Button) -> &'static str {
+    match button {
+        Button::A => "a",
+        Button::B => "b",
+        Button::Select => "select",
+        Button::Start => "start",
+        Button::Up => "up",
+        Button::Down => "down",
+        Button::Left => "left",
+        Button::Right => "right",
     }
 }
 
@@ -353,21 +360,16 @@ pub(crate) struct TurboBinding {
 
 /// One port's bindings: eight keyboard slots indexed by [`BUTTONS`] order.
 ///
-/// #260 adds the gamepad slots beside `keyboard`; keeping the profile a
-/// struct (rather than parallel arrays on the root) makes that an additive
-/// serde field with a default. Turbo adds two more slots, one per
+/// The profile is the runtime model; the named-table shape it persists as
+/// lives beside it in [`PersistedPort`]. Turbo holds two more slots, one per
 /// [`TURBO_BUTTONS`] entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PortProfile {
-    #[serde(default, with = "keyboard_slots")]
     pub(crate) keyboard: [Option<Key>; 8],
-    #[serde(default = "default_gamepad_slots", with = "gamepad_slots")]
     pub(crate) gamepad: [Option<gilrs::Button>; 8],
     /// Turbo A/B triggers: optional keyboard key and gamepad button each.
-    #[serde(default = "default_turbo_slots", with = "turbo_slots")]
     pub(crate) turbo: [TurboBinding; 2],
     /// Pad Pin: the gamepad reserved for this port, if any.
-    #[serde(default, with = "pin_slot")]
     pub(crate) pin: Option<PadPin>,
 }
 
@@ -438,20 +440,17 @@ impl PortProfile {
     }
 }
 
-/// The versioned input mapping as persisted: a version and two port
-/// profiles. `store` is where mutations write; it is not part of the file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The input mapping: two port profiles. `store` is where mutations write;
+/// it is not part of the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InputConfig {
-    pub(crate) version: u32,
     pub(crate) ports: [PortProfile; 2],
-    #[serde(skip)]
     store: Store,
 }
 
 impl Default for InputConfig {
     fn default() -> Self {
         Self {
-            version: INPUT_CONFIG_VERSION,
             ports: [PortProfile::player_one(), PortProfile::default()],
             store: Store::default(),
         }
@@ -459,63 +458,32 @@ impl Default for InputConfig {
 }
 
 impl InputConfig {
-    /// Load `input.json` from the app config dir, falling back to defaults.
+    /// Load the `[input]` section from the shared settings file, falling back
+    /// to defaults.
     pub(crate) fn load() -> Self {
-        Self::load_from(config::config_dir().map(|dir| dir.join(INPUT_CONFIG_FILE)))
+        Self::load_from(config::settings_path())
     }
 
     /// The test seam behind [`Self::load`].
     ///
-    /// A missing, unreadable, corrupt or unsupported-version file yields
-    /// defaults with a logged warning; a single bad binding only unbinds
-    /// that slot. The store is kept so the next mutation repairs the file.
+    /// A missing file or section yields defaults. An `[input]` section that
+    /// cannot be deserialized logs one warning and yields defaults too;
+    /// unknown binding names only unbind their own cell. The store is kept so
+    /// the next mutation repairs the file.
     fn load_from(store: Option<PathBuf>) -> Self {
         let store = Store::at(store);
-        let Some(body) = store.read("input config") else {
-            return Self {
+        let mut config = match store.read_section::<PersistedInput>(&["input"], "input config") {
+            Some(persisted) => Self {
+                ports: persisted.into_ports(),
                 store,
-                ..Self::default()
-            };
-        };
-        Self::from_json(&body, store)
-    }
-
-    /// Parse a persisted config, degrading to defaults on any failure.
-    fn from_json(body: &str, store: Store) -> Self {
-        match store.parse_versioned::<Self>(body, "input config", INPUT_CONFIG_VERSION) {
-            Versioned::Current(mut config) => {
-                config.store = store;
-                config.sanitize();
-                config
-            }
-            Versioned::Older => {
-                // Older files keep every field they share with the current
-                // shape; missing fields (Pad Pins in version 1, Turbo in
-                // version 2) take their serde defaults.
-                match serde_json::from_str::<Self>(body) {
-                    Ok(mut config) => {
-                        config.version = INPUT_CONFIG_VERSION;
-                        config.store = store;
-                        config.sanitize();
-                        config
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "cannot migrate input config {} ({error}); using defaults",
-                            store.path().display()
-                        );
-                        Self {
-                            store,
-                            ..Self::default()
-                        }
-                    }
-                }
-            }
-            Versioned::Unusable => Self {
+            },
+            None => Self {
                 store,
                 ..Self::default()
             },
-        }
+        };
+        config.sanitize();
+        config
     }
 
     /// Clear bindings the rest of the app cannot honour: `Escape` is reserved
@@ -897,198 +865,280 @@ impl InputConfig {
     /// Write the mapping back. Failures are logged, not surfaced: the
     /// in-memory mapping still applies for this session.
     pub(crate) fn save(&self) {
-        self.store.write(self, "input config");
+        let (persisted, removals) = self.persisted();
+        self.store
+            .update_section_removing(&["input"], &persisted, &removals, "input config");
+    }
+
+    /// The named-table snapshot of the mapping plus every known leaf it no
+    /// longer holds. `update_section` can only merge, so the stale leaves are
+    /// deleted explicitly; empty tables are pruned by the store.
+    fn persisted(&self) -> (PersistedInput, Vec<Vec<&'static str>>) {
+        let mut removals = Vec::new();
+        let ports = ["port1", "port2"];
+        let port1 = persisted_port(&self.ports[0], ports[0], &mut removals);
+        let port2 = persisted_port(&self.ports[1], ports[1], &mut removals);
+        (PersistedInput { port1, port2 }, removals)
     }
 }
 
-/// Shared lenient slot encoding behind [`keyboard_slots`] and
-/// [`gamepad_slots`].
+/// One port's keyboard or gamepad bindings as named TOML keys.
 ///
-/// A slot array persists as an array of names. Reading is deliberately
-/// forgiving: a non-array container, non-string entries, unknown names and a
-/// short or long array all degrade to unbound slots instead of failing the
-/// whole config file.
-mod slots {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+/// The fields are [`BUTTONS`] spelled as stable lowercase keys (`a`, `b`,
+/// `select`, ...). Unbound cells are skipped, so the table holds only real
+/// bindings and an absent field reads as unbound.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedButtons {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    a: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    b: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    select: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    up: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    down: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    left: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    right: Option<String>,
+}
 
-    pub(super) fn serialize<S, T, const N: usize>(
-        slots: &[Option<T>; N],
-        serializer: S,
-        name: impl Fn(T) -> Option<&'static str>,
-    ) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        T: Copy,
-    {
-        let names: Vec<Option<&str>> = slots.iter().map(|slot| slot.and_then(&name)).collect();
-        names.serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D, T, const N: usize>(
-        deserializer: D,
-        parse: impl Fn(&str) -> Option<T>,
-    ) -> Result<[Option<T>; N], D::Error>
-    where
-        D: Deserializer<'de>,
-        T: Copy,
-    {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let mut slots = [None; N];
-        if let Some(values) = value.as_array() {
-            for (slot, value) in slots.iter_mut().zip(values) {
-                *slot = value.as_str().and_then(&parse);
-            }
+impl PersistedButtons {
+    fn slot(&self, button: Button) -> &Option<String> {
+        match button {
+            Button::A => &self.a,
+            Button::B => &self.b,
+            Button::Select => &self.select,
+            Button::Start => &self.start,
+            Button::Up => &self.up,
+            Button::Down => &self.down,
+            Button::Left => &self.left,
+            Button::Right => &self.right,
         }
-        Ok(slots)
-    }
-}
-
-/// Serde adapter for the keyboard slots: persist egui's stable key names.
-mod keyboard_slots {
-    use eframe::egui::Key;
-    use serde::{Deserializer, Serializer};
-
-    pub(super) fn serialize<S: Serializer>(
-        slots: &[Option<Key>; 8],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        super::slots::serialize(slots, serializer, |key| Some(Key::name(key)))
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<[Option<Key>; 8], D::Error> {
-        super::slots::deserialize(deserializer, Key::from_name)
-    }
-}
-
-/// Serde adapter for the gamepad slots: persist stable button names.
-mod gamepad_slots {
-    use gilrs::Button;
-    use serde::{Deserializer, Serializer};
-
-    use super::{gamepad_button_from_name, gamepad_button_name};
-
-    pub(super) fn serialize<S: Serializer>(
-        slots: &[Option<Button>; 8],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        super::slots::serialize(slots, serializer, gamepad_button_name)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<[Option<Button>; 8], D::Error> {
-        super::slots::deserialize(deserializer, gamepad_button_from_name)
-    }
-}
-
-/// Serde adapter for the Turbo slots: one object per A/B cell with an
-/// optional keyboard key name and gamepad button name. Like the other slots,
-/// a malformed entry degrades to unbound instead of failing the file.
-mod turbo_slots {
-    use eframe::egui::Key;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    use super::{TurboBinding, gamepad_button_from_name, gamepad_button_name};
-
-    #[derive(Serialize, Default)]
-    struct PersistedTurbo {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        keyboard: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        gamepad: Option<String>,
-    }
-
-    pub(super) fn serialize<S: Serializer>(
-        slots: &[TurboBinding; 2],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let persisted: Vec<PersistedTurbo> = slots
-            .iter()
-            .map(|slot| PersistedTurbo {
-                keyboard: slot.keyboard.map(Key::name).map(str::to_owned),
-                gamepad: slot
-                    .gamepad
-                    .and_then(gamepad_button_name)
-                    .map(str::to_owned),
-            })
-            .collect();
-        persisted.serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<[TurboBinding; 2], D::Error> {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let mut slots = [TurboBinding::default(); 2];
-        if let Some(values) = value.as_array() {
-            for (slot, value) in slots.iter_mut().zip(values) {
-                let Some(object) = value.as_object() else {
-                    continue;
-                };
-                slot.keyboard = object
-                    .get("keyboard")
-                    .and_then(|keyboard| keyboard.as_str())
-                    .and_then(Key::from_name);
-                slot.gamepad = object
-                    .get("gamepad")
-                    .and_then(|gamepad| gamepad.as_str())
-                    .and_then(gamepad_button_from_name);
-            }
+    fn slot_mut(&mut self, button: Button) -> &mut Option<String> {
+        match button {
+            Button::A => &mut self.a,
+            Button::B => &mut self.b,
+            Button::Select => &mut self.select,
+            Button::Start => &mut self.start,
+            Button::Up => &mut self.up,
+            Button::Down => &mut self.down,
+            Button::Left => &mut self.left,
+            Button::Right => &mut self.right,
         }
-        Ok(slots)
+    }
+
+    fn set(&mut self, button: Button, name: String) {
+        *self.slot_mut(button) = Some(name);
+    }
+
+    /// The slot array this table names; unknown names stay unbound.
+    fn into_slots<T: Copy>(self, parse: impl Fn(&str) -> Option<T>) -> [Option<T>; 8] {
+        let mut slots = [None; 8];
+        for button in BUTTONS {
+            slots[button_index(button)] = self.slot(button).as_deref().and_then(&parse);
+        }
+        slots
     }
 }
 
-/// Lenient Pad Pin encoding: an object with a hex `uuid` and a display
-/// `name`. A malformed entry degrades to Automatic instead of failing the
-/// whole config file.
-mod pin_slot {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+/// One Turbo cell's optional keyboard and gamepad trigger names.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedTurboCell {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keyboard: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gamepad: Option<String>,
+}
 
-    use super::{PadPin, PadUuid};
+/// The Turbo A/B cells of one port. An empty cell is omitted.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedTurbo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    a: Option<PersistedTurboCell>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    b: Option<PersistedTurboCell>,
+}
 
-    #[derive(Serialize, Deserialize)]
-    struct PersistedPin {
-        uuid: String,
-        #[serde(default)]
-        name: String,
+impl PersistedTurbo {
+    fn cell_mut(&mut self, button: Button) -> &mut Option<PersistedTurboCell> {
+        match button {
+            Button::A => &mut self.a,
+            _ => &mut self.b,
+        }
     }
 
-    pub(super) fn serialize<S: Serializer>(
-        pin: &Option<PadPin>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        pin.as_ref()
-            .map(|pin| PersistedPin {
-                uuid: pin.uuid.to_hex(),
-                name: pin.name.clone(),
-            })
-            .serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<PadPin>, D::Error> {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let Some(object) = value.as_object() else {
-            return Ok(None);
+    fn into_slots(self) -> [TurboBinding; 2] {
+        let cell = |cell: Option<PersistedTurboCell>| {
+            let cell = cell.unwrap_or_default();
+            TurboBinding {
+                keyboard: cell.keyboard.as_deref().and_then(Key::from_name),
+                gamepad: cell.gamepad.as_deref().and_then(gamepad_button_from_name),
+            }
         };
-        let Some(uuid) = object
-            .get("uuid")
-            .and_then(|uuid| uuid.as_str())
-            .and_then(PadUuid::from_hex)
-        else {
-            return Ok(None);
-        };
-        let name = object
-            .get("name")
-            .and_then(|name| name.as_str())
-            .unwrap_or_default()
-            .to_owned();
-        Ok(Some(PadPin { uuid, name }))
+        [cell(self.a), cell(self.b)]
     }
+}
+
+/// The Pad Pin table: a hex UUID and the display name stored with it.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedPin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+impl PersistedPin {
+    fn from_pin(pin: &PadPin) -> Self {
+        Self {
+            uuid: Some(pin.uuid.to_hex()),
+            name: Some(pin.name.clone()),
+        }
+    }
+
+    fn into_pin(self) -> Option<PadPin> {
+        Some(PadPin {
+            uuid: self.uuid.as_deref().and_then(PadUuid::from_hex)?,
+            name: self.name.unwrap_or_default(),
+        })
+    }
+}
+
+/// One port's whole persisted profile.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedPort {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keyboard: Option<PersistedButtons>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gamepad: Option<PersistedButtons>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turbo: Option<PersistedTurbo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin: Option<PersistedPin>,
+}
+
+impl PersistedPort {
+    fn is_empty(&self) -> bool {
+        self.keyboard.is_none()
+            && self.gamepad.is_none()
+            && self.turbo.is_none()
+            && self.pin.is_none()
+    }
+
+    /// The runtime profile. A present table replaces that whole field (an
+    /// omitted cell is unbound); an absent table keeps the field's default.
+    fn into_profile(self, default: PortProfile) -> PortProfile {
+        PortProfile {
+            keyboard: self
+                .keyboard
+                .map(|table| table.into_slots(Key::from_name))
+                .unwrap_or(default.keyboard),
+            gamepad: self
+                .gamepad
+                .map(|table| table.into_slots(gamepad_button_from_name))
+                .unwrap_or(default.gamepad),
+            turbo: self
+                .turbo
+                .map(PersistedTurbo::into_slots)
+                .unwrap_or(default.turbo),
+            pin: self.pin.and_then(PersistedPin::into_pin),
+        }
+    }
+}
+
+/// The whole `[input]` section: both Pad Ports, each optional so an empty port
+/// is omitted.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    port1: Option<PersistedPort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    port2: Option<PersistedPort>,
+}
+
+impl PersistedInput {
+    fn into_ports(self) -> [PortProfile; 2] {
+        let defaults = [PortProfile::player_one(), PortProfile::default()];
+        [
+            self.port1
+                .map(|port| port.into_profile(defaults[0].clone()))
+                .unwrap_or_else(|| defaults[0].clone()),
+            self.port2
+                .map(|port| port.into_profile(defaults[1].clone()))
+                .unwrap_or_else(|| defaults[1].clone()),
+        ]
+    }
+}
+
+/// Snapshot one port into its named-table shape, recording every known leaf
+/// it no longer holds so the save can delete it.
+fn persisted_port(
+    profile: &PortProfile,
+    port: &'static str,
+    removals: &mut Vec<Vec<&'static str>>,
+) -> Option<PersistedPort> {
+    let mut persisted = PersistedPort::default();
+    for button in BUTTONS {
+        let index = button_index(button);
+        let key = button_key(button);
+
+        match profile.keyboard[index] {
+            Some(binding) => persisted
+                .keyboard
+                .get_or_insert_default()
+                .set(button, binding.name().to_owned()),
+            None => removals.push(vec![port, "keyboard", key]),
+        }
+        match profile.gamepad[index].and_then(gamepad_button_name) {
+            Some(binding) => persisted
+                .gamepad
+                .get_or_insert_default()
+                .set(button, binding.to_owned()),
+            None => removals.push(vec![port, "gamepad", key]),
+        }
+    }
+
+    for (slot, button) in TURBO_BUTTONS.into_iter().enumerate() {
+        let binding = profile.turbo[slot];
+        let key = button_key(button);
+        let keyboard = binding.keyboard.map(|key| key.name().to_owned());
+        let gamepad = binding
+            .gamepad
+            .and_then(gamepad_button_name)
+            .map(str::to_owned);
+        let has_keyboard = keyboard.is_some();
+        let has_gamepad = gamepad.is_some();
+        if has_keyboard || has_gamepad {
+            persisted
+                .turbo
+                .get_or_insert_default()
+                .cell_mut(button)
+                .replace(PersistedTurboCell { keyboard, gamepad });
+        }
+        if !has_keyboard {
+            removals.push(vec![port, "turbo", key, "keyboard"]);
+        }
+        if !has_gamepad {
+            removals.push(vec![port, "turbo", key, "gamepad"]);
+        }
+    }
+
+    match &profile.pin {
+        Some(pin) => persisted.pin = Some(PersistedPin::from_pin(pin)),
+        None => {
+            removals.push(vec![port, "pin", "uuid"]);
+            removals.push(vec![port, "pin", "name"]);
+        }
+    }
+
+    (!persisted.is_empty()).then_some(persisted)
 }
 
 /// One Turbo latch's runtime state: whether it is latched and where it is
@@ -1253,7 +1303,7 @@ mod tests {
     fn temp_store(tag: &str) -> PathBuf {
         std::env::temp_dir()
             .join(format!("nes_gui_input_{}_{tag}", std::process::id()))
-            .join(INPUT_CONFIG_FILE)
+            .join("settings.toml")
     }
 
     fn write_store(tag: &str, body: &str) -> PathBuf {
@@ -1289,7 +1339,6 @@ mod tests {
             ]
         );
         assert_eq!(port(&config, PadPort::B).keyboard, [None; 8]);
-        assert_eq!(config.version, INPUT_CONFIG_VERSION);
     }
 
     #[test]
@@ -1318,7 +1367,7 @@ mod tests {
     }
 
     #[test]
-    fn json_round_trips_through_the_store() {
+    fn toml_round_trips_through_the_store() {
         let store = temp_store("roundtrip");
         let mut config = InputConfig::load_from(Some(store.clone()));
         config.set_keyboard(PadPort::B, Button::Start, Some(Key::K));
@@ -1336,73 +1385,189 @@ mod tests {
     }
 
     #[test]
-    fn gamepad_bindings_round_trip_through_the_store() {
-        let store = temp_store("gamepad_roundtrip");
-        let mut config = InputConfig::load_from(Some(store.clone()));
-        config.ports[PadPort::B.index()].gamepad[button_index(Button::A)] =
-            Some(gilrs::Button::West);
-        config.save();
-
-        let reloaded = InputConfig::load_from(Some(store.clone()));
-
-        assert_eq!(reloaded, config);
-        assert_eq!(
-            reloaded.gamepad_button(PadPort::B, gilrs::Button::West),
-            Some(Button::A)
-        );
-        cleanup(&store);
-    }
-
-    #[test]
-    fn pad_pins_round_trip_through_the_store() {
-        let store = temp_store("pin_roundtrip");
+    fn both_ports_round_trip_through_named_tables() {
+        let store = temp_store("both_ports");
         let mut config = InputConfig::load_from(Some(store.clone()));
         let uuid = PadUuid::new([0xab; 16]);
-
-        assert_eq!(config.pin(PadPort::A), None, "automatic by default");
-        assert_eq!(
-            config.set_pin(
-                PadPort::A,
+        config.set_keyboard(PadPort::B, Button::Start, Some(Key::K));
+        config.set_gamepad(PadPort::B, Button::A, Some(gilrs::Button::West));
+        config.set_turbo_keyboard(PadPort::A, Button::B, Some(Key::Q));
+        config.set_turbo_gamepad(PadPort::B, Button::A, Some(gilrs::Button::LeftTrigger2));
+        config
+            .set_pin(
+                PadPort::B,
                 Some(PadPin {
                     uuid,
-                    name: "Pad A".to_owned(),
-                })
-            ),
-            Ok(())
+                    name: "Pad B".to_owned(),
+                }),
+            )
+            .unwrap();
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        for table in [
+            "[input.port1.keyboard]",
+            "[input.port1.gamepad]",
+            "[input.port1.turbo.b]",
+            "[input.port2.keyboard]",
+            "[input.port2.gamepad]",
+            "[input.port2.turbo.a]",
+            "[input.port2.pin]",
+        ] {
+            assert!(body.contains(table), "{table} missing from:\n{body}");
+        }
+        assert!(body.contains("start = \"K\""), "{body}");
+        assert!(
+            body.contains("uuid = \"abababababababababababababababab\""),
+            "{body}"
         );
 
         let reloaded = InputConfig::load_from(Some(store.clone()));
-
-        assert_eq!(reloaded.pin(PadPort::A).map(|pin| pin.uuid), Some(uuid));
-        assert_eq!(
-            reloaded.pin(PadPort::A).map(|pin| pin.name.as_str()),
-            Some("Pad A")
-        );
-        assert_eq!(reloaded.pin(PadPort::B), None);
+        assert_eq!(reloaded, config);
+        assert_eq!(reloaded.pin(PadPort::B).map(|pin| pin.uuid), Some(uuid));
         cleanup(&store);
     }
 
     #[test]
-    fn a_version_one_file_migrates_its_bindings_and_defaults_pins_to_automatic() {
+    fn an_input_save_keeps_comments_unknown_keys_and_other_sections() {
         let store = write_store(
-            "migrate_pins",
-            r#"{"version": 1, "ports": [
-                {"keyboard": ["Z", null, null, null, null, null, null, null],
-                 "gamepad": ["South", null, null, null, null, null, null, null]},
-                {"keyboard": [], "gamepad": []}
-            ]}"#,
+            "preserve",
+            "# my settings\n\n[input.port1.keyboard]\na = \"Z\"\nb = \"X\" # bind comment\nfuture = \"keep\"\n\n[font]\nsize = 12.0 # big\n",
+        );
+        let mut config = InputConfig::load_from(Some(store.clone()));
+
+        config.clear_keyboard(PadPort::A, Button::A);
+        config.set_keyboard(PadPort::A, Button::B, Some(Key::K));
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(
+            !body.contains("a = \"Z\""),
+            "the cleared cell is gone: {body}"
+        );
+        assert!(body.contains("b = \"K\" # bind comment"), "{body}");
+        assert!(body.contains("future = \"keep\""), "{body}");
+        assert!(body.contains("# my settings"), "{body}");
+        assert!(body.contains("size = 12.0 # big"), "{body}");
+        cleanup(&store);
+    }
+
+    #[test]
+    fn another_section_write_does_not_disturb_input() {
+        let store = write_store(
+            "isolation",
+            "[input.port1.keyboard]\na = \"Z\" # mine\n\n[input.port1.gamepad]\na = \"South\"\n\n[font]\nsize = 12.0\n",
+        );
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        Store::at(Some(store.clone())).update_section(
+            &["font"],
+            &std::collections::BTreeMap::from([("family", "Noto Sans")]),
+            "font config",
+        );
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(body.contains("a = \"Z\" # mine"), "{body}");
+        assert!(body.contains("[input.port1.gamepad]"), "{body}");
+        assert!(body.contains("family = \"Noto Sans\""), "{body}");
+        assert_eq!(InputConfig::load_from(Some(store.clone())), config);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn named_tables_load_keyboard_gamepad_turbo_and_pins() {
+        let uuid = PadUuid::new([0xab; 16]).to_hex();
+        let store = write_store(
+            "named_load",
+            &format!(
+                r#"
+[input.port1.keyboard]
+a = "Z"
+
+[input.port1.gamepad]
+a = "South"
+
+[input.port1.turbo.a]
+keyboard = "Q"
+
+[input.port1.pin]
+uuid = "{uuid}"
+name = "Pad A"
+"#
+            ),
         );
 
         let config = InputConfig::load_from(Some(store.clone()));
 
-        assert_eq!(config.version, INPUT_CONFIG_VERSION);
-        assert_eq!(config.pin(PadPort::A), None);
-        assert_eq!(config.pin(PadPort::B), None);
         assert_eq!(config.keyboard_button(PadPort::A, Key::Z), Some(Button::A));
         assert_eq!(
             config.gamepad_button(PadPort::A, gilrs::Button::South),
             Some(Button::A)
         );
+        assert_eq!(
+            config.turbo_keyboard_binding(PadPort::A, Button::A),
+            Some(Key::Q)
+        );
+        assert_eq!(
+            config.pin(PadPort::A).map(|pin| pin.uuid),
+            Some(PadUuid::new([0xab; 16]))
+        );
+        assert_eq!(
+            config.pin(PadPort::A).map(|pin| pin.name.as_str()),
+            Some("Pad A")
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn unbound_cells_empty_turbo_cells_and_automatic_pins_are_omitted() {
+        let store = temp_store("omitted");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        for port in PadPort::ALL {
+            for button in BUTTONS {
+                config.clear_keyboard(port, button);
+                config.clear_gamepad(port, button);
+            }
+            for button in TURBO_BUTTONS {
+                config.clear_turbo_keyboard(port, button);
+                config.clear_turbo_gamepad(port, button);
+            }
+            config.set_pin(port, None).unwrap();
+        }
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(!body.contains("[input.port1"), "{body}");
+        assert!(!body.contains("[input.port2"), "{body}");
+        assert!(!body.contains("turbo"), "{body}");
+        assert!(!body.contains("pin"), "{body}");
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_missing_table_falls_back_to_its_default() {
+        let store = write_store(
+            "partial",
+            "[input.port1.keyboard]\na = \"K\"\n\n[input.port2.pin]\nname = \"No uuid\"\n",
+        );
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.keyboard_button(PadPort::A, Key::K), Some(Button::A));
+        assert_eq!(config.keyboard_button(PadPort::A, Key::Z), None);
+        assert_eq!(
+            config.gamepad_button(PadPort::A, gilrs::Button::South),
+            Some(Button::A),
+            "an absent gamepad table keeps its default"
+        );
+        assert_eq!(
+            config.turbo_gamepad_binding(PadPort::A, Button::A),
+            Some(gilrs::Button::LeftTrigger),
+            "an absent Turbo table keeps its default"
+        );
+        assert_eq!(
+            config.keyboard_button(PadPort::B, Key::Z),
+            None,
+            "port two's keyboard default is unbound"
+        );
+        assert_eq!(config.pin(PadPort::B), None);
         cleanup(&store);
     }
 
@@ -1412,10 +1577,7 @@ mod tests {
         let store = write_store(
             "pin_duplicate",
             &format!(
-                r#"{{"version": 2, "ports": [
-                    {{"pin": {{"uuid": "{uuid}", "name": "Pad"}}}},
-                    {{"pin": {{"uuid": "{uuid}", "name": "Pad"}}}}
-                ]}}"#
+                "[input.port1.pin]\nuuid = \"{uuid}\"\n\n[input.port2.pin]\nuuid = \"{uuid}\"\n"
             ),
         );
 
@@ -1449,10 +1611,7 @@ mod tests {
     fn an_invalid_pin_entry_loads_as_automatic() {
         let store = write_store(
             "invalid_pin",
-            r#"{"version": 2, "ports": [
-                {"pin": {"uuid": "not-hex", "name": "Bad"}},
-                {"pin": 42}
-            ]}"#,
+            "[input.port1.pin]\nuuid = \"not-hex\"\nname = \"Bad\"\n\n[input.port2.pin]\nname = \"No uuid\"\n",
         );
 
         let config = InputConfig::load_from(Some(store.clone()));
@@ -1463,13 +1622,10 @@ mod tests {
     }
 
     #[test]
-    fn unknown_gamepad_button_names_and_invalid_entries_load_as_unbound() {
+    fn unknown_gamepad_button_names_load_as_unbound() {
         let store = write_store(
             "unknown_gamepad",
-            r#"{"version": 1, "ports": [
-                {"gamepad": ["South", "NotAPadButton", null, null, "DPadUp", 42, null, null]},
-                {"gamepad": []}
-            ]}"#,
+            "[input.port1.gamepad]\na = \"South\"\nb = \"NotAPadButton\"\nup = \"DPadUp\"\n",
         );
 
         let config = InputConfig::load_from(Some(store.clone()));
@@ -1483,11 +1639,6 @@ mod tests {
             Some(Button::Up)
         );
         assert_eq!(port(&config, PadPort::A).gamepad[1], None, "unknown name");
-        assert_eq!(
-            port(&config, PadPort::A).gamepad[5],
-            None,
-            "non-string entry"
-        );
         cleanup(&store);
     }
 
@@ -1495,10 +1646,7 @@ mod tests {
     fn gamepad_duplicates_are_cleared_per_port_with_the_first_row_winning() {
         let store = write_store(
             "gamepad_duplicates",
-            r#"{"version": 1, "ports": [
-                {"gamepad": ["South", "South", "East", null, null, null, null, null]},
-                {"gamepad": ["South", "East", "East", null, null, null, null, null]}
-            ]}"#,
+            "[input.port1.gamepad]\na = \"South\"\nb = \"South\"\nselect = \"East\"\n\n[input.port2.gamepad]\na = \"South\"\nb = \"East\"\nselect = \"East\"\n",
         );
 
         let config = InputConfig::load_from(Some(store.clone()));
@@ -1581,7 +1729,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_file_loads_defaults() {
-        let store = write_store("corrupt", "{ not json");
+        let store = write_store("corrupt", "[input\n");
 
         assert_eq!(
             InputConfig::load_from(Some(store.clone())),
@@ -1591,8 +1739,29 @@ mod tests {
     }
 
     #[test]
-    fn an_unsupported_version_loads_defaults() {
-        let store = write_store("version", r#"{"version": 99, "ports": []}"#);
+    fn a_semantically_invalid_input_section_loads_defaults() {
+        let store = write_store(
+            "invalid_section",
+            "[input.port1.keyboard]\na = 42\n\n[input.port2.keyboard]\na = \"K\"\n",
+        );
+
+        assert_eq!(
+            InputConfig::load_from(Some(store.clone())),
+            InputConfig::default(),
+            "one malformed input section defaults the whole section"
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn input_json_is_not_read() {
+        let store = temp_store("legacy");
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(
+            store.parent().unwrap().join("input.json"),
+            r#"{"version":3,"ports":[]}"#,
+        )
+        .unwrap();
 
         assert_eq!(
             InputConfig::load_from(Some(store.clone())),
@@ -1730,13 +1899,10 @@ mod tests {
     }
 
     #[test]
-    fn unknown_key_names_and_invalid_entries_load_as_unbound() {
+    fn unknown_key_names_load_as_unbound() {
         let store = write_store(
             "unknown",
-            r#"{"version": 1, "ports": [
-                {"keyboard": ["Z", "NotAKey", "Space", 42, null, null, null, null]},
-                {"keyboard": []}
-            ]}"#,
+            "[input.port1.keyboard]\na = \"Z\"\nb = \"NotAKey\"\nselect = \"Space\"\n\n[input.port2.keyboard]\n",
         );
 
         let config = InputConfig::load_from(Some(store.clone()));
@@ -1748,58 +1914,9 @@ mod tests {
         );
         assert_eq!(port(&config, PadPort::A).keyboard[1], None, "unknown name");
         assert_eq!(
-            port(&config, PadPort::A).keyboard[3],
-            None,
-            "non-string entry"
-        );
-        assert_eq!(
             port(&config, PadPort::B).keyboard,
             [None; 8],
-            "short array pads"
-        );
-        cleanup(&store);
-    }
-
-    #[test]
-    fn a_malformed_slot_container_unbinds_only_its_field() {
-        let store = write_store(
-            "malformed_container",
-            r#"{"version": 1, "ports": [
-                {"keyboard": null, "gamepad": ["South", 7, "East", null, null, null, null, null]},
-                {"keyboard": ["K", null, null, null, null, null, null, null], "gamepad": 42}
-            ]}"#,
-        );
-
-        let config = InputConfig::load_from(Some(store.clone()));
-
-        assert_eq!(
-            port(&config, PadPort::A).keyboard,
-            [None; 8],
-            "a null keyboard container degrades to unbound"
-        );
-        assert_eq!(
-            port(&config, PadPort::A).gamepad[0],
-            Some(gilrs::Button::South),
-            "the rest of the file survives"
-        );
-        assert_eq!(
-            port(&config, PadPort::A).gamepad[1],
-            None,
-            "a non-string entry unbinds only its slot"
-        );
-        assert_eq!(
-            port(&config, PadPort::A).gamepad[2],
-            Some(gilrs::Button::East)
-        );
-        assert_eq!(
-            port(&config, PadPort::B).keyboard[0],
-            Some(Key::K),
-            "the other port's bindings survive"
-        );
-        assert_eq!(
-            port(&config, PadPort::B).gamepad,
-            [None; 8],
-            "a non-array gamepad container degrades to unbound, not defaults"
+            "an empty table is all unbound"
         );
         cleanup(&store);
     }
@@ -1808,10 +1925,7 @@ mod tests {
     fn escape_is_reserved_and_cleared() {
         let store = write_store(
             "reserved",
-            r#"{"version": 1, "ports": [
-                {"keyboard": ["Escape", null, null, null, null, null, null, null]},
-                {"keyboard": [null, "Escape", null, null, null, null, null, null]}
-            ]}"#,
+            "[input.port1.keyboard]\na = \"Escape\"\n\n[input.port2.keyboard]\nb = \"Escape\"\n",
         );
 
         let config = InputConfig::load_from(Some(store.clone()));
@@ -1825,10 +1939,7 @@ mod tests {
     fn keyboard_duplicates_are_cleared_globally_with_the_first_binding_winning() {
         let store = write_store(
             "duplicates",
-            r#"{"version": 1, "ports": [
-                {"keyboard": ["Z", "Z", "X", null, null, null, null, null]},
-                {"keyboard": ["Z", "X", "Space", null, null, null, null, null]}
-            ]}"#,
+            "[input.port1.keyboard]\na = \"Z\"\nb = \"Z\"\nselect = \"X\"\n\n[input.port2.keyboard]\na = \"Z\"\nb = \"X\"\nselect = \"Space\"\n",
         );
 
         let config = InputConfig::load_from(Some(store.clone()));
@@ -1908,7 +2019,7 @@ mod tests {
             line!()
         ));
         std::fs::write(&blocker, b"not a directory").unwrap();
-        let store = blocker.join(INPUT_CONFIG_FILE);
+        let store = blocker.join("settings.toml");
 
         let mut config = InputConfig::load_from(Some(store));
         config.set_keyboard(PadPort::A, Button::Start, Some(Key::K));
@@ -2293,28 +2404,28 @@ mod tests {
     }
 
     #[test]
-    fn a_version_two_file_migrates_with_turbo_defaults() {
+    fn a_turbo_table_with_one_cell_leaves_the_other_cell_unbound() {
         let store = write_store(
-            "migrate_turbo",
-            r#"{"version": 2, "ports": [
-                {"keyboard": ["Z", null, null, null, null, null, null, null],
-                 "gamepad": ["South", null, null, null, null, null, null, null]},
-                {"keyboard": [], "gamepad": []}
-            ]}"#,
+            "turbo_partial",
+            "[input.port1.keyboard]\na = \"Z\"\n\n[input.port1.turbo.a]\nkeyboard = \"Q\"\n",
         );
 
         let config = InputConfig::load_from(Some(store.clone()));
 
-        assert_eq!(config.version, INPUT_CONFIG_VERSION);
         assert_eq!(config.keyboard_button(PadPort::A, Key::Z), Some(Button::A));
         assert_eq!(
-            config.turbo_gamepad_binding(PadPort::A, Button::A),
-            Some(gilrs::Button::LeftTrigger),
-            "the missing Turbo field takes its default"
+            config.turbo_keyboard_binding(PadPort::A, Button::A),
+            Some(Key::Q)
         );
         assert_eq!(
-            config.turbo_gamepad_binding(PadPort::B, Button::B),
-            Some(gilrs::Button::RightTrigger)
+            config.turbo_gamepad_binding(PadPort::A, Button::A),
+            None,
+            "an omitted Turbo field is unbound once its table exists"
+        );
+        assert_eq!(
+            config.turbo_gamepad_binding(PadPort::A, Button::B),
+            None,
+            "an omitted Turbo cell is unbound too"
         );
         cleanup(&store);
     }
@@ -2390,14 +2501,7 @@ mod tests {
     fn sanitize_keeps_normal_bindings_over_turbo_duplicates() {
         let store = write_store(
             "turbo_duplicates",
-            r#"{"version": 3, "ports": [
-                {"keyboard": ["Z", null, null, null, null, null, null, null],
-                 "gamepad": ["South", null, null, null, null, null, null, null],
-                 "turbo": [{"keyboard": "Z", "gamepad": "South"},
-                           {"keyboard": "X", "gamepad": "East"}]},
-                {"keyboard": [], "gamepad": [],
-                 "turbo": [{"keyboard": "Escape", "gamepad": null}, {}]}
-            ]}"#,
+            "[input.port1.keyboard]\na = \"Z\"\n\n[input.port1.gamepad]\na = \"South\"\n\n[input.port1.turbo.a]\nkeyboard = \"Z\"\ngamepad = \"South\"\n\n[input.port1.turbo.b]\nkeyboard = \"X\"\ngamepad = \"East\"\n\n[input.port2.keyboard]\n\n[input.port2.gamepad]\n\n[input.port2.turbo.a]\nkeyboard = \"Escape\"\n\n[input.port2.turbo.b]\n",
         );
 
         let config = InputConfig::load_from(Some(store.clone()));
