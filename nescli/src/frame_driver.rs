@@ -339,13 +339,13 @@ impl FrameDriver {
             Action::Quit => return true,
             Action::KeyboardQuit { announce, .. } => {
                 if announce {
-                    eprintln!(">> Quitting application");
+                    log::info!(">> Quitting application");
                 }
                 return true;
             }
             Action::SoftReset { repeat } => {
                 if !repeat {
-                    eprintln!(">> Resetting simulator");
+                    log::info!(">> Resetting simulator");
                     machine.soft_reset();
                 }
             }
@@ -363,10 +363,10 @@ impl FrameDriver {
                 if state_hotkey_arms_action(&self.source, repeat)
                     && let Some(path) = state_path
                 {
-                    let message = match load_machine_from_path(machine, path) {
-                        Ok(message) | Err(message) => message,
-                    };
-                    eprintln!("{message}");
+                    match load_machine_from_path(machine, path) {
+                        Ok(message) => log::info!("{message}"),
+                        Err(message) => log::warn!("{message}"),
+                    }
                 }
             }
             Action::PressButton { port, button } => match port {
@@ -462,24 +462,24 @@ impl FrameDriver {
             if self.save_requested {
                 self.save_requested = false;
                 if let Some(path) = state_path {
-                    let message = match save_machine_to_path(machine, path) {
-                        Ok(message) | Err(message) => message,
-                    };
-                    eprintln!("{message}");
+                    match save_machine_to_path(machine, path) {
+                        Ok(message) => log::info!("{message}"),
+                        Err(message) => log::warn!("{message}"),
+                    }
                 }
             }
             match status {
                 nes_core::ExecuteResult::Continue => {}
                 nes_core::ExecuteResult::ShouldReset => {
-                    eprintln!("CPU reset requested");
+                    log::info!("CPU reset requested");
                     machine.soft_reset();
                 }
                 nes_core::ExecuteResult::Stop(code) => {
-                    eprintln!("Execution stopped with code {}", code);
+                    log::error!("Execution stopped with code {}", code);
                     return FrameOutcome::Finished;
                 }
                 nes_core::ExecuteResult::Halt => {
-                    eprintln!("Cpu halt, possible because of an invalid instruction");
+                    log::info!("Cpu halt, possible because of an invalid instruction");
                     return FrameOutcome::Finished;
                 }
             }
@@ -487,7 +487,7 @@ impl FrameDriver {
 
         // Trim-after early exit (playback only: interactive passes 0).
         if self.opts.trim_after > 0 && machine.frame_no() >= self.opts.trim_after as usize {
-            eprintln!(">> Trim after {} frames", self.opts.trim_after);
+            log::info!(">> Trim after {} frames", self.opts.trim_after);
             return FrameOutcome::Finished;
         }
 
@@ -496,7 +496,7 @@ impl FrameDriver {
             && *index >= logs.len()
         {
             if self.extra_frames_remaining == 0 {
-                eprintln!(
+                log::info!(
                     ">> End of movie reached (after {} extra frames)",
                     self.opts.extra_frames
                 );

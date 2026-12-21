@@ -153,7 +153,7 @@ pub struct RunAction {
 }
 
 /// Load the `--load-state` file into `machine` before the loop, through the
-/// same shared helper as F7. On success returns the stderr line to print;
+/// same shared helper as F7. On success returns the message to log;
 /// on failure returns the exact #184 error text so the caller can print it
 /// and exit non-zero before the window opens. `None` is a no-op.
 pub(crate) fn apply_load_state<P>(
@@ -297,14 +297,14 @@ impl RunAction {
         }
         match apply_load_state(&mut machine, self.load_state.as_deref()) {
             Ok(None) => {}
-            Ok(Some(message)) => eprintln!("{message}"),
+            Ok(Some(message)) => log::info!("{message}"),
             Err(message) => {
-                eprintln!("{message}");
+                log::error!("{message}");
                 anyhow::bail!("{message}");
             }
         }
         if !self.video_out.has_window() {
-            eprintln!(
+            log::warn!(
                 "Warning: terminal/no video has no keyboard input; running unattended, Ctrl-C stops"
             );
         }
@@ -380,7 +380,7 @@ impl RunAction {
         drop(render);
         drop(audio_driver);
         if was_shutdown {
-            eprintln!("interrupted");
+            log::info!("interrupted");
         }
 
         Ok(())
@@ -399,22 +399,22 @@ impl RunAction {
             if self.load_state.is_some()
                 && let Some(error) = anchored_load_state_error(&movie)
             {
-                eprintln!("{error}");
+                log::error!("{error}");
                 anyhow::bail!("{error}");
             }
             let warnings = nes_core::bk2::check_movie(&movie, f, self.play_from_power_on)?;
             for warning in warnings {
-                eprintln!("{warning}");
+                log::warn!("{warning}");
             }
-            eprintln!(">> Loaded BK2 movie with {} frames", movie.input_logs.len());
+            log::info!(">> Loaded BK2 movie with {} frames", movie.input_logs.len());
             movie.input_logs
         } else {
             let fm2_data = fs::read(movie_path)?;
             let fm2 = movie::parse(&fm2_data).context("parse fm2 file")?;
             if !fm2.valid_rom_file(f)? {
-                eprintln!("Warning: rom file checksum not match");
+                log::warn!("Warning: rom file checksum not match");
             }
-            eprintln!(">> Loaded movie with {} frames", fm2.input_logs.len());
+            log::info!(">> Loaded movie with {} frames", fm2.input_logs.len());
             fm2.input_logs
         };
 
@@ -545,17 +545,17 @@ impl RunAction {
         let start_index = match apply_load_state(&mut machine, self.load_state.as_deref()) {
             Ok(None) => 0,
             Ok(Some(message)) => {
-                eprintln!("{message}");
+                log::info!("{message}");
                 match movie_cursor_index(input_logs.len(), machine.frame_no()) {
                     Ok(index) => index,
                     Err(error) => {
-                        eprintln!("{error}");
+                        log::error!("{error}");
                         anyhow::bail!("{error}");
                     }
                 }
             }
             Err(message) => {
-                eprintln!("{message}");
+                log::error!("{message}");
                 anyhow::bail!("{message}");
             }
         };
@@ -653,7 +653,7 @@ impl RunAction {
         drop(machine);
         drop(cleanup);
         if was_shutdown {
-            eprintln!("interrupted");
+            log::info!("interrupted");
         }
         Ok(())
     }
