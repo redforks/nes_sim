@@ -419,7 +419,7 @@ One NES button's assignment to a host input on one **Pad Port**: an egui `Key` f
 _Avoid_: shortcut, hotkey (hotkeys are separate from controller bindings)
 
 **Hotkey**:
-A front-end shortcut in `nes_gui`: one `HotkeyCommand` (Mute, Hard Reset, Soft Reset, Input, Hotkeys, Exit) assigned to an egui `Key` plus the raw Ctrl/Alt/Shift/Mac Cmd flags, persisted in `hotkeys.json` beside `input.json`. Distinct from a controller **Binding**, which drives a NES button on a **Pad Port**: a Hotkey drives a GUI command, never the emulated controller. Matching is exact on the stored flags (Ctrl+S does not fire for Ctrl+Shift+S), the derived egui `command` flag is never persisted, and `Escape` is reserved for cancelling a capture or closing the window. A Mac Cmd binding persists as Cmd and stays inert on platforms without that key rather than being remapped.
+A front-end shortcut in `nes_gui`: one `HotkeyCommand` (Mute, Hard Reset, Soft Reset, Input, Hotkeys, Exit) assigned to an egui `Key` plus the raw Ctrl/Alt/Shift/Mac Cmd flags, persisted as `[hotkeys.<Command>]` tables in the shared `settings.toml`. Distinct from a controller **Binding**, which drives a NES button on a **Pad Port**: a Hotkey drives a GUI command, never the emulated controller. Matching is exact on the stored flags (Ctrl+S does not fire for Ctrl+Shift+S), the derived egui `command` flag is never persisted, and `Escape` is reserved for cancelling a capture or closing the window. A Mac Cmd binding persists as Cmd and stays inert on platforms without that key rather than being remapped.
 _Avoid_: binding (that is controller-only), macro, global hotkey (these only work in the focused app window)
 
 **Font Setting**:

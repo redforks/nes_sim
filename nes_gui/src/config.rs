@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use toml_edit::{DocumentMut, Item, Table};
+use toml_edit::{DocumentMut, InlineTable, Item, Table, Value};
 
 /// The platform app config dir, when the platform has one. Every GUI setting
 /// lives here, in the shared [`SETTINGS_FILE`] or (until each module moves) in
@@ -136,6 +136,79 @@ fn merge_item(existing: &mut Item, incoming: Item) {
     }
 }
 
+/// Delete the leaf at `path` from `table`, then every table on the path that
+/// the deletion left empty. Unknown leaves are never touched.
+fn remove_leaf(table: &mut Table, path: &[&str]) -> bool {
+    let Some((key, rest)) = path.split_first() else {
+        return false;
+    };
+    if rest.is_empty() {
+        return table.remove(key).is_some();
+    }
+    let (removed, empty) = {
+        let Some(item) = table.get_mut(key) else {
+            return false;
+        };
+        let removed = match item {
+            Item::Table(child) => remove_leaf(child, rest),
+            Item::Value(Value::InlineTable(child)) => remove_inline_leaf(child, rest),
+            _ => false,
+        };
+        let empty = match item {
+            Item::Table(child) => child.is_empty(),
+            Item::Value(Value::InlineTable(child)) => child.is_empty(),
+            _ => false,
+        };
+        (removed, empty)
+    };
+    if removed && empty {
+        table.remove(key);
+    }
+    removed
+}
+
+/// [`remove_leaf`] for a hand-written inline table.
+fn remove_inline_leaf(table: &mut InlineTable, path: &[&str]) -> bool {
+    let Some((key, rest)) = path.split_first() else {
+        return false;
+    };
+    if rest.is_empty() {
+        return table.remove(key).is_some();
+    }
+    let (removed, empty) = {
+        let Some(item) = table.get_mut(key) else {
+            return false;
+        };
+        let removed = match item {
+            Value::InlineTable(child) => remove_inline_leaf(child, rest),
+            _ => false,
+        };
+        let empty = matches!(item, Value::InlineTable(child) if child.is_empty());
+        (removed, empty)
+    };
+    if removed && empty {
+        table.remove(key);
+    }
+    removed
+}
+
+/// Turn inline tables into ordinary tables so a nested map persists as
+/// `[parent.child]` headers rather than `child = { ... }` values. The two are
+/// equal TOML, but the table form is what the settings schema documents and
+/// what hand editing expects.
+fn normalize_tables(table: &mut Table) {
+    for (_, item) in table.iter_mut() {
+        if let Item::Value(Value::InlineTable(inline)) = item {
+            *item = Item::Table(inline.clone().into_table());
+        }
+        match item {
+            Item::Table(child) => normalize_tables(child),
+            Item::ArrayOfTables(array) => array.iter_mut().for_each(normalize_tables),
+            _ => {}
+        }
+    }
+}
+
 impl Store {
     /// A store at an explicit path: the test seam. `None` keeps the config in
     /// memory only.
@@ -240,6 +313,26 @@ impl Store {
         value: &T,
         name: &str,
     ) {
+        self.update_section_removing(section, value, &[], name);
+    }
+
+    /// Merge `value` into the table at `section` like [`Self::update_section`],
+    /// then delete each leaf named by `remove`.
+    ///
+    /// A removal path is relative to `section` (`&["Mute", "ctrl"]` removes
+    /// `ctrl` from `[section.Mute]`). Missing paths are ignored, and a table
+    /// left empty by the deletions is removed. Only the named leaves are
+    /// touched, so unknown keys, comments and other sections survive. The
+    /// section itself is kept even when empty, so an "everything unbound"
+    /// save still reads back as empty rather than as a missing section (which
+    /// means defaults).
+    pub(crate) fn update_section_removing<T: Serialize + ?Sized>(
+        &self,
+        section: &[&str],
+        value: &T,
+        remove: &[&[&str]],
+        name: &str,
+    ) {
         let Some(path) = self.path.as_ref() else {
             return;
         };
@@ -251,16 +344,15 @@ impl Store {
             }
             SettingsDocument::Unusable => return,
         };
-        let incoming = match toml_edit::ser::to_document(value) {
+        let mut incoming = match toml_edit::ser::to_document(value) {
             Ok(document) => document.into_table(),
             Err(error) => {
                 log::warn!("cannot serialize {name}: {error}");
                 return;
             }
         };
-        if incoming.is_empty() {
-            // Nothing to merge: an all-default value must not create a
-            // section (or the file) just to write an empty table.
+        normalize_tables(&mut incoming);
+        if incoming.is_empty() && remove.is_empty() {
             return;
         }
         let Some(table) = section_table_mut(document.as_table_mut(), section) else {
@@ -271,6 +363,9 @@ impl Store {
             return;
         };
         merge_table(table, incoming);
+        for leaf in remove {
+            remove_leaf(table, leaf);
+        }
 
         let body = document.to_string();
         if body == original {
@@ -510,6 +605,52 @@ mod tests {
         Store::at(Some(store.clone())).update_section(&["language"], &value, "test config");
 
         assert_eq!(std::fs::read_to_string(&store).unwrap(), broken);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn updating_with_removals_deletes_only_the_named_leaves() {
+        let store = write_store(
+            "remove",
+            "[language]\ntag = \"en\" # keep\nsize = 12.0\nkeep = \"yes\"\n",
+        );
+        let value = Sample {
+            tag: Some("zh-CN".to_owned()),
+            size: None,
+        };
+
+        Store::at(Some(store.clone())).update_section_removing(
+            &["language"],
+            &value,
+            &[&["size"]],
+            "test config",
+        );
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(body.contains("tag = \"zh-CN\" # keep"), "{body}");
+        assert!(!body.contains("size"), "{body}");
+        assert!(body.contains("keep = \"yes\""), "{body}");
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_table_left_empty_by_removals_is_removed() {
+        let store = write_store(
+            "prune",
+            "[hotkeys.Mute]\nkey = \"M\"\n\n[hotkeys.Exit]\nkey = \"Q\"\n",
+        );
+        let empty = std::collections::BTreeMap::<&str, &str>::new();
+
+        Store::at(Some(store.clone())).update_section_removing(
+            &["hotkeys"],
+            &empty,
+            &[&["Mute", "key"]],
+            "test config",
+        );
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(!body.contains("[hotkeys.Mute]"), "{body}");
+        assert!(body.contains("[hotkeys.Exit]"), "{body}");
         cleanup(&store);
     }
 
