@@ -33,6 +33,34 @@ pub(crate) const MAX_BASE_SIZE: f32 = 32.0;
 /// Key of the chosen family's face in egui's `font_data`.
 pub(crate) const USER_FONT_KEY: &str = "user-font";
 
+/// Key of the CJK fallback face, appended behind the chosen family.
+pub(crate) const CJK_FALLBACK_FONT_KEY: &str = "cjk-fallback-font";
+
+/// Family-name fragments of fonts that cover Han characters, best first.
+/// fontdb exposes no glyph-coverage query, so discovery is a name heuristic;
+/// the list only orders preferences, any hit is usable.
+const CJK_FAMILIES: &[&str] = &[
+    "noto sans cjk",
+    "source han sans",
+    "noto serif cjk",
+    "source han serif",
+    "sarasa",
+    "pingfang",
+    "hiragino sans",
+    "microsoft yahei",
+    "simhei",
+    "simsun",
+    "songti",
+    "heiti",
+    "wenquanyi",
+    "droid sans fallback",
+    "lxgw",
+    "unifont",
+    "meiryo",
+    "yu gothic",
+    "ms gothic",
+];
+
 /// Small text relative to body: egui's 9px small against its 13px body.
 const SMALL_RATIO: f32 = 9.0 / 13.0;
 /// Heading relative to body: egui's 18px heading against its 13px body.
@@ -230,30 +258,46 @@ pub(crate) struct LoadedFace {
     pub(crate) index: u32,
 }
 
-/// egui font definitions with the chosen face first in both families and the
-/// built-in fonts kept after it as fallback, so a glyph the chosen font lacks
-/// still renders. Without a face this is exactly egui's default.
+/// egui font definitions with the chosen face first in both families, the
+/// optional CJK fallback right behind it, and the built-in fonts kept after
+/// both as fallback, so a glyph neither face has still renders. Without any
+/// face this is exactly egui's default.
 ///
 /// Every family entry names a font that is in `font_data`: egui panics at
 /// layout time on a dangling name.
-pub(crate) fn definitions(face: Option<LoadedFace>) -> FontDefinitions {
+pub(crate) fn definitions(
+    face: Option<LoadedFace>,
+    cjk_fallback: Option<LoadedFace>,
+) -> FontDefinitions {
     let mut definitions = FontDefinitions::default();
-    let Some(face) = face else {
-        return definitions;
-    };
-    let mut data = FontData::from_owned(face.bytes);
-    data.index = face.index;
-    definitions
-        .font_data
-        .insert(USER_FONT_KEY.to_owned(), Arc::new(data));
+    let mut order = Vec::new();
+    for (key, face) in [(USER_FONT_KEY, face), (CJK_FALLBACK_FONT_KEY, cjk_fallback)] {
+        let Some(face) = face else { continue };
+        let mut data = FontData::from_owned(face.bytes);
+        data.index = face.index;
+        definitions.font_data.insert(key.to_owned(), Arc::new(data));
+        order.push(key.to_owned());
+    }
     // Both families: egui has no separate "UI" family, and the status bar and
-    // dialogs use Monospace for some text.
+    // dialogs use Monospace for some text. Fallback is list order, so the
+    // chosen face stays primary for Latin text.
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
         if let Some(entries) = definitions.families.get_mut(&family) {
-            entries.insert(0, USER_FONT_KEY.to_owned());
+            for (position, key) in order.iter().enumerate() {
+                entries.insert(position, key.clone());
+            }
         }
     }
     definitions
+}
+
+/// How preferred a family is as CJK fallback: the position of the first
+/// matching fragment, or `None` when the name is not a known CJK family.
+fn cjk_rank(family: &str) -> Option<usize> {
+    let family = family.to_lowercase();
+    CJK_FAMILIES
+        .iter()
+        .position(|candidate| family.contains(candidate))
 }
 
 /// Whether a family survives the picker's filter: a case-insensitive
@@ -294,6 +338,20 @@ impl SystemFonts {
         let (_, id) = dedupe_families(self.candidates())
             .into_iter()
             .find(|(name, _)| *name == family)?;
+        self.db.with_face_data(id, |bytes, index| LoadedFace {
+            bytes: bytes.to_vec(),
+            index,
+        })
+    }
+
+    /// A CJK-capable system face for Chinese text, or `None` when no known
+    /// CJK family is installed. Discovered by family name (fontdb has no
+    /// coverage query) and cached by the caller.
+    pub(crate) fn cjk_fallback(&self) -> Option<LoadedFace> {
+        let (_, id) = dedupe_families(self.candidates())
+            .into_iter()
+            .filter_map(|(family, id)| cjk_rank(family).map(|rank| (rank, id)))
+            .min_by_key(|(rank, _)| *rank)?;
         self.db.with_face_data(id, |bytes, index| LoadedFace {
             bytes: bytes.to_vec(),
             index,
@@ -643,17 +701,20 @@ mod tests {
 
     #[test]
     fn definitions_without_a_face_are_the_defaults() {
-        assert_eq!(definitions(None), FontDefinitions::default());
+        assert_eq!(definitions(None, None), FontDefinitions::default());
     }
 
     #[test]
     fn definitions_put_the_chosen_face_first_in_both_families() {
         let defaults = FontDefinitions::default();
 
-        let definitions = definitions(Some(LoadedFace {
-            bytes: vec![1, 2, 3],
-            index: 2,
-        }));
+        let definitions = definitions(
+            Some(LoadedFace {
+                bytes: vec![1, 2, 3],
+                index: 2,
+            }),
+            None,
+        );
 
         assert_eq!(
             definitions.font_data[USER_FONT_KEY].index, 2,
@@ -672,11 +733,81 @@ mod tests {
     }
 
     #[test]
+    fn the_cjk_fallback_follows_the_chosen_face_in_both_families() {
+        let definitions = definitions(
+            Some(LoadedFace {
+                bytes: vec![1, 2, 3],
+                index: 0,
+            }),
+            Some(LoadedFace {
+                bytes: vec![4, 5, 6],
+                index: 1,
+            }),
+        );
+
+        assert_eq!(definitions.font_data[CJK_FALLBACK_FONT_KEY].index, 1);
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            let entries = &definitions.families[&family];
+            assert_eq!(entries[0], USER_FONT_KEY, "the chosen face stays primary");
+            assert_eq!(
+                entries[1], CJK_FALLBACK_FONT_KEY,
+                "the fallback sits right behind it"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cjk_fallback_alone_precedes_the_builtins_in_both_families() {
+        let defaults = FontDefinitions::default();
+        let definitions = definitions(
+            None,
+            Some(LoadedFace {
+                bytes: vec![4, 5, 6],
+                index: 0,
+            }),
+        );
+
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            let entries = &definitions.families[&family];
+            assert_eq!(entries.first(), Some(&CJK_FALLBACK_FONT_KEY.to_owned()));
+            for name in &defaults.families[&family] {
+                assert!(entries.contains(name), "the built-in {name} stays");
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_fallback_nothing_is_appended() {
+        let definitions = definitions(
+            Some(LoadedFace {
+                bytes: vec![1, 2, 3],
+                index: 0,
+            }),
+            None,
+        );
+
+        assert!(!definitions.font_data.contains_key(CJK_FALLBACK_FONT_KEY));
+        for entries in definitions.families.values() {
+            assert!(!entries.contains(&CJK_FALLBACK_FONT_KEY.to_owned()));
+        }
+    }
+
+    #[test]
+    fn cjk_ranking_prefers_known_cjk_families() {
+        assert_eq!(cjk_rank("Noto Sans CJK SC"), Some(0));
+        assert!(cjk_rank("PingFang SC").unwrap() > cjk_rank("Noto Sans CJK SC").unwrap());
+        assert_eq!(cjk_rank("DejaVu Sans"), None);
+    }
+
+    #[test]
     fn definitions_never_name_a_font_that_is_not_installed() {
-        let definitions = definitions(Some(LoadedFace {
-            bytes: vec![1, 2, 3],
-            index: 0,
-        }));
+        let definitions = definitions(
+            Some(LoadedFace {
+                bytes: vec![1, 2, 3],
+                index: 0,
+            }),
+            None,
+        );
 
         for entries in definitions.families.values() {
             for name in entries {
@@ -707,7 +838,7 @@ mod tests {
 
         assert_eq!(config.family(), Some("No Such Family"));
         assert_eq!(
-            definitions(None),
+            definitions(None, None),
             FontDefinitions::default(),
             "an uninstalled family installs the built-in font"
         );

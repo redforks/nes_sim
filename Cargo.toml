@@ -95,6 +95,11 @@ eframe = { version = "0.38.1", default-features = false, features = [
 rfd = "0.18.0"
 # System font discovery for the GUI family picker; pure Rust, no native deps.
 fontdb = "0.24"
+# GUI translations: YAML catalogs, compile-time embedding, runtime locale
+# switching and English fallback. log-miss-tr warns on a missing translation.
+rust-i18n = { version = "4.2.4", features = ["log-miss-tr"] }
+# OS locale detection for the GUI's first run; BCP 47 tags on every platform.
+sys-locale = "0.3.2"
 
 # Local path dependencies (for reference)
 nes_core = { path = "nes_core" }
