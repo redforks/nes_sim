@@ -182,6 +182,23 @@ fn reset_machine_and_monitor(load: &mut LoadState, monitor: &mut ApuMonitor, kin
     }
 }
 
+/// Apply the monitor's open/freeze state to the running machine's core tap.
+///
+/// The monitor owns the checkbox state; this is the one place it reaches the
+/// APU. Both directions are idempotent, so callers run it every pass:
+/// enabling keeps the rolling history, disabling clears it.
+fn sync_apu_trace(load: &mut LoadState, monitor: &ApuMonitor) {
+    let enabled = monitor.is_open();
+    if let LoadState::Running { machine, .. } = load {
+        if enabled {
+            machine.mcu_mut().enable_apu_trace();
+            machine.mcu_mut().set_apu_trace_frozen(monitor.is_frozen());
+        } else {
+            machine.mcu_mut().disable_apu_trace();
+        }
+    }
+}
+
 impl LoadState {
     /// Apply a Control-menu reset to the running machine and clear any halt,
     /// so stepping and repaints resume. A no-op with nothing loaded.
@@ -1041,28 +1058,11 @@ impl NesGuiApp {
         }
     }
 
-    /// Start the core tap while the monitor is open and drop it when closed.
-    /// Both directions are idempotent, so this runs every pass: enabling
-    /// keeps the rolling history, disabling clears it.
-    fn sync_apu_trace(&mut self) {
-        let enabled = self.monitor.is_open();
-        if let LoadState::Running { machine, .. } = &mut self.load {
-            if enabled {
-                machine.mcu_mut().enable_apu_trace();
-                machine
-                    .mcu_mut()
-                    .set_apu_trace_frozen(self.monitor.is_frozen());
-            } else {
-                machine.mcu_mut().disable_apu_trace();
-            }
-        }
-    }
-
     /// Draw the channel graphs from the machine's active trace. Read-only:
     /// the trace serves two slices, so drawing copies nothing.
     fn draw_apu_monitor(&self, ui: &mut Ui) {
         let trace = match &self.load {
-            LoadState::Running { machine, .. } => machine.mcu().apu().trace(),
+            LoadState::Running { machine, .. } => machine.mcu().apu_trace(),
             LoadState::Empty { .. } => None,
         };
         let Some(trace) = trace else {
@@ -1075,13 +1075,7 @@ impl NesGuiApp {
                 for channel in ApuTraceChannel::ALL {
                     let ring = trace.channel(channel);
                     let (oldest, newest) = ring.slices();
-                    draw_step_graph(
-                        ui,
-                        channel_label(channel),
-                        channel.max_level(),
-                        oldest,
-                        newest,
-                    );
+                    draw_step_graph(ui, channel, oldest, newest);
                 }
                 // The mixed ring is fed from the same frames as the channel
                 // rings, so all six graphs share one time window.
@@ -1317,7 +1311,7 @@ impl App for NesGuiApp {
         self.show_apu_monitor(ui);
         // Enable the tap only while the monitor is open; enabling is
         // idempotent, closing drops the trace and its history.
-        self.sync_apu_trace();
+        sync_apu_trace(&mut self.load, &self.monitor);
 
         let input_open = self.input_window_open;
         if input_open {
@@ -1403,112 +1397,98 @@ impl App for NesGuiApp {
     }
 }
 
-/// Static graph label per channel: name plus raw range. A match (not a
-/// `format!`) keeps per-frame drawing allocation-free, and the compiler
-/// flags it when the channel set grows.
-fn channel_label(channel: ApuTraceChannel) -> &'static str {
-    match channel {
-        ApuTraceChannel::Pulse1 => "Pulse 1  0-15",
-        ApuTraceChannel::Pulse2 => "Pulse 2  0-15",
-        ApuTraceChannel::Triangle => "Triangle  0-15",
-        ApuTraceChannel::Noise => "Noise  0-15",
-        ApuTraceChannel::Dmc => "DMC  0-127",
-    }
-}
-
 /// Paint one sample-and-hold step graph over the shared rolling window.
-/// Vertical scale is per graph (`max_level`), horizontal is the full ring.
-fn draw_step_graph(ui: &mut Ui, label: &str, max_level: u8, oldest: &[u8], newest: &[u8]) {
-    ui.label(label);
-    let (rect, _response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), MONITOR_GRAPH_HEIGHT),
-        egui::Sense::hover(),
+/// Vertical scale is the channel's raw range, horizontal the full ring.
+fn draw_step_graph(ui: &mut Ui, channel: ApuTraceChannel, oldest: &[u8], newest: &[u8]) {
+    ui.horizontal(|ui| {
+        ui.label(channel.name());
+        ui.label(channel.level_range());
+    });
+    let max = channel.max_level().max(1) as f32;
+    draw_decimated(
+        ui,
+        oldest,
+        newest,
+        egui::Stroke::new(1.0, Color32::LIGHT_GREEN),
+        false,
+        |level: u8, rect: &egui::Rect| rect.bottom() - rect.height() * (level as f32 / max),
     );
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, Color32::from_gray(16));
-
-    // One min/max pair per pixel column bounds the work by the graph width,
-    // not by the 4096-sample history.
-    let decimated = decimate(oldest, newest, rect.width().max(1.0) as usize);
-    let columns = decimated.len();
-    if columns == 0 {
-        return;
-    }
-    let max = max_level.max(1) as f32;
-    let stroke = egui::Stroke::new(1.0, Color32::LIGHT_GREEN);
-    let x_at =
-        |column: usize| rect.left() + rect.width() * ((column as f32 + 0.5) / columns as f32);
-    let y_at = |level: u8| rect.bottom() - rect.height() * (level as f32 / max);
-
-    let mut previous: Option<(f32, u8, u8)> = None;
-    for (column, pair) in decimated.enumerate() {
-        let x = x_at(column);
-        // The column's full range keeps an isolated one-sample spike visible.
-        painter.line_segment(
-            [egui::pos2(x, y_at(pair.min)), egui::pos2(x, y_at(pair.max))],
-            stroke,
-        );
-        if let Some((previous_x, previous_min, previous_max)) = previous {
-            // Sample-and-hold: carry both envelope edges into the new column.
-            for level in [previous_min, previous_max] {
-                painter.line_segment(
-                    [
-                        egui::pos2(previous_x, y_at(level)),
-                        egui::pos2(x, y_at(level)),
-                    ],
-                    stroke,
-                );
-            }
-        }
-        previous = Some((x, pair.min, pair.max));
-    }
 }
 
-/// Paint one normalized mixed-output graph as a polyline over the shared
-/// rolling window. The vertical axis is fixed to -1.0..=1.0, the mixer's
-/// clamped range, with a faint zero line.
+/// Paint one normalized mixed-output graph over the shared rolling window.
+/// The vertical axis is fixed to -1.0..=1.0, the mixer's clamped range, with
+/// a faint zero line.
 fn draw_line_graph(ui: &mut Ui, label: &str, oldest: &[f32], newest: &[f32]) {
     ui.label(label);
+    draw_decimated(
+        ui,
+        oldest,
+        newest,
+        egui::Stroke::new(1.0, Color32::LIGHT_BLUE),
+        true,
+        |sample: f32, rect: &egui::Rect| {
+            // The mixer clamps to +/-1.0; clamp again so a future change
+            // cannot draw outside the graph.
+            rect.center().y - sample.clamp(-1.0, 1.0) * rect.height() * 0.5
+        },
+    );
+}
+
+/// Paint one min/max column per pixel column and carry both envelope edges
+/// into the next column.
+///
+/// The graph width bounds the work, not the history length, and every sample
+/// lands in exactly one column, so an isolated single-sample spike still
+/// reaches its column's `min`/`max` pair. `y_at` maps one value to a pixel row
+/// inside the graph rect.
+fn draw_decimated<T: Copy + PartialOrd>(
+    ui: &mut Ui,
+    oldest: &[T],
+    newest: &[T],
+    stroke: egui::Stroke,
+    zero_line: bool,
+    y_at: impl Fn(T, &egui::Rect) -> f32,
+) {
     let (rect, _response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), MONITOR_GRAPH_HEIGHT),
         egui::Sense::hover(),
     );
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, Color32::from_gray(16));
-    painter.line_segment(
-        [
-            egui::pos2(rect.left(), rect.center().y),
-            egui::pos2(rect.right(), rect.center().y),
-        ],
-        egui::Stroke::new(1.0, Color32::from_gray(48)),
-    );
+    if zero_line {
+        painter.line_segment(
+            [
+                egui::pos2(rect.left(), rect.center().y),
+                egui::pos2(rect.right(), rect.center().y),
+            ],
+            egui::Stroke::new(1.0, Color32::from_gray(48)),
+        );
+    }
 
-    // The same width-bounded decimation as the channel graphs.
     let decimated = decimate(oldest, newest, rect.width().max(1.0) as usize);
     let columns = decimated.len();
     if columns == 0 {
         return;
     }
-    let stroke = egui::Stroke::new(1.0, Color32::LIGHT_BLUE);
     let x_at =
         |column: usize| rect.left() + rect.width() * ((column as f32 + 0.5) / columns as f32);
-    // The mixer clamps to +/-1.0; clamp again so a future change cannot draw
-    // outside the graph.
-    let y_at = |sample: f32| rect.center().y - sample.clamp(-1.0, 1.0) * rect.height() * 0.5;
 
-    let mut previous: Option<(f32, f32, f32)> = None;
+    let mut previous: Option<(f32, T, T)> = None;
     for (column, pair) in decimated.enumerate() {
         let x = x_at(column);
         painter.line_segment(
-            [egui::pos2(x, y_at(pair.min)), egui::pos2(x, y_at(pair.max))],
+            [
+                egui::pos2(x, y_at(pair.min, &rect)),
+                egui::pos2(x, y_at(pair.max, &rect)),
+            ],
             stroke,
         );
         if let Some((previous_x, previous_min, previous_max)) = previous {
-            for sample in [previous_min, previous_max] {
+            for value in [previous_min, previous_max] {
                 painter.line_segment(
                     [
-                        egui::pos2(previous_x, y_at(sample)),
-                        egui::pos2(x, y_at(sample)),
+                        egui::pos2(previous_x, y_at(value, &rect)),
+                        egui::pos2(x, y_at(value, &rect)),
                     ],
                     stroke,
                 );
@@ -1592,21 +1572,6 @@ mod tests {
     }
 
     #[test]
-    fn every_channel_graph_label_names_its_channel_and_raw_range() {
-        for channel in ApuTraceChannel::ALL {
-            let label = channel_label(channel);
-            assert!(
-                label.starts_with(channel.name()),
-                "{channel:?} label names the channel: {label}"
-            );
-            assert!(
-                label.contains(&format!("0-{}", channel.max_level())),
-                "{channel:?} label names its raw range: {label}"
-            );
-        }
-    }
-
-    #[test]
     fn monitor_records_mixed_samples_without_an_audio_device() {
         let mut state = running_state();
         let mut monitor = ApuMonitor::new();
@@ -1630,24 +1595,6 @@ mod tests {
         assert_eq!(monitor.mixed().len(), 0);
     }
 
-    fn enable_trace(state: &mut LoadState) {
-        if let LoadState::Running { machine, .. } = state {
-            machine.mcu_mut().enable_apu_trace();
-        }
-    }
-
-    fn disable_trace(state: &mut LoadState) {
-        if let LoadState::Running { machine, .. } = state {
-            machine.mcu_mut().disable_apu_trace();
-        }
-    }
-
-    fn set_trace_frozen(state: &mut LoadState, frozen: bool) {
-        if let LoadState::Running { machine, .. } = state {
-            machine.mcu_mut().set_apu_trace_frozen(frozen);
-        }
-    }
-
     /// Samples in one channel ring of the active trace, or zero when the tap
     /// is off.
     fn traced_samples(state: &LoadState) -> usize {
@@ -1656,8 +1603,7 @@ mod tests {
         };
         machine
             .mcu()
-            .apu()
-            .trace()
+            .apu_trace()
             .map_or(0, |trace| trace.channel(ApuTraceChannel::Pulse1).len())
     }
 
@@ -1666,7 +1612,7 @@ mod tests {
         let mut state = running_state();
         let mut monitor = ApuMonitor::new();
         monitor.set_open(true);
-        enable_trace(&mut state);
+        sync_apu_trace(&mut state, &monitor);
 
         for _ in 0..3 {
             state.step_frame(None, &mut monitor);
@@ -1675,7 +1621,7 @@ mod tests {
         let LoadState::Running { machine, .. } = &state else {
             panic!("expected a running machine");
         };
-        let trace = machine.mcu().apu().trace().expect("tap is enabled");
+        let trace = machine.mcu().apu_trace().expect("tap is enabled");
         assert!(monitor.mixed().len() > 0);
         for channel in ApuTraceChannel::ALL {
             assert_eq!(
@@ -1691,13 +1637,13 @@ mod tests {
         let mut state = running_state();
         let mut monitor = ApuMonitor::new();
         monitor.set_open(true);
-        enable_trace(&mut state);
+        sync_apu_trace(&mut state, &monitor);
         state.step_frame(None, &mut monitor);
         assert!(monitor.mixed().len() > 0);
         assert!(traced_samples(&state) > 0);
 
         monitor.set_open(false);
-        disable_trace(&mut state);
+        sync_apu_trace(&mut state, &monitor);
         assert_eq!(monitor.mixed().len(), 0, "disabling clears the mixed ring");
         assert_eq!(
             traced_samples(&state),
@@ -1706,7 +1652,7 @@ mod tests {
         );
 
         monitor.set_open(true);
-        enable_trace(&mut state);
+        sync_apu_trace(&mut state, &monitor);
         assert_eq!(
             monitor.mixed().len(),
             0,
@@ -1724,14 +1670,14 @@ mod tests {
         let mut state = running_state();
         let mut monitor = ApuMonitor::new();
         monitor.set_open(true);
-        enable_trace(&mut state);
+        sync_apu_trace(&mut state, &monitor);
         state.step_frame(None, &mut monitor);
         let channel_samples = traced_samples(&state);
         let mixed_samples = monitor.mixed().len();
         assert!(channel_samples > 0 && mixed_samples > 0);
 
         monitor.set_frozen(true);
-        set_trace_frozen(&mut state, true);
+        sync_apu_trace(&mut state, &monitor);
         for _ in 0..2 {
             state.step_frame(None, &mut monitor);
         }
@@ -1747,7 +1693,7 @@ mod tests {
         );
 
         monitor.set_frozen(false);
-        set_trace_frozen(&mut state, false);
+        sync_apu_trace(&mut state, &monitor);
         state.step_frame(None, &mut monitor);
         assert!(
             traced_samples(&state) > channel_samples,
@@ -1764,7 +1710,7 @@ mod tests {
         let mut state = running_state();
         let mut monitor = ApuMonitor::new();
         monitor.set_open(true);
-        enable_trace(&mut state);
+        sync_apu_trace(&mut state, &monitor);
         state.step_frame(None, &mut monitor);
         assert!(traced_samples(&state) > 0 && monitor.mixed().len() > 0);
 

@@ -1,13 +1,10 @@
-//! APU Monitor state, kept independent of `egui` so it is unit-testable.
+//! APU Monitor window state (spec #272), kept independent of `egui` so it
+//! is unit-testable.
 //!
-//! The core APU owns the channel trace; the GUI owns this window state and a
-//! separate rolling ring for the mixed output it already receives per frame.
-//! Both use the same two-chronological-slice read shape, so the six graphs
-//! can share one time window without copying.
+//! See ADR 0041 for the monitor contract: the core owns the channel trace,
+//! this module owns the window state and the mixed-output ring.
 
-/// Samples the GUI's mixed ring holds: the same ~93 ms window as the core
-/// channel rings at the fixed APU rate.
-pub const MIXED_CAPACITY: usize = 4096;
+use nes_core::nes::apu::TRACE_CAPACITY;
 
 /// Fixed-capacity ring of mixed `f32` samples.
 pub struct MixedRing {
@@ -19,7 +16,7 @@ pub struct MixedRing {
 impl MixedRing {
     fn new() -> Self {
         Self {
-            data: vec![0.0; MIXED_CAPACITY].into_boxed_slice(),
+            data: vec![0.0; TRACE_CAPACITY].into_boxed_slice(),
             write: 0,
             len: 0,
         }
@@ -29,14 +26,14 @@ impl MixedRing {
     pub fn push_slice(&mut self, samples: &[f32]) {
         for &sample in samples {
             self.data[self.write] = sample;
-            self.write = (self.write + 1) % MIXED_CAPACITY;
-            self.len = (self.len + 1).min(MIXED_CAPACITY);
+            self.write = (self.write + 1) % TRACE_CAPACITY;
+            self.len = (self.len + 1).min(TRACE_CAPACITY);
         }
     }
 
     /// Oldest part first, then the part after the wrap.
     pub fn slices(&self) -> (&[f32], &[f32]) {
-        if self.len < MIXED_CAPACITY {
+        if self.len < TRACE_CAPACITY {
             (&self.data[..self.len], &[])
         } else {
             (&self.data[self.write..], &self.data[..self.write])
@@ -132,9 +129,10 @@ pub struct MinMax<T> {
 
 /// Reduce a two-slice trace to one min/max pair per pixel column.
 ///
-/// The graph width bounds the work: once the history is longer than the
+/// The graph width bounds the output: once the history is longer than the
 /// graph, exactly `columns` pairs are produced, each scanning its own slice
-/// of the trace. A shorter history produces one pair per sample instead, so
+/// of the trace, so every sample is still read exactly once. A shorter
+/// history produces one pair per sample instead, so
 /// early frames still draw every sample. Every sample lands in exactly one
 /// column, so an isolated single-sample spike always reaches its column's
 /// `min`/`max` pair. The returned iterator borrows the slices and allocates
@@ -218,14 +216,14 @@ mod tests {
     #[test]
     fn mixed_ring_wraps_in_order() {
         let mut ring = MixedRing::new();
-        let pushed = MIXED_CAPACITY as u32 + 10;
+        let pushed = TRACE_CAPACITY as u32 + 10;
         let samples: Vec<f32> = (0..pushed).map(|i| i as f32).collect();
         ring.push_slice(&samples);
 
         let (oldest, newest) = ring.slices();
         let values: Vec<f32> = oldest.iter().chain(newest).copied().collect();
         let expected: Vec<f32> = (10..pushed).map(|i| i as f32).collect();
-        assert_eq!(values.len(), MIXED_CAPACITY);
+        assert_eq!(values.len(), TRACE_CAPACITY);
         assert_eq!(values, expected, "oldest first across the wrap");
     }
 
@@ -278,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn decimation_cost_is_bounded_by_column_count() {
+    fn decimation_output_is_bounded_by_column_count() {
         let samples = vec![7u8; 4096];
         let count = decimate(&samples, &[], 100).count();
         assert_eq!(count, 100, "4096 samples reduce to the graph width");
