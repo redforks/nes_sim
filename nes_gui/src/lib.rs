@@ -5,6 +5,7 @@
 //! presentation. All emulation policy stays in `nes_core`; this crate only
 //! drives it.
 
+mod audio;
 mod config;
 mod font;
 mod gamepad;
@@ -28,6 +29,7 @@ use nes_core::{
     nes::controller::Button, nes_machine::NesMachine,
 };
 
+use audio::AudioConfig;
 use font::{FontConfig, FontWindow};
 use gamepad::{ConnectedPad, Gamepads};
 use hotkeys::{
@@ -38,7 +40,7 @@ use input::{
     PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
     gamepad_button_name, pad_status, turbo_index,
 };
-use monitor::{ApuMonitor, decimate};
+use monitor::{ApuMonitor, MinMax, decimate, format_extremes};
 use recent::RecentRoms;
 use routing::HeldKeys;
 
@@ -324,9 +326,10 @@ impl LoadState {
     /// Step and present one frame, then record its result.
     ///
     /// No-op while nothing is loaded or the machine is halted. A running
-    /// frame's samples go to `audio` (push, then flush the frame tail); empty
-    /// and halted states push nothing.
-    fn step_frame(&mut self, audio: Option<&mut AudioOutput>, monitor: &mut ApuMonitor) {
+    /// frame's samples go to `audio` (push, then flush the frame tail), scaled
+    /// by `gain`; empty and halted states push nothing. The monitor always
+    /// reads the raw samples, before gain.
+    fn step_frame(&mut self, audio: Option<&mut AudioOutput>, monitor: &mut ApuMonitor, gain: f32) {
         if self.is_halted() {
             return;
         }
@@ -342,8 +345,7 @@ impl LoadState {
                 // cpal stream.
                 monitor.push_mixed(output.audio);
                 if let Some(audio) = audio {
-                    audio.push_samples(output.audio);
-                    audio.flush_frame();
+                    push_gained(audio, output.audio, gain);
                 }
                 let image =
                     ColorImage::from_rgba_unmultiplied([FRAME_WIDTH, FRAME_HEIGHT], output.frame);
@@ -472,6 +474,24 @@ impl GuiAudio {
     }
 }
 
+/// Samples per stack chunk when gain-scaling one frame, so playback never
+/// allocates on the audio path.
+const GAIN_CHUNK: usize = 256;
+
+/// Push one frame's samples through the Output Gain, then release the frame
+/// tail. The buffer is a fixed stack array; the sink's chunker already
+/// accepts arbitrary slice lengths.
+fn push_gained(audio: &mut AudioOutput, samples: &[f32], gain: f32) {
+    let mut scaled = [0.0f32; GAIN_CHUNK];
+    for chunk in samples.chunks(GAIN_CHUNK) {
+        for (out, &sample) in scaled.iter_mut().zip(chunk) {
+            *out = audio::apply_gain(sample, gain);
+        }
+        audio.push_samples(&scaled[..chunk.len()]);
+    }
+    audio.flush_frame();
+}
+
 /// Open the GUI's cpal output, formatting the failure for the status line.
 fn open_cpal_audio() -> Result<AudioOutput, String> {
     CpalAudioSink::open()
@@ -590,6 +610,9 @@ pub struct NesGuiApp {
     /// The open config surface, its armed capture, and the releases it
     /// suppressed. Emulation pauses and input is suppressed while it is open.
     config: ConfigWindowState,
+    /// Output Gain, persisted beside the input mapping. An output setting, not
+    /// monitor state: it scales playback even while the monitor is closed.
+    audio_config: AudioConfig,
     /// Config > APU Monitor... window state and the GUI-owned mixed ring.
     /// Runtime-only, like the config window's open flag.
     monitor: ApuMonitor,
@@ -648,6 +671,7 @@ impl NesGuiApp {
             input: InputConfig::load(),
             hotkeys: HotkeysConfig::load(),
             config: ConfigWindowState::default(),
+            audio_config: AudioConfig::load(),
             monitor: ApuMonitor::new(),
             font,
             font_window: FontWindow::default(),
@@ -1305,12 +1329,28 @@ impl NesGuiApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size([480.0, 320.0])
+            .default_size([480.0, 620.0])
             .show(ui.ctx(), |ui| {
-                let mut frozen = self.monitor.is_frozen();
-                if ui.checkbox(&mut frozen, "Freeze").changed() {
-                    self.monitor.set_frozen(frozen);
-                }
+                ui.horizontal(|ui| {
+                    let mut frozen = self.monitor.is_frozen();
+                    if ui.checkbox(&mut frozen, "Freeze").changed() {
+                        self.monitor.set_frozen(frozen);
+                    }
+                    // Live while dragging (the in-memory value applies every
+                    // frame), persisted only when the interaction ends.
+                    let mut gain = self.audio_config.gain();
+                    let response = ui.add(
+                        egui::Slider::new(&mut gain, audio::MIN_GAIN..=audio::MAX_GAIN)
+                            .text("Gain")
+                            .fixed_decimals(2),
+                    );
+                    if gain != self.audio_config.gain() {
+                        self.audio_config.set_gain(gain);
+                    }
+                    if response.drag_stopped() || response.lost_focus() {
+                        self.audio_config.save();
+                    }
+                });
                 self.draw_apu_monitor(ui);
             });
         if !open {
@@ -1342,7 +1382,7 @@ impl NesGuiApp {
                 let mixed = self.monitor.mixed();
                 let (oldest, newest) = mixed.slices();
                 debug_assert_eq!(oldest.len() + newest.len(), mixed.len());
-                draw_line_graph(ui, MIXED_GRAPH_LABEL, oldest, newest);
+                draw_line_graph(ui, MIXED_GRAPH_LABEL, mixed.extremes(), oldest, newest);
             });
     }
 
@@ -1672,8 +1712,11 @@ impl App for NesGuiApp {
             let now = Instant::now();
             for _ in 0..self.pacer.steps(now) {
                 self.load.forward_pad_edges(self.turbo.step_frame());
-                self.load
-                    .step_frame(self.audio.output_mut(), &mut self.monitor);
+                self.load.step_frame(
+                    self.audio.output_mut(),
+                    &mut self.monitor,
+                    self.audio_config.gain(),
+                );
             }
             if self.load.is_halted() {
                 let releases = self.turbo.clear_all();
@@ -1721,9 +1764,20 @@ fn draw_step_graph(ui: &mut Ui, channel: ApuTraceChannel, oldest: &[u8], newest:
 
 /// Paint one normalized mixed-output graph over the shared rolling window.
 /// The vertical axis is fixed to -1.0..=1.0, the mixer's clamped range, with
-/// a faint zero line.
-fn draw_line_graph(ui: &mut Ui, label: &str, oldest: &[f32], newest: &[f32]) {
-    ui.label(label);
+/// a faint zero line. The readout beside the label reports the signed extremes
+/// of the whole ring, so it agrees with the samples the graph represents
+/// rather than only the decimated columns.
+fn draw_line_graph(
+    ui: &mut Ui,
+    label: &str,
+    extremes: Option<MinMax<f32>>,
+    oldest: &[f32],
+    newest: &[f32],
+) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.label(format_extremes(extremes));
+    });
     draw_decimated(
         ui,
         oldest,
@@ -1868,7 +1922,7 @@ mod tests {
         let mut state = running_state();
         let (mut audio, sink) = audio_output();
 
-        state.step_frame(Some(&mut audio), &mut ApuMonitor::new());
+        state.step_frame(Some(&mut audio), &mut ApuMonitor::new(), 1.0);
 
         assert!(
             !sink.chunks.borrow().is_empty(),
@@ -1882,7 +1936,7 @@ mod tests {
         let mut monitor = ApuMonitor::new();
         monitor.set_open(true);
 
-        state.step_frame(None, &mut monitor);
+        state.step_frame(None, &mut monitor, 1.0);
 
         assert!(
             monitor.mixed().len() > 0,
@@ -1895,7 +1949,7 @@ mod tests {
         let mut state = running_state();
         let mut monitor = ApuMonitor::new();
 
-        state.step_frame(None, &mut monitor);
+        state.step_frame(None, &mut monitor, 1.0);
 
         assert_eq!(monitor.mixed().len(), 0);
     }
@@ -1920,7 +1974,7 @@ mod tests {
         sync_apu_trace(&mut state, &monitor);
 
         for _ in 0..3 {
-            state.step_frame(None, &mut monitor);
+            state.step_frame(None, &mut monitor, 1.0);
         }
 
         let LoadState::Running { machine, .. } = &state else {
@@ -1943,7 +1997,7 @@ mod tests {
         let mut monitor = ApuMonitor::new();
         monitor.set_open(true);
         sync_apu_trace(&mut state, &monitor);
-        state.step_frame(None, &mut monitor);
+        state.step_frame(None, &mut monitor, 1.0);
         assert!(monitor.mixed().len() > 0);
         assert!(traced_samples(&state) > 0);
 
@@ -1976,7 +2030,7 @@ mod tests {
         let mut monitor = ApuMonitor::new();
         monitor.set_open(true);
         sync_apu_trace(&mut state, &monitor);
-        state.step_frame(None, &mut monitor);
+        state.step_frame(None, &mut monitor, 1.0);
         let channel_samples = traced_samples(&state);
         let mixed_samples = monitor.mixed().len();
         assert!(channel_samples > 0 && mixed_samples > 0);
@@ -1984,7 +2038,7 @@ mod tests {
         monitor.set_frozen(true);
         sync_apu_trace(&mut state, &monitor);
         for _ in 0..2 {
-            state.step_frame(None, &mut monitor);
+            state.step_frame(None, &mut monitor, 1.0);
         }
         assert_eq!(
             traced_samples(&state),
@@ -1999,7 +2053,7 @@ mod tests {
 
         monitor.set_frozen(false);
         sync_apu_trace(&mut state, &monitor);
-        state.step_frame(None, &mut monitor);
+        state.step_frame(None, &mut monitor, 1.0);
         assert!(
             traced_samples(&state) > channel_samples,
             "unfreeze resumes the channel rings"
@@ -2016,11 +2070,11 @@ mod tests {
         let mut monitor = ApuMonitor::new();
         monitor.set_open(true);
         sync_apu_trace(&mut state, &monitor);
-        state.step_frame(None, &mut monitor);
+        state.step_frame(None, &mut monitor, 1.0);
         assert!(traced_samples(&state) > 0 && monitor.mixed().len() > 0);
 
         reset_machine_and_monitor(&mut state, &mut monitor, ResetKind::Soft);
-        state.step_frame(None, &mut monitor);
+        state.step_frame(None, &mut monitor, 1.0);
         assert!(
             traced_samples(&state) > 0,
             "soft reset keeps the channel history"
@@ -2055,8 +2109,8 @@ mod tests {
         muted_audio.set_muted(true);
         let (mut plain_audio, _) = audio_output();
 
-        muted_state.step_frame(Some(&mut muted_audio), &mut muted_monitor);
-        plain_state.step_frame(Some(&mut plain_audio), &mut plain_monitor);
+        muted_state.step_frame(Some(&mut muted_audio), &mut muted_monitor, 1.0);
+        plain_state.step_frame(Some(&mut plain_audio), &mut plain_monitor, 1.0);
 
         assert_eq!(
             muted_monitor.mixed().slices(),
@@ -2065,12 +2119,55 @@ mod tests {
         );
     }
 
+    fn flattened(sink: &RecordingSink) -> Vec<f32> {
+        sink.chunks.borrow().iter().flatten().copied().collect()
+    }
+
+    #[test]
+    fn gain_scales_and_clamps_samples_before_the_sink() {
+        let (mut audio, sink) = audio_output();
+
+        push_gained(&mut audio, &[0.25, -0.25, 0.75, -0.75], 2.0);
+
+        assert_eq!(flattened(&sink), vec![0.5, -0.5, 1.0, -1.0]);
+    }
+
+    #[test]
+    fn zero_gain_sends_silence_to_the_sink() {
+        let (mut audio, sink) = audio_output();
+
+        push_gained(&mut audio, &[0.25, -0.75], 0.0);
+
+        assert_eq!(flattened(&sink), vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn gain_does_not_change_the_mixed_ring() {
+        let mut silent_state = running_state();
+        let mut plain_state = running_state();
+        let mut silent_monitor = ApuMonitor::new();
+        let mut plain_monitor = ApuMonitor::new();
+        silent_monitor.set_open(true);
+        plain_monitor.set_open(true);
+        let (mut silent_audio, _) = audio_output();
+        let (mut plain_audio, _) = audio_output();
+
+        silent_state.step_frame(Some(&mut silent_audio), &mut silent_monitor, 0.0);
+        plain_state.step_frame(Some(&mut plain_audio), &mut plain_monitor, 1.0);
+
+        assert_eq!(
+            silent_monitor.mixed().slices(),
+            plain_monitor.mixed().slices(),
+            "the mixed ring taps before gain"
+        );
+    }
+
     #[test]
     fn nothing_loaded_forwards_no_samples() {
         let mut state = LoadState::empty();
         let (mut audio, sink) = audio_output();
 
-        state.step_frame(Some(&mut audio), &mut ApuMonitor::new());
+        state.step_frame(Some(&mut audio), &mut ApuMonitor::new(), 1.0);
 
         assert!(sink.chunks.borrow().is_empty());
     }
@@ -2081,7 +2178,7 @@ mod tests {
         state.record_frame_result(ExecuteResult::Halt);
         let (mut audio, sink) = audio_output();
 
-        state.step_frame(Some(&mut audio), &mut ApuMonitor::new());
+        state.step_frame(Some(&mut audio), &mut ApuMonitor::new(), 1.0);
 
         assert!(sink.chunks.borrow().is_empty());
     }
