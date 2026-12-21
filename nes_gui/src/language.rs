@@ -65,7 +65,12 @@ impl Language {
         // only the language subtag decides.
         let locale = locale.trim().replace('_', "-");
         let language = locale.split('-').next().unwrap_or("");
-        if language.eq_ignore_ascii_case("zh") {
+        // Any language subtag starting with `zh` selects Chinese: the region,
+        // script and encoding do not matter, and `zhfoo` is still a zh tag.
+        if language
+            .get(..2)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("zh"))
+        {
             Language::SimplifiedChinese
         } else {
             Language::English
@@ -151,6 +156,18 @@ impl LanguageConfig {
         self.save();
     }
 
+    /// The language to start with: a saved choice always wins; otherwise the
+    /// OS locale decides and the detected choice is saved once, so a later
+    /// locale change cannot flip the interface.
+    pub(crate) fn resolve(&mut self, os_locale: Option<&str>) -> Language {
+        let saved = self.saved();
+        let language = Language::resolve(saved, os_locale);
+        if saved.is_none() {
+            self.set(language);
+        }
+        language
+    }
+
     fn save(&self) {
         self.store.write(self, "language config");
     }
@@ -192,9 +209,12 @@ mod tests {
             ("zh_CN.UTF-8", SimplifiedChinese),
             ("en-US", English),
             ("fr-FR", English),
+            ("ZH-tw", SimplifiedChinese),
+            ("zhfoo", SimplifiedChinese),
+            ("en", English),
             ("", English),
             ("not a locale", English),
-            ("zhfoo", English),
+            ("中文", English),
         ];
         for (locale, expected) in cases {
             assert_eq!(Language::from_locale(locale), expected, "locale {locale:?}");
@@ -243,6 +263,27 @@ mod tests {
         );
         assert_eq!(Language::resolve(None, Some("fr-FR")), Language::English);
         assert_eq!(Language::resolve(None, None), Language::English);
+    }
+
+    #[test]
+    fn resolve_saves_the_detected_choice_only_once() {
+        let store = temp_store("resolve");
+        let mut config = LanguageConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.resolve(Some("zh-TW")), Language::SimplifiedChinese);
+        assert_eq!(
+            LanguageConfig::load_from(Some(store.clone())).saved(),
+            Some(Language::SimplifiedChinese),
+            "the detected choice is persisted on first run"
+        );
+
+        let mut config = LanguageConfig::load_from(Some(store.clone()));
+        assert_eq!(
+            config.resolve(Some("en-US")),
+            Language::SimplifiedChinese,
+            "a saved choice wins over the OS locale"
+        );
+        cleanup(&store);
     }
 
     #[test]
@@ -309,8 +350,11 @@ mod tests {
     }
 
     #[test]
-    fn an_older_file_without_the_language_field_has_no_saved_choice() {
-        let store = write_store("older", r#"{"version":1}"#);
+    fn the_current_schema_without_the_optional_language_field_has_no_saved_choice() {
+        // At version 1 `Versioned::Older` is unreachable (there is no version
+        // 1..1), so this is the current schema with a missing optional field,
+        // not an older schema.
+        let store = write_store("missing-field", r#"{"version":1}"#);
 
         assert_eq!(LanguageConfig::load_from(Some(store.clone())).saved(), None);
         cleanup(&store);
@@ -325,11 +369,20 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_version_has_no_saved_choice() {
-        let store = write_store("version", r#"{"version":99,"language":"zh-CN"}"#);
+    fn versions_the_build_cannot_use_have_no_saved_choice() {
+        // Version 0 is below the first schema and 99 is a future one; both are
+        // `Versioned::Unusable`, so detection runs instead of trusting them.
+        for (tag, version) in [("version-zero", 0), ("future-version", 99)] {
+            let body = format!(r#"{{"version":{version},"language":"zh-CN"}}"#);
+            let store = write_store(tag, &body);
 
-        assert_eq!(LanguageConfig::load_from(Some(store.clone())).saved(), None);
-        cleanup(&store);
+            assert_eq!(
+                LanguageConfig::load_from(Some(store.clone())).saved(),
+                None,
+                "version {version}"
+            );
+            cleanup(&store);
+        }
     }
 
     #[test]
@@ -354,6 +407,40 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn the_runtime_resolves_zh_cn_and_falls_back_to_english() {
+        use std::collections::HashMap;
+        use std::sync::OnceLock;
+
+        use rust_i18n::SimpleBackend;
+        use rust_i18n::t;
+
+        let chinese = catalog(include_str!("../locales/zh-CN.yml"));
+        assert_eq!(
+            t!("menu.config.language", locale = "zh-CN"),
+            chinese["menu.config.language"],
+            "zh-CN.yml is embedded and resolved at runtime"
+        );
+
+        // Both catalogs are kept in parity, so the embedded data never has a
+        // key that is missing from zh-CN but present in English. A test-only
+        // English backend under its own namespace exercises exactly that
+        // case: zh-CN misses, the English fallback answers with English text,
+        // and the raw key never reaches the UI.
+        static PROBE: OnceLock<SimpleBackend> = OnceLock::new();
+        let probe = PROBE.get_or_init(|| {
+            let mut backend = SimpleBackend::new();
+            backend.add_translations(
+                "en".into(),
+                // The extension's namespace prefixes every key it serves.
+                HashMap::from([("test.fallback_probe".into(), "English fallback".into())]),
+            );
+            backend
+        });
+        crate::_rust_i18n_extend(probe, "test");
+        assert_eq!(t!("fallback_probe", locale = "zh-CN"), "English fallback");
     }
 
     #[test]
