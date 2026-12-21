@@ -405,7 +405,7 @@ One NES button's assignment to a host input on one **Pad Port**: an egui `Key` f
 _Avoid_: shortcut, hotkey (hotkeys are separate from controller bindings)
 
 **Font Setting**:
-The one global `nes_gui` UI text size and optional system font family, persisted as `font.json` in the app config directory (`version`, `base_size`, `family`). The size derives egui's text styles (`Body`, `Button`, `Monospace` from the base, `Small` 3/4, `Heading` 7/5) and applies them to both themes, so the menu bar, every window and the status bar share it; `pixels_per_point` is never touched, so the emulator image and layout do not scale. Default 14.0, clamped to 8..=32. The family is one installed font family, applied first in both egui families with the built-in fonts kept as fallback; families are listed once (normal weight/style preferred) and filtered case-insensitively. A saved family that is no longer installed falls back to the built-in font silently while the saved value is kept. Font discovery is lazy and cached. Config > Font... previews live; Cancel restores, Accept persists. A missing, corrupt or unsupported-version file loads defaults with a warning. See ADRs 0039 and 0040.
+The one global `nes_gui` UI text size and optional system font family, persisted as `font.json` in the app config directory. A single base size derives egui's text styles and applies them to both themes, so the menu bar, every window and the status bar share it; `pixels_per_point` is never touched, so the emulator image and layout do not scale. Config > Font... previews live; Cancel restores, Accept persists. See ADR 0039 for the size derivation and ADR 0040 for family discovery, fallback and persistence.
 _Avoid_: font scale, zoom (that would imply scaling the image too)
 
 **Turbo**:

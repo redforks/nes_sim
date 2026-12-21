@@ -26,8 +26,7 @@ specific and must not leak into the GUI.
 - The family persists in `font.json` beside the size (schema version 1 already
   carried the optional field). A saved family that is no longer installed
   silently installs the built-in font and **keeps** the saved name, so
-  reinstalling the font restores the choice. The list also offers a
-  "Built-in (default)" entry to clear it deliberately.
+  reinstalling the font restores the choice.
 - Font discovery is lazy and cached: `SystemFonts` is scanned the first time it
   is needed and kept on the app. With no saved family, that is the first
   opening of the Font window. With a saved family it happens at startup,
@@ -40,6 +39,12 @@ specific and must not leak into the GUI.
 
 ## Considered Options
 
+- **`fontique` for enumeration (already in the tree through eframe's
+  `egui_system_font_provider`).** Rejected: it is an eframe transitive
+  dependency, not one this crate declares, so depending on it directly would
+  pin us to eframe's internal font version and API. Its public surface is
+  built for shaping and script fallback; the picker needs a family's raw face
+  bytes and TTC index for `FontDefinitions`, which `fontdb` exposes directly.
 - **`font-kit` for enumeration.** Rejected: it pulls fontconfig/freetype on
   Linux as native dependencies.
 - **List every face and let the user pick a weight.** Rejected: egui text
