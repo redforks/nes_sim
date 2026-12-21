@@ -522,10 +522,16 @@ mod tests {
         {
             let output = machine.process_frame();
             let trace = output.trace.expect("enabled tap is carried");
-            assert!(
-                !trace.channel(ApuTraceChannel::Pulse1).is_empty(),
-                "the frame recorded pulse 1 samples"
-            );
+            assert!(!output.audio.is_empty(), "the frame produced mixed audio");
+            for channel in ApuTraceChannel::ALL {
+                let ring = trace.channel(channel);
+                assert!(!ring.is_empty(), "{channel:?} recorded samples");
+                assert_eq!(
+                    ring.len(),
+                    output.audio.len(),
+                    "{channel:?} has one sample per mixed sample"
+                );
+            }
         }
 
         machine.mcu_mut().disable_apu_trace();
