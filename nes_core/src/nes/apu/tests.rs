@@ -880,3 +880,123 @@ fn mode_set_landing_two_cycles_after_half_step_clocks() {
     assert_eq!(events[1], (landing, HALF), "landing half not blocked");
     assert_eq!(events[2], (landing + 22371, QUARTER));
 }
+
+// --- Runtime APU trace tap (spec #272, ticket #273) -----------------------
+
+#[test]
+fn disabled_trace_records_nothing() {
+    let mut apu = Apu::new();
+    for _ in 0..10_000 {
+        apu.tick();
+    }
+    assert!(!apu.audio_samples().is_empty(), "the APU emitted samples");
+    assert!(apu.trace().is_none(), "no trace exists until enabled");
+}
+
+#[test]
+fn enabled_trace_records_one_entry_per_emitted_sample() {
+    let mut apu = Apu::new();
+    apu.enable_trace();
+    for _ in 0..10_000 {
+        apu.tick();
+    }
+    let emitted = apu.audio_samples().len();
+    assert!(emitted > 0);
+    let ring = apu
+        .trace()
+        .expect("enabled trace is readable")
+        .channel(ApuTraceChannel::Pulse1);
+    assert_eq!(ring.len(), emitted, "exactly one pulse 1 entry per sample");
+}
+
+#[test]
+fn known_pulse_register_state_records_expected_levels() {
+    let mut apu = Apu::new();
+    apu.enable_trace();
+    apu.write(0x4015, 0x01, SystemClock(0)); // enable pulse 1
+    // 50% duty, halt, constant volume 15.
+    apu.write(0x4000, 0x9F, SystemClock(0));
+    apu.write(0x4002, 0x40, SystemClock(0));
+    apu.write(0x4003, 0x00, SystemClock(0));
+    // The channel timer keeps its power-up deadline across period writes,
+    // so run past the initial u16::MAX period to hear the new one.
+    for _ in 0..70_000 {
+        apu.tick();
+    }
+    let ring = apu
+        .trace()
+        .expect("enabled trace is readable")
+        .channel(ApuTraceChannel::Pulse1);
+    let (oldest, newest) = ring.slices();
+    let levels: Vec<u8> = oldest.iter().chain(newest).copied().collect();
+    assert!(!levels.is_empty());
+    assert!(
+        levels.iter().all(|&level| level == 0 || level == 15),
+        "constant volume 15 gates to 0 or 15: {levels:?}"
+    );
+    assert!(levels.contains(&15), "the duty sequencer opens: {levels:?}");
+    assert!(levels.contains(&0), "the duty sequencer closes: {levels:?}");
+}
+
+#[test]
+fn trace_ring_wraps_in_order() {
+    let mut ring = TraceRing::new();
+    let pushed = TRACE_CAPACITY as u32 + 10;
+    for i in 0..pushed {
+        ring.push((i % 251) as u8);
+    }
+    let (oldest, newest) = ring.slices();
+    let values: Vec<u8> = oldest.iter().chain(newest).copied().collect();
+    let expected: Vec<u8> = (10..pushed).map(|i| (i % 251) as u8).collect();
+    assert_eq!(values.len(), TRACE_CAPACITY);
+    assert_eq!(values, expected, "oldest first across the wrap");
+}
+
+#[test]
+fn trace_ring_is_chronological_before_it_fills() {
+    let mut ring = TraceRing::new();
+    for value in [3, 7, 11] {
+        ring.push(value);
+    }
+    let (oldest, newest) = ring.slices();
+    assert_eq!(oldest, &[3, 7, 11]);
+    assert!(newest.is_empty());
+}
+
+#[test]
+fn hard_reset_and_state_restore_clear_the_trace_but_soft_reset_keeps_it() {
+    let mut apu = Apu::new();
+    apu.enable_trace();
+    for _ in 0..5_000 {
+        apu.tick();
+    }
+    let state = apu.capture_apu_state();
+    assert!(
+        apu.trace()
+            .is_some_and(|trace| !trace.channel(ApuTraceChannel::Pulse1).is_empty())
+    );
+
+    apu.reset();
+    assert!(
+        apu.trace()
+            .is_some_and(|trace| !trace.channel(ApuTraceChannel::Pulse1).is_empty()),
+        "soft reset keeps the debug history"
+    );
+
+    apu.restore_apu_state(&state);
+    assert!(
+        apu.trace()
+            .is_some_and(|trace| trace.channel(ApuTraceChannel::Pulse1).is_empty()),
+        "save-state restore drops the history"
+    );
+
+    for _ in 0..5_000 {
+        apu.tick();
+    }
+    apu.reset_hard();
+    assert!(
+        apu.trace()
+            .is_some_and(|trace| trace.channel(ApuTraceChannel::Pulse1).is_empty()),
+        "hard reset drops the history"
+    );
+}
