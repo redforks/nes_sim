@@ -136,6 +136,45 @@ fn merge_item(existing: &mut Item, incoming: Item) {
     }
 }
 
+/// Turn every inline table under `table` into a standard table, recursively.
+///
+/// The TOML serializer emits nested structs as inline tables, but a settings
+/// file is meant to be hand-edited: `[input.port1.keyboard]` reads far better
+/// than one long `port1 = { ... }` line. Arrays are left alone.
+fn inline_tables_to_tables(table: &mut Table) {
+    for (_, item) in table.iter_mut() {
+        match item {
+            Item::Value(toml_edit::Value::InlineTable(inline)) => {
+                let mut child = inline.clone().into_table();
+                inline_tables_to_tables(&mut child);
+                *item = Item::Table(child);
+            }
+            Item::Table(child) => inline_tables_to_tables(child),
+            _ => {}
+        }
+    }
+}
+
+/// Remove the leaf at `path` under `table`, then drop every table the removal
+/// left empty on the way back up. `table` itself is never removed: it is the
+/// caller's section root. Returns whether something was removed.
+fn remove_leaf(table: &mut Table, path: &[&str]) -> bool {
+    let Some((key, rest)) = path.split_first() else {
+        return false;
+    };
+    if rest.is_empty() {
+        return table.remove(key).is_some();
+    }
+    let Some(child) = table.get_mut(key).and_then(Item::as_table_mut) else {
+        return false;
+    };
+    let removed = remove_leaf(child, rest);
+    if removed && child.is_empty() {
+        table.remove(key);
+    }
+    removed
+}
+
 impl Store {
     /// A store at an explicit path: the test seam. `None` keeps the config in
     /// memory only.
@@ -240,6 +279,25 @@ impl Store {
         value: &T,
         name: &str,
     ) {
+        self.update_section_removing(section, value, &[], name);
+    }
+
+    /// Merge `value` into the table at `section`, then delete each path in
+    /// `remove` (relative to `section`) that still exists, pruning tables the
+    /// deletions leave empty.
+    ///
+    /// [`Self::update_section`] can only add or overwrite leaves, so a
+    /// settings model that omits cleared entries needs this companion to
+    /// delete the old ones. A removed key loses its comment; unknown keys are
+    /// never touched, so a table that still holds one survives even when all
+    /// its known leaves are gone.
+    pub(crate) fn update_section_removing<T: Serialize + ?Sized>(
+        &self,
+        section: &[&str],
+        value: &T,
+        remove: &[Vec<&str>],
+        name: &str,
+    ) {
         let Some(path) = self.path.as_ref() else {
             return;
         };
@@ -251,16 +309,23 @@ impl Store {
             }
             SettingsDocument::Unusable => return,
         };
-        let incoming = match toml_edit::ser::to_document(value) {
+        let mut incoming = match toml_edit::ser::to_document(value) {
             Ok(document) => document.into_table(),
             Err(error) => {
                 log::warn!("cannot serialize {name}: {error}");
                 return;
             }
         };
-        if incoming.is_empty() {
-            // Nothing to merge: an all-default value must not create a
-            // section (or the file) just to write an empty table.
+        inline_tables_to_tables(&mut incoming);
+        if incoming.is_empty() && remove.is_empty() {
+            // Nothing to merge or remove: an all-default value must not
+            // create a section (or the file) just to write an empty table.
+            return;
+        }
+        if incoming.is_empty() && !matches!(section_item(document.as_item(), section), Ok(Some(_)))
+        {
+            // A pure removal from a section that is not there changes
+            // nothing, and must not create the section on the way.
             return;
         }
         let Some(table) = section_table_mut(document.as_table_mut(), section) else {
@@ -271,6 +336,9 @@ impl Store {
             return;
         };
         merge_table(table, incoming);
+        for path in remove {
+            remove_leaf(table, path);
+        }
 
         let body = document.to_string();
         if body == original {
@@ -560,5 +628,57 @@ mod tests {
             })
         );
         cleanup(&path);
+    }
+
+    #[test]
+    fn removing_a_leaf_keeps_unknown_keys_comments_and_other_sections() {
+        let store = write_store(
+            "remove",
+            "# my settings\n\n[language]\ntag = \"en\" # chosen\nfuture = \"keep\"\n\n[font]\nsize = 12.0\n",
+        );
+
+        Store::at(Some(store.clone())).update_section_removing(
+            &["language"],
+            &Sample::default(),
+            &[vec!["tag"]],
+            "test config",
+        );
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(!body.contains("tag = "), "the cleared leaf is gone: {body}");
+        assert!(body.contains("future = \"keep\""), "{body}");
+        assert!(body.contains("# my settings"), "{body}");
+        assert!(body.contains("size = 12.0"), "{body}");
+        cleanup(&store);
+    }
+
+    #[test]
+    fn removing_the_last_leaf_prunes_the_empty_tables_but_not_their_unknown_keys() {
+        let store = write_store(
+            "prune",
+            "[input.port1.keyboard]\na = \"Z\"\n\n[input.port2.keyboard]\nb = \"X\"\nfuture = \"keep\"\n",
+        );
+
+        Store::at(Some(store.clone())).update_section_removing(
+            &["input"],
+            &Sample::default(),
+            &[
+                vec!["port1", "keyboard", "a"],
+                vec!["port2", "keyboard", "b"],
+            ],
+            "test config",
+        );
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(
+            !body.contains("[input.port1]"),
+            "the empty port is pruned: {body}"
+        );
+        assert!(
+            body.contains("[input.port2.keyboard]"),
+            "a table with an unknown key survives: {body}"
+        );
+        assert!(body.contains("future = \"keep\""), "{body}");
+        cleanup(&store);
     }
 }
