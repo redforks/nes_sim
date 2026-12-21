@@ -135,7 +135,7 @@ where
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => {
-                eprintln!("failed to create window: {error}");
+                log::error!("failed to create window: {error}");
                 event_loop.exit();
                 return;
             }
@@ -148,7 +148,7 @@ where
                 event_loop.set_control_flow(ControlFlow::Poll);
             }
             Err(error) => {
-                eprintln!("{error}");
+                log::error!("{error}");
                 event_loop.exit();
             }
         }

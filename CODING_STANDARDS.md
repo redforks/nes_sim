@@ -59,6 +59,12 @@ matrix. This file holds the judgement calls those checks cannot make.
 - Prefer one canonical document and point at it. Do not restate the same
   contract in two files.
 
+## Logging
+
+- Report through the `log` facade, not `println!`/`eprintln!`. ADR-0045
+  (`docs/adr/0045-logging-facade.md`) is the canonical contract for levels,
+  binary setup and the raw-stderr exceptions.
+
 ## Tests
 
 - Test shared policy once in the module that owns it; test each front end's
