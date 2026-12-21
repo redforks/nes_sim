@@ -473,6 +473,79 @@ struct Capture {
     kind: BindingKind,
 }
 
+/// The config surface that is open, if any. At most one is open at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigWindow {
+    Input,
+}
+
+/// The shared state of a config window.
+///
+/// While a config window is open the emulator pauses and controller edges are
+/// suppressed. Opening or closing drops the armed capture, so the key that
+/// opened the window can never bind a cell.
+#[derive(Debug)]
+struct ConfigWindowState<C> {
+    open: Option<ConfigWindow>,
+    /// The cell waiting for the next key or pad button, if a capture is armed.
+    capture: Option<C>,
+    /// Release edges produced while the window suppressed controller input.
+    /// Replayed on close so a pad that moved or disconnected cannot leave a
+    /// button stuck on the paused machine.
+    pending_pad_releases: Vec<PadEdge>,
+}
+
+impl<C> Default for ConfigWindowState<C> {
+    fn default() -> Self {
+        Self {
+            open: None,
+            capture: None,
+            pending_pad_releases: Vec::new(),
+        }
+    }
+}
+
+impl<C> ConfigWindowState<C> {
+    /// Whether any config window is open: emulation pauses and controller
+    /// input is suppressed while it is.
+    fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// Whether `window` is the one showing.
+    fn is_showing(&self, window: ConfigWindow) -> bool {
+        self.open == Some(window)
+    }
+
+    /// Open `window`, replacing any other config surface and dropping the
+    /// armed capture.
+    fn open(&mut self, window: ConfigWindow) {
+        self.open = Some(window);
+        self.capture = None;
+    }
+
+    /// Close the window and drop the armed capture. Suppressed releases stay
+    /// queued for the caller to replay.
+    fn close(&mut self) {
+        self.open = None;
+        self.capture = None;
+    }
+
+    /// Keep suppressed release edges so closing cannot strand a button.
+    fn suppress(&mut self, edges: impl IntoIterator<Item = PadEdge>) {
+        self.pending_pad_releases.extend(
+            edges
+                .into_iter()
+                .filter(|edge| matches!(edge, PadEdge::Release(..))),
+        );
+    }
+
+    /// Drain the releases suppressed while the window was open.
+    fn take_pending_releases(&mut self) -> Vec<PadEdge> {
+        std::mem::take(&mut self.pending_pad_releases)
+    }
+}
+
 /// The eframe application: menu, load slot, presentation, live audio.
 pub struct NesGuiApp {
     load: LoadState,
@@ -485,18 +558,13 @@ pub struct NesGuiApp {
     pacer: FramePacer,
     /// Per-port keyboard mapping, persisted beside the Recent ROMs list.
     input: InputConfig,
-    /// Config > Input... is showing; emulation pauses and input is suppressed.
-    input_window_open: bool,
-    /// The cell waiting for the next key or pad button, if a capture is armed.
-    capture: Option<Capture>,
+    /// The open config surface, its armed capture, and the releases it
+    /// suppressed. Emulation pauses and input is suppressed while it is open.
+    config: ConfigWindowState<Capture>,
     /// Why the last capture was refused, shown beside its cell.
     capture_notice: Option<(BindingTarget, String)>,
     /// Why the last Pad Pin change was refused, shown under that port.
     pin_notice: Option<(PadPort, String)>,
-    /// Release edges produced while the Input window suppressed controller
-    /// input. Replayed on close so a pad that moved or disconnected cannot
-    /// leave a button stuck on the paused machine.
-    pending_pad_releases: Vec<PadEdge>,
     /// Latched Turbo A/B state and the combined A/B resolver.
     turbo: TurboState,
     /// Physical pads on the two controller ports; `None` when gilrs cannot
@@ -521,11 +589,9 @@ impl NesGuiApp {
             audio: GuiAudio::new(),
             pacer: FramePacer::new(Instant::now()),
             input: InputConfig::load(),
-            input_window_open: false,
-            capture: None,
+            config: ConfigWindowState::default(),
             capture_notice: None,
             pin_notice: None,
-            pending_pad_releases: Vec::new(),
             turbo: TurboState::default(),
             gamepads,
             gamepad_error,
@@ -658,8 +724,7 @@ impl NesGuiApp {
 
                 ui.menu_button("Config", |ui| {
                     if ui.button("Input...").clicked() {
-                        self.input_window_open = true;
-                        self.capture = None;
+                        self.config.open(ConfigWindow::Input);
                         self.capture_notice = None;
                         ui.close();
                     }
@@ -688,7 +753,7 @@ impl NesGuiApp {
     /// A gamepad capture only reacts to `Escape`; other keys belong to the
     /// keyboard cell.
     fn handle_key_capture(&mut self, ui: &Ui) {
-        let Some(capture) = self.capture else {
+        let Some(capture) = self.config.capture else {
             return;
         };
         let Some(key) = ui.input(|state| captured_key(&state.events)) else {
@@ -697,7 +762,7 @@ impl NesGuiApp {
         match capture.kind {
             BindingKind::Keyboard => match self.input.capture_key(capture.target, key) {
                 CaptureResult::Assigned | CaptureResult::Cancelled => {
-                    self.capture = None;
+                    self.config.capture = None;
                     self.capture_notice = None;
                 }
                 CaptureResult::Conflict(owner) => {
@@ -714,7 +779,7 @@ impl NesGuiApp {
             },
             BindingKind::Gamepad => {
                 if key == egui::Key::Escape {
-                    self.capture = None;
+                    self.config.capture = None;
                     self.capture_notice = None;
                 }
             }
@@ -725,7 +790,7 @@ impl NesGuiApp {
     /// capture. A conflict is refused per port and names the owning NES
     /// button.
     fn handle_gamepad_capture(&mut self, pad_button: gilrs::Button) {
-        let Some(capture) = self.capture else {
+        let Some(capture) = self.config.capture else {
             return;
         };
         if capture.kind != BindingKind::Gamepad {
@@ -733,7 +798,7 @@ impl NesGuiApp {
         }
         match self.input.capture_gamepad(capture.target, pad_button) {
             CaptureResult::Assigned | CaptureResult::Cancelled => {
-                self.capture = None;
+                self.config.capture = None;
                 self.capture_notice = None;
             }
             CaptureResult::Conflict(owner) => {
@@ -754,7 +819,7 @@ impl NesGuiApp {
     /// NES button. Each port section names its connected pad and each row has
     /// a keyboard and a gamepad cell.
     fn show_input_window(&mut self, ui: &mut Ui) {
-        let mut open = self.input_window_open;
+        let mut open = self.config.is_showing(ConfigWindow::Input);
         let mut close_requested = false;
         let pad_names = self
             .gamepads
@@ -807,7 +872,7 @@ impl NesGuiApp {
                 ui.horizontal(|ui| {
                     if ui.button("Reset Defaults").clicked() {
                         self.input.reset_defaults();
-                        self.capture = None;
+                        self.config.capture = None;
                         self.capture_notice = None;
                         self.pin_notice = None;
                     }
@@ -819,7 +884,9 @@ impl NesGuiApp {
         if close_requested {
             open = false;
         }
-        self.input_window_open = open;
+        if !open {
+            self.config.close();
+        }
     }
 
     /// The Pad Pin dropdown for one controller: Automatic, every connected
@@ -923,7 +990,7 @@ impl NesGuiApp {
         kind: BindingKind,
         pad_names: &[Option<String>; PadPort::ALL.len()],
     ) {
-        let armed = self.capture == Some(Capture { target, kind });
+        let armed = self.config.capture == Some(Capture { target, kind });
         let has_pad = pad_names[target.port.index()].is_some();
         let bound = match (kind, target.turbo) {
             (BindingKind::Keyboard, false) => self
@@ -954,7 +1021,7 @@ impl NesGuiApp {
             _ => bound.unwrap_or_else(|| "Unbound".to_owned()),
         };
         if ui.selectable_label(armed, cell).clicked() {
-            self.capture = Some(Capture { target, kind });
+            self.config.capture = Some(Capture { target, kind });
             self.capture_notice = None;
         }
         if ui.small_button("Clear").clicked() {
@@ -973,7 +1040,7 @@ impl NesGuiApp {
                 }
             }
             if armed {
-                self.capture = None;
+                self.config.capture = None;
             }
             self.capture_notice = None;
         }
@@ -982,19 +1049,20 @@ impl NesGuiApp {
 
 impl App for NesGuiApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        // Capture only feeds from a pass that started with the window open:
-        // the click/key that opened it must not also arm or bind a cell.
-        let input_was_open = self.input_window_open;
+        // Capture only feeds from a pass that started with a config window
+        // open: the click/key that opened it must not also arm or bind a cell.
+        let config_was_open = self.config.is_open();
         self.show_menu(ui);
 
-        if input_was_open {
+        if config_was_open {
             self.handle_key_capture(ui);
         }
 
-        // Opening the window clears every Turbo latch. Forward the release
-        // now: pending releases are replayed through the resolver, which would
-        // swallow it (the resolver already recorded the button as up).
-        if !input_was_open && self.input_window_open {
+        // Opening a config window clears every Turbo latch. Forward the
+        // release now: pending releases are replayed through the resolver,
+        // which would swallow it (the resolver already recorded the button as
+        // up).
+        if !config_was_open && self.config.is_open() {
             let releases = self.turbo.clear_all();
             self.load.forward_pad_edges(releases);
         }
@@ -1006,43 +1074,40 @@ impl App for NesGuiApp {
             self.load.forward_pad_edges(releases);
         }
 
-        // Poll pads once per pass while a machine is loaded or the input
+        // Poll pads once per pass while a machine is loaded or a config
         // window is open (capture needs fresh pad state). Held-state diffing,
         // hotplug and disconnect releases all happen in the adapter; while the
         // window is open its edges are generated but suppressed with all other
         // emulator input.
         let capturing_pad = self
+            .config
             .capture
             .is_some_and(|capture| capture.kind == BindingKind::Gamepad);
         let mut pad_edges = Vec::new();
         let mut turbo_edges = Vec::new();
-        if (self.input_window_open || matches!(self.load, LoadState::Running { .. }))
+        if (self.config.is_open() || matches!(self.load, LoadState::Running { .. }))
             && let Some(gamepads) = &mut self.gamepads
         {
             let poll = gamepads.poll(&self.input, capturing_pad);
             pad_edges = poll.edges;
             turbo_edges = poll.turbo;
             if capturing_pad
-                && let Some(target) = self.capture.map(|capture| capture.target)
+                && let Some(target) = self.config.capture.map(|capture| capture.target)
                 && let Some(button) = captured_pad_button(target, poll.presses)
             {
                 self.handle_gamepad_capture(button);
             }
         }
 
-        if self.input_window_open {
+        if self.config.is_showing(ConfigWindow::Input) {
             self.show_input_window(ui);
         }
 
-        let input_open = self.input_window_open;
-        if input_open {
+        let config_open = self.config.is_open();
+        if config_open {
             // Suppressed input still changes pad held state. Keep the release
             // edges so closing the window cannot strand a pressed button.
-            self.pending_pad_releases.extend(
-                pad_edges
-                    .into_iter()
-                    .filter(|edge| matches!(edge, PadEdge::Release(..))),
-            );
+            self.config.suppress(pad_edges);
             for edge in turbo_edges {
                 if let TurboEdge::Cancel(port) = edge {
                     let releases = self.turbo.clear_port(port);
@@ -1052,11 +1117,11 @@ impl App for NesGuiApp {
             // Continuous repaint keeps a gamepad/key capture responsive.
             ui.ctx().request_repaint();
         } else {
-            if input_was_open {
+            if config_was_open {
                 // Closing resumes: re-arm pacing so the paused span is not
                 // replayed as a catch-up burst, and drop the capture state.
                 self.pacer = FramePacer::new(Instant::now());
-                self.capture = None;
+                self.config.close();
                 self.capture_notice = None;
                 self.pin_notice = None;
                 if let Some(gamepads) = &mut self.gamepads {
@@ -1068,7 +1133,7 @@ impl App for NesGuiApp {
 
             let key_input = key_input(ui, &self.input);
             let mut immediate = Vec::new();
-            let pending = std::mem::take(&mut self.pending_pad_releases);
+            let pending = self.config.take_pending_releases();
             self.feed_edges(pending, &mut immediate);
             self.feed_edges(pad_edges, &mut immediate);
             for edge in turbo_edges {
@@ -1110,7 +1175,7 @@ impl App for NesGuiApp {
 
         self.show_frame(ui);
 
-        if self.load.wants_repaint() && !self.input_window_open {
+        if self.load.wants_repaint() && !self.config.is_open() {
             ui.ctx()
                 .request_repaint_after(self.pacer.time_until_next(Instant::now()));
         }
@@ -1706,5 +1771,57 @@ mod tests {
         // The deadline resynced to the stall, so the next pass runs one frame.
         assert_eq!(pacer.steps(stalled), 1);
         assert!(pacer.time_until_next(stalled) <= FRAME_DURATION);
+    }
+
+    #[test]
+    fn opening_a_config_window_marks_it_open_and_drops_the_capture() {
+        let mut config = ConfigWindowState::<u8> {
+            capture: Some(7),
+            ..ConfigWindowState::default()
+        };
+
+        config.open(ConfigWindow::Input);
+
+        assert!(config.is_open());
+        assert!(config.is_showing(ConfigWindow::Input));
+        assert_eq!(
+            config.capture, None,
+            "the key that opened the window cannot bind a cell"
+        );
+    }
+
+    #[test]
+    fn closing_returns_the_releases_suppressed_while_open() {
+        let mut config = ConfigWindowState::<u8>::default();
+        config.open(ConfigWindow::Input);
+        config.suppress([
+            PadEdge::Press(PadPort::A, Button::A),
+            PadEdge::Release(PadPort::A, Button::A),
+        ]);
+
+        config.close();
+
+        assert!(!config.is_open());
+        assert_eq!(
+            config.take_pending_releases(),
+            vec![PadEdge::Release(PadPort::A, Button::A)],
+            "only releases are replayed; a suppressed press never reached the machine"
+        );
+        assert!(
+            config.take_pending_releases().is_empty(),
+            "draining is one-shot"
+        );
+    }
+
+    #[test]
+    fn closing_drops_the_armed_capture() {
+        let mut config = ConfigWindowState::<u8> {
+            capture: Some(7),
+            ..ConfigWindowState::default()
+        };
+
+        config.close();
+
+        assert_eq!(config.capture, None);
     }
 }
