@@ -9,6 +9,7 @@ mod gamepad;
 mod hotkeys;
 mod input;
 mod recent;
+mod routing;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -26,7 +27,8 @@ use nes_core::{
 
 use gamepad::{ConnectedPad, Gamepads};
 use hotkeys::{
-    HotkeyCaptureResult, HotkeyCommand, HotkeyEffect, HotkeysConfig, captured_hotkey, dispatch,
+    Hotkey, HotkeyCaptureResult, HotkeyCommand, HotkeyEffect, HotkeyModifiers, HotkeysConfig,
+    captured_hotkey, dispatch,
 };
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadStatus,
@@ -34,6 +36,12 @@ use input::{
     gamepad_button_name, pad_status, turbo_index,
 };
 use recent::RecentRoms;
+use routing::HeldKeys;
+
+/// Shown in both config windows: the ownership rule a key collision follows.
+const PRECEDENCE_BANNER: &str = "Controller Bindings win for unmodified keys; \
+keys with Ctrl, Alt, Shift or Cmd are reserved for hotkeys and are not sent to \
+the controller.";
 
 /// Width of the NES visible frame in pixels.
 const FRAME_WIDTH: usize = 256;
@@ -439,41 +447,6 @@ fn pad_label(name: &str, uuid: PadUuid) -> String {
     }
 }
 
-/// This pass's keyboard controller edges and Turbo toggles.
-struct KeyInput {
-    edges: Vec<PadEdge>,
-    turbo: Vec<(PadPort, Button)>,
-}
-
-/// Collect this pass's controller edges from egui's key events, translated
-/// through the active per-port mapping, plus fresh Turbo trigger presses.
-fn key_input(ui: &Ui, input: &InputConfig) -> KeyInput {
-    ui.input(|state| {
-        let mut edges = Vec::new();
-        let mut turbo = Vec::new();
-        for event in &state.events {
-            let egui::Event::Key {
-                key,
-                pressed,
-                repeat,
-                ..
-            } = event
-            else {
-                continue;
-            };
-            edges.extend(input.keyboard_edges(*key, *pressed, *repeat));
-            if *pressed && !*repeat {
-                for port in PadPort::ALL {
-                    if let Some(button) = input.turbo_keyboard_button(port, *key) {
-                        turbo.push((port, button));
-                    }
-                }
-            }
-        }
-        KeyInput { edges, turbo }
-    })
-}
-
 /// Which kind of binding a capture is waiting for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BindingKind {
@@ -594,6 +567,9 @@ pub struct NesGuiApp {
     pin_notice: Option<(PadPort, String)>,
     /// Latched Turbo A/B state and the combined A/B resolver.
     turbo: TurboState,
+    /// Keys whose press reached the controller; a release only reaches it
+    /// for one of these.
+    held_keys: HeldKeys,
     /// Physical pads on the two controller ports; `None` when gilrs cannot
     /// initialize, which leaves keyboard input working.
     gamepads: Option<Gamepads>,
@@ -622,6 +598,7 @@ impl NesGuiApp {
             hotkey_notice: None,
             pin_notice: None,
             turbo: TurboState::default(),
+            held_keys: HeldKeys::default(),
             gamepads,
             gamepad_error,
         }
@@ -645,6 +622,7 @@ impl NesGuiApp {
             // release edge has no one to reach and the whole resolver resets.
             // The pacing gap since the last frame is not replayed either.
             self.turbo = TurboState::default();
+            self.held_keys = HeldKeys::default();
             self.pacer = FramePacer::new(Instant::now());
         }
     }
@@ -718,8 +696,17 @@ impl NesGuiApp {
         let suppressed = self.config.is_open() || self.config.capture.is_some();
         let running = matches!(&self.load, LoadState::Running { .. });
         let muted = self.audio.is_muted();
-        let effect =
-            ui.input(|state| dispatch(&self.hotkeys, &state.events, suppressed, running, muted));
+        let input = &self.input;
+        let effect = ui.input(|state| {
+            dispatch(
+                &self.hotkeys,
+                &state.events,
+                suppressed,
+                running,
+                muted,
+                |key| input.keyboard_owner(key).is_some(),
+            )
+        });
         match effect {
             Some(HotkeyEffect::SetMuted(muted)) => self.audio.set_muted(muted),
             Some(HotkeyEffect::HardReset) => self.load.apply_reset(ResetKind::Hard),
@@ -842,23 +829,29 @@ impl NesGuiApp {
                     return;
                 };
                 match capture.kind {
-                    BindingKind::Keyboard => match self.input.capture_key(capture.target, key) {
-                        CaptureResult::Assigned | CaptureResult::Cancelled => {
-                            self.config.capture = None;
-                            self.capture_notice = None;
+                    BindingKind::Keyboard => {
+                        if let Some(message) = controller_capture_conflict(&self.hotkeys, key) {
+                            self.capture_notice = Some((capture.target, message));
+                            return;
                         }
-                        CaptureResult::Conflict(owner) => {
-                            self.capture_notice = Some((
-                                capture.target,
-                                format!(
-                                    "{} is already bound to Controller {} {}.",
-                                    key.name(),
-                                    owner.port.number(),
-                                    owner.label()
-                                ),
-                            ));
+                        match self.input.capture_key(capture.target, key) {
+                            CaptureResult::Assigned | CaptureResult::Cancelled => {
+                                self.config.capture = None;
+                                self.capture_notice = None;
+                            }
+                            CaptureResult::Conflict(owner) => {
+                                self.capture_notice = Some((
+                                    capture.target,
+                                    format!(
+                                        "{} is already bound to Controller {} {}.",
+                                        key.name(),
+                                        owner.port.number(),
+                                        owner.label()
+                                    ),
+                                ));
+                            }
                         }
-                    },
+                    }
                     BindingKind::Gamepad => {
                         if key == egui::Key::Escape {
                             self.config.capture = None;
@@ -872,18 +865,23 @@ impl NesGuiApp {
                 else {
                     return;
                 };
+                let is_mac = ui.ctx().os().is_mac();
+                if let Some(message) = hotkey_capture_conflict(&self.input, key, modifiers, is_mac)
+                {
+                    self.hotkey_notice = Some((command, message));
+                    return;
+                }
                 match self.hotkeys.capture(command, key, modifiers) {
                     HotkeyCaptureResult::Assigned | HotkeyCaptureResult::Cancelled => {
                         self.config.capture = None;
                         self.hotkey_notice = None;
                     }
                     HotkeyCaptureResult::Conflict(owner) => {
-                        let is_mac = ui.ctx().os().is_mac();
                         self.hotkey_notice = Some((
                             command,
                             format!(
                                 "{} is already bound to {}.",
-                                hotkeys::Hotkey::new(key, modifiers).format(is_mac),
+                                Hotkey::new(key, modifiers).format(is_mac),
                                 owner.label()
                             ),
                         ));
@@ -964,6 +962,8 @@ impl NesGuiApp {
             .collapsible(false)
             .resizable(false)
             .show(ui.ctx(), |ui| {
+                ui.label(PRECEDENCE_BANNER);
+                ui.separator();
                 for port in PadPort::ALL {
                     ui.heading(format!("Controller {}", port.number()));
                     let pinned_name = self.input.pin(port).map(|pin| pin.name.clone());
@@ -1028,6 +1028,8 @@ impl NesGuiApp {
             .collapsible(false)
             .resizable(false)
             .show(ui.ctx(), |ui| {
+                ui.label(PRECEDENCE_BANNER);
+                ui.separator();
                 for command in HotkeyCommand::ALL {
                     ui.horizontal(|ui| {
                         ui.add_sized([96.0, 20.0], egui::Label::new(command.label()));
@@ -1236,6 +1238,40 @@ impl NesGuiApp {
     }
 }
 
+/// Why a controller key capture is refused: an unmodified hotkey already owns
+/// the key. Modified hotkeys may share the base key with a controller Binding.
+fn controller_capture_conflict(hotkeys: &HotkeysConfig, key: egui::Key) -> Option<String> {
+    hotkeys.unmodified_owner(key).map(|owner| {
+        format!(
+            "{} is already bound to the {} hotkey.",
+            key.name(),
+            owner.label()
+        )
+    })
+}
+
+/// Why a hotkey capture is refused: an unmodified hotkey would collide with a
+/// controller Binding (normal or Turbo, either port). A modified hotkey is
+/// reserved for hotkeys and may share the base key.
+fn hotkey_capture_conflict(
+    input: &InputConfig,
+    key: egui::Key,
+    modifiers: HotkeyModifiers,
+    is_mac: bool,
+) -> Option<String> {
+    if modifiers.is_modified() {
+        return None;
+    }
+    input.keyboard_owner(key).map(|owner| {
+        format!(
+            "{} is already bound to Controller {} {}.",
+            Hotkey::new(key, modifiers).format(is_mac),
+            owner.port.number(),
+            owner.label()
+        )
+    })
+}
+
 impl App for NesGuiApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         // Capture only feeds from a pass that started with a config window
@@ -1249,20 +1285,28 @@ impl App for NesGuiApp {
             self.handle_hotkeys(ui);
         }
 
-        // Opening a config window clears every Turbo latch. Forward the
-        // release now: pending releases are replayed through the resolver,
-        // which would swallow it (the resolver already recorded the button as
-        // up).
+        // Opening a config window clears every Turbo latch and ends every
+        // keyboard hold: the releases are trusted now because no later event
+        // will deliver them while the window swallows input. Feed them through
+        // the resolver first so a Turbo count drops before its latch clears.
         if !config_was_open && self.config.is_open() {
-            let releases = self.turbo.clear_all();
-            self.load.forward_pad_edges(releases);
+            let mut immediate = Vec::new();
+            let releases = self.held_keys.release_all(&self.input);
+            self.feed_edges(releases, &mut immediate);
+            immediate.extend(self.turbo.clear_all());
+            self.load.forward_pad_edges(immediate);
         }
 
         // A window that lost focus may never deliver the key/pad releases
-        // behind a latch; drop them rather than fire unseen.
-        if !ui.ctx().input(|state| state.focused) && self.turbo.any_active() {
-            let releases = self.turbo.clear_all();
-            self.load.forward_pad_edges(releases);
+        // behind a hold or latch; drop them rather than fire unseen.
+        if !ui.ctx().input(|state| state.focused)
+            && (self.turbo.any_active() || self.held_keys.any_held())
+        {
+            let mut immediate = Vec::new();
+            let releases = self.held_keys.release_all(&self.input);
+            self.feed_edges(releases, &mut immediate);
+            immediate.extend(self.turbo.clear_all());
+            self.load.forward_pad_edges(immediate);
         }
 
         // Poll pads once per pass while a machine is loaded or a config
@@ -1328,7 +1372,8 @@ impl App for NesGuiApp {
                 self.load.forward_pad_edges(releases);
             }
 
-            let key_input = key_input(ui, &self.input);
+            let key_input =
+                ui.input(|state| self.held_keys.route(&state.events, &self.input, false));
             let mut immediate = Vec::new();
             let pending = self.config.take_pending_releases();
             self.feed_edges(pending, &mut immediate);
@@ -2018,6 +2063,52 @@ mod tests {
         assert!(
             config.take_pending_releases().is_empty(),
             "draining is one-shot"
+        );
+    }
+
+    #[test]
+    fn an_unmodified_hotkey_refuses_a_controller_capture() {
+        let hotkeys = HotkeysConfig::default();
+
+        assert_eq!(
+            controller_capture_conflict(&hotkeys, Key::M),
+            Some("M is already bound to the Mute hotkey.".to_owned())
+        );
+        assert_eq!(
+            controller_capture_conflict(&hotkeys, Key::Q),
+            None,
+            "Ctrl+Q is modified and may share the base key"
+        );
+        assert_eq!(controller_capture_conflict(&hotkeys, Key::S), None);
+    }
+
+    #[test]
+    fn a_controller_binding_refuses_an_unmodified_hotkey_capture() {
+        let input = InputConfig::default();
+
+        assert_eq!(
+            hotkey_capture_conflict(&input, Key::Z, HotkeyModifiers::NONE, false),
+            Some("Z is already bound to Controller 1 A.".to_owned())
+        );
+        assert_eq!(
+            hotkey_capture_conflict(&input, Key::Z, HotkeyModifiers::CTRL, false),
+            None,
+            "a modified hotkey may share the base key"
+        );
+        assert_eq!(
+            hotkey_capture_conflict(&input, Key::S, HotkeyModifiers::NONE, false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_turbo_keyboard_cell_also_refuses_an_unmodified_hotkey_capture() {
+        let mut input = InputConfig::default();
+        input.set_turbo_keyboard(PadPort::A, Button::A, Some(Key::T));
+
+        assert_eq!(
+            hotkey_capture_conflict(&input, Key::T, HotkeyModifiers::NONE, false),
+            Some("T is already bound to Controller 1 Turbo A.".to_owned())
         );
     }
 

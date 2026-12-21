@@ -109,6 +109,12 @@ impl HotkeyModifiers {
         ..Self::NONE
     };
 
+    /// Whether any raw modifier is held. A modified key is reserved for
+    /// hotkeys and never reaches the controller.
+    pub(crate) fn is_modified(self) -> bool {
+        self != Self::NONE
+    }
+
     /// Keep only egui's raw Ctrl/Alt/Shift/Mac Cmd flags. The derived
     /// `command` flag is deliberately dropped: it is a platform convenience,
     /// not part of a binding.
@@ -235,6 +241,7 @@ pub(crate) fn dispatch(
     suppressed: bool,
     running: bool,
     muted: bool,
+    controller_owns: impl Fn(Key) -> bool,
 ) -> Option<HotkeyEffect> {
     if suppressed {
         return None;
@@ -250,7 +257,13 @@ pub(crate) fn dispatch(
         else {
             return None;
         };
-        let command = config.command(*key, HotkeyModifiers::from_egui(*modifiers))?;
+        let modifiers = HotkeyModifiers::from_egui(*modifiers);
+        // An unmodified key a controller Binding owns belongs to the
+        // controller; a modified key is reserved for hotkeys.
+        if !modifiers.is_modified() && controller_owns(*key) {
+            return None;
+        }
+        let command = config.command(*key, modifiers)?;
         effect(command, running, muted)
     })
 }
@@ -400,6 +413,13 @@ impl HotkeysConfig {
     /// The command already bound to exactly `hotkey`, if any.
     pub(crate) fn owner(&self, hotkey: Hotkey) -> Option<HotkeyCommand> {
         self.command(hotkey.key, hotkey.modifiers)
+    }
+
+    /// The command bound to `key` with no modifiers, if any. Such a hotkey
+    /// shares its key with controller capture: the controller wins routing,
+    /// so a capture must refuse to create the collision in either direction.
+    pub(crate) fn unmodified_owner(&self, key: Key) -> Option<HotkeyCommand> {
+        self.command(key, HotkeyModifiers::NONE)
     }
 
     /// Resolve one captured key: `Escape` cancels, a combination owned by
@@ -1022,7 +1042,7 @@ mod tests {
         let press = key_event(Key::M, HotkeyModifiers::NONE, false);
 
         assert_eq!(
-            dispatch(&config, &[press], false, false, false),
+            dispatch(&config, &[press], false, false, false, |_| false),
             Some(HotkeyEffect::SetMuted(true))
         );
     }
@@ -1032,7 +1052,10 @@ mod tests {
         let config = HotkeysConfig::default();
         let repeat = key_event(Key::M, HotkeyModifiers::NONE, true);
 
-        assert_eq!(dispatch(&config, &[repeat], false, false, false), None);
+        assert_eq!(
+            dispatch(&config, &[repeat], false, false, false, |_| false),
+            None
+        );
     }
 
     #[test]
@@ -1040,7 +1063,10 @@ mod tests {
         let config = HotkeysConfig::default();
         let press = key_event(Key::M, HotkeyModifiers::NONE, false);
 
-        assert_eq!(dispatch(&config, &[press], true, false, false), None);
+        assert_eq!(
+            dispatch(&config, &[press], true, false, false, |_| false),
+            None
+        );
     }
 
     #[test]
@@ -1056,7 +1082,7 @@ mod tests {
         );
 
         assert_eq!(
-            dispatch(&config, &[ctrl_shift_h], false, true, false),
+            dispatch(&config, &[ctrl_shift_h], false, true, false, |_| false),
             None,
             "Ctrl+Shift+H must not fire the Ctrl+H hard reset"
         );
@@ -1069,9 +1095,115 @@ mod tests {
         let press = key_event(Key::M, HotkeyModifiers::NONE, false);
 
         assert_eq!(
-            dispatch(&config, &[repeat, press], false, false, false),
+            dispatch(&config, &[repeat, press], false, false, false, |_| false),
             Some(HotkeyEffect::SetMuted(true)),
             "only the non-repeat press counts"
         );
+    }
+
+    #[test]
+    fn dispatch_modified_press_fires_only_an_exact_hotkey() {
+        let config = HotkeysConfig::default();
+        let ctrl_m = key_event(Key::M, HotkeyModifiers::CTRL, false);
+        let ctrl_q = key_event(Key::Q, HotkeyModifiers::CTRL, false);
+
+        assert_eq!(
+            dispatch(&config, &[ctrl_m], false, false, false, |_| false),
+            None,
+            "Ctrl+M matches no default hotkey"
+        );
+        assert_eq!(
+            dispatch(&config, &[ctrl_q], false, false, false, |_| false),
+            Some(HotkeyEffect::Exit)
+        );
+    }
+
+    #[test]
+    fn shift_counts_as_a_modifier_for_exact_matching() {
+        let config = HotkeysConfig::default();
+        let shift_m = key_event(
+            Key::M,
+            HotkeyModifiers {
+                shift: true,
+                ..HotkeyModifiers::NONE
+            },
+            false,
+        );
+
+        assert_eq!(
+            dispatch(&config, &[shift_m], false, false, false, |_| false),
+            None,
+            "Shift+M must not fire the unmodified Mute"
+        );
+    }
+
+    #[test]
+    fn an_unmodified_hotkey_fires_when_no_controller_owns_the_key() {
+        let config = HotkeysConfig::default();
+        let press = key_event(Key::M, HotkeyModifiers::NONE, false);
+
+        assert_eq!(
+            dispatch(&config, &[press], false, false, false, |_| false),
+            Some(HotkeyEffect::SetMuted(true))
+        );
+    }
+
+    #[test]
+    fn controller_ownership_blocks_only_unmodified_hotkeys() {
+        let mut config = HotkeysConfig::default();
+        config.set(
+            HotkeyCommand::Mute,
+            Some(Hotkey::new(Key::S, HotkeyModifiers::NONE)),
+        );
+        config.set(
+            HotkeyCommand::Exit,
+            Some(Hotkey::new(Key::S, HotkeyModifiers::CTRL)),
+        );
+        let plain_s = key_event(Key::S, HotkeyModifiers::NONE, false);
+        let ctrl_s = key_event(Key::S, HotkeyModifiers::CTRL, false);
+        let owns_s = |key: Key| key == Key::S;
+
+        assert_eq!(
+            dispatch(&config, &[plain_s], false, false, false, owns_s),
+            None,
+            "the controller wins an unmodified key"
+        );
+        assert_eq!(
+            dispatch(&config, &[ctrl_s], false, false, false, owns_s),
+            Some(HotkeyEffect::Exit),
+            "a modified key bypasses the controller"
+        );
+    }
+
+    #[test]
+    fn reset_hotkeys_respect_running_state() {
+        let config = HotkeysConfig::default();
+        let ctrl_h = key_event(Key::H, HotkeyModifiers::CTRL, false);
+
+        assert_eq!(
+            dispatch(
+                &config,
+                std::slice::from_ref(&ctrl_h),
+                false,
+                false,
+                false,
+                |_| false
+            ),
+            None,
+            "no running machine, no reset"
+        );
+        assert_eq!(
+            dispatch(&config, &[ctrl_h], false, true, false, |_| false),
+            Some(HotkeyEffect::HardReset)
+        );
+    }
+
+    #[test]
+    fn an_unmodified_hotkey_owner_is_found_for_capture_conflicts() {
+        let config = HotkeysConfig::default();
+
+        assert_eq!(config.unmodified_owner(Key::M), Some(HotkeyCommand::Mute));
+        assert_eq!(config.unmodified_owner(Key::Q), None, "Ctrl+Q is modified");
+        assert_eq!(config.unmodified_owner(Key::S), None);
     }
 }
