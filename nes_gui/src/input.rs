@@ -14,6 +14,8 @@ use eframe::egui::Key;
 use nes_core::nes::controller::Button;
 use serde::{Deserialize, Serialize};
 
+use crate::config::{self, Store, Versioned};
+
 /// Schema version written by this build. Older files (versions 1 and 2) are
 /// migrated on load; any other version is treated as unreadable and replaced
 /// by defaults.
@@ -435,12 +437,12 @@ impl PortProfile {
 
 /// The versioned input mapping as persisted: a version and two port
 /// profiles. `store` is where mutations write; it is not part of the file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct InputConfig {
     pub(crate) version: u32,
     pub(crate) ports: [PortProfile; 2],
     #[serde(skip)]
-    store: Option<PathBuf>,
+    store: Store,
 }
 
 impl Default for InputConfig {
@@ -448,25 +450,15 @@ impl Default for InputConfig {
         Self {
             version: INPUT_CONFIG_VERSION,
             ports: [PortProfile::player_one(), PortProfile::default()],
-            store: None,
+            store: Store::default(),
         }
     }
 }
 
-/// Two configs are equal when their persisted contents are: the store path
-/// is where they live, not what they mean.
-impl PartialEq for InputConfig {
-    fn eq(&self, other: &Self) -> bool {
-        self.version == other.version && self.ports == other.ports
-    }
-}
-
-impl Eq for InputConfig {}
-
 impl InputConfig {
     /// Load `input.json` from the app config dir, falling back to defaults.
     pub(crate) fn load() -> Self {
-        Self::load_from(config_dir().map(|dir| dir.join(INPUT_CONFIG_FILE)))
+        Self::load_from(config::config_dir().map(|dir| dir.join(INPUT_CONFIG_FILE)))
     }
 
     /// The test seam behind [`Self::load`].
@@ -475,84 +467,51 @@ impl InputConfig {
     /// defaults with a logged warning; a single bad binding only unbinds
     /// that slot. The store is kept so the next mutation repairs the file.
     fn load_from(store: Option<PathBuf>) -> Self {
-        let Some(path) = store else {
-            return Self::default();
+        let store = Store::at(store);
+        let Some(body) = store.read("input config") else {
+            return Self {
+                store,
+                ..Self::default()
+            };
         };
-        let body = match std::fs::read_to_string(&path) {
-            Ok(body) => body,
-            Err(error) => {
-                log::warn!(
-                    "cannot read input config {} ({error}); using defaults",
-                    path.display()
-                );
-                return Self::defaults_at(path);
-            }
-        };
-        Self::from_json(&body, path)
+        Self::from_json(&body, store)
     }
 
     /// Parse a persisted config, degrading to defaults on any failure.
-    fn from_json(body: &str, store: PathBuf) -> Self {
-        match serde_json::from_str::<VersionProbe>(body) {
-            Ok(probe) if probe.version == INPUT_CONFIG_VERSION => {
-                match serde_json::from_str::<Self>(body) {
-                    Ok(mut config) => {
-                        config.store = Some(store);
-                        config.sanitize();
-                        config
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "cannot parse input config {} ({error}); using defaults",
-                            store.display()
-                        );
-                        Self::defaults_at(store)
-                    }
-                }
+    fn from_json(body: &str, store: Store) -> Self {
+        match store.parse_versioned::<Self>(body, "input config", INPUT_CONFIG_VERSION) {
+            Versioned::Current(mut config) => {
+                config.store = store;
+                config.sanitize();
+                config
             }
-            Ok(probe) if probe.version >= 1 && probe.version < INPUT_CONFIG_VERSION => {
+            Versioned::Older => {
                 // Older files keep every field they share with the current
                 // shape; missing fields (Pad Pins in version 1, Turbo in
                 // version 2) take their serde defaults.
                 match serde_json::from_str::<Self>(body) {
                     Ok(mut config) => {
                         config.version = INPUT_CONFIG_VERSION;
-                        config.store = Some(store);
+                        config.store = store;
                         config.sanitize();
                         config
                     }
                     Err(error) => {
                         log::warn!(
                             "cannot migrate input config {} ({error}); using defaults",
-                            store.display()
+                            store.path().display()
                         );
-                        Self::defaults_at(store)
+                        Self {
+                            store,
+                            ..Self::default()
+                        }
                     }
                 }
             }
-            Ok(probe) => {
-                log::warn!(
-                    "unsupported input config version {} in {}; using defaults",
-                    probe.version,
-                    store.display()
-                );
-                Self::defaults_at(store)
-            }
-            Err(error) => {
-                log::warn!(
-                    "cannot parse input config {} ({error}); using defaults",
-                    store.display()
-                );
-                Self::defaults_at(store)
-            }
-        }
-    }
-
-    /// Defaults that still know where to persist the next mutation.
-    fn defaults_at(store: PathBuf) -> Self {
-        Self {
-            store: Some(store),
-            ..Self::default()
+            Versioned::Unusable => Self {
+                store,
+                ..Self::default()
+            },
         }
     }
 
@@ -935,43 +894,8 @@ impl InputConfig {
     /// Write the mapping back. Failures are logged, not surfaced: the
     /// in-memory mapping still applies for this session.
     pub(crate) fn save(&self) {
-        let Some(store) = &self.store else {
-            return;
-        };
-        if let Some(parent) = store.parent()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
-            log::warn!(
-                "cannot create input config dir {}: {error}",
-                parent.display()
-            );
-            return;
-        }
-        let body = match serde_json::to_string_pretty(self) {
-            Ok(body) => body,
-            Err(error) => {
-                log::warn!("cannot serialize input config: {error}");
-                return;
-            }
-        };
-        if let Err(error) = std::fs::write(store, body) {
-            log::warn!("cannot write input config {}: {error}", store.display());
-        }
+        self.store.write(self, "input config");
     }
-}
-
-/// The platform app config dir, when the platform has one. Shared by
-/// `input.json` and the Recent ROMs list.
-pub(crate) fn config_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("", "", "nes_gui").map(|dirs| dirs.config_dir().to_path_buf())
-}
-
-/// Smallest shape needed to decide whether the schema is one we understand,
-/// so a future version's changed fields still report "unsupported version"
-/// instead of a parse error.
-#[derive(Deserialize)]
-struct VersionProbe {
-    version: u32,
 }
 
 /// Shared lenient slot encoding behind [`keyboard_slots`] and
