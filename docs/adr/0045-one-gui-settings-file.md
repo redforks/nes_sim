@@ -1,5 +1,9 @@
 # One GUI settings file in TOML
 
+> Amended: `[audio]` later gained the nested `[audio.stereo_widener]` table
+> (see [ADR 0046](0046-stereo-widener-and-stream-reopen.md)). The one-file
+> decision is unchanged; the table count below is the historical record.
+
 ## Context
 
 `nes_gui` persisted its preferences in five separate versioned JSON files:
