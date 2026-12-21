@@ -287,6 +287,44 @@ impl Store {
         }
     }
 
+    /// Remove one leaf `key` from the table at `section`, leaving its
+    /// siblings, comments, unknown keys and every other section as they are.
+    ///
+    /// [`Self::update_section`] merges, so a value that disappears from the
+    /// serialized form (an omitted optional field) would keep its old entry.
+    /// This is the smallest explicit counterpart: a missing store, file,
+    /// section or key is a no-op, and an unparseable file is never rewritten.
+    pub(crate) fn remove_section_key(&self, section: &[&str], key: &str, name: &str) {
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        let (mut document, original) = match self.settings(name) {
+            SettingsDocument::Missing => return,
+            SettingsDocument::Loaded(document) => {
+                let original = document.to_string();
+                (document, original)
+            }
+            SettingsDocument::Unusable => return,
+        };
+        let mut table = document.as_table_mut();
+        for part in section {
+            match table.get_mut(part).and_then(Item::as_table_mut) {
+                Some(next) => table = next,
+                None => return,
+            }
+        }
+        if table.remove(key).is_none() {
+            return;
+        }
+        let body = document.to_string();
+        if body == original {
+            return;
+        }
+        if let Err(error) = std::fs::write(path, body) {
+            log::warn!("cannot write {name} {}: {error}", path.display());
+        }
+    }
+
     /// The file body, or `None` when there is no store or it cannot be read.
     /// A read failure is logged as `name`.
     pub(crate) fn read(&self, name: &str) -> Option<String> {
@@ -559,6 +597,48 @@ mod tests {
                 size: Some(12.0),
             })
         );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn removing_a_leaf_key_keeps_comments_unknown_keys_and_other_sections() {
+        let store = write_store(
+            "remove",
+            "# top comment\n\n[font]\nsize = 12.0 # keep this\nfamily = \"Alpha\"\nunknown = \"keep\"\n\n[language]\ntag = \"en\"\n",
+        );
+
+        Store::at(Some(store.clone())).remove_section_key(&["font"], "family", "test config");
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(!body.contains("family"), "{body}");
+        assert!(body.contains("# top comment"), "{body}");
+        assert!(body.contains("size = 12.0 # keep this"), "{body}");
+        assert!(body.contains("unknown = \"keep\""), "{body}");
+        assert!(body.contains("tag = \"en\""), "{body}");
+        cleanup(&store);
+    }
+
+    #[test]
+    fn removing_a_missing_key_or_section_writes_nothing() {
+        let path = write_store("remove-missing", "[font]\nsize = 12.0\n");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let store = Store::at(Some(path.clone()));
+
+        store.remove_section_key(&["font"], "family", "test config");
+        store.remove_section_key(&["audio"], "gain", "test config");
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn removing_refuses_to_rewrite_an_unparseable_file() {
+        let broken = "# my notes\n[font\nsize = 12.0\n";
+        let path = write_store("remove-refuse", broken);
+
+        Store::at(Some(path.clone())).remove_section_key(&["font"], "family", "test config");
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
         cleanup(&path);
     }
 }
