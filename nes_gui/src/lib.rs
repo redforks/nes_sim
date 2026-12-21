@@ -736,7 +736,7 @@ pub struct NesGuiApp {
     applied_cjk: bool,
     /// Interface language, applied to the i18n runtime and the menu.
     language: Language,
-    /// Persisted language choice, beside `font.json`.
+    /// Persisted language choice, in the shared `settings.toml`.
     language_config: LanguageConfig,
     /// The discovered CJK fallback face, cached while Chinese is active.
     cjk_fallback: CjkFallback,
