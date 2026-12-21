@@ -94,3 +94,6 @@ menu hints, while keeping controller input working unchanged for plain keys.
   or unbound rows with a logged warning.
 - A Mac Cmd binding loaded on another platform stays inert rather than being
   silently reinterpreted.
+
+_Persistence update: ADR 0045 (one GUI settings file) supersedes the hotkey
+persistence decision above; the rest of this record stands._

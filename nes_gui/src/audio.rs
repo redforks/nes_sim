@@ -1,6 +1,6 @@
 //! The GUI's playback setting: one linear Output Gain, persisted as
-//! `audio.json`, plus the pure gain-and-clamp applied to the samples on their
-//! way to the live audio sink.
+//! `[audio] gain` in the shared `settings.toml`, plus the pure gain-and-clamp
+//! applied to the samples on their way to the live audio sink.
 //!
 //! Gain is an output preference, not monitor state: it scales playback even
 //! while the APU Monitor is closed, and never touches the trace tap, the
@@ -10,13 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Store, Versioned};
-
-/// Schema version written by this build.
-pub(crate) const AUDIO_CONFIG_VERSION: u32 = 1;
-
-/// File name under the app config dir, beside `input.json`.
-const AUDIO_CONFIG_FILE: &str = "audio.json";
+use crate::config::{self, Store};
 
 /// Unity gain: playback is unchanged until the slider is touched.
 pub(crate) const DEFAULT_GAIN: f32 = 1.0;
@@ -29,11 +23,10 @@ fn default_gain() -> f32 {
     DEFAULT_GAIN
 }
 
-/// The versioned audio setting as persisted. `store` is where mutations
+/// The audio setting as persisted in `[audio]`. `store` is where mutations
 /// write; it is not part of the file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AudioConfig {
-    pub(crate) version: u32,
     #[serde(default = "default_gain")]
     pub(crate) gain: f32,
     #[serde(skip)]
@@ -43,7 +36,6 @@ pub(crate) struct AudioConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
-            version: AUDIO_CONFIG_VERSION,
             gain: DEFAULT_GAIN,
             store: Store::default(),
         }
@@ -51,40 +43,24 @@ impl Default for AudioConfig {
 }
 
 impl AudioConfig {
-    /// Load `audio.json` from the app config dir, falling back to defaults.
+    /// Load `[audio]` from the shared settings file, falling back to defaults.
     pub(crate) fn load() -> Self {
-        Self::load_from(config::config_dir().map(|dir| dir.join(AUDIO_CONFIG_FILE)))
+        Self::load_from(config::settings_path())
     }
 
     /// The test seam behind [`Self::load`].
     ///
-    /// A missing, unreadable, corrupt or unsupported-version file yields
-    /// defaults with a logged warning. The store is kept so the next change
-    /// repairs the file.
-    fn load_from(store: Option<PathBuf>) -> Self {
+    /// A missing file, section or key means the default; a stored gain outside
+    /// the slider range is clamped. The store is kept so the next change writes
+    /// the file.
+    pub(crate) fn load_from(store: Option<PathBuf>) -> Self {
         let store = Store::at(store);
-        let Some(body) = store.read("audio config") else {
-            return Self {
-                store,
-                ..Self::default()
-            };
-        };
-        Self::from_json(&body, store)
-    }
-
-    /// Parse a persisted config, degrading to defaults on any failure.
-    fn from_json(body: &str, store: Store) -> Self {
-        match store.parse_versioned::<Self>(body, "audio config", AUDIO_CONFIG_VERSION) {
-            Versioned::Current(mut config) => {
-                config.store = store;
-                config.sanitize();
-                config
-            }
-            Versioned::Older | Versioned::Unusable => Self {
-                store,
-                ..Self::default()
-            },
-        }
+        let mut config = store
+            .read_section::<Self>(&["audio"], "audio config")
+            .unwrap_or_default();
+        config.store = store;
+        config.sanitize();
+        config
     }
 
     /// The playback multiplier currently in effect.
@@ -101,7 +77,7 @@ impl AudioConfig {
     /// Write the current gain back. Failures are logged, not surfaced: the
     /// in-memory value still applies for this session.
     pub(crate) fn save(&self) {
-        self.store.write(self, "audio config");
+        self.store.update_section(&["audio"], self, "audio config");
     }
 
     /// Repair a value the UI cannot honour: outside the slider range or
@@ -136,11 +112,11 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    /// A unique store path under the temp dir, cleaned by the caller.
+    /// A unique settings path under the temp dir, cleaned by the caller.
     fn temp_store(tag: &str) -> PathBuf {
         std::env::temp_dir()
             .join(format!("nes_gui_audio_{}_{tag}", std::process::id()))
-            .join(AUDIO_CONFIG_FILE)
+            .join("settings.toml")
     }
 
     fn write_store(tag: &str, body: &str) -> PathBuf {
@@ -183,10 +159,8 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_version_one_at_unity_gain() {
-        let config = AudioConfig::default();
-        assert_eq!(config.version, AUDIO_CONFIG_VERSION);
-        assert_eq!(config.gain(), 1.0);
+    fn defaults_are_unity_gain() {
+        assert_eq!(AudioConfig::default().gain(), DEFAULT_GAIN);
     }
 
     #[test]
@@ -220,7 +194,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_file_yields_defaults() {
-        let store = write_store("corrupt", "{ not json");
+        let store = write_store("corrupt", "[audio\ngain = 1.0\n");
 
         assert_eq!(
             AudioConfig::load_from(Some(store.clone())).gain(),
@@ -230,29 +204,19 @@ mod tests {
     }
 
     #[test]
-    fn an_unsupported_version_yields_defaults() {
-        let store = write_store("version", r#"{"version":99,"gain":2.0}"#);
-
-        assert_eq!(
-            AudioConfig::load_from(Some(store.clone())).gain(),
-            DEFAULT_GAIN
-        );
-        cleanup(&store);
-    }
-
-    #[test]
-    fn the_saved_file_is_version_one_with_only_gain() {
+    fn the_saved_document_has_gain_and_no_version() {
         let store = temp_store("schema");
         let mut config = AudioConfig::load_from(Some(store.clone()));
         config.set_gain(2.0);
         config.save();
 
         let body = std::fs::read_to_string(&store).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
-        let object = value.as_object().unwrap();
-        assert_eq!(object.get("version"), Some(&serde_json::json!(1)));
-        assert_eq!(object.get("gain"), Some(&serde_json::json!(2.0)));
-        assert_eq!(object.len(), 2, "gain is the only persisted setting");
+        assert!(body.contains("[audio]"), "{body}");
+        assert!(body.contains("gain = 2.0"), "{body}");
+        assert!(
+            !body.contains("version"),
+            "settings.toml carries no version field: {body}"
+        );
         cleanup(&store);
     }
 
@@ -263,17 +227,19 @@ mod tests {
         config.set_gain(3.0);
         config.save();
 
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(body.contains("[audio]"), "saved as TOML: {body}");
         assert_eq!(AudioConfig::load_from(Some(store.clone())).gain(), 3.0);
         cleanup(&store);
     }
 
     #[test]
     fn persisted_gain_outside_the_range_is_clamped() {
-        let store = write_store("clamp_high", r#"{"version":1,"gain":99.0}"#);
+        let store = write_store("clamp_high", "[audio]\ngain = 99.0\n");
         assert_eq!(AudioConfig::load_from(Some(store.clone())).gain(), MAX_GAIN);
         cleanup(&store);
 
-        let store = write_store("clamp_low", r#"{"version":1,"gain":-2.0}"#);
+        let store = write_store("clamp_low", "[audio]\ngain = -2.0\n");
         assert_eq!(AudioConfig::load_from(Some(store.clone())).gain(), MIN_GAIN);
         cleanup(&store);
     }
@@ -282,11 +248,11 @@ mod tests {
     fn persisted_infinite_gain_clamps_to_the_slider_bounds() {
         // `1e39` overflows f32 to infinity; a hand-edited file must still be
         // clamped to the bounds rather than silently reset to unity.
-        let store = write_store("clamp_inf_high", r#"{"version":1,"gain":1e39}"#);
+        let store = write_store("clamp_inf_high", "[audio]\ngain = 1e39\n");
         assert_eq!(AudioConfig::load_from(Some(store.clone())).gain(), MAX_GAIN);
         cleanup(&store);
 
-        let store = write_store("clamp_inf_low", r#"{"version":1,"gain":-1e39}"#);
+        let store = write_store("clamp_inf_low", "[audio]\ngain = -1e39\n");
         assert_eq!(AudioConfig::load_from(Some(store.clone())).gain(), MIN_GAIN);
         cleanup(&store);
     }
@@ -298,5 +264,105 @@ mod tests {
         assert_eq!(config.gain(), MAX_GAIN);
         config.set_gain(f32::NAN);
         assert_eq!(config.gain(), DEFAULT_GAIN);
+    }
+
+    #[test]
+    fn audio_json_is_not_read() {
+        let store = temp_store("legacy");
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(
+            store.parent().unwrap().join("audio.json"),
+            r#"{"version":1,"gain":3.0}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            AudioConfig::load_from(Some(store.clone())).gain(),
+            DEFAULT_GAIN
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_save_keeps_comments_unknown_keys_and_other_sections() {
+        let store = write_store(
+            "preserve",
+            "# my settings\n\n[font]\nsize = 12.0 # big\n\n[audio]\ngain = 0.5 # chosen\nfuture = \"keep\" # newer build\n\n[language]\ntag = \"en\"\n",
+        );
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+
+        config.set_gain(2.0);
+        config.save();
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        for kept in [
+            "# my settings",
+            "size = 12.0 # big",
+            "[language]",
+            "tag = \"en\"",
+            "gain = 2.0 # chosen",
+            "future = \"keep\" # newer build",
+        ] {
+            assert!(body.contains(kept), "{kept:?} lost from:\n{body}");
+        }
+        cleanup(&store);
+    }
+
+    #[test]
+    fn another_section_write_does_not_disturb_audio() {
+        #[derive(serde::Serialize)]
+        struct Other<'a> {
+            tag: &'a str,
+        }
+
+        let store = temp_store("isolation");
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+        config.set_gain(2.5);
+        config.save();
+
+        Store::at(Some(store.clone())).update_section(
+            &["language"],
+            &Other { tag: "zh-CN" },
+            "language config",
+        );
+
+        assert_eq!(AudioConfig::load_from(Some(store.clone())).gain(), 2.5);
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(body.contains("[language]"), "{body}");
+        assert!(body.contains("tag = \"zh-CN\""), "{body}");
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_nan_gain_falls_back_to_unity() {
+        let store = write_store("nan", "[audio]\ngain = nan\n");
+
+        assert_eq!(
+            AudioConfig::load_from(Some(store.clone())).gain(),
+            DEFAULT_GAIN
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_refused_save_still_applies_in_memory() {
+        let broken = "# keep my notes\n[audio\ngain = 1.0\n";
+        let store = write_store("refused", broken);
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+
+        config.set_gain(2.0);
+        config.save();
+
+        assert_eq!(config.gain(), 2.0);
+        assert_eq!(
+            std::fs::read_to_string(&store).unwrap(),
+            broken,
+            "an unparseable file is never overwritten"
+        );
+        assert_eq!(
+            AudioConfig::load_from(Some(store.clone())).gain(),
+            DEFAULT_GAIN
+        );
+        cleanup(&store);
     }
 }

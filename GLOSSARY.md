@@ -355,7 +355,7 @@ The non-modal `nes_gui` Config > APU Monitor... window: a live, read-only scope 
 _Avoid_: oscilloscope (no trigger or zoom), spectrum analyzer (time domain)
 
 **Output Gain**:
-The `nes_gui` playback multiplier applied to the mixed mono samples on their way to the live audio sink: linear, `0.0..=4.0`, default `1.0`, persisted in `audio.json` and applied even while the APU Monitor is closed. It scales the sink path only, after the monitor tap, so the APU Trace Tap, the mixed ring, the graphs and the Min/Max readout stay at the ROM's raw levels; the scaled sample is then clamped to `-1.0..=1.0`. Mute still silences the sink. ADR 0043 owns the contract.
+The `nes_gui` playback multiplier applied to the mixed mono samples on their way to the live audio sink: linear, `0.0..=4.0`, default `1.0`, persisted as `[audio] gain` in `settings.toml` and applied even while the APU Monitor is closed. It scales the sink path only, after the monitor tap, so the APU Trace Tap, the mixed ring, the graphs and the Min/Max readout stay at the ROM's raw levels; the scaled sample is then clamped to `-1.0..=1.0`. Mute still silences the sink. ADR 0043 owns the contract.
 _Avoid_: volume (it is a linear multiplier, not a level control), dB (there is no decibel scale)
 
 ## Language — Video Sinks and Frame Driving
@@ -411,7 +411,7 @@ A persisted assignment of one **Gamepad**, identified by its stable `gilrs` UUID
 _Avoid_: pad binding (that is a button **Binding**), controller selection
 
 **Input Mapping**:
-The per-port binding model in `nes_gui/src/input.rs`: each **Pad Port** holds eight keyboard slots and eight gamepad slots indexed by NES button in canonical order (A, B, Select, Start, Up, Down, Left, Right), plus two **Turbo** slots (A, B) that each hold an optional keyboard key and an optional gamepad button. It owns the defaults (port 1 keyboard `Z`/`X`/`Space`/`Enter` plus the arrows, port 2 keyboard unbound, both ports the conventional pad layout, gamepad Turbo A/B on the left/right triggers and no keyboard turbo), conflict checks, sanitizing and pure edge translation, and persists to `input.json` in the app config directory as a versioned JSON document (`version` plus two port profiles with their **Pad Pins** and turbo slots). A missing, corrupt or unsupported-version file loads defaults with a warning; one unknown **Binding** name degrades to unbound rather than failing the file.
+The per-port binding model in `nes_gui/src/input.rs`: each **Pad Port** holds eight keyboard slots and eight gamepad slots indexed by NES button in canonical order (A, B, Select, Start, Up, Down, Left, Right), plus two **Turbo** slots (A, B) that each hold an optional keyboard key and an optional gamepad button. It owns the defaults (port 1 keyboard `Z`/`X`/`Space`/`Enter` plus the arrows, port 2 keyboard unbound, both ports the conventional pad layout, gamepad Turbo A/B on the left/right triggers and no keyboard turbo), conflict checks, sanitizing and pure edge translation, and persists to the `[input]` section of `settings.toml` in the app config directory as named tables keyed by lowercase NES button name: `[input.port1.keyboard]`, `[input.port1.gamepad]`, `[input.port1.turbo.a]`/`.b` with optional `keyboard`/`gamepad` fields, and `[input.port1.pin]` with a hex `uuid` and display `name`, for both Pad Ports. Unbound cells, empty Turbo cells and an automatic Pad Pin are omitted. An absent table means the port's default; a present table is authoritative, so an omitted cell inside it is unbound and an empty table records an explicit clear of the whole group. A missing file or section loads defaults; a section that cannot be deserialized logs one warning and loads defaults; one unknown **Binding** name degrades to unbound rather than failing the file.
 _Avoid_: keymap, controller config (the NES-side hardware is the controller; this is the host mapping)
 
 **Binding**:
@@ -419,11 +419,11 @@ One NES button's assignment to a host input on one **Pad Port**: an egui `Key` f
 _Avoid_: shortcut, hotkey (hotkeys are separate from controller bindings)
 
 **Hotkey**:
-A front-end shortcut in `nes_gui`: one `HotkeyCommand` (Mute, Hard Reset, Soft Reset, Input, Hotkeys, Exit) assigned to an egui `Key` plus the raw Ctrl/Alt/Shift/Mac Cmd flags, persisted in `hotkeys.json` beside `input.json`. Distinct from a controller **Binding**, which drives a NES button on a **Pad Port**: a Hotkey drives a GUI command, never the emulated controller. Matching is exact on the stored flags (Ctrl+S does not fire for Ctrl+Shift+S), the derived egui `command` flag is never persisted, and `Escape` is reserved for cancelling a capture or closing the window. A Mac Cmd binding persists as Cmd and stays inert on platforms without that key rather than being remapped.
+A front-end shortcut in `nes_gui`: one `HotkeyCommand` (Mute, Hard Reset, Soft Reset, Input, Hotkeys, Exit) assigned to an egui `Key` plus the raw Ctrl/Alt/Shift/Mac Cmd flags, persisted as `[hotkeys.<Command>]` tables in the shared `settings.toml`. Distinct from a controller **Binding**, which drives a NES button on a **Pad Port**: a Hotkey drives a GUI command, never the emulated controller. Matching is exact on the stored flags (Ctrl+S does not fire for Ctrl+Shift+S), the derived egui `command` flag is never persisted, and `Escape` is reserved for cancelling a capture or closing the window. A Mac Cmd binding persists as Cmd and stays inert on platforms without that key rather than being remapped.
 _Avoid_: binding (that is controller-only), macro, global hotkey (these only work in the focused app window)
 
 **Font Setting**:
-The one global `nes_gui` UI text size and optional system font family, persisted as `font.json` in the app config directory. A single base size derives egui's text styles and applies them to both themes, so the menu bar, every window and the status bar share it; `pixels_per_point` is never touched, so the emulator image and layout do not scale. Config > Font... previews live; Cancel restores, Accept persists. See ADR 0039 for the size derivation and ADR 0040 for family discovery, fallback and persistence.
+The one global `nes_gui` UI text size and optional system font family, persisted as the `[font]` section of `settings.toml` in the app config directory. A single base size derives egui's text styles and applies them to both themes, so the menu bar, every window and the status bar share it; `pixels_per_point` is never touched, so the emulator image and layout do not scale. Config > Font... previews live; Cancel restores, Accept persists. See ADR 0039 for the size derivation and ADR 0040 for family discovery, fallback and persistence.
 _Avoid_: font scale, zoom (that would imply scaling the image too)
 
 **Turbo**:
@@ -500,10 +500,16 @@ _Avoid_: mapper ID (the iNES number, which maps to a tag but is not one)
 Values set from the ROM header or CLI override that emulation never changes (for example VRC variant, MMC3 IRQ revision, MMC5 WRAM size). Rebuilt on load, never saved.
 _Avoid_: state (config is not saved), settings
 
+## Language — GUI Settings
+
+**Settings file** (`settings.toml`):
+The one TOML document where every persisted `nes_gui` preference lives, in the platform app config directory: `[input]`, `[font]`, `[audio]`, `[hotkeys]` and `[language]` as top-level tables. Missing sections, tables and keys mean defaults; unknown keys are ignored on load and preserved on save; comments and formatting survive a GUI write. The **Recent ROMs** list is not a setting and keeps its own text file. ADR 0045 owns the one-file decision.
+_Avoid_: config.json, per-setting JSON files, settings.json
+
 ## Language — GUI Language
 
 **Language setting**:
-The desktop GUI's interface language, `English` or `简体中文`, persisted as a BCP 47 tag (`en`, `zh-CN`) in `language.json`. A saved choice always wins; only when none is usable does the OS locale decide, mapping any `zh*` tag to Simplified Chinese and everything else to English.
+The desktop GUI's interface language, `English` or `简体中文`, persisted as a BCP 47 tag (`en`, `zh-CN`) in the `[language]` section of `settings.toml`. A saved choice always wins; only when none is usable does the OS locale decide, mapping any `zh*` tag to Simplified Chinese and everything else to English.
 _Avoid_: locale (the OS tag that is mapped, not the stored choice), translation file
 
 **CJK fallback**:

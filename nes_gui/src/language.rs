@@ -1,6 +1,6 @@
 //! The GUI interface language: the shipped [`Language`] choices, how a locale
-//! string maps to one, and the versioned [`LanguageConfig`] persisted as
-//! `language.json`.
+//! string maps to one, and the [`LanguageConfig`] persisted as `[language]`
+//! in the shared `settings.toml`.
 //!
 //! The persisted value is always a BCP 47 tag (`en`, `zh-CN`), never a display
 //! name or an enum debug name, so a catalog rename cannot invalidate a saved
@@ -10,13 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Store, Versioned};
-
-/// Schema version written by this build.
-pub(crate) const LANGUAGE_CONFIG_VERSION: u32 = 1;
-
-/// File name under the app config dir, beside `font.json`.
-const LANGUAGE_CONFIG_FILE: &str = "language.json";
+use crate::config::{self, Store};
 
 /// One interface language the GUI ships.
 ///
@@ -89,70 +83,45 @@ impl Language {
     }
 }
 
-/// The versioned language setting as persisted. `store` is where mutations
-/// write; it is not part of the file.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// The persisted language setting: `[language] tag`. `store` is where
+/// mutations write; it is not part of the file.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LanguageConfig {
-    pub(crate) version: u32,
     /// Saved BCP 47 tag. Missing or unsupported means no saved choice.
-    #[serde(default)]
-    pub(crate) language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tag: Option<String>,
     #[serde(skip)]
     store: Store,
 }
 
-impl Default for LanguageConfig {
-    fn default() -> Self {
-        Self {
-            version: LANGUAGE_CONFIG_VERSION,
-            language: None,
-            store: Store::default(),
-        }
-    }
-}
-
 impl LanguageConfig {
-    /// Load `language.json` from the app config dir, falling back to defaults.
+    /// Load `[language]` from the shared settings file, falling back to
+    /// defaults.
     pub(crate) fn load() -> Self {
-        Self::load_from(config::config_dir().map(|dir| dir.join(LANGUAGE_CONFIG_FILE)))
+        Self::load_from(config::settings_path())
     }
 
     /// The test seam behind [`Self::load`].
     ///
-    /// A missing, unreadable, corrupt or unsupported-version file yields
-    /// defaults with a logged warning. The store is kept so the next change
-    /// repairs the file.
-    fn load_from(store: Option<PathBuf>) -> Self {
+    /// A missing file, a missing section or an unsupported tag means no saved
+    /// choice. The store is kept so the next change writes the file.
+    pub(crate) fn load_from(store: Option<PathBuf>) -> Self {
         let store = Store::at(store);
-        let Some(body) = store.read("language config") else {
-            return Self {
-                store,
-                ..Self::default()
-            };
-        };
-        Self::from_json(&body, store)
-    }
-
-    /// Parse a persisted config, degrading to "no saved choice" on any
-    /// failure.
-    fn from_json(body: &str, store: Store) -> Self {
-        match store.parse_versioned::<Self>(body, "language config", LANGUAGE_CONFIG_VERSION) {
-            Versioned::Current(config) => Self { store, ..config },
-            Versioned::Older | Versioned::Unusable => Self {
-                store,
-                ..Self::default()
-            },
-        }
+        let mut config = store
+            .read_section::<Self>(&["language"], "language config")
+            .unwrap_or_default();
+        config.store = store;
+        config
     }
 
     /// The saved choice, when the stored tag is one this build supports.
     pub(crate) fn saved(&self) -> Option<Language> {
-        self.language.as_deref().and_then(Language::from_tag)
+        self.tag.as_deref().and_then(Language::from_tag)
     }
 
     /// Choose a language and persist it.
     pub(crate) fn set(&mut self, language: Language) {
-        self.language = Some(language.tag().to_owned());
+        self.tag = Some(language.tag().to_owned());
         self.save();
     }
 
@@ -169,7 +138,8 @@ impl LanguageConfig {
     }
 
     fn save(&self) {
-        self.store.write(self, "language config");
+        self.store
+            .update_section(&["language"], self, "language config");
     }
 }
 
@@ -183,7 +153,7 @@ mod tests {
     fn temp_store(tag: &str) -> PathBuf {
         std::env::temp_dir()
             .join(format!("nes_gui_language_{}_{tag}", std::process::id()))
-            .join(LANGUAGE_CONFIG_FILE)
+            .join("settings.toml")
     }
 
     fn write_store(tag: &str, body: &str) -> PathBuf {
@@ -310,14 +280,15 @@ mod tests {
     }
 
     #[test]
-    fn the_current_schema_round_trips_the_tag() {
+    fn choosing_a_language_writes_the_tag_to_settings_toml() {
         let store = temp_store("roundtrip");
         let mut config = LanguageConfig::load_from(Some(store.clone()));
         config.set(Language::SimplifiedChinese);
 
         let body = std::fs::read_to_string(&store).unwrap();
+        assert!(body.contains("[language]"), "{body}");
         assert!(
-            body.contains("\"zh-CN\""),
+            body.contains("tag = \"zh-CN\""),
             "the tag is persisted, not a name: {body}"
         );
         assert_eq!(
@@ -350,11 +321,8 @@ mod tests {
     }
 
     #[test]
-    fn the_current_schema_without_the_optional_language_field_has_no_saved_choice() {
-        // At version 1 `Versioned::Older` is unreachable (there is no version
-        // 1..1), so this is the current schema with a missing optional field,
-        // not an older schema.
-        let store = write_store("missing-field", r#"{"version":1}"#);
+    fn a_section_without_the_tag_has_no_saved_choice() {
+        let store = write_store("missing-field", "[language]\n");
 
         assert_eq!(LanguageConfig::load_from(Some(store.clone())).saved(), None);
         cleanup(&store);
@@ -362,34 +330,72 @@ mod tests {
 
     #[test]
     fn a_corrupt_file_has_no_saved_choice() {
-        let store = write_store("corrupt", "{ not json");
+        let store = write_store("corrupt", "[language\ntag = \"en\"\n");
 
         assert_eq!(LanguageConfig::load_from(Some(store.clone())).saved(), None);
         cleanup(&store);
     }
 
     #[test]
-    fn versions_the_build_cannot_use_have_no_saved_choice() {
-        // Version 0 is below the first schema and 99 is a future one; both are
-        // `Versioned::Unusable`, so detection runs instead of trusting them.
-        for (tag, version) in [("version-zero", 0), ("future-version", 99)] {
-            let body = format!(r#"{{"version":{version},"language":"zh-CN"}}"#);
-            let store = write_store(tag, &body);
+    fn an_unsupported_tag_has_no_saved_choice() {
+        let store = write_store("unsupported", "[language]\ntag = \"fr-FR\"\n");
 
-            assert_eq!(
-                LanguageConfig::load_from(Some(store.clone())).saved(),
-                None,
-                "version {version}"
-            );
-            cleanup(&store);
-        }
+        assert_eq!(LanguageConfig::load_from(Some(store.clone())).saved(), None);
+        cleanup(&store);
     }
 
     #[test]
-    fn an_unsupported_tag_has_no_saved_choice() {
-        let store = write_store("unsupported", r#"{"version":1,"language":"fr-FR"}"#);
+    fn language_json_is_not_read() {
+        let store = temp_store("legacy");
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(
+            store.parent().unwrap().join("language.json"),
+            r#"{"version":1,"language":"zh-CN"}"#,
+        )
+        .unwrap();
 
         assert_eq!(LanguageConfig::load_from(Some(store.clone())).saved(), None);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_refused_save_still_applies_in_memory() {
+        let broken = "# keep my notes\n[language\ntag = \"en\"\n";
+        let store = write_store("refused", broken);
+        let mut config = LanguageConfig::load_from(Some(store.clone()));
+
+        config.set(Language::SimplifiedChinese);
+
+        assert_eq!(config.saved(), Some(Language::SimplifiedChinese));
+        assert_eq!(
+            std::fs::read_to_string(&store).unwrap(),
+            broken,
+            "an unparseable file is never overwritten"
+        );
+        assert_eq!(LanguageConfig::load_from(Some(store.clone())).saved(), None);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_language_save_keeps_other_sections_and_comments() {
+        let store = write_store(
+            "preserve",
+            "# my settings\n\n[font]\nsize = 12.0 # big\n\n[language]\ntag = \"en\" # chosen\n\n[audio]\ngain = 0.5\n",
+        );
+        let mut config = LanguageConfig::load_from(Some(store.clone()));
+
+        config.set(Language::SimplifiedChinese);
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        for kept in [
+            "# my settings",
+            "size = 12.0 # big",
+            "[audio]",
+            "gain = 0.5",
+            "tag = \"zh-CN\" # chosen",
+        ] {
+            assert!(body.contains(kept), "{kept:?} lost from:\n{body}");
+        }
         cleanup(&store);
     }
 
