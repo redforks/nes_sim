@@ -7,3 +7,17 @@ menu.config.hotkeys: "Hotkeys..."
 menu.config.font: "Font..."
 menu.config.language: "Language"
 menu.config.apu_monitor: "APU Monitor..."
+
+# Status line, notices and empty states (ticket #290).
+status.no_rom_loaded: "No ROM loaded"
+status.loaded: "Loaded: %{file}"
+status.failed_to_load: "Failed to load: %{error}"
+status.halted_invalid_instruction: "Halted: invalid instruction"
+status.stopped_with_code: "Stopped with code %{code}"
+status.audio_unavailable: "audio unavailable: %{error}"
+status.with_error: "%{base} | %{error}"
+
+# Turbo status suffix (ticket #290).
+turbo.button: "P%{port} %{button}"
+turbo.suffix: " | Turbo: %{buttons}"
+turbo.separator: ", "

@@ -156,8 +156,8 @@ impl Halt {
     /// The exact status text for this halt reason.
     fn status_text(self) -> String {
         match self {
-            Self::InvalidInstruction => "Halted: invalid instruction".to_owned(),
-            Self::Stopped(code) => format!("Stopped with code {code}"),
+            Self::InvalidInstruction => t!("status.halted_invalid_instruction").to_string(),
+            Self::Stopped(code) => t!("status.stopped_with_code", code = code).to_string(),
         }
     }
 }
@@ -253,7 +253,7 @@ impl LoadState {
     /// The status line to display.
     fn status_text(&self) -> String {
         match self {
-            Self::Empty { message: None } => "No ROM loaded".to_owned(),
+            Self::Empty { message: None } => t!("status.no_rom_loaded").to_string(),
             Self::Empty {
                 message: Some(message),
             }
@@ -271,7 +271,7 @@ impl LoadState {
                 halt: None,
                 file_name,
                 ..
-            } => format!("Loaded: {file_name}"),
+            } => t!("status.loaded", file = file_name).to_string(),
         }
     }
 
@@ -411,7 +411,9 @@ impl LoadState {
                     let machine = Box::new(NesGuiMachine::new(&ines, EmptyPlugin::new()));
                     self.with_machine(machine, file_name, make_texture)
                 }
-                Err(error) => self.with_message(Some(format!("Failed to load: {error}"))),
+                Err(error) => {
+                    self.with_message(Some(t!("status.failed_to_load", error = error).to_string()))
+                }
             },
         }
     }
@@ -476,7 +478,7 @@ impl GuiAudio {
     /// `base` plus the device-open reason, when there is one.
     fn status_text(&self, base: String) -> String {
         match &self.error {
-            Some(error) => format!("{base} | {error}"),
+            Some(error) => t!("status.with_error", base = base, error = error).to_string(),
             None => base,
         }
     }
@@ -504,7 +506,7 @@ fn push_gained(audio: &mut AudioOutput, samples: &[f32], gain: f32) {
 fn open_cpal_audio() -> Result<AudioOutput, String> {
     CpalAudioSink::open()
         .map(|sink| AudioOutput::new(Box::new(sink)))
-        .map_err(|error| format!("audio unavailable: {error:#}"))
+        .map_err(|error| t!("status.audio_unavailable", error = format!("{error:#}")).to_string())
 }
 
 /// A pad's display label: its name, or the UUID when gilrs reports no name.
@@ -1040,7 +1042,7 @@ impl NesGuiApp {
                 ui.add(Image::from_texture(texture).fit_to_exact_size(size));
             }
             LoadState::Empty { .. } => {
-                ui.label("No ROM loaded");
+                ui.label(t!("status.no_rom_loaded"));
             }
         });
     }
