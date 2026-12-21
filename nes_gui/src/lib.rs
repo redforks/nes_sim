@@ -10,6 +10,7 @@ mod font;
 mod gamepad;
 mod hotkeys;
 mod input;
+mod monitor;
 mod recent;
 mod routing;
 
@@ -23,8 +24,8 @@ use eframe::egui::{
 };
 use nes_audio::{AudioOutput, CpalAudioSink};
 use nes_core::{
-    EmptyPlugin, ExecuteResult, ines::INesFile, nes::NesMcu, nes::controller::Button,
-    nes_machine::NesMachine,
+    EmptyPlugin, ExecuteResult, ines::INesFile, nes::NesMcu, nes::apu::ApuTraceChannel,
+    nes::controller::Button, nes_machine::NesMachine,
 };
 
 use font::{FontConfig, FontWindow};
@@ -37,6 +38,7 @@ use input::{
     PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
     gamepad_button_name, pad_status, turbo_index,
 };
+use monitor::{ApuMonitor, decimate};
 use recent::RecentRoms;
 use routing::HeldKeys;
 
@@ -53,6 +55,10 @@ const FRAME_HEIGHT: usize = 240;
 /// this rate makes the APU produce exactly `Apu::SAMPLE_RATE` samples per
 /// second, so the live audio queue neither drains nor overflows.
 const FRAME_DURATION: Duration = Duration::from_nanos(16_639_357);
+/// Height of one APU Monitor graph, in pixels.
+const MONITOR_GRAPH_HEIGHT: f32 = 70.0;
+/// Static label of the mixed-output graph: name plus its normalized range.
+const MIXED_GRAPH_LABEL: &str = "Mixed  \u{b1}1.0";
 
 /// Converts egui's irregular repaint cadence into the NES frame cadence.
 ///
@@ -186,6 +192,35 @@ enum ResetKind {
     Soft,
 }
 
+/// Apply a Control-menu reset to both the machine and the monitor history.
+///
+/// A hard reset is a power cycle: the core tap clears and the GUI mixed ring
+/// must not keep older samples. A soft reset keeps the debug history on both
+/// sides, so channel behavior across the reset stays visible.
+fn reset_machine_and_monitor(load: &mut LoadState, monitor: &mut ApuMonitor, kind: ResetKind) {
+    load.apply_reset(kind);
+    if kind == ResetKind::Hard {
+        monitor.clear_history();
+    }
+}
+
+/// Apply the monitor's open/freeze state to the running machine's core tap.
+///
+/// The monitor owns the checkbox state; this is the one place it reaches the
+/// APU. Both directions are idempotent, so callers run it every pass:
+/// enabling keeps the rolling history, disabling clears it.
+fn sync_apu_trace(load: &mut LoadState, monitor: &ApuMonitor) {
+    let enabled = monitor.is_open();
+    if let LoadState::Running { machine, .. } = load {
+        if enabled {
+            machine.mcu_mut().enable_apu_trace();
+            machine.mcu_mut().set_apu_trace_frozen(monitor.is_frozen());
+        } else {
+            machine.mcu_mut().disable_apu_trace();
+        }
+    }
+}
+
 impl LoadState {
     /// Apply a Control-menu reset to the running machine and clear any halt,
     /// so stepping and repaints resume. A no-op with nothing loaded.
@@ -291,7 +326,7 @@ impl LoadState {
     /// No-op while nothing is loaded or the machine is halted. A running
     /// frame's samples go to `audio` (push, then flush the frame tail); empty
     /// and halted states push nothing.
-    fn step_frame(&mut self, audio: Option<&mut AudioOutput>) {
+    fn step_frame(&mut self, audio: Option<&mut AudioOutput>, monitor: &mut ApuMonitor) {
         if self.is_halted() {
             return;
         }
@@ -302,6 +337,10 @@ impl LoadState {
             } => {
                 let output = machine.process_frame();
                 let result = output.status;
+                // The monitor reads the frame's mixed samples even when the
+                // audio device is missing or muted: it never depends on the
+                // cpal stream.
+                monitor.push_mixed(output.audio);
                 if let Some(audio) = audio {
                     audio.push_samples(output.audio);
                     audio.flush_frame();
@@ -551,6 +590,9 @@ pub struct NesGuiApp {
     /// The open config surface, its armed capture, and the releases it
     /// suppressed. Emulation pauses and input is suppressed while it is open.
     config: ConfigWindowState,
+    /// Config > APU Monitor... window state and the GUI-owned mixed ring.
+    /// Runtime-only, like the config window's open flag.
+    monitor: ApuMonitor,
     /// Global UI font size, persisted beside the input mapping.
     font: FontConfig,
     /// Config > Font... is showing; its draft previews live.
@@ -606,6 +648,7 @@ impl NesGuiApp {
             input: InputConfig::load(),
             hotkeys: HotkeysConfig::load(),
             config: ConfigWindowState::default(),
+            monitor: ApuMonitor::new(),
             font,
             font_window: FontWindow::default(),
             system_fonts: None,
@@ -673,6 +716,8 @@ impl NesGuiApp {
         // the stream once and keeps it across later reloads and halts.
         if loaded {
             self.audio.ensure_open(open_cpal_audio);
+            // A ROM load builds a new machine with a fresh tap.
+            self.monitor.clear_history();
             // A load is a fresh start: the machine is replaced, so a Turbo
             // release edge has no one to reach and the whole resolver resets.
             // The pacing gap since the last frame is not replayed either.
@@ -758,8 +803,12 @@ impl NesGuiApp {
         });
         match command {
             Some(HotkeyCommand::Mute) => self.toggle_mute(),
-            Some(HotkeyCommand::HardReset) => self.load.apply_reset(ResetKind::Hard),
-            Some(HotkeyCommand::SoftReset) => self.load.apply_reset(ResetKind::Soft),
+            Some(HotkeyCommand::HardReset) => {
+                reset_machine_and_monitor(&mut self.load, &mut self.monitor, ResetKind::Hard)
+            }
+            Some(HotkeyCommand::SoftReset) => {
+                reset_machine_and_monitor(&mut self.load, &mut self.monitor, ResetKind::Soft)
+            }
             Some(HotkeyCommand::OpenInput) => self.open_config(ConfigWindow::Input),
             Some(HotkeyCommand::OpenHotkeys) => self.open_config(ConfigWindow::Hotkeys),
             Some(HotkeyCommand::Exit) => self.request_exit(ui.ctx()),
@@ -828,12 +877,20 @@ impl NesGuiApp {
                     let enabled = matches!(&self.load, LoadState::Running { .. });
                     let hint = self.shortcut_hint(HotkeyCommand::HardReset, is_mac);
                     if command_button(ui, "Hard Reset", hint, enabled).clicked() {
-                        self.load.apply_reset(ResetKind::Hard);
+                        reset_machine_and_monitor(
+                            &mut self.load,
+                            &mut self.monitor,
+                            ResetKind::Hard,
+                        );
                         ui.close();
                     }
                     let hint = self.shortcut_hint(HotkeyCommand::SoftReset, is_mac);
                     if command_button(ui, "Soft Reset", hint, enabled).clicked() {
-                        self.load.apply_reset(ResetKind::Soft);
+                        reset_machine_and_monitor(
+                            &mut self.load,
+                            &mut self.monitor,
+                            ResetKind::Soft,
+                        );
                         ui.close();
                     }
                 });
@@ -853,6 +910,11 @@ impl NesGuiApp {
                         self.font_filter.clear();
                         let current = self.font.choice();
                         self.font_window.begin(current);
+                        ui.close();
+                    }
+                    let mut monitor_open = self.monitor.is_open();
+                    if ui.checkbox(&mut monitor_open, "APU Monitor...").changed() {
+                        self.monitor.set_open(monitor_open);
                         ui.close();
                     }
                 });
@@ -1231,6 +1293,59 @@ impl NesGuiApp {
         }
     }
 
+    /// The Config > APU Monitor... window: a non-modal, live scope that
+    /// keeps emulation running (unlike the Input window). Its open state is
+    /// runtime-only; closing it drops the core trace and clears history.
+    fn show_apu_monitor(&mut self, ui: &mut Ui) {
+        if !self.monitor.is_open() {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("APU Monitor")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([480.0, 320.0])
+            .show(ui.ctx(), |ui| {
+                let mut frozen = self.monitor.is_frozen();
+                if ui.checkbox(&mut frozen, "Freeze").changed() {
+                    self.monitor.set_frozen(frozen);
+                }
+                self.draw_apu_monitor(ui);
+            });
+        if !open {
+            self.monitor.set_open(false);
+        }
+    }
+
+    /// Draw the channel graphs from the machine's active trace. Read-only:
+    /// the trace serves two slices, so drawing copies nothing.
+    fn draw_apu_monitor(&self, ui: &mut Ui) {
+        let trace = match &self.load {
+            LoadState::Running { machine, .. } => machine.mcu().apu_trace(),
+            LoadState::Empty { .. } => None,
+        };
+        let Some(trace) = trace else {
+            ui.label("No active APU trace (load a ROM to see channel levels)");
+            return;
+        };
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for channel in ApuTraceChannel::ALL {
+                    let ring = trace.channel(channel);
+                    let (oldest, newest) = ring.slices();
+                    draw_step_graph(ui, channel, oldest, newest);
+                }
+                // The mixed ring is fed from the same frames as the channel
+                // rings, so all six graphs share one time window.
+                let mixed = self.monitor.mixed();
+                let (oldest, newest) = mixed.slices();
+                debug_assert_eq!(oldest.len() + newest.len(), mixed.len());
+                draw_line_graph(ui, MIXED_GRAPH_LABEL, oldest, newest);
+            });
+    }
+
     /// The Pad Pin dropdown for one controller: Automatic, every connected
     /// pad, and the current pin's label even while that pad is absent.
     fn pin_selector(&mut self, ui: &mut Ui, port: PadPort, connected: &[ConnectedPad]) {
@@ -1500,6 +1615,10 @@ impl App for NesGuiApp {
             self.show_hotkeys_window(ui);
         }
         self.show_font_window(ui);
+        self.show_apu_monitor(ui);
+        // Enable the tap only while the monitor is open; enabling is
+        // idempotent, closing drops the trace and its history.
+        sync_apu_trace(&mut self.load, &self.monitor);
 
         let config_open = self.config.is_open();
         if config_open {
@@ -1553,7 +1672,8 @@ impl App for NesGuiApp {
             let now = Instant::now();
             for _ in 0..self.pacer.steps(now) {
                 self.load.forward_pad_edges(self.turbo.step_frame());
-                self.load.step_frame(self.audio.output_mut());
+                self.load
+                    .step_frame(self.audio.output_mut(), &mut self.monitor);
             }
             if self.load.is_halted() {
                 let releases = self.turbo.clear_all();
@@ -1578,6 +1698,107 @@ impl App for NesGuiApp {
             ui.ctx()
                 .request_repaint_after(self.pacer.time_until_next(Instant::now()));
         }
+    }
+}
+
+/// Paint one sample-and-hold step graph over the shared rolling window.
+/// Vertical scale is the channel's raw range, horizontal the full ring.
+fn draw_step_graph(ui: &mut Ui, channel: ApuTraceChannel, oldest: &[u8], newest: &[u8]) {
+    ui.horizontal(|ui| {
+        ui.label(channel.name());
+        ui.label(channel.level_range());
+    });
+    let max = channel.max_level().max(1) as f32;
+    draw_decimated(
+        ui,
+        oldest,
+        newest,
+        egui::Stroke::new(1.0, Color32::LIGHT_GREEN),
+        false,
+        |level: u8, rect: &egui::Rect| rect.bottom() - rect.height() * (level as f32 / max),
+    );
+}
+
+/// Paint one normalized mixed-output graph over the shared rolling window.
+/// The vertical axis is fixed to -1.0..=1.0, the mixer's clamped range, with
+/// a faint zero line.
+fn draw_line_graph(ui: &mut Ui, label: &str, oldest: &[f32], newest: &[f32]) {
+    ui.label(label);
+    draw_decimated(
+        ui,
+        oldest,
+        newest,
+        egui::Stroke::new(1.0, Color32::LIGHT_BLUE),
+        true,
+        |sample: f32, rect: &egui::Rect| {
+            // The mixer clamps to +/-1.0; clamp again so a future change
+            // cannot draw outside the graph.
+            rect.center().y - sample.clamp(-1.0, 1.0) * rect.height() * 0.5
+        },
+    );
+}
+
+/// Paint one min/max column per pixel column and carry both envelope edges
+/// into the next column.
+///
+/// The graph width bounds the work, not the history length, and every sample
+/// lands in exactly one column, so an isolated single-sample spike still
+/// reaches its column's `min`/`max` pair. `y_at` maps one value to a pixel row
+/// inside the graph rect.
+fn draw_decimated<T: Copy + PartialOrd>(
+    ui: &mut Ui,
+    oldest: &[T],
+    newest: &[T],
+    stroke: egui::Stroke,
+    zero_line: bool,
+    y_at: impl Fn(T, &egui::Rect) -> f32,
+) {
+    let (rect, _response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), MONITOR_GRAPH_HEIGHT),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, Color32::from_gray(16));
+    if zero_line {
+        painter.line_segment(
+            [
+                egui::pos2(rect.left(), rect.center().y),
+                egui::pos2(rect.right(), rect.center().y),
+            ],
+            egui::Stroke::new(1.0, Color32::from_gray(48)),
+        );
+    }
+
+    let decimated = decimate(oldest, newest, rect.width().max(1.0) as usize);
+    let columns = decimated.len();
+    if columns == 0 {
+        return;
+    }
+    let x_at =
+        |column: usize| rect.left() + rect.width() * ((column as f32 + 0.5) / columns as f32);
+
+    let mut previous: Option<(f32, T, T)> = None;
+    for (column, pair) in decimated.enumerate() {
+        let x = x_at(column);
+        painter.line_segment(
+            [
+                egui::pos2(x, y_at(pair.min, &rect)),
+                egui::pos2(x, y_at(pair.max, &rect)),
+            ],
+            stroke,
+        );
+        if let Some((previous_x, previous_min, previous_max)) = previous {
+            for value in [previous_min, previous_max] {
+                painter.line_segment(
+                    [
+                        egui::pos2(previous_x, y_at(value, &rect)),
+                        egui::pos2(x, y_at(value, &rect)),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        previous = Some((x, pair.min, pair.max));
     }
 }
 
@@ -1647,7 +1868,7 @@ mod tests {
         let mut state = running_state();
         let (mut audio, sink) = audio_output();
 
-        state.step_frame(Some(&mut audio));
+        state.step_frame(Some(&mut audio), &mut ApuMonitor::new());
 
         assert!(
             !sink.chunks.borrow().is_empty(),
@@ -1656,11 +1877,200 @@ mod tests {
     }
 
     #[test]
+    fn monitor_records_mixed_samples_without_an_audio_device() {
+        let mut state = running_state();
+        let mut monitor = ApuMonitor::new();
+        monitor.set_open(true);
+
+        state.step_frame(None, &mut monitor);
+
+        assert!(
+            monitor.mixed().len() > 0,
+            "the monitor does not depend on cpal opening"
+        );
+    }
+
+    #[test]
+    fn closed_monitor_records_no_mixed_samples() {
+        let mut state = running_state();
+        let mut monitor = ApuMonitor::new();
+
+        state.step_frame(None, &mut monitor);
+
+        assert_eq!(monitor.mixed().len(), 0);
+    }
+
+    /// Samples in one channel ring of the active trace, or zero when the tap
+    /// is off.
+    fn traced_samples(state: &LoadState) -> usize {
+        let LoadState::Running { machine, .. } = state else {
+            return 0;
+        };
+        machine
+            .mcu()
+            .apu_trace()
+            .map_or(0, |trace| trace.channel(ApuTraceChannel::Pulse1).len())
+    }
+
+    #[test]
+    fn channel_and_mixed_rings_receive_the_same_frames() {
+        let mut state = running_state();
+        let mut monitor = ApuMonitor::new();
+        monitor.set_open(true);
+        sync_apu_trace(&mut state, &monitor);
+
+        for _ in 0..3 {
+            state.step_frame(None, &mut monitor);
+        }
+
+        let LoadState::Running { machine, .. } = &state else {
+            panic!("expected a running machine");
+        };
+        let trace = machine.mcu().apu_trace().expect("tap is enabled");
+        assert!(monitor.mixed().len() > 0);
+        for channel in ApuTraceChannel::ALL {
+            assert_eq!(
+                trace.channel(channel).len(),
+                monitor.mixed().len(),
+                "{channel:?} and the mixed ring saw the same frames"
+            );
+        }
+    }
+
+    #[test]
+    fn enabling_and_disabling_the_monitor_clears_both_rings() {
+        let mut state = running_state();
+        let mut monitor = ApuMonitor::new();
+        monitor.set_open(true);
+        sync_apu_trace(&mut state, &monitor);
+        state.step_frame(None, &mut monitor);
+        assert!(monitor.mixed().len() > 0);
+        assert!(traced_samples(&state) > 0);
+
+        monitor.set_open(false);
+        sync_apu_trace(&mut state, &monitor);
+        assert_eq!(monitor.mixed().len(), 0, "disabling clears the mixed ring");
+        assert_eq!(
+            traced_samples(&state),
+            0,
+            "disabling drops the channel rings"
+        );
+
+        monitor.set_open(true);
+        sync_apu_trace(&mut state, &monitor);
+        assert_eq!(
+            monitor.mixed().len(),
+            0,
+            "enabling starts the mixed ring empty"
+        );
+        assert_eq!(
+            traced_samples(&state),
+            0,
+            "enabling starts the channel rings empty"
+        );
+    }
+
+    #[test]
+    fn freeze_pauses_both_channel_and_mixed_acquisition() {
+        let mut state = running_state();
+        let mut monitor = ApuMonitor::new();
+        monitor.set_open(true);
+        sync_apu_trace(&mut state, &monitor);
+        state.step_frame(None, &mut monitor);
+        let channel_samples = traced_samples(&state);
+        let mixed_samples = monitor.mixed().len();
+        assert!(channel_samples > 0 && mixed_samples > 0);
+
+        monitor.set_frozen(true);
+        sync_apu_trace(&mut state, &monitor);
+        for _ in 0..2 {
+            state.step_frame(None, &mut monitor);
+        }
+        assert_eq!(
+            traced_samples(&state),
+            channel_samples,
+            "freeze holds the channel rings"
+        );
+        assert_eq!(
+            monitor.mixed().len(),
+            mixed_samples,
+            "freeze holds the mixed ring"
+        );
+
+        monitor.set_frozen(false);
+        sync_apu_trace(&mut state, &monitor);
+        state.step_frame(None, &mut monitor);
+        assert!(
+            traced_samples(&state) > channel_samples,
+            "unfreeze resumes the channel rings"
+        );
+        assert!(
+            monitor.mixed().len() > mixed_samples,
+            "unfreeze resumes the mixed ring"
+        );
+    }
+
+    #[test]
+    fn hard_reset_clears_both_histories_but_soft_reset_keeps_them() {
+        let mut state = running_state();
+        let mut monitor = ApuMonitor::new();
+        monitor.set_open(true);
+        sync_apu_trace(&mut state, &monitor);
+        state.step_frame(None, &mut monitor);
+        assert!(traced_samples(&state) > 0 && monitor.mixed().len() > 0);
+
+        reset_machine_and_monitor(&mut state, &mut monitor, ResetKind::Soft);
+        state.step_frame(None, &mut monitor);
+        assert!(
+            traced_samples(&state) > 0,
+            "soft reset keeps the channel history"
+        );
+        assert!(
+            monitor.mixed().len() > 0,
+            "soft reset keeps the mixed history"
+        );
+
+        reset_machine_and_monitor(&mut state, &mut monitor, ResetKind::Hard);
+        assert_eq!(
+            traced_samples(&state),
+            0,
+            "hard reset clears the channel history"
+        );
+        assert_eq!(
+            monitor.mixed().len(),
+            0,
+            "hard reset clears the mixed history"
+        );
+    }
+
+    #[test]
+    fn muting_playback_does_not_change_the_mixed_ring() {
+        let mut muted_state = running_state();
+        let mut plain_state = running_state();
+        let mut muted_monitor = ApuMonitor::new();
+        let mut plain_monitor = ApuMonitor::new();
+        muted_monitor.set_open(true);
+        plain_monitor.set_open(true);
+        let (mut muted_audio, _) = audio_output();
+        muted_audio.set_muted(true);
+        let (mut plain_audio, _) = audio_output();
+
+        muted_state.step_frame(Some(&mut muted_audio), &mut muted_monitor);
+        plain_state.step_frame(Some(&mut plain_audio), &mut plain_monitor);
+
+        assert_eq!(
+            muted_monitor.mixed().slices(),
+            plain_monitor.mixed().slices(),
+            "the mixed ring taps before the sink, so mute cannot change it"
+        );
+    }
+
+    #[test]
     fn nothing_loaded_forwards_no_samples() {
         let mut state = LoadState::empty();
         let (mut audio, sink) = audio_output();
 
-        state.step_frame(Some(&mut audio));
+        state.step_frame(Some(&mut audio), &mut ApuMonitor::new());
 
         assert!(sink.chunks.borrow().is_empty());
     }
@@ -1671,7 +2081,7 @@ mod tests {
         state.record_frame_result(ExecuteResult::Halt);
         let (mut audio, sink) = audio_output();
 
-        state.step_frame(Some(&mut audio));
+        state.step_frame(Some(&mut audio), &mut ApuMonitor::new());
 
         assert!(sink.chunks.borrow().is_empty());
     }

@@ -3026,6 +3026,93 @@ mod tests {
         assert_eq!(first, second, "re-save must be byte-identical");
     }
 
+    #[test]
+    fn save_state_excludes_the_apu_trace_and_restore_leaves_it_empty() {
+        use crate::nes::apu::ApuTraceChannel;
+
+        let file = nrom_file();
+        let mut machine = machine_for(&file);
+        machine.process_frame();
+        machine.mcu_mut().enable_apu_trace();
+        machine.process_frame();
+        let recorded = machine
+            .mcu()
+            .apu()
+            .trace()
+            .expect("tap is enabled")
+            .channel(ApuTraceChannel::Pulse1)
+            .len();
+        assert!(recorded > 0, "the trace recorded this frame");
+
+        let save = save_state_json(&machine).unwrap();
+        assert!(
+            !save.contains("trace"),
+            "the snapshot format carries no trace bytes"
+        );
+
+        let mut loaded = machine_for(&file);
+        loaded.mcu_mut().enable_apu_trace();
+        load_state_json(&mut loaded, &save).unwrap();
+        assert!(
+            loaded
+                .mcu()
+                .apu()
+                .trace()
+                .is_some_and(|trace| trace.channel(ApuTraceChannel::Pulse1).is_empty()),
+            "restore leaves the debug history empty"
+        );
+    }
+
+    #[test]
+    fn the_apu_trace_changes_no_snapshot_byte_and_restore_clears_it() {
+        use crate::nes::apu::ApuTraceChannel;
+
+        let file = nrom_file();
+        let mut machine = machine_for(&file);
+        for _ in 0..2 {
+            machine.process_frame();
+        }
+        let baseline = save_state_json(&machine).unwrap();
+
+        // Two machines resume from the identical baseline and run the same
+        // frame: one with the tap on, one with it off.
+        let mut tapped = machine_for(&file);
+        load_state_json(&mut tapped, &baseline).unwrap();
+        tapped.mcu_mut().enable_apu_trace();
+        tapped.process_frame();
+        assert!(
+            tapped
+                .mcu()
+                .apu_trace()
+                .is_some_and(|trace| !trace.channel(ApuTraceChannel::Pulse1).is_empty()),
+            "the tap recorded the frame"
+        );
+
+        let mut plain = machine_for(&file);
+        load_state_json(&mut plain, &baseline).unwrap();
+        plain.process_frame();
+
+        assert_eq!(
+            save_state_json(&tapped).unwrap(),
+            save_state_json(&plain).unwrap(),
+            "the trace is excluded, so it changes no serialized byte"
+        );
+
+        let snapshot = save_state_json(&tapped).unwrap();
+        let mut restored = machine_for(&file);
+        restored.mcu_mut().enable_apu_trace();
+        load_state_json(&mut restored, &snapshot).unwrap();
+        assert!(
+            restored
+                .mcu()
+                .apu_trace()
+                .is_some_and(|trace| ApuTraceChannel::ALL
+                    .into_iter()
+                    .all(|channel| trace.channel(channel).is_empty())),
+            "restore leaves the debug history empty"
+        );
+    }
+
     /// NROM-16K exercise ROM: reset code enables NMI + rendering, pokes
     /// scroll/VRAM/OAM, pulses the controller strobe, programs all five
     /// APU channels (DMC loops a zero byte, so DMA traffic never stops),

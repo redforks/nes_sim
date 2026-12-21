@@ -2,7 +2,7 @@ use crate::SystemClock;
 use crate::ines::INesFile;
 use crate::mcu::Mcu;
 use crate::nes::{
-    apu::{Apu, ApuState},
+    apu::{Apu, ApuState, ApuTrace},
     controller::{Button, Controller, ControllerState, Zapper},
     lower_ram::LowerRam,
     ppu::{Ppu, PpuState, Timing},
@@ -358,6 +358,28 @@ impl NesMcu {
 
     pub fn apu(&self) -> &Apu {
         &self.apu
+    }
+
+    /// The active APU channel trace, or `None` while the tap is disabled.
+    pub fn apu_trace(&self) -> Option<&ApuTrace> {
+        self.apu.trace()
+    }
+
+    /// Start the runtime APU channel trace (APU Monitor, spec #272).
+    /// Idempotent while already enabled.
+    pub fn enable_apu_trace(&mut self) {
+        self.apu.enable_trace();
+    }
+
+    /// Stop the runtime APU channel trace and drop its history.
+    pub fn disable_apu_trace(&mut self) {
+        self.apu.disable_trace();
+    }
+
+    /// Pause or resume the runtime APU channel trace (APU Monitor Freeze).
+    /// A no-op while the trace is disabled.
+    pub fn set_apu_trace_frozen(&mut self, frozen: bool) {
+        self.apu.set_trace_frozen(frozen);
     }
 
     pub(super) fn apu_mut(&mut self) -> &mut Apu {
