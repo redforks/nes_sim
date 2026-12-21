@@ -380,20 +380,27 @@ mod tests {
     fn mixed_extremes_span_the_wrap() {
         let mut ring = MixedRing::new();
         let mut first = vec![0.0f32; TRACE_CAPACITY];
-        first[0] = 100.0;
+        first[0] = 100.0; // overwritten by the extra samples below
+        first[10] = -50.0; // stays in the oldest slice
         ring.push_slice(&first);
-        let mut second = vec![0.0f32; TRACE_CAPACITY];
-        second[10] = -50.0;
-        second[20] = 50.0;
+        let extra = 10; // not a multiple of the capacity, so write stays non-zero
+        let mut second = vec![0.0f32; extra];
+        second[5] = 50.0; // lands in the newest slice
         ring.push_slice(&second);
 
+        assert_ne!(ring.write, 0, "the ring wrapped past capacity");
+        let (oldest, newest) = ring.slices();
+        assert!(
+            !oldest.is_empty() && !newest.is_empty(),
+            "both slices are live"
+        );
         assert_eq!(
             ring.extremes(),
             Some(MinMax {
                 min: -50.0,
                 max: 50.0
             }),
-            "the wrapped-out spike no longer counts"
+            "the extremes span both slices and the wrapped-out spike no longer counts"
         );
     }
 
