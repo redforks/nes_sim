@@ -355,7 +355,7 @@ The non-modal `nes_gui` Config > APU Monitor... window: a live, read-only scope 
 _Avoid_: oscilloscope (no trigger or zoom), spectrum analyzer (time domain)
 
 **Output Gain**:
-The `nes_gui` playback multiplier applied to the mixed mono samples on their way to the live audio sink: linear, `0.0..=4.0`, default `1.0`, persisted in `audio.json` and applied even while the APU Monitor is closed. It scales the sink path only, after the monitor tap, so the APU Trace Tap, the mixed ring, the graphs and the Min/Max readout stay at the ROM's raw levels; the scaled sample is then clamped to `-1.0..=1.0`. Mute still silences the sink. ADR 0043 owns the contract.
+The `nes_gui` playback multiplier applied to the mixed mono samples on their way to the live audio sink: linear, `0.0..=4.0`, default `1.0`, persisted as `[audio] gain` in `settings.toml` and applied even while the APU Monitor is closed. It scales the sink path only, after the monitor tap, so the APU Trace Tap, the mixed ring, the graphs and the Min/Max readout stay at the ROM's raw levels; the scaled sample is then clamped to `-1.0..=1.0`. Mute still silences the sink. ADR 0043 owns the contract.
 _Avoid_: volume (it is a linear multiplier, not a level control), dB (there is no decibel scale)
 
 ## Language — Video Sinks and Frame Driving
