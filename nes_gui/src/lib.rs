@@ -432,10 +432,11 @@ impl LoadState {
 
 /// The GUI's live audio slot.
 ///
-/// One stream lives for the app's lifetime: it opens after the first
-/// successful ROM load and survives reloads and halts. A device that cannot
-/// open leaves the slot empty and its reason in the status line; emulation
-/// keeps running silently.
+/// One stream lives at a time: it opens after the first successful ROM load,
+/// survives reloads and halts, and is replaced only when the Stereo Widener
+/// toggle needs a different device config. A device that cannot open leaves
+/// the slot empty and its reason in the status line; emulation keeps running
+/// silently.
 struct GuiAudio {
     output: Option<AudioOutput>,
     /// Why the device could not open, kept raw so the status line renders it
@@ -443,6 +444,9 @@ struct GuiAudio {
     error: Option<String>,
     /// Control > Mute: drop frame samples instead of queueing them.
     muted: bool,
+    /// The Stereo Width currently applied to the sink; zero while the
+    /// widener is off. A failed reopen leaves it unchanged.
+    width: f32,
 }
 
 impl GuiAudio {
@@ -451,12 +455,13 @@ impl GuiAudio {
             output: None,
             error: None,
             muted: false,
+            width: 0.0,
         }
     }
 
     /// Open the device when no stream is live yet; once open it is kept, so a
     /// stream survives reloads. A failed open is retried on the next call.
-    /// A successful open inherits the current mute state.
+    /// A successful open inherits the current mute state and width.
     fn ensure_open(&mut self, open: impl FnOnce() -> Result<AudioOutput, String>) {
         if self.output.is_some() {
             return;
@@ -464,6 +469,7 @@ impl GuiAudio {
         match open() {
             Ok(mut output) => {
                 output.set_muted(self.muted);
+                output.set_stereo_width(self.width);
                 self.output = Some(output);
                 self.error = None;
             }
@@ -471,12 +477,44 @@ impl GuiAudio {
         }
     }
 
+    /// Replace the live stream with a freshly opened one, keeping the old
+    /// stream until the new one is ready. On success the new stream inherits
+    /// mute and `width`; on failure the old stream stays, the width is not
+    /// changed, and the device reason goes to the status line. Returns whether
+    /// the swap happened.
+    fn reopen(&mut self, open: impl FnOnce() -> Result<AudioOutput, String>, width: f32) -> bool {
+        match open() {
+            Ok(mut output) => {
+                output.set_muted(self.muted);
+                output.set_stereo_width(width);
+                self.output = Some(output);
+                self.width = width;
+                self.error = None;
+                true
+            }
+            Err(error) => {
+                self.error = Some(error);
+                false
+            }
+        }
+    }
+
     fn output_mut(&mut self) -> Option<&mut AudioOutput> {
         self.output.as_mut()
     }
 
+    fn is_open(&self) -> bool {
+        self.output.is_some()
+    }
+
     fn is_muted(&self) -> bool {
         self.muted
+    }
+
+    /// The width currently applied to the sink; observed by the reopen tests.
+    #[cfg(test)]
+    fn width(&self) -> f32 {
+        self.width
     }
 
     /// Mute the live sink too, so queued audio goes silent immediately.
@@ -484,6 +522,15 @@ impl GuiAudio {
         self.muted = muted;
         if let Some(output) = self.output.as_mut() {
             output.set_muted(muted);
+        }
+    }
+
+    /// Set the Stereo Width on the live sink and remember it for the next
+    /// open. The GUI setting decides the value; the sink just applies it.
+    fn set_stereo_width(&mut self, width: f32) {
+        self.width = width;
+        if let Some(output) = self.output.as_mut() {
+            output.set_stereo_width(width);
         }
     }
 
@@ -520,11 +567,17 @@ fn push_gained(audio: &mut AudioOutput, samples: &[f32], gain: f32) {
     audio.flush_frame();
 }
 
-/// Open the GUI's cpal output. A failure is returned raw; the status line
-/// renders it in the current language.
-fn open_cpal_audio() -> Result<AudioOutput, String> {
-    CpalAudioSink::open()
-        .map(|sink| AudioOutput::new(Box::new(sink)))
+/// Open the GUI's cpal output. `stereo` asks for a two-channel config for the
+/// Stereo Widener; otherwise the existing mono-preferring choice is kept. A
+/// failure is returned raw; the status line renders it in the current
+/// language.
+fn open_cpal_audio(stereo: bool) -> Result<AudioOutput, String> {
+    let sink = if stereo {
+        CpalAudioSink::open_stereo()
+    } else {
+        CpalAudioSink::open()
+    };
+    sink.map(|sink| AudioOutput::new(Box::new(sink)))
         .map_err(|error| format!("{error:#}"))
 }
 
@@ -898,7 +951,12 @@ impl NesGuiApp {
         // A failed load never opens or feeds a device; a successful one opens
         // the stream once and keeps it across later reloads and halts.
         if loaded {
-            self.audio.ensure_open(open_cpal_audio);
+            // The widener settings decide both the device config and the
+            // width the fresh stream starts with.
+            let stereo = self.audio_config.stereo_enabled();
+            self.audio
+                .set_stereo_width(self.audio_config.effective_width());
+            self.audio.ensure_open(|| open_cpal_audio(stereo));
             // A ROM load builds a new machine with a fresh tap.
             self.monitor.clear_history();
             // A load is a fresh start: the machine is replaced, so a Turbo
@@ -952,6 +1010,29 @@ impl NesGuiApp {
         self.hotkeys
             .binding(command)
             .map(|hotkey| hotkey.format(is_mac))
+    }
+
+    /// Toggle the Stereo Widener. Enabling or disabling needs a different
+    /// device config, so the live stream is reopened; only a successful swap
+    /// is persisted. A failed reopen reverts the toggle and leaves the device
+    /// reason in the status line.
+    fn set_stereo_enabled(&mut self, enabled: bool) {
+        let previous = self.audio_config.stereo_enabled();
+        if enabled == previous {
+            return;
+        }
+        self.audio_config.set_stereo_enabled(enabled);
+        let width = self.audio_config.effective_width();
+        if self.audio.is_open() {
+            if !self.audio.reopen(|| open_cpal_audio(enabled), width) {
+                self.audio_config.set_stereo_enabled(previous);
+                return;
+            }
+        } else {
+            // No stream yet: the choice applies on the next open.
+            self.audio.set_stereo_width(width);
+        }
+        self.audio_config.save_stereo_widener();
     }
 
     /// Toggle Control > Mute. The menu item and the Mute hotkey share it.
@@ -1533,7 +1614,34 @@ impl NesGuiApp {
                         self.audio_config.set_gain(gain);
                     }
                     if response.drag_stopped() || response.lost_focus() {
-                        self.audio_config.save();
+                        self.audio_config.save_gain();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    // Toggling reopens the stream for the widener's device
+                    // config; the slider applies live and persists when the
+                    // interaction ends, matching Output Gain.
+                    let mut enabled = self.audio_config.stereo_enabled();
+                    if ui
+                        .checkbox(&mut enabled, t!("apu_monitor.stereo_widener"))
+                        .changed()
+                    {
+                        self.set_stereo_enabled(enabled);
+                    }
+                    let mut width = self.audio_config.stereo_width();
+                    let response = ui.add_enabled(
+                        self.audio_config.stereo_enabled(),
+                        egui::Slider::new(&mut width, audio::MIN_WIDTH..=audio::MAX_WIDTH)
+                            .text(t!("apu_monitor.stereo_width"))
+                            .fixed_decimals(2),
+                    );
+                    if width != self.audio_config.stereo_width() {
+                        self.audio_config.set_stereo_width(width);
+                        let effective = self.audio_config.effective_width();
+                        self.audio.set_stereo_width(effective);
+                    }
+                    if response.drag_stopped() || response.lost_focus() {
+                        self.audio_config.save_stereo_widener();
                     }
                 });
                 self.draw_apu_monitor(ui);
@@ -2109,6 +2217,7 @@ mod tests {
     struct RecordingSink {
         chunks: Rc<RefCell<Vec<Vec<f32>>>>,
         muted: Rc<Cell<bool>>,
+        width: Rc<Cell<f32>>,
     }
 
     impl LiveAudio for RecordingSink {
@@ -2118,6 +2227,10 @@ mod tests {
 
         fn set_muted(&mut self, muted: bool) {
             self.muted.set(muted);
+        }
+
+        fn set_stereo_width(&mut self, width: f32) {
+            self.width.set(width);
         }
     }
 
@@ -2457,6 +2570,70 @@ mod tests {
         assert_eq!(
             audio.status_text("Loaded: game.nes".to_owned()),
             "Loaded: game.nes"
+        );
+    }
+
+    #[test]
+    fn opening_applies_the_current_width() {
+        let mut audio = GuiAudio::new();
+        audio.set_stereo_width(0.25);
+        let (output, sink) = audio_output();
+
+        audio.ensure_open(|| Ok(output));
+
+        assert_eq!(sink.width.get(), 0.25, "opening applies the current width");
+    }
+
+    #[test]
+    fn width_reaches_the_open_sink() {
+        let mut audio = GuiAudio::new();
+        let (output, sink) = audio_output();
+        audio.ensure_open(|| Ok(output));
+
+        audio.set_stereo_width(0.5);
+
+        assert_eq!(sink.width.get(), 0.5);
+    }
+
+    #[test]
+    fn a_successful_reopen_swaps_the_sink_and_reapplies_mute_and_width() {
+        let mut audio = GuiAudio::new();
+        let (old_output, old_sink) = audio_output();
+        audio.ensure_open(|| Ok(old_output));
+        audio.set_muted(true);
+
+        let (new_output, new_sink) = audio_output();
+        assert!(audio.reopen(|| Ok(new_output), 0.75));
+
+        assert!(new_sink.muted.get(), "mute is reapplied to the new stream");
+        assert_eq!(new_sink.width.get(), 0.75, "the new width is applied");
+        assert_eq!(audio.width(), 0.75);
+
+        // Feeding now reaches the new sink only: the old stream is dropped.
+        audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
+        assert!(!new_sink.chunks.borrow().is_empty());
+        assert!(old_sink.chunks.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_failed_reopen_keeps_the_old_stream_and_reports_the_error() {
+        let mut audio = GuiAudio::new();
+        let (old_output, old_sink) = audio_output();
+        audio.ensure_open(|| Ok(old_output));
+
+        assert!(!audio.reopen(|| Err("no two-channel cpal output config".to_owned()), 0.75));
+
+        assert_eq!(audio.width(), 0.0, "a failed reopen keeps the old width");
+        assert!(audio.output_mut().is_some(), "the old stream stays open");
+
+        audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
+        assert!(
+            !old_sink.chunks.borrow().is_empty(),
+            "the old sink is still fed"
+        );
+        assert_eq!(
+            audio.status_text("Loaded: game.nes".to_owned()),
+            "Loaded: game.nes | audio unavailable: no two-channel cpal output config"
         );
     }
 
@@ -3000,12 +3177,12 @@ mod tests {
     }
 
     #[test]
-    fn all_five_settings_sections_coexist_in_one_document() {
+    fn all_settings_sections_coexist_in_one_document() {
         let path = temp_settings("all");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
-            "# my settings\n\n# input stays here\n[input]\nfuture = \"keep\"\n\n# font stays here\n[font]\nfuture = \"keep\"\n\n# audio stays here\n[audio]\nfuture = \"keep\"\n\n# hotkeys stay here\n[hotkeys]\nfuture = \"keep\"\n\n# language stays here\n[language]\nfuture = \"keep\"\n",
+            "# my settings\n\n# input stays here\n[input]\nfuture = \"keep\"\n\n# font stays here\n[font]\nfuture = \"keep\"\n\n# audio stays here\n[audio]\nfuture = \"keep\"\n\n# widener stays here\n[audio.stereo_widener]\nfuture = \"keep\"\n\n# hotkeys stay here\n[hotkeys]\nfuture = \"keep\"\n\n# language stays here\n[language]\nfuture = \"keep\"\n",
         )
         .unwrap();
 
@@ -3018,7 +3195,10 @@ mod tests {
         });
         let mut audio = AudioConfig::load_from(Some(path.clone()));
         audio.set_gain(2.0);
-        audio.save();
+        audio.save_gain();
+        audio.set_stereo_enabled(true);
+        audio.set_stereo_width(0.75);
+        audio.save_stereo_widener();
         let mut hotkeys = HotkeysConfig::load_from(Some(path.clone()));
         hotkeys.set(
             HotkeyCommand::Exit,
@@ -3035,7 +3215,10 @@ mod tests {
         let font = FontConfig::load_from(Some(path.clone()));
         assert_eq!(font.base_size(), 20.0);
         assert_eq!(font.family(), Some("Cross Family"));
-        assert_eq!(AudioConfig::load_from(Some(path.clone())).gain(), 2.0);
+        let audio = AudioConfig::load_from(Some(path.clone()));
+        assert_eq!(audio.gain(), 2.0);
+        assert!(audio.stereo_enabled());
+        assert_eq!(audio.stereo_width(), 0.75);
         assert_eq!(
             HotkeysConfig::load_from(Some(path.clone())).binding(HotkeyCommand::Exit),
             Some(Hotkey::new(Key::F7, HotkeyModifiers::CTRL))
@@ -3053,18 +3236,26 @@ mod tests {
             "# input stays here",
             "# font stays here",
             "# audio stays here",
+            "# widener stays here",
             "# hotkeys stay here",
             "# language stays here",
         ] {
             assert!(body.contains(marker), "lost {marker:?}: {body}");
         }
-        for section in ["input", "font", "audio", "hotkeys", "language"] {
+        for section in [
+            "input",
+            "font",
+            "audio",
+            "audio.stereo_widener",
+            "hotkeys",
+            "language",
+        ] {
             assert!(
                 body.contains(&format!("[{section}]")),
                 "lost [{section}]: {body}"
             );
         }
-        assert_eq!(body.matches("future = \"keep\"").count(), 5, "{body}");
+        assert_eq!(body.matches("future = \"keep\"").count(), 6, "{body}");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
