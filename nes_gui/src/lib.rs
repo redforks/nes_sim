@@ -1305,7 +1305,7 @@ impl NesGuiApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size([480.0, 320.0])
+            .default_size([480.0, 620.0])
             .show(ui.ctx(), |ui| {
                 let mut frozen = self.monitor.is_frozen();
                 if ui.checkbox(&mut frozen, "Freeze").changed() {
