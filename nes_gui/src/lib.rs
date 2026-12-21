@@ -6,6 +6,7 @@
 //! drives it.
 
 mod gamepad;
+mod hotkeys;
 mod input;
 mod recent;
 
@@ -24,6 +25,7 @@ use nes_core::{
 };
 
 use gamepad::{ConnectedPad, Gamepads};
+use hotkeys::{HotkeyCaptureResult, HotkeyCommand, HotkeysConfig, captured_hotkey};
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadStatus,
     PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
@@ -473,10 +475,18 @@ struct Capture {
     kind: BindingKind,
 }
 
+/// What an armed capture is waiting for: an Input cell or a Hotkey command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureRequest {
+    Input(Capture),
+    Hotkey(HotkeyCommand),
+}
+
 /// The config surface that is open, if any. At most one is open at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigWindow {
     Input,
+    Hotkeys,
 }
 
 /// The shared state of a config window.
@@ -558,11 +568,15 @@ pub struct NesGuiApp {
     pacer: FramePacer,
     /// Per-port keyboard mapping, persisted beside the Recent ROMs list.
     input: InputConfig,
+    /// GUI command shortcuts, persisted beside `input.json`.
+    hotkeys: HotkeysConfig,
     /// The open config surface, its armed capture, and the releases it
     /// suppressed. Emulation pauses and input is suppressed while it is open.
-    config: ConfigWindowState<Capture>,
+    config: ConfigWindowState<CaptureRequest>,
     /// Why the last capture was refused, shown beside its cell.
     capture_notice: Option<(BindingTarget, String)>,
+    /// Why the last hotkey capture was refused, shown beside its row.
+    hotkey_notice: Option<(HotkeyCommand, String)>,
     /// Why the last Pad Pin change was refused, shown under that port.
     pin_notice: Option<(PadPort, String)>,
     /// Latched Turbo A/B state and the combined A/B resolver.
@@ -589,8 +603,10 @@ impl NesGuiApp {
             audio: GuiAudio::new(),
             pacer: FramePacer::new(Instant::now()),
             input: InputConfig::load(),
+            hotkeys: HotkeysConfig::load(),
             config: ConfigWindowState::default(),
             capture_notice: None,
+            hotkey_notice: None,
             pin_notice: None,
             turbo: TurboState::default(),
             gamepads,
@@ -726,6 +742,13 @@ impl NesGuiApp {
                     if ui.button("Input...").clicked() {
                         self.config.open(ConfigWindow::Input);
                         self.capture_notice = None;
+                        self.hotkey_notice = None;
+                        ui.close();
+                    }
+                    if ui.button("Hotkeys...").clicked() {
+                        self.config.open(ConfigWindow::Hotkeys);
+                        self.capture_notice = None;
+                        self.hotkey_notice = None;
                         ui.close();
                     }
                 });
@@ -748,39 +771,84 @@ impl NesGuiApp {
         });
     }
 
-    /// Feed one key event to the armed capture. Only called on a pass that
+    /// Feed one key event to the armed capture, or close the Hotkeys window
+    /// on `Escape` when no capture is armed. Only called on a pass that
     /// started with the window open, so the key that opened it is not eaten.
     /// A gamepad capture only reacts to `Escape`; other keys belong to the
     /// keyboard cell.
     fn handle_key_capture(&mut self, ui: &Ui) {
-        let Some(capture) = self.config.capture else {
-            return;
-        };
-        let Some(key) = ui.input(|state| captured_key(&state.events)) else {
-            return;
-        };
-        match capture.kind {
-            BindingKind::Keyboard => match self.input.capture_key(capture.target, key) {
-                CaptureResult::Assigned | CaptureResult::Cancelled => {
-                    self.config.capture = None;
-                    self.capture_notice = None;
+        match self.config.capture {
+            Some(CaptureRequest::Input(capture)) => {
+                let Some(key) = ui.input(|state| captured_key(&state.events)) else {
+                    return;
+                };
+                match capture.kind {
+                    BindingKind::Keyboard => match self.input.capture_key(capture.target, key) {
+                        CaptureResult::Assigned | CaptureResult::Cancelled => {
+                            self.config.capture = None;
+                            self.capture_notice = None;
+                        }
+                        CaptureResult::Conflict(owner) => {
+                            self.capture_notice = Some((
+                                capture.target,
+                                format!(
+                                    "{} is already bound to Controller {} {}.",
+                                    key.name(),
+                                    owner.port.number(),
+                                    owner.label()
+                                ),
+                            ));
+                        }
+                    },
+                    BindingKind::Gamepad => {
+                        if key == egui::Key::Escape {
+                            self.config.capture = None;
+                            self.capture_notice = None;
+                        }
+                    }
                 }
-                CaptureResult::Conflict(owner) => {
-                    self.capture_notice = Some((
-                        capture.target,
-                        format!(
-                            "{} is already bound to Controller {} {}.",
-                            key.name(),
-                            owner.port.number(),
-                            owner.label()
-                        ),
-                    ));
+            }
+            Some(CaptureRequest::Hotkey(command)) => {
+                let Some((key, modifiers)) = ui.input(|state| captured_hotkey(&state.events))
+                else {
+                    return;
+                };
+                match self.hotkeys.capture(command, key, modifiers) {
+                    HotkeyCaptureResult::Assigned | HotkeyCaptureResult::Cancelled => {
+                        self.config.capture = None;
+                        self.hotkey_notice = None;
+                    }
+                    HotkeyCaptureResult::Conflict(owner) => {
+                        let is_mac = ui.ctx().os().is_mac();
+                        self.hotkey_notice = Some((
+                            command,
+                            format!(
+                                "{} is already bound to {}.",
+                                hotkeys::Hotkey::new(key, modifiers).format(is_mac),
+                                owner.label()
+                            ),
+                        ));
+                    }
                 }
-            },
-            BindingKind::Gamepad => {
-                if key == egui::Key::Escape {
-                    self.config.capture = None;
-                    self.capture_notice = None;
+            }
+            None => {
+                // With no capture armed, Escape dismisses the Hotkeys window.
+                if self.config.is_showing(ConfigWindow::Hotkeys)
+                    && ui.input(|state| {
+                        state.events.iter().any(|event| {
+                            matches!(
+                                event,
+                                egui::Event::Key {
+                                    key: egui::Key::Escape,
+                                    pressed: true,
+                                    repeat: false,
+                                    ..
+                                }
+                            )
+                        })
+                    })
+                {
+                    self.config.close();
                 }
             }
         }
@@ -790,7 +858,7 @@ impl NesGuiApp {
     /// capture. A conflict is refused per port and names the owning NES
     /// button.
     fn handle_gamepad_capture(&mut self, pad_button: gilrs::Button) {
-        let Some(capture) = self.config.capture else {
+        let Some(CaptureRequest::Input(capture)) = self.config.capture else {
             return;
         };
         if capture.kind != BindingKind::Gamepad {
@@ -875,6 +943,68 @@ impl NesGuiApp {
                         self.config.capture = None;
                         self.capture_notice = None;
                         self.pin_notice = None;
+                    }
+                    if ui.button("Close").clicked() {
+                        close_requested = true;
+                    }
+                });
+            });
+        if close_requested {
+            open = false;
+        }
+        if !open {
+            self.config.close();
+        }
+    }
+
+    /// The Config > Hotkeys... window: one row per command with a clickable
+    /// capture cell, Clear, and Reset Defaults. The shared config-window state
+    /// pauses emulation and suppresses controller input while it is open.
+    fn show_hotkeys_window(&mut self, ui: &mut Ui) {
+        let mut open = self.config.is_showing(ConfigWindow::Hotkeys);
+        let mut close_requested = false;
+        let is_mac = ui.ctx().os().is_mac();
+        egui::Window::new("Hotkeys")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ui.ctx(), |ui| {
+                for command in HotkeyCommand::ALL {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([96.0, 20.0], egui::Label::new(command.label()));
+                        let armed = self.config.capture == Some(CaptureRequest::Hotkey(command));
+                        let cell = if armed {
+                            "Press a key... (Esc cancels)".to_owned()
+                        } else {
+                            self.hotkeys
+                                .binding(command)
+                                .map(|hotkey| hotkey.format(is_mac))
+                                .unwrap_or_else(|| "Unbound".to_owned())
+                        };
+                        if ui.selectable_label(armed, cell).clicked() {
+                            self.config.capture = Some(CaptureRequest::Hotkey(command));
+                            self.hotkey_notice = None;
+                        }
+                        if ui.small_button("Clear").clicked() {
+                            self.hotkeys.clear(command);
+                            if armed {
+                                self.config.capture = None;
+                            }
+                            self.hotkey_notice = None;
+                        }
+                        if let Some((notice_command, message)) = &self.hotkey_notice
+                            && *notice_command == command
+                        {
+                            ui.colored_label(Color32::RED, message);
+                        }
+                    });
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Reset Defaults").clicked() {
+                        self.hotkeys.reset_defaults();
+                        self.config.capture = None;
+                        self.hotkey_notice = None;
                     }
                     if ui.button("Close").clicked() {
                         close_requested = true;
@@ -990,7 +1120,7 @@ impl NesGuiApp {
         kind: BindingKind,
         pad_names: &[Option<String>; PadPort::ALL.len()],
     ) {
-        let armed = self.config.capture == Some(Capture { target, kind });
+        let armed = self.config.capture == Some(CaptureRequest::Input(Capture { target, kind }));
         let has_pad = pad_names[target.port.index()].is_some();
         let bound = match (kind, target.turbo) {
             (BindingKind::Keyboard, false) => self
@@ -1021,7 +1151,7 @@ impl NesGuiApp {
             _ => bound.unwrap_or_else(|| "Unbound".to_owned()),
         };
         if ui.selectable_label(armed, cell).clicked() {
-            self.config.capture = Some(Capture { target, kind });
+            self.config.capture = Some(CaptureRequest::Input(Capture { target, kind }));
             self.capture_notice = None;
         }
         if ui.small_button("Clear").clicked() {
@@ -1079,10 +1209,13 @@ impl App for NesGuiApp {
         // hotplug and disconnect releases all happen in the adapter; while the
         // window is open its edges are generated but suppressed with all other
         // emulator input.
-        let capturing_pad = self
-            .config
-            .capture
-            .is_some_and(|capture| capture.kind == BindingKind::Gamepad);
+        let capturing_pad = matches!(
+            self.config.capture,
+            Some(CaptureRequest::Input(Capture {
+                kind: BindingKind::Gamepad,
+                ..
+            }))
+        );
         let mut pad_edges = Vec::new();
         let mut turbo_edges = Vec::new();
         if (self.config.is_open() || matches!(self.load, LoadState::Running { .. }))
@@ -1092,7 +1225,7 @@ impl App for NesGuiApp {
             pad_edges = poll.edges;
             turbo_edges = poll.turbo;
             if capturing_pad
-                && let Some(target) = self.config.capture.map(|capture| capture.target)
+                && let Some(CaptureRequest::Input(Capture { target, .. })) = self.config.capture
                 && let Some(button) = captured_pad_button(target, poll.presses)
             {
                 self.handle_gamepad_capture(button);
@@ -1101,6 +1234,9 @@ impl App for NesGuiApp {
 
         if self.config.is_showing(ConfigWindow::Input) {
             self.show_input_window(ui);
+        }
+        if self.config.is_showing(ConfigWindow::Hotkeys) {
+            self.show_hotkeys_window(ui);
         }
 
         let config_open = self.config.is_open();
@@ -1788,6 +1924,17 @@ mod tests {
             config.capture, None,
             "the key that opened the window cannot bind a cell"
         );
+    }
+
+    #[test]
+    fn opening_one_config_window_replaces_the_other() {
+        let mut config = ConfigWindowState::<u8>::default();
+        config.open(ConfigWindow::Input);
+
+        config.open(ConfigWindow::Hotkeys);
+
+        assert!(config.is_showing(ConfigWindow::Hotkeys));
+        assert!(!config.is_showing(ConfigWindow::Input));
     }
 
     #[test]

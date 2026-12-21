@@ -961,7 +961,7 @@ impl InputConfig {
 }
 
 /// The platform app config dir, when the platform has one. Shared by
-/// `input.json` and the Recent ROMs list.
+/// `input.json`, `hotkeys.json` and the Recent ROMs list.
 pub(crate) fn config_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "nes_gui").map(|dirs| dirs.config_dir().to_path_buf())
 }
