@@ -93,6 +93,8 @@ eframe = { version = "0.38.1", default-features = false, features = [
     "glow",
 ] }
 rfd = "0.18.0"
+# System font discovery for the GUI family picker; pure Rust, no native deps.
+fontdb = "0.24"
 
 # Local path dependencies (for reference)
 nes_core = { path = "nes_core" }

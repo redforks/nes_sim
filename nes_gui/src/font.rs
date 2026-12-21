@@ -1,14 +1,16 @@
-//! The GUI's global font setting: one base text size (and, reserved for the
-//! family picker, an optional family name), persisted as `font.json`, plus the
-//! pure egui text-style derivation that applies it.
+//! The GUI's global font setting: one base text size and an optional system
+//! font family, persisted as `font.json`, plus the pure egui text-style and
+//! font-definition derivations that apply them.
 //!
-//! Only egui text styles are derived. The pixel scale is never touched, so the
-//! emulator image and the layout keep their size while text grows or shrinks.
+//! Only egui text styles and font definitions are derived. The pixel scale is
+//! never touched, so the emulator image and the layout keep their size while
+//! text grows, shrinks or changes typeface.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use eframe::egui::{self, FontId, TextStyle};
+use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, TextStyle};
 use serde::{Deserialize, Serialize};
 
 use crate::input::config_dir;
@@ -26,6 +28,9 @@ pub(crate) const DEFAULT_BASE_SIZE: f32 = 14.0;
 /// Slider bounds; a persisted size outside them is clamped on load.
 pub(crate) const MIN_BASE_SIZE: f32 = 8.0;
 pub(crate) const MAX_BASE_SIZE: f32 = 32.0;
+
+/// Key of the chosen family's face in egui's `font_data`.
+pub(crate) const USER_FONT_KEY: &str = "user-font";
 
 /// Small text relative to body: egui's 9px small against its 13px body.
 const SMALL_RATIO: f32 = 0.75;
@@ -150,9 +155,24 @@ impl FontConfig {
         self.base_size
     }
 
-    /// Change the size and persist it. Failures are logged, not surfaced.
-    pub(crate) fn set_base_size(&mut self, size: f32) {
+    /// The saved family, even when it is no longer installed: the picker keeps
+    /// it so reinstalling the font restores the choice.
+    pub(crate) fn family(&self) -> Option<&str> {
+        self.family.as_deref()
+    }
+
+    /// The setting as the Font window edits it.
+    pub(crate) fn choice(&self) -> FontChoice {
+        FontChoice {
+            size: self.base_size,
+            family: self.family.clone(),
+        }
+    }
+
+    /// Change size and family together and persist once.
+    pub(crate) fn set(&mut self, size: f32, family: Option<String>) {
         self.base_size = clamp_size(size);
+        self.family = family.filter(|family| !family.trim().is_empty());
         self.save();
     }
 
@@ -240,27 +260,159 @@ pub(crate) fn apply(ctx: &egui::Context, base_size: f32) {
     });
 }
 
-/// The Config > Font... window's pure state: whether it is open, the size the
-/// slider previews, and the size in effect when it opened.
-///
-/// Transitions only return what the caller should apply; persisting an
-/// accepted size is [`FontConfig::set_base_size`], so the dialog logic is
-/// testable without egui or any installed font.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct FontWindow {
-    open: bool,
-    draft: f32,
-    previous: f32,
+/// One installed face as the dedupe sees it: the family it belongs to,
+/// whether it is the normal weight and style, and an opaque handle the caller
+/// uses to load it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FaceCandidate<'a, Id> {
+    pub(crate) family: &'a str,
+    pub(crate) normal: bool,
+    pub(crate) id: Id,
 }
 
-impl Default for FontWindow {
-    fn default() -> Self {
-        Self {
-            open: false,
-            draft: DEFAULT_BASE_SIZE,
-            previous: DEFAULT_BASE_SIZE,
+/// One entry per family, sorted by family name: the first normal face seen,
+/// or the first face when the family has no normal face.
+///
+/// A family is listed once because egui text styles carry no weight or style,
+/// so a bold-only pick would not render as bold anyway.
+pub(crate) fn dedupe_families<'a, Id: Copy>(
+    faces: impl IntoIterator<Item = FaceCandidate<'a, Id>>,
+) -> Vec<(&'a str, Id)> {
+    let mut chosen: BTreeMap<&'a str, (Id, bool)> = BTreeMap::new();
+    for face in faces {
+        if let Some((id, normal)) = chosen.get_mut(face.family) {
+            if !*normal && face.normal {
+                *id = face.id;
+                *normal = true;
+            }
+        } else {
+            chosen.insert(face.family, (face.id, face.normal));
         }
     }
+    chosen
+        .into_iter()
+        .map(|(family, (id, _))| (family, id))
+        .collect()
+}
+
+/// One installed face ready for egui: the file's bytes and the face index
+/// inside them (non-zero for a face in a TrueType collection).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoadedFace {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) index: u32,
+}
+
+/// egui font definitions with the chosen face first in both families and the
+/// built-in fonts kept after it as fallback, so a glyph the chosen font lacks
+/// still renders. Without a face this is exactly egui's default.
+///
+/// Every family entry names a font that is in `font_data`: egui panics at
+/// layout time on a dangling name.
+pub(crate) fn definitions(face: Option<LoadedFace>) -> FontDefinitions {
+    let mut definitions = FontDefinitions::default();
+    let Some(face) = face else {
+        return definitions;
+    };
+    let mut data = FontData::from_owned(face.bytes);
+    data.index = face.index;
+    definitions
+        .font_data
+        .insert(USER_FONT_KEY.to_owned(), Arc::new(data));
+    // Both families: egui has no separate "UI" family, and the status bar and
+    // dialogs use Monospace for some text.
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        if let Some(entries) = definitions.families.get_mut(&family) {
+            entries.insert(0, USER_FONT_KEY.to_owned());
+        }
+    }
+    definitions
+}
+
+/// Whether a family survives the picker's filter: a case-insensitive
+/// substring match, with a blank filter matching everything.
+pub(crate) fn matches_filter(family: &str, filter: &str) -> bool {
+    let filter = filter.trim();
+    filter.is_empty() || family.to_lowercase().contains(&filter.to_lowercase())
+}
+
+/// The installed system fonts, discovered once and cached by the caller.
+///
+/// fontdb stays inside this type: the rest of the GUI only sees family names
+/// and [`LoadedFace`], so tests never touch the live font set.
+pub(crate) struct SystemFonts {
+    db: fontdb::Database,
+}
+
+impl SystemFonts {
+    /// Scan the platform font directories. Only called when a family is
+    /// actually needed, so a user who never opens the picker pays nothing.
+    pub(crate) fn load() -> Self {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        Self { db }
+    }
+
+    /// Every installed family once, sorted by name.
+    pub(crate) fn families(&self) -> Vec<String> {
+        dedupe_families(self.candidates())
+            .into_iter()
+            .map(|(family, _)| family.to_owned())
+            .collect()
+    }
+
+    /// The preferred face of one family, ready for egui. `None` when the
+    /// family is no longer installed.
+    pub(crate) fn face(&self, family: &str) -> Option<LoadedFace> {
+        let (_, id) = dedupe_families(self.candidates())
+            .into_iter()
+            .find(|(name, _)| *name == family)?;
+        self.db.with_face_data(id, |bytes, index| LoadedFace {
+            bytes: bytes.to_vec(),
+            index,
+        })
+    }
+
+    fn candidates(&self) -> impl Iterator<Item = FaceCandidate<'_, fontdb::ID>> {
+        self.db.faces().filter_map(|face| {
+            let family = face.families.first()?.0.as_str();
+            (!family.is_empty()).then(|| FaceCandidate {
+                family,
+                normal: face.weight == fontdb::Weight::NORMAL
+                    && face.style == fontdb::Style::Normal,
+                id: face.id,
+            })
+        })
+    }
+}
+
+/// The size and family the Font window edits.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FontChoice {
+    pub(crate) size: f32,
+    pub(crate) family: Option<String>,
+}
+
+impl Default for FontChoice {
+    fn default() -> Self {
+        Self {
+            size: DEFAULT_BASE_SIZE,
+            family: None,
+        }
+    }
+}
+
+/// The Config > Font... window's pure state: whether it is open, the choice it
+/// previews, and the choice in effect when it opened.
+///
+/// Transitions only return what the caller should apply; persisting an
+/// accepted choice is [`FontConfig::set`], so the dialog logic is testable
+/// without egui or any installed font.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct FontWindow {
+    open: bool,
+    draft: FontChoice,
+    previous: FontChoice,
 }
 
 impl FontWindow {
@@ -268,47 +420,64 @@ impl FontWindow {
         self.open
     }
 
-    /// The size the slider shows.
-    pub(crate) fn draft(&self) -> f32 {
-        self.draft
+    /// The choice the controls show.
+    pub(crate) fn draft(&self) -> &FontChoice {
+        &self.draft
     }
 
-    /// The size to render the whole UI with this pass: the draft while the
-    /// window is open, otherwise the accepted size.
+    /// The size to render the UI with this pass: the draft while the window is
+    /// open, otherwise the accepted size.
     pub(crate) fn preview_size(&self, accepted: f32) -> f32 {
-        if self.open { self.draft } else { accepted }
+        if self.open { self.draft.size } else { accepted }
     }
 
-    /// Open on the current size; the draft starts equal to it so Cancel has
+    /// The family to render the UI with this pass, same rule as the size.
+    pub(crate) fn preview_family(&self, accepted: Option<&str>) -> Option<String> {
+        if self.open {
+            self.draft.family.clone()
+        } else {
+            accepted.map(str::to_owned)
+        }
+    }
+
+    /// Open on the current choice; the draft starts equal to it so Cancel has
     /// something to restore.
-    pub(crate) fn begin(&mut self, current: f32) {
+    pub(crate) fn begin(&mut self, current: FontChoice) {
         self.open = true;
-        self.draft = clamp_size(current);
-        self.previous = self.draft;
+        self.draft = FontChoice {
+            size: clamp_size(current.size),
+            family: current.family,
+        };
+        self.previous = self.draft.clone();
     }
 
-    /// Move the slider: preview only, nothing persisted.
-    pub(crate) fn choose(&mut self, size: f32) {
-        self.draft = clamp_size(size);
+    /// Move the size slider: preview only, nothing persisted.
+    pub(crate) fn choose_size(&mut self, size: f32) {
+        self.draft.size = clamp_size(size);
     }
 
-    /// Close discarding the draft. Returns the size to restore, if it was open.
-    pub(crate) fn cancel(&mut self) -> Option<f32> {
+    /// Pick a family: preview only, nothing persisted.
+    pub(crate) fn choose_family(&mut self, family: Option<String>) {
+        self.draft.family = family;
+    }
+
+    /// Close discarding the draft. Returns the choice to restore, if open.
+    pub(crate) fn cancel(&mut self) -> Option<FontChoice> {
         if !self.open {
             return None;
         }
         self.open = false;
-        self.draft = self.previous;
-        Some(self.previous)
+        self.draft = self.previous.clone();
+        Some(self.previous.clone())
     }
 
-    /// Close keeping the draft. Returns the size to persist when it changed.
-    pub(crate) fn accept(&mut self) -> Option<f32> {
+    /// Close keeping the draft. Returns the choice to persist when it changed.
+    pub(crate) fn accept(&mut self) -> Option<FontChoice> {
         if !self.open {
             return None;
         }
         self.open = false;
-        (self.draft != self.previous).then_some(self.draft)
+        (self.draft != self.previous).then(|| self.draft.clone())
     }
 }
 
@@ -358,7 +527,7 @@ mod tests {
 
         // The next change repairs the file, which only works if the store
         // survived the failed load.
-        config.set_base_size(18.0);
+        config.set(18.0, None);
         assert_eq!(FontConfig::load_from(Some(store.clone())).base_size(), 18.0);
         cleanup(&store);
     }
@@ -389,8 +558,7 @@ mod tests {
     fn round_trip_keeps_size_and_family() {
         let store = temp_store("roundtrip");
         let mut config = FontConfig::load_from(Some(store.clone()));
-        config.family = Some("Some Installed Family".to_owned());
-        config.set_base_size(20.0);
+        config.set(20.0, Some("Some Installed Family".to_owned()));
 
         let reloaded = FontConfig::load_from(Some(store.clone()));
 
@@ -487,38 +655,166 @@ mod tests {
         assert_eq!(ctx.pixels_per_point(), scale, "the image is never scaled");
     }
 
+    fn choice(size: f32, family: Option<&str>) -> FontChoice {
+        FontChoice {
+            size,
+            family: family.map(str::to_owned),
+        }
+    }
+
+    fn face(family: &str, normal: bool, id: u32) -> FaceCandidate<'_, u32> {
+        FaceCandidate { family, normal, id }
+    }
+
     #[test]
-    fn begin_opens_on_the_current_size() {
+    fn family_dedupe_prefers_the_normal_face() {
+        let chosen = dedupe_families([
+            face("Alpha", false, 1),
+            face("Alpha", true, 2),
+            face("Beta", false, 3),
+        ]);
+
+        assert_eq!(chosen, vec![("Alpha", 2), ("Beta", 3)]);
+    }
+
+    #[test]
+    fn family_dedupe_falls_back_to_the_first_face() {
+        let chosen = dedupe_families([face("Alpha", false, 1), face("Alpha", false, 2)]);
+
+        assert_eq!(chosen, vec![("Alpha", 1)]);
+    }
+
+    #[test]
+    fn family_dedupe_keeps_the_first_normal_face() {
+        let chosen = dedupe_families([face("Alpha", true, 1), face("Alpha", true, 2)]);
+
+        assert_eq!(chosen, vec![("Alpha", 1)]);
+    }
+
+    #[test]
+    fn family_dedupe_lists_each_family_once_even_when_interleaved() {
+        let chosen = dedupe_families([
+            face("Beta", false, 1),
+            face("Alpha", false, 2),
+            face("Beta", true, 3),
+        ]);
+
+        assert_eq!(chosen, vec![("Alpha", 2), ("Beta", 3)]);
+    }
+
+    #[test]
+    fn definitions_without_a_face_are_the_defaults() {
+        assert_eq!(definitions(None), FontDefinitions::default());
+    }
+
+    #[test]
+    fn definitions_put_the_chosen_face_first_in_both_families() {
+        let defaults = FontDefinitions::default();
+
+        let definitions = definitions(Some(LoadedFace {
+            bytes: vec![1, 2, 3],
+            index: 2,
+        }));
+
+        assert_eq!(
+            definitions.font_data[USER_FONT_KEY].index, 2,
+            "the TTC face index reaches egui"
+        );
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            let entries = &definitions.families[&family];
+            assert_eq!(entries.first(), Some(&USER_FONT_KEY.to_owned()));
+            for name in &defaults.families[&family] {
+                assert!(
+                    entries.contains(name),
+                    "the built-in {name} stays as fallback"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn definitions_never_name_a_font_that_is_not_installed() {
+        let definitions = definitions(Some(LoadedFace {
+            bytes: vec![1, 2, 3],
+            index: 0,
+        }));
+
+        for entries in definitions.families.values() {
+            for name in entries {
+                assert!(
+                    definitions.font_data.contains_key(name),
+                    "{name} would panic egui at layout time"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_filter_is_a_case_insensitive_substring() {
+        assert!(matches_filter("DejaVu Sans", "dejavu"));
+        assert!(matches_filter("DejaVu Sans", "  SANS "));
+        assert!(!matches_filter("DejaVu Sans", "mono"));
+        assert!(matches_filter("Anything", ""), "a blank filter matches all");
+    }
+
+    #[test]
+    fn a_saved_family_that_is_gone_falls_back_silently_and_is_kept() {
+        let store = write_store(
+            "missing_family",
+            r#"{"version":1,"base_size":16.0,"family":"No Such Family"}"#,
+        );
+
+        let config = FontConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.family(), Some("No Such Family"));
+        assert_eq!(
+            definitions(None),
+            FontDefinitions::default(),
+            "an uninstalled family installs the built-in font"
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn begin_opens_on_the_current_choice() {
         let mut window = FontWindow::default();
 
-        window.begin(16.0);
+        window.begin(choice(16.0, Some("Some Family")));
 
         assert!(window.is_open());
-        assert_eq!(window.draft(), 16.0);
+        assert_eq!(window.draft(), &choice(16.0, Some("Some Family")));
         assert_eq!(window.preview_size(14.0), 16.0);
+        assert_eq!(window.preview_family(None), Some("Some Family".to_owned()));
     }
 
     #[test]
     fn choose_previews_without_closing() {
         let mut window = FontWindow::default();
-        window.begin(16.0);
+        window.begin(choice(16.0, Some("Alpha")));
 
-        window.choose(22.0);
+        window.choose_size(22.0);
+        window.choose_family(Some("Beta".to_owned()));
 
         assert!(window.is_open());
         assert_eq!(window.preview_size(14.0), 22.0);
+        assert_eq!(window.preview_family(None), Some("Beta".to_owned()));
     }
 
     #[test]
-    fn cancel_restores_the_size_in_effect() {
+    fn cancel_restores_the_choice_in_effect() {
         let mut window = FontWindow::default();
-        window.begin(16.0);
-        window.choose(30.0);
+        window.begin(choice(16.0, Some("Alpha")));
+        window.choose_size(30.0);
+        window.choose_family(Some("Beta".to_owned()));
 
-        assert_eq!(window.cancel(), Some(16.0));
+        assert_eq!(window.cancel(), Some(choice(16.0, Some("Alpha"))));
 
         assert!(!window.is_open());
         assert_eq!(window.preview_size(16.0), 16.0);
+        assert_eq!(
+            window.preview_family(Some("Alpha")),
+            Some("Alpha".to_owned())
+        );
         assert_eq!(
             window.cancel(),
             None,
@@ -527,21 +823,22 @@ mod tests {
     }
 
     #[test]
-    fn accept_offers_the_chosen_size_for_persistence() {
+    fn accept_offers_the_chosen_choice_for_persistence() {
         let mut window = FontWindow::default();
-        window.begin(16.0);
-        window.choose(22.0);
+        window.begin(choice(16.0, Some("Alpha")));
+        window.choose_size(22.0);
+        window.choose_family(Some("Beta".to_owned()));
 
-        assert_eq!(window.accept(), Some(22.0));
+        assert_eq!(window.accept(), Some(choice(22.0, Some("Beta"))));
 
         assert!(!window.is_open());
         assert_eq!(window.accept(), None);
     }
 
     #[test]
-    fn accepting_an_unchanged_size_persists_nothing() {
+    fn accepting_an_unchanged_choice_persists_nothing() {
         let mut window = FontWindow::default();
-        window.begin(16.0);
+        window.begin(choice(16.0, Some("Alpha")));
 
         assert_eq!(window.accept(), None);
     }
@@ -551,30 +848,38 @@ mod tests {
         let store = temp_store("accept_persists");
         let mut config = FontConfig::load_from(Some(store.clone()));
         let mut window = FontWindow::default();
-        window.begin(config.base_size());
-        window.choose(22.0);
+        window.begin(config.choice());
+        window.choose_size(22.0);
+        window.choose_family(Some("Beta".to_owned()));
 
-        if let Some(size) = window.accept() {
-            config.set_base_size(size);
+        if let Some(accepted) = window.accept() {
+            config.set(accepted.size, accepted.family);
         }
 
-        assert_eq!(FontConfig::load_from(Some(store.clone())).base_size(), 22.0);
+        let reloaded = FontConfig::load_from(Some(store.clone()));
+        assert_eq!(reloaded.base_size(), 22.0);
+        assert_eq!(reloaded.family(), Some("Beta"));
         cleanup(&store);
     }
 
     #[test]
     fn cancel_leaves_the_store_untouched() {
-        let store = write_store("cancel_persists", r#"{"version":1,"base_size":16.0}"#);
+        let store = write_store(
+            "cancel_persists",
+            r#"{"version":1,"base_size":16.0,"family":"Alpha"}"#,
+        );
         let before = std::fs::read_to_string(&store).unwrap();
         let config = FontConfig::load_from(Some(store.clone()));
         let mut window = FontWindow::default();
-        window.begin(config.base_size());
-        window.choose(30.0);
+        window.begin(config.choice());
+        window.choose_size(30.0);
+        window.choose_family(Some("Beta".to_owned()));
 
-        assert_eq!(window.cancel(), Some(16.0));
+        assert_eq!(window.cancel(), Some(choice(16.0, Some("Alpha"))));
 
         assert_eq!(std::fs::read_to_string(&store).unwrap(), before);
         assert_eq!(config.base_size(), 16.0);
+        assert_eq!(config.family(), Some("Alpha"));
         cleanup(&store);
     }
 }
