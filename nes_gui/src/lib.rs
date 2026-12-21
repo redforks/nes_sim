@@ -52,11 +52,6 @@ use monitor::{ApuMonitor, MinMax, decimate, format_extremes};
 use recent::RecentRoms;
 use routing::HeldKeys;
 
-/// Shown in both config windows: the ownership rule a key collision follows.
-const PRECEDENCE_BANNER: &str = "Controller Bindings win for unmodified keys; \
-keys with Ctrl, Alt, Shift or Cmd are reserved for hotkeys and are not sent to \
-the controller.";
-
 /// Width of the NES visible frame in pixels.
 const FRAME_WIDTH: usize = 256;
 /// Height of the NES visible frame in pixels.
@@ -1111,11 +1106,12 @@ impl NesGuiApp {
                     HotkeyCaptureResult::Conflict(owner) => {
                         self.hotkey_notice = Some((
                             command,
-                            format!(
-                                "{} is already bound to {}.",
-                                hotkey.format(is_mac),
-                                owner.label()
-                            ),
+                            t!(
+                                "hotkeys.conflict_command",
+                                hotkey = hotkey.format(is_mac),
+                                command = owner.label()
+                            )
+                            .to_string(),
                         ));
                     }
                 }
@@ -1261,27 +1257,27 @@ impl NesGuiApp {
         self.show_config_window(
             ui,
             ConfigWindow::Hotkeys,
-            "Hotkeys",
+            &t!("hotkeys.title"),
             |app, ui, close_requested| {
-                ui.label(PRECEDENCE_BANNER);
+                ui.label(t!("hotkeys.precedence_banner"));
                 ui.separator();
                 for command in HotkeyCommand::ALL {
                     ui.horizontal(|ui| {
                         ui.add_sized([96.0, 20.0], egui::Label::new(command.label()));
                         let armed = app.config.capture == Some(CaptureRequest::Hotkey(command));
                         let cell = if armed {
-                            "Press a key... (Esc cancels)".to_owned()
+                            t!("hotkeys.press_a_key").to_string()
                         } else {
                             app.hotkeys
                                 .binding(command)
                                 .map(|hotkey| hotkey.format(is_mac))
-                                .unwrap_or_else(|| "Unbound".to_owned())
+                                .unwrap_or_else(|| t!("hotkeys.unbound").to_string())
                         };
                         if ui.selectable_label(armed, cell).clicked() {
                             app.config.capture = Some(CaptureRequest::Hotkey(command));
                             app.hotkey_notice = None;
                         }
-                        if ui.small_button("Clear").clicked() {
+                        if ui.small_button(t!("hotkeys.clear")).clicked() {
                             app.hotkeys.clear(command);
                             if armed {
                                 app.config.capture = None;
@@ -1297,12 +1293,12 @@ impl NesGuiApp {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Reset Defaults").clicked() {
+                    if ui.button(t!("hotkeys.reset_defaults")).clicked() {
                         app.hotkeys.reset_defaults();
                         app.config.capture = None;
                         app.hotkey_notice = None;
                     }
-                    if ui.button("Close").clicked() {
+                    if ui.button(t!("hotkeys.close")).clicked() {
                         *close_requested = true;
                     }
                 });
@@ -1664,12 +1660,13 @@ fn hotkey_capture_conflict(input: &InputConfig, hotkey: Hotkey, is_mac: bool) ->
         return None;
     }
     input.keyboard_owner(hotkey.key).map(|owner| {
-        format!(
-            "{} is already bound to Controller {} {}.",
-            hotkey.format(is_mac),
-            owner.port.number(),
-            owner.label()
+        t!(
+            "hotkeys.conflict_controller",
+            hotkey = hotkey.format(is_mac),
+            port = owner.port.number(),
+            button = owner.label()
         )
+        .to_string()
     })
 }
 

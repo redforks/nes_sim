@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 
 use eframe::egui::Key;
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
 use crate::config::config_dir;
@@ -56,22 +57,23 @@ impl HotkeyCommand {
             .expect("every command is in ALL")
     }
 
-    /// The row label and the stable persisted name, in one match so a new
-    /// command cannot update one and forget the other.
+    /// The row label's catalog key and the stable persisted name, in one
+    /// match so a new command cannot update one and forget the other. The
+    /// name is a file format (`hotkeys.json`): never translate it.
     fn texts(self) -> (&'static str, &'static str) {
         match self {
-            Self::Mute => ("Mute", "Mute"),
-            Self::HardReset => ("Hard Reset", "HardReset"),
-            Self::SoftReset => ("Soft Reset", "SoftReset"),
-            Self::OpenInput => ("Input", "OpenInput"),
-            Self::OpenHotkeys => ("Hotkeys", "OpenHotkeys"),
-            Self::Exit => ("Exit", "Exit"),
+            Self::Mute => ("hotkeys.command.mute", "Mute"),
+            Self::HardReset => ("hotkeys.command.hard_reset", "HardReset"),
+            Self::SoftReset => ("hotkeys.command.soft_reset", "SoftReset"),
+            Self::OpenInput => ("hotkeys.command.open_input", "OpenInput"),
+            Self::OpenHotkeys => ("hotkeys.command.open_hotkeys", "OpenHotkeys"),
+            Self::Exit => ("hotkeys.command.exit", "Exit"),
         }
     }
 
-    /// The row label shown to the user.
-    pub(crate) fn label(self) -> &'static str {
-        self.texts().0
+    /// The row label shown to the user, in the current interface language.
+    pub(crate) fn label(self) -> String {
+        t!(self.texts().0).to_string()
     }
 
     /// The stable name persisted in `hotkeys.json`.
@@ -1010,6 +1012,36 @@ mod tests {
             config.binding(HotkeyCommand::Exit),
             Some(Hotkey::new(Key::Q, HotkeyModifiers::CTRL))
         );
+    }
+
+    #[test]
+    fn persisted_command_names_are_stable_and_labels_are_translated() {
+        let names: Vec<&str> = HotkeyCommand::ALL
+            .iter()
+            .map(|command| command.name())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Mute",
+                "HardReset",
+                "SoftReset",
+                "OpenInput",
+                "OpenHotkeys",
+                "Exit"
+            ],
+            "hotkeys.json names are a file format"
+        );
+        for command in HotkeyCommand::ALL {
+            assert_eq!(HotkeyCommand::from_name(command.name()), Some(command));
+            // A missing catalog entry falls back to the key itself, so this
+            // guards against a typo in the label key.
+            assert!(
+                !command.label().starts_with("hotkeys."),
+                "no catalog entry for {}",
+                command.name()
+            );
+        }
     }
 
     #[test]
