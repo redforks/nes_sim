@@ -265,4 +265,104 @@ mod tests {
         config.set_gain(f32::NAN);
         assert_eq!(config.gain(), DEFAULT_GAIN);
     }
+
+    #[test]
+    fn audio_json_is_not_read() {
+        let store = temp_store("legacy");
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(
+            store.parent().unwrap().join("audio.json"),
+            r#"{"version":1,"gain":3.0}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            AudioConfig::load_from(Some(store.clone())).gain(),
+            DEFAULT_GAIN
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_save_keeps_comments_unknown_keys_and_other_sections() {
+        let store = write_store(
+            "preserve",
+            "# my settings\n\n[font]\nsize = 12.0 # big\n\n[audio]\ngain = 0.5 # chosen\nfuture = \"keep\" # newer build\n\n[language]\ntag = \"en\"\n",
+        );
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+
+        config.set_gain(2.0);
+        config.save();
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        for kept in [
+            "# my settings",
+            "size = 12.0 # big",
+            "[language]",
+            "tag = \"en\"",
+            "gain = 2.0 # chosen",
+            "future = \"keep\" # newer build",
+        ] {
+            assert!(body.contains(kept), "{kept:?} lost from:\n{body}");
+        }
+        cleanup(&store);
+    }
+
+    #[test]
+    fn another_section_write_does_not_disturb_audio() {
+        #[derive(serde::Serialize)]
+        struct Other<'a> {
+            tag: &'a str,
+        }
+
+        let store = temp_store("isolation");
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+        config.set_gain(2.5);
+        config.save();
+
+        Store::at(Some(store.clone())).update_section(
+            &["language"],
+            &Other { tag: "zh-CN" },
+            "language config",
+        );
+
+        assert_eq!(AudioConfig::load_from(Some(store.clone())).gain(), 2.5);
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(body.contains("[language]"), "{body}");
+        assert!(body.contains("tag = \"zh-CN\""), "{body}");
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_nan_gain_falls_back_to_unity() {
+        let store = write_store("nan", "[audio]\ngain = nan\n");
+
+        assert_eq!(
+            AudioConfig::load_from(Some(store.clone())).gain(),
+            DEFAULT_GAIN
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_refused_save_still_applies_in_memory() {
+        let broken = "# keep my notes\n[audio\ngain = 1.0\n";
+        let store = write_store("refused", broken);
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+
+        config.set_gain(2.0);
+        config.save();
+
+        assert_eq!(config.gain(), 2.0);
+        assert_eq!(
+            std::fs::read_to_string(&store).unwrap(),
+            broken,
+            "an unparseable file is never overwritten"
+        );
+        assert_eq!(
+            AudioConfig::load_from(Some(store.clone())).gain(),
+            DEFAULT_GAIN
+        );
+        cleanup(&store);
+    }
 }
