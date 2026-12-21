@@ -2791,6 +2791,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cpal",
+ "log",
  "nes_core",
 ]
 
@@ -2844,6 +2845,7 @@ version = "0.1.0"
 dependencies = [
  "directories",
  "eframe",
+ "env_logger",
  "fontdb",
  "gilrs",
  "log",
