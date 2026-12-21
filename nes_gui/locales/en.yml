@@ -45,7 +45,7 @@ input.notice.bound_to_controller: "%{name} is already bound to Controller %{port
 input.notice.bound_to_hotkey: "%{key} is already bound to the %{hotkey} hotkey."
 input.notice.pad_pinned: "That gamepad is already assigned to Controller %{port}."
 
-# Hotkeys window (ticket #287). Command names are labels; hotkeys.json keeps
+# Hotkeys window (ticket #287). Command names are labels; [hotkeys.<Command>] keeps
 # its own stable English names. Key and modifier names stay untranslated.
 hotkeys.title: "Hotkeys"
 hotkeys.press_a_key: "Press a key... (Esc cancels)"
