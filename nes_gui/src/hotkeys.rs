@@ -187,8 +187,9 @@ pub(crate) enum HotkeyCaptureResult {
 }
 
 /// The first non-repeat key press in `events` with the modifiers held at that
-/// moment. A bare modifier only produces `ModifiersChanged`, never a key, so
-/// it cannot bind.
+/// moment. Physical modifier keys (Ctrl, Shift, Alt, Cmd) are skipped: egui
+/// reports them as ordinary key presses, but they only set the modifier flags
+/// and a shortcut needs a non-modifier key.
 pub(crate) fn captured_hotkey(events: &[eframe::egui::Event]) -> Option<Hotkey> {
     events.iter().find_map(|event| match event {
         eframe::egui::Event::Key {
@@ -197,9 +198,28 @@ pub(crate) fn captured_hotkey(events: &[eframe::egui::Event]) -> Option<Hotkey> 
             repeat: false,
             modifiers,
             ..
-        } => Some(Hotkey::new(*key, HotkeyModifiers::from_egui(*modifiers))),
+        } if !is_modifier_key(*key) => {
+            Some(Hotkey::new(*key, HotkeyModifiers::from_egui(*modifiers)))
+        }
         _ => None,
     })
+}
+
+/// Whether `key` is a physical modifier key. egui exposes them as left/right
+/// key variants, so a bare modifier press is an `Event::Key`, not just
+/// `ModifiersChanged`.
+fn is_modifier_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::ShiftLeft
+            | Key::ShiftRight
+            | Key::ControlLeft
+            | Key::ControlRight
+            | Key::AltLeft
+            | Key::AltRight
+            | Key::SuperLeft
+            | Key::SuperRight
+    )
 }
 
 /// Resolve this pass's key events to the one GUI command to run.
@@ -923,6 +943,23 @@ mod tests {
             captured_hotkey(&[eframe::egui::Event::ModifiersChanged(modifiers)]),
             None,
             "a bare modifier cannot bind"
+        );
+    }
+
+    #[test]
+    fn capture_ignores_modifier_key_presses() {
+        let ctrl = eframe::egui::Modifiers::CTRL;
+        let events = [
+            eframe::egui::Event::ModifiersChanged(ctrl),
+            // egui-winit reports the physical modifier key itself as a key press.
+            key_event(Key::ControlLeft, HotkeyModifiers::CTRL, false),
+            key_event(Key::S, HotkeyModifiers::CTRL, false),
+        ];
+
+        assert_eq!(
+            captured_hotkey(&events),
+            Some(Hotkey::new(Key::S, HotkeyModifiers::CTRL)),
+            "a modifier press must not bind; the next key carries it"
         );
     }
 
