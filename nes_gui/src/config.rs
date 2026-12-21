@@ -4,7 +4,9 @@
 //! parsing and writing that document so comments, formatting, unknown keys and
 //! sections a build does not know all survive.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Serialize, de::DeserializeOwned};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, Value};
@@ -187,6 +189,21 @@ fn normalize_tables(table: &mut Table) {
     }
 }
 
+/// Whether `path`'s whole-file failure was already reported this process.
+///
+/// Every settings section reads the same document at startup, so without this
+/// one broken file would log one warning per section. The first reader warns;
+/// later ones only fall back. Per-section semantic errors are not affected:
+/// they name one section and stay separate.
+fn already_warned(path: &Path) -> bool {
+    static WARNED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut warned = warned
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    !warned.insert(path.to_path_buf())
+}
+
 impl Store {
     /// A store at an explicit path: the test seam. `None` keeps the config in
     /// memory only.
@@ -211,19 +228,23 @@ impl Store {
             Ok(body) => match body.parse::<DocumentMut>() {
                 Ok(document) => SettingsDocument::Loaded(document),
                 Err(error) => {
-                    log::warn!(
-                        "cannot parse {name} {} ({error}); using defaults",
-                        path.display()
-                    );
+                    if !already_warned(path) {
+                        log::warn!(
+                            "cannot parse {name} {} ({error}); using defaults",
+                            path.display()
+                        );
+                    }
                     SettingsDocument::Unusable
                 }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => SettingsDocument::Missing,
             Err(error) => {
-                log::warn!(
-                    "cannot read {name} {} ({error}); using defaults",
-                    path.display()
-                );
+                if !already_warned(path) {
+                    log::warn!(
+                        "cannot read {name} {} ({error}); using defaults",
+                        path.display()
+                    );
+                }
                 SettingsDocument::Unusable
             }
         }
@@ -587,6 +608,52 @@ mod tests {
             None
         );
         assert_eq!(store.read_section::<Sample>(&["font"], "test config"), None);
+        cleanup(&path);
+    }
+
+    /// A logger that records every message, so a test can count warnings.
+    struct RecordingLogger;
+
+    static MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    impl log::Log for RecordingLogger {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            MESSAGES.lock().unwrap().push(record.args().to_string());
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// Install [`RecordingLogger`] for this test process. Tests run in
+    /// parallel and share it, so a test only counts messages naming its own
+    /// unique temp path.
+    fn record_logs() {
+        static LOGGER: RecordingLogger = RecordingLogger;
+        let _ = log::set_logger(&LOGGER);
+        log::set_max_level(log::LevelFilter::Warn);
+    }
+
+    #[test]
+    fn a_whole_file_syntax_error_is_warned_about_once() {
+        record_logs();
+        let path = write_store("warn-once", "[language\ntag = \"en\"\n");
+        let store = Store::at(Some(path.clone()));
+
+        store.read_section::<Sample>(&["language"], "test config");
+        store.read_section::<Sample>(&["font"], "test config");
+
+        let named = path.display().to_string();
+        let warnings = MESSAGES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|message| message.contains(&named))
+            .count();
+        assert_eq!(warnings, 1, "one warning for the whole broken file");
         cleanup(&path);
     }
 
