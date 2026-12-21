@@ -30,8 +30,7 @@ use nes_core::{
 use font::{FontConfig, FontWindow};
 use gamepad::{ConnectedPad, Gamepads};
 use hotkeys::{
-    Hotkey, HotkeyCaptureResult, HotkeyCommand, HotkeyEffect, HotkeyModifiers, HotkeysConfig,
-    captured_hotkey, dispatch,
+    Hotkey, HotkeyCaptureResult, HotkeyCommand, HotkeysConfig, captured_hotkey, dispatch,
 };
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadStatus,
@@ -483,28 +482,18 @@ enum ConfigWindow {
 /// While a config window is open the emulator pauses and controller edges are
 /// suppressed. Opening or closing drops the armed capture, so the key that
 /// opened the window can never bind a cell.
-#[derive(Debug)]
-struct ConfigWindowState<C> {
+#[derive(Debug, Default)]
+struct ConfigWindowState {
     open: Option<ConfigWindow>,
     /// The cell waiting for the next key or pad button, if a capture is armed.
-    capture: Option<C>,
+    capture: Option<CaptureRequest>,
     /// Release edges produced while the window suppressed controller input.
     /// Replayed on close so a pad that moved or disconnected cannot leave a
     /// button stuck on the paused machine.
     pending_pad_releases: Vec<PadEdge>,
 }
 
-impl<C> Default for ConfigWindowState<C> {
-    fn default() -> Self {
-        Self {
-            open: None,
-            capture: None,
-            pending_pad_releases: Vec::new(),
-        }
-    }
-}
-
-impl<C> ConfigWindowState<C> {
+impl ConfigWindowState {
     /// Whether any config window is open: emulation pauses and controller
     /// input is suppressed while it is.
     fn is_open(&self) -> bool {
@@ -561,7 +550,7 @@ pub struct NesGuiApp {
     hotkeys: HotkeysConfig,
     /// The open config surface, its armed capture, and the releases it
     /// suppressed. Emulation pauses and input is suppressed while it is open.
-    config: ConfigWindowState<CaptureRequest>,
+    config: ConfigWindowState,
     /// Global UI font size, persisted beside the input mapping.
     font: FontConfig,
     /// Config > Font... is showing; its draft previews live.
@@ -761,25 +750,19 @@ impl NesGuiApp {
     fn handle_hotkeys(&mut self, ui: &Ui) {
         let suppressed = self.config.is_open() || self.config.capture.is_some();
         let running = matches!(&self.load, LoadState::Running { .. });
-        let muted = self.audio.is_muted();
         let input = &self.input;
-        let effect = ui.input(|state| {
-            dispatch(
-                &self.hotkeys,
-                &state.events,
-                suppressed,
-                running,
-                muted,
-                |key| input.keyboard_owner(key).is_some(),
-            )
+        let command = ui.input(|state| {
+            dispatch(&self.hotkeys, &state.events, suppressed, running, |key| {
+                input.keyboard_owner(key).is_some()
+            })
         });
-        match effect {
-            Some(HotkeyEffect::SetMuted(muted)) => self.audio.set_muted(muted),
-            Some(HotkeyEffect::HardReset) => self.load.apply_reset(ResetKind::Hard),
-            Some(HotkeyEffect::SoftReset) => self.load.apply_reset(ResetKind::Soft),
-            Some(HotkeyEffect::OpenInput) => self.open_config(ConfigWindow::Input),
-            Some(HotkeyEffect::OpenHotkeys) => self.open_config(ConfigWindow::Hotkeys),
-            Some(HotkeyEffect::Exit) => self.request_exit(ui.ctx()),
+        match command {
+            Some(HotkeyCommand::Mute) => self.toggle_mute(),
+            Some(HotkeyCommand::HardReset) => self.load.apply_reset(ResetKind::Hard),
+            Some(HotkeyCommand::SoftReset) => self.load.apply_reset(ResetKind::Soft),
+            Some(HotkeyCommand::OpenInput) => self.open_config(ConfigWindow::Input),
+            Some(HotkeyCommand::OpenHotkeys) => self.open_config(ConfigWindow::Hotkeys),
+            Some(HotkeyCommand::Exit) => self.request_exit(ui.ctx()),
             None => {}
         }
     }
@@ -830,7 +813,10 @@ impl NesGuiApp {
                 ui.menu_button("Control", |ui| {
                     let muted = self.audio.is_muted();
                     let hint = self.shortcut_hint(HotkeyCommand::Mute, is_mac);
-                    let mut button = egui::Button::new("Mute").selected(muted);
+                    // `Button::selected` only tints the row; a check mark is
+                    // what makes the toggle state readable in a menu.
+                    let label = if muted { "✔ Mute" } else { "Mute" };
+                    let mut button = egui::Button::new(label);
                     if let Some(hint) = hint {
                         button = button.shortcut_text(hint);
                     }
@@ -933,17 +919,15 @@ impl NesGuiApp {
                 }
             }
             Some(CaptureRequest::Hotkey(command)) => {
-                let Some((key, modifiers)) = ui.input(|state| captured_hotkey(&state.events))
-                else {
+                let Some(hotkey) = ui.input(|state| captured_hotkey(&state.events)) else {
                     return;
                 };
                 let is_mac = ui.ctx().os().is_mac();
-                if let Some(message) = hotkey_capture_conflict(&self.input, key, modifiers, is_mac)
-                {
+                if let Some(message) = hotkey_capture_conflict(&self.input, hotkey, is_mac) {
                     self.hotkey_notice = Some((command, message));
                     return;
                 }
-                match self.hotkeys.capture(command, key, modifiers) {
+                match self.hotkeys.capture(command, hotkey) {
                     HotkeyCaptureResult::Assigned | HotkeyCaptureResult::Cancelled => {
                         self.config.capture = None;
                         self.hotkey_notice = None;
@@ -953,7 +937,7 @@ impl NesGuiApp {
                             command,
                             format!(
                                 "{} is already bound to {}.",
-                                Hotkey::new(key, modifiers).format(is_mac),
+                                hotkey.format(is_mac),
                                 owner.label()
                             ),
                         ));
@@ -1016,8 +1000,6 @@ impl NesGuiApp {
     /// NES button. Each port section names its connected pad and each row has
     /// a keyboard and a gamepad cell.
     fn show_input_window(&mut self, ui: &mut Ui) {
-        let mut open = self.config.is_showing(ConfigWindow::Input);
-        let mut close_requested = false;
         let pad_names = self
             .gamepads
             .as_ref()
@@ -1029,16 +1011,16 @@ impl NesGuiApp {
             .map(Gamepads::connected_pads)
             .unwrap_or_default();
         let gamepad_error = self.gamepad_error.clone();
-        egui::Window::new("Input")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show(ui.ctx(), |ui| {
+        self.show_config_window(
+            ui,
+            ConfigWindow::Input,
+            "Input",
+            |app, ui, close_requested| {
                 ui.label(PRECEDENCE_BANNER);
                 ui.separator();
                 for port in PadPort::ALL {
                     ui.heading(format!("Controller {}", port.number()));
-                    let pinned_name = self.input.pin(port).map(|pin| pin.name.clone());
+                    let pinned_name = app.input.pin(port).map(|pin| pin.name.clone());
                     match pad_status(
                         pad_names[port.index()].as_deref(),
                         gamepad_error.as_deref(),
@@ -1057,75 +1039,71 @@ impl NesGuiApp {
                             ui.weak("No gamepad connected");
                         }
                     }
-                    self.pin_selector(ui, port, &connected_pads);
+                    app.pin_selector(ui, port, &connected_pads);
                     for button in BUTTONS {
-                        self.binding_row(ui, port, button, false, &pad_names);
+                        app.binding_row(ui, port, button, false, &pad_names);
                     }
                     ui.add_space(4.0);
                     ui.label("Turbo");
                     for button in TURBO_BUTTONS {
-                        self.binding_row(ui, port, button, true, &pad_names);
+                        app.binding_row(ui, port, button, true, &pad_names);
                     }
                     ui.separator();
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Reset Defaults").clicked() {
-                        self.input.reset_defaults();
-                        self.config.capture = None;
-                        self.capture_notice = None;
-                        self.pin_notice = None;
+                        app.input.reset_defaults();
+                        app.config.capture = None;
+                        app.capture_notice = None;
+                        app.pin_notice = None;
                     }
                     if ui.button("Close").clicked() {
-                        close_requested = true;
+                        *close_requested = true;
                     }
                 });
-            });
-        if close_requested {
-            open = false;
-        }
-        if !open {
-            self.config.close();
-        }
+            },
+        );
     }
 
     /// The Config > Hotkeys... window: one row per command with a clickable
     /// capture cell, Clear, and Reset Defaults. The shared config-window state
     /// pauses emulation and suppresses controller input while it is open.
+    ///
+    /// It stays in this file beside the Input window and the app state both
+    /// drive; extracting only Hotkeys would split two parallel surfaces.
     fn show_hotkeys_window(&mut self, ui: &mut Ui) {
-        let mut open = self.config.is_showing(ConfigWindow::Hotkeys);
-        let mut close_requested = false;
         let is_mac = ui.ctx().os().is_mac();
-        egui::Window::new("Hotkeys")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show(ui.ctx(), |ui| {
+        self.show_config_window(
+            ui,
+            ConfigWindow::Hotkeys,
+            "Hotkeys",
+            |app, ui, close_requested| {
                 ui.label(PRECEDENCE_BANNER);
                 ui.separator();
                 for command in HotkeyCommand::ALL {
                     ui.horizontal(|ui| {
                         ui.add_sized([96.0, 20.0], egui::Label::new(command.label()));
-                        let armed = self.config.capture == Some(CaptureRequest::Hotkey(command));
+                        let armed = app.config.capture == Some(CaptureRequest::Hotkey(command));
                         let cell = if armed {
                             "Press a key... (Esc cancels)".to_owned()
                         } else {
-                            self.hotkeys
+                            app.hotkeys
                                 .binding(command)
                                 .map(|hotkey| hotkey.format(is_mac))
                                 .unwrap_or_else(|| "Unbound".to_owned())
                         };
                         if ui.selectable_label(armed, cell).clicked() {
-                            self.config.capture = Some(CaptureRequest::Hotkey(command));
-                            self.hotkey_notice = None;
+                            app.config.capture = Some(CaptureRequest::Hotkey(command));
+                            app.hotkey_notice = None;
                         }
                         if ui.small_button("Clear").clicked() {
-                            self.hotkeys.clear(command);
+                            app.hotkeys.clear(command);
                             if armed {
-                                self.config.capture = None;
+                                app.config.capture = None;
                             }
-                            self.hotkey_notice = None;
+                            app.hotkey_notice = None;
                         }
-                        if let Some((notice_command, message)) = &self.hotkey_notice
+                        if let Some((notice_command, message)) = &app.hotkey_notice
                             && *notice_command == command
                         {
                             ui.colored_label(Color32::RED, message);
@@ -1135,15 +1113,35 @@ impl NesGuiApp {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Reset Defaults").clicked() {
-                        self.hotkeys.reset_defaults();
-                        self.config.capture = None;
-                        self.hotkey_notice = None;
+                        app.hotkeys.reset_defaults();
+                        app.config.capture = None;
+                        app.hotkey_notice = None;
                     }
                     if ui.button("Close").clicked() {
-                        close_requested = true;
+                        *close_requested = true;
                     }
                 });
-            });
+            },
+        );
+    }
+
+    /// Draw a config window and close the shared config state when its
+    /// title-bar close button or its Close button dismisses it. `body` draws
+    /// the contents and may set `close_requested`.
+    fn show_config_window(
+        &mut self,
+        ui: &mut Ui,
+        window: ConfigWindow,
+        title: &str,
+        body: impl FnOnce(&mut Self, &mut Ui, &mut bool),
+    ) {
+        let mut open = self.config.is_showing(window);
+        let mut close_requested = false;
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ui.ctx(), |ui| body(self, ui, &mut close_requested));
         if close_requested {
             open = false;
         }
@@ -1406,19 +1404,14 @@ fn controller_capture_conflict(hotkeys: &HotkeysConfig, key: egui::Key) -> Optio
 /// Why a hotkey capture is refused: an unmodified hotkey would collide with a
 /// controller Binding (normal or Turbo, either port). A modified hotkey is
 /// reserved for hotkeys and may share the base key.
-fn hotkey_capture_conflict(
-    input: &InputConfig,
-    key: egui::Key,
-    modifiers: HotkeyModifiers,
-    is_mac: bool,
-) -> Option<String> {
-    if modifiers.is_modified() {
+fn hotkey_capture_conflict(input: &InputConfig, hotkey: Hotkey, is_mac: bool) -> Option<String> {
+    if hotkey.modifiers.is_modified() {
         return None;
     }
-    input.keyboard_owner(key).map(|owner| {
+    input.keyboard_owner(hotkey.key).map(|owner| {
         format!(
             "{} is already bound to Controller {} {}.",
-            Hotkey::new(key, modifiers).format(is_mac),
+            hotkey.format(is_mac),
             owner.port.number(),
             owner.label()
         )
@@ -1591,6 +1584,7 @@ impl App for NesGuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotkeys::HotkeyModifiers;
     use eframe::egui::{Color32, ColorImage, Context, Key, TextureHandle, TextureOptions};
     use nes_audio::{AudioOutput, LiveAudio};
     use nes_core::{SystemClock, ines::INesFile, mcu::Mcu, nes::controller::Button};
@@ -2181,8 +2175,8 @@ mod tests {
 
     #[test]
     fn opening_a_config_window_marks_it_open_and_drops_the_capture() {
-        let mut config = ConfigWindowState::<u8> {
-            capture: Some(7),
+        let mut config = ConfigWindowState {
+            capture: Some(CaptureRequest::Hotkey(HotkeyCommand::Mute)),
             ..ConfigWindowState::default()
         };
 
@@ -2198,7 +2192,7 @@ mod tests {
 
     #[test]
     fn opening_one_config_window_replaces_the_other() {
-        let mut config = ConfigWindowState::<u8>::default();
+        let mut config = ConfigWindowState::default();
         config.open(ConfigWindow::Input);
 
         config.open(ConfigWindow::Hotkeys);
@@ -2209,7 +2203,7 @@ mod tests {
 
     #[test]
     fn closing_returns_the_releases_suppressed_while_open() {
-        let mut config = ConfigWindowState::<u8>::default();
+        let mut config = ConfigWindowState::default();
         config.open(ConfigWindow::Input);
         config.suppress([
             PadEdge::Press(PadPort::A, Button::A),
@@ -2251,16 +2245,16 @@ mod tests {
         let input = InputConfig::default();
 
         assert_eq!(
-            hotkey_capture_conflict(&input, Key::Z, HotkeyModifiers::NONE, false),
+            hotkey_capture_conflict(&input, Hotkey::new(Key::Z, HotkeyModifiers::NONE), false),
             Some("Z is already bound to Controller 1 A.".to_owned())
         );
         assert_eq!(
-            hotkey_capture_conflict(&input, Key::Z, HotkeyModifiers::CTRL, false),
+            hotkey_capture_conflict(&input, Hotkey::new(Key::Z, HotkeyModifiers::CTRL), false),
             None,
             "a modified hotkey may share the base key"
         );
         assert_eq!(
-            hotkey_capture_conflict(&input, Key::S, HotkeyModifiers::NONE, false),
+            hotkey_capture_conflict(&input, Hotkey::new(Key::S, HotkeyModifiers::NONE), false),
             None
         );
     }
@@ -2271,15 +2265,15 @@ mod tests {
         input.set_turbo_keyboard(PadPort::A, Button::A, Some(Key::T));
 
         assert_eq!(
-            hotkey_capture_conflict(&input, Key::T, HotkeyModifiers::NONE, false),
+            hotkey_capture_conflict(&input, Hotkey::new(Key::T, HotkeyModifiers::NONE), false),
             Some("T is already bound to Controller 1 Turbo A.".to_owned())
         );
     }
 
     #[test]
     fn closing_drops_the_armed_capture() {
-        let mut config = ConfigWindowState::<u8> {
-            capture: Some(7),
+        let mut config = ConfigWindowState {
+            capture: Some(CaptureRequest::Hotkey(HotkeyCommand::Mute)),
             ..ConfigWindowState::default()
         };
 
