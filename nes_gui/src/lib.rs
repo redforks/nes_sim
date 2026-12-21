@@ -1345,7 +1345,7 @@ impl NesGuiApp {
         let mut cancel_requested = false;
         let mut accept_requested = false;
         let mut chosen_family: Option<String> = None;
-        egui::Window::new("Font")
+        egui::Window::new(t!("font_window.title"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -1354,7 +1354,7 @@ impl NesGuiApp {
                 if ui
                     .add(
                         egui::Slider::new(&mut size, font::MIN_BASE_SIZE..=font::MAX_BASE_SIZE)
-                            .text("Size"),
+                            .text(t!("font_window.size")),
                     )
                     .changed()
                 {
@@ -1364,8 +1364,11 @@ impl NesGuiApp {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label("Family");
-                    ui.text_edit_singleline(&mut self.font_filter);
+                    ui.label(t!("font_window.family"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.font_filter)
+                            .hint_text(t!("font_window.filter_placeholder")),
+                    );
                 });
                 egui::ScrollArea::vertical()
                     .max_height(180.0)
@@ -1382,17 +1385,17 @@ impl NesGuiApp {
                         }
                     });
                 ui.separator();
-                ui.label("Preview");
-                ui.heading("Heading");
-                ui.label("Body text: The quick brown fox jumps over the lazy dog.");
-                ui.small("Small text: 0123456789");
-                ui.monospace("Monospace: 0123456789");
+                ui.label(t!("font_window.preview"));
+                ui.heading(t!("font_window.preview_heading"));
+                ui.label(t!("font_window.preview_body"));
+                ui.small(t!("font_window.preview_small"));
+                ui.monospace(t!("font_window.preview_monospace"));
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(t!("font_window.cancel")).clicked() {
                         cancel_requested = true;
                     }
-                    if ui.button("Accept").clicked() {
+                    if ui.button(t!("font_window.accept")).clicked() {
                         accept_requested = true;
                     }
                 });
