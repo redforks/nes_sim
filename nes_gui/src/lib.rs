@@ -912,8 +912,8 @@ impl NesGuiApp {
         let is_mac = ui.ctx().os().is_mac();
         Panel::top("menu_bar").show(ui, |ui| {
             MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    if ui.button("Load").clicked() {
+                ui.menu_button(t!("menu.file"), |ui| {
+                    if ui.button(t!("menu.file.load")).clicked() {
                         let picked = rfd::FileDialog::new()
                             .add_filter("NES ROM", &["nes"])
                             .pick_file();
@@ -927,7 +927,7 @@ impl NesGuiApp {
 
                     if !self.recent.is_empty() {
                         let mut chosen = None;
-                        ui.menu_button("Recent ROMs", |ui| {
+                        ui.menu_button(t!("menu.file.recent_roms"), |ui| {
                             for path in self.recent.paths() {
                                 if ui.button(rom_display_name(path)).clicked() {
                                     chosen = Some(path.clone());
@@ -935,7 +935,7 @@ impl NesGuiApp {
                                 }
                             }
                             ui.separator();
-                            if ui.button("Clear Recent").clicked() {
+                            if ui.button(t!("menu.file.clear_recent")).clicked() {
                                 self.recent.clear();
                                 ui.close();
                             }
@@ -946,17 +946,22 @@ impl NesGuiApp {
                     }
 
                     let hint = self.shortcut_hint(HotkeyCommand::Exit, is_mac);
-                    if command_button(ui, "Exit", hint, true).clicked() {
+                    if command_button(ui, &t!("menu.file.exit"), hint, true).clicked() {
                         self.request_exit(ui.ctx());
                     }
                 });
 
-                ui.menu_button("Control", |ui| {
+                ui.menu_button(t!("menu.control"), |ui| {
                     let muted = self.audio.is_muted();
                     let hint = self.shortcut_hint(HotkeyCommand::Mute, is_mac);
                     // `Button::selected` only tints the row; a check mark is
                     // what makes the toggle state readable in a menu.
-                    let label = if muted { "✔ Mute" } else { "Mute" };
+                    let mute = t!("menu.control.mute");
+                    let label = if muted {
+                        format!("✔ {mute}")
+                    } else {
+                        mute.to_string()
+                    };
                     let mut button = egui::Button::new(label);
                     if let Some(hint) = hint {
                         button = button.shortcut_text(hint);
@@ -968,7 +973,7 @@ impl NesGuiApp {
                     ui.separator();
                     let enabled = matches!(&self.load, LoadState::Running { .. });
                     let hint = self.shortcut_hint(HotkeyCommand::HardReset, is_mac);
-                    if command_button(ui, "Hard Reset", hint, enabled).clicked() {
+                    if command_button(ui, &t!("menu.control.hard_reset"), hint, enabled).clicked() {
                         reset_machine_and_monitor(
                             &mut self.load,
                             &mut self.monitor,
@@ -977,7 +982,7 @@ impl NesGuiApp {
                         ui.close();
                     }
                     let hint = self.shortcut_hint(HotkeyCommand::SoftReset, is_mac);
-                    if command_button(ui, "Soft Reset", hint, enabled).clicked() {
+                    if command_button(ui, &t!("menu.control.soft_reset"), hint, enabled).clicked() {
                         reset_machine_and_monitor(
                             &mut self.load,
                             &mut self.monitor,
