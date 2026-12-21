@@ -25,7 +25,9 @@ use nes_core::{
 };
 
 use gamepad::{ConnectedPad, Gamepads};
-use hotkeys::{HotkeyCaptureResult, HotkeyCommand, HotkeysConfig, captured_hotkey};
+use hotkeys::{
+    HotkeyCaptureResult, HotkeyCommand, HotkeyEffect, HotkeysConfig, captured_hotkey, dispatch,
+};
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadStatus,
     PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
@@ -132,6 +134,17 @@ impl Halt {
             Self::Stopped(code) => format!("Stopped with code {code}"),
         }
     }
+}
+
+/// A menu button that shows its command's shortcut hint, if bound. The hint
+/// still renders on a disabled item, so a reset explains why it does nothing
+/// with no ROM loaded.
+fn command_button(ui: &mut Ui, label: &str, hint: Option<String>, enabled: bool) -> egui::Response {
+    let mut button = egui::Button::new(label);
+    if let Some(hint) = hint {
+        button = button.shortcut_text(hint);
+    }
+    ui.add_enabled(enabled, button)
 }
 
 /// The GUI's load slot: nothing loaded, or a running machine with its frame
@@ -673,7 +686,53 @@ impl NesGuiApp {
         }
     }
 
+    /// The formatted shortcut hint for `command`, if it is bound.
+    fn shortcut_hint(&self, command: HotkeyCommand, is_mac: bool) -> Option<String> {
+        self.hotkeys
+            .binding(command)
+            .map(|hotkey| hotkey.format(is_mac))
+    }
+
+    /// Toggle Control > Mute. The menu item and the Mute hotkey share it.
+    fn toggle_mute(&mut self) {
+        self.audio.set_muted(!self.audio.is_muted());
+    }
+
+    /// Open a config surface, dropping any stale capture state. The menu and
+    /// the Input/Hotkeys hotkeys share it.
+    fn open_config(&mut self, window: ConfigWindow) {
+        self.config.open(window);
+        self.capture_notice = None;
+        self.hotkey_notice = None;
+    }
+
+    /// Ask the viewport to close. File > Exit and the Exit hotkey share it.
+    fn request_exit(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    /// Run this pass's bound hotkey, if any. Suppressed while a config window
+    /// is open or a capture is armed; effects reuse the menu action paths so a
+    /// hotkey and a menu click cannot diverge.
+    fn handle_hotkeys(&mut self, ui: &Ui) {
+        let suppressed = self.config.is_open() || self.config.capture.is_some();
+        let running = matches!(&self.load, LoadState::Running { .. });
+        let muted = self.audio.is_muted();
+        let effect =
+            ui.input(|state| dispatch(&self.hotkeys, &state.events, suppressed, running, muted));
+        match effect {
+            Some(HotkeyEffect::SetMuted(muted)) => self.audio.set_muted(muted),
+            Some(HotkeyEffect::HardReset) => self.load.apply_reset(ResetKind::Hard),
+            Some(HotkeyEffect::SoftReset) => self.load.apply_reset(ResetKind::Soft),
+            Some(HotkeyEffect::OpenInput) => self.open_config(ConfigWindow::Input),
+            Some(HotkeyEffect::OpenHotkeys) => self.open_config(ConfigWindow::Hotkeys),
+            Some(HotkeyEffect::Exit) => self.request_exit(ui.ctx()),
+            None => {}
+        }
+    }
+
     fn show_menu(&mut self, ui: &mut Ui) {
+        let is_mac = ui.ctx().os().is_mac();
         Panel::top("menu_bar").show(ui, |ui| {
             MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
@@ -709,46 +768,46 @@ impl NesGuiApp {
                         }
                     }
 
-                    if ui.button("Exit").clicked() {
-                        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                    let hint = self.shortcut_hint(HotkeyCommand::Exit, is_mac);
+                    if command_button(ui, "Exit", hint, true).clicked() {
+                        self.request_exit(ui.ctx());
                     }
                 });
 
                 ui.menu_button("Control", |ui| {
-                    let mut muted = self.audio.is_muted();
-                    if ui.checkbox(&mut muted, "Mute").clicked() {
-                        self.audio.set_muted(muted);
+                    let muted = self.audio.is_muted();
+                    let hint = self.shortcut_hint(HotkeyCommand::Mute, is_mac);
+                    let mut button = egui::Button::new("Mute").selected(muted);
+                    if let Some(hint) = hint {
+                        button = button.shortcut_text(hint);
+                    }
+                    if ui.add(button).clicked() {
+                        self.toggle_mute();
                         ui.close();
                     }
                     ui.separator();
                     let enabled = matches!(&self.load, LoadState::Running { .. });
-                    if ui
-                        .add_enabled(enabled, egui::Button::new("Hard Reset"))
-                        .clicked()
-                    {
+                    let hint = self.shortcut_hint(HotkeyCommand::HardReset, is_mac);
+                    if command_button(ui, "Hard Reset", hint, enabled).clicked() {
                         self.load.apply_reset(ResetKind::Hard);
                         ui.close();
                     }
-                    if ui
-                        .add_enabled(enabled, egui::Button::new("Soft Reset"))
-                        .clicked()
-                    {
+                    let hint = self.shortcut_hint(HotkeyCommand::SoftReset, is_mac);
+                    if command_button(ui, "Soft Reset", hint, enabled).clicked() {
                         self.load.apply_reset(ResetKind::Soft);
                         ui.close();
                     }
                 });
 
                 ui.menu_button("Config", |ui| {
-                    if ui.button("Input...").clicked() {
-                        self.config.open(ConfigWindow::Input);
-                        self.capture_notice = None;
-                        self.hotkey_notice = None;
+                    let hint = self.shortcut_hint(HotkeyCommand::OpenInput, is_mac);
+                    if command_button(ui, "Input...", hint, true).clicked() {
+                        self.open_config(ConfigWindow::Input);
                         ui.close();
                     }
-                    if ui.button("Hotkeys...").clicked() {
-                        self.config.open(ConfigWindow::Hotkeys);
-                        self.capture_notice = None;
-                        self.hotkey_notice = None;
+                    let hint = self.shortcut_hint(HotkeyCommand::OpenHotkeys, is_mac);
+                    if command_button(ui, "Hotkeys...", hint, true).clicked() {
+                        self.open_config(ConfigWindow::Hotkeys);
                         ui.close();
                     }
                 });
@@ -1186,6 +1245,8 @@ impl App for NesGuiApp {
 
         if config_was_open {
             self.handle_key_capture(ui);
+        } else {
+            self.handle_hotkeys(ui);
         }
 
         // Opening a config window clears every Turbo latch. Forward the
