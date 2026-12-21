@@ -54,6 +54,8 @@ impl Action {
 }
 
 fn main() -> AppResult<()> {
-    env_logger::init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .format_timestamp(None)
+        .init();
     Args::parse().action.run()
 }
