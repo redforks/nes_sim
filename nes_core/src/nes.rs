@@ -360,6 +360,17 @@ impl NesMcu {
         &self.apu
     }
 
+    /// Start the runtime APU channel trace (APU Monitor, spec #272).
+    /// Idempotent while already enabled.
+    pub fn enable_apu_trace(&mut self) {
+        self.apu.enable_trace();
+    }
+
+    /// Stop the runtime APU channel trace and drop its history.
+    pub fn disable_apu_trace(&mut self) {
+        self.apu.disable_trace();
+    }
+
     pub(super) fn apu_mut(&mut self) -> &mut Apu {
         &mut self.apu
     }

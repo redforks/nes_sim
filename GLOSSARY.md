@@ -329,7 +329,7 @@ Owned RGBA pixel store `Box<[Pixel; 256 * 240]>` on the PPU, row-major at 256 by
 _Avoid_: RgbaImage, image buffer (ambiguous), raw bytes (when meaning typed pixels)
 
 **FrameOutput**:
-Borrowed per-frame read `FrameOutput<'a> { status, frame: &'a [u8], audio: &'a [f32] }` returned by `NesMachine::process_frame`. `frame` is the framebuffer bytes (`256*240*4`); `audio` is that frame's mixed mono samples; `audio_bytes()` is the zero-copy little-endian `f32` byte view of `audio` for encoders. Per-frame consumers read here and never re-borrow the machine; the machine-level `audio_samples()` remains only for tick-stepped capture (see Drain cadence).
+Borrowed per-frame read `FrameOutput<'a> { status, frame: &'a [u8], audio: &'a [f32], trace: Option<&'a ApuTrace> }` returned by `NesMachine::process_frame`. `frame` is the framebuffer bytes (`256*240*4`); `audio` is that frame's mixed mono samples; `audio_bytes()` is the zero-copy little-endian `f32` byte view of `audio` for encoders; `trace` is the APU channel trace only while the APU Trace Tap is enabled. Per-frame consumers read here and never re-borrow the machine; the machine-level `audio_samples()` remains only for tick-stepped capture (see Drain cadence).
 _Avoid_: re-borrowing the machine per frame, `ImageRender<N>` (retired), `Render` trait (retired)
 
 **Drain cadence**:
@@ -343,6 +343,16 @@ _Avoid_: blank-vs-preserved as accident, theme reset on power cycle
 **Window Zoom**:
 Host-side integer scale N (`--zoom`, 1-8, default 2): the wgpu and Wayland windows, the `--output` recording, and the sixel/kitty terminal frames all display `256*N x 240*N`. The PPU stays 1x; the wgpu window presents the logical 1x frame as one nearest-sampled quad, the Wayland sink attaches the 1x frame and lets the compositor scale it to the window, recording/sixel upscale host-side into Nx scratch, kitty sends wire 1x `256x240` with `c,r` display rect (terminal linear upscale, blur accepted) and falls back to host-baked Nx when cell size is unknown. Overlay icons stay 16px logical (baked paths use `16*N`px).
 _Avoid_: PPU Zoom, zoom-factor generic
+
+## Language — APU Monitoring
+
+**APU Trace Tap**:
+Runtime-gated recording inside the APU (`Apu::enable_trace` / `disable_trace` / `trace()`): one raw pre-mixer level per channel for every emitted APU sample, held in a boxed 4096-sample ring per channel (~93 ms at the fixed rate) and read as two chronological slices. Disabled by default (one branch per emitted sample when off), carried per frame as `FrameOutput.trace`, and excluded from save states. Hard reset and save-state restore clear it (the tap stays enabled); soft reset keeps it; closing the monitor drops it, so reopening starts fresh.
+_Avoid_: APU capture, audio recorder (it records channel levels, not the mix)
+
+**APU Monitor**:
+The non-modal `nes_gui` Config > APU Monitor... window: a live scope over the APU Trace Tap plus a GUI-owned 4096-sample mixed-output ring, drawn as stacked per-channel graphs that share one rolling ~93 ms time window with independent vertical scales. Emulation keeps running while it is open, it works while muted or when the cpal stream failed, and its open state is runtime-only. Channel traces are sample-and-hold steps; the mixed trace is a polyline. v1 is read-only (no zoom or trigger) and expansion audio is out of scope.
+_Avoid_: oscilloscope (no trigger or zoom), spectrum analyzer (time domain)
 
 ## Language — Video Sinks and Frame Driving
 
@@ -369,7 +379,7 @@ The `ApplicationHandler` in `nescli/src/window_app.rs` shared by the wgpu and Wa
 _Avoid_: winit runner (ambiguous with the shared run loop), event loop (the `EventLoop` is the winit object)
 
 **Eframe Front End**:
-The `eframe::App` in `nes_gui/src/lib.rs`, entered from `nes_gui/src/main.rs`: it owns the window and main thread, draws the File menu (Load, Recent ROMs, Exit), the Control menu (Hard Reset, Soft Reset), the Config menu (Input..., Font...) and the status line, translates egui key events and **Gamepad** edges through the per-port **Input Mapping** into controller edges for either **Pad Port**, steps the machine once per repaint, forwards each running frame's samples to the live audio output, uploads the 256x240 RGBA frame into a nearest-neighbour texture, and re-arms a ~16 ms repaint while running. The Config > Input... window pauses emulation and suppresses every controller edge while it is open; Config > Font... previews a **Font Setting** live without pausing. The native file dialog is `rfd`; the front end holds no emulation policy of its own: it forwards `nes_core`'s `ExecuteResult` (soft-reset, halt/stop) and presents frames.
+The `eframe::App` in `nes_gui/src/lib.rs`, entered from `nes_gui/src/main.rs`: it owns the window and main thread, draws the File menu (Load, Recent ROMs, Exit), the Control menu (Hard Reset, Soft Reset), the Config menu (Input..., Font..., APU Monitor...) and the status line, translates egui key events and **Gamepad** edges through the per-port **Input Mapping** into controller edges for either **Pad Port**, steps the machine once per repaint, forwards each running frame's samples to the live audio output, uploads the 256x240 RGBA frame into a nearest-neighbour texture, and re-arms a ~16 ms repaint while running. The Config > Input... window pauses emulation and suppresses every controller edge while it is open; Config > Font... previews a **Font Setting** and Config > APU Monitor... shows the **APU Monitor** graph, both live without pausing. The native file dialog is `rfd`; the front end holds no emulation policy of its own: it forwards `nes_core`'s `ExecuteResult` (soft-reset, halt/stop) and presents frames.
 _Avoid_: egui runner, eframe loop
 
 **Recent ROMs**:

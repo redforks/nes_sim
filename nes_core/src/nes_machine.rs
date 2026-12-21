@@ -18,6 +18,10 @@ pub struct FrameOutput<'a> {
     pub status: ExecuteResult,
     pub frame: &'a [u8],
     pub audio: &'a [f32],
+    /// Runtime APU channel trace for this frame, present only while the
+    /// APU Monitor has the tap enabled (spec #272). Web and CLI consumers
+    /// ignore it.
+    pub trace: Option<&'a crate::nes::apu::ApuTrace>,
 }
 
 impl<'a> FrameOutput<'a> {
@@ -139,10 +143,12 @@ where
         // Reborrow as shared: both slices derive from `&self`.
         let frame: &[u8] = mcu.ppu().frame_bytes();
         let audio: &[f32] = mcu.apu().audio_samples();
+        let trace = mcu.apu().trace();
         FrameOutput {
             status,
             frame,
             audio,
+            trace,
         }
     }
 
@@ -500,6 +506,31 @@ mod tests {
         rom.extend(std::iter::repeat_n(0, 8 * 1024));
 
         INesFile::new(rom).unwrap()
+    }
+
+    #[test]
+    fn process_frame_carries_the_apu_trace_only_when_enabled() {
+        use crate::nes::apu::ApuTraceChannel;
+
+        let file = test_nes_file();
+        let mut machine = NesMachine::new(&file, EmptyPlugin::new());
+
+        let output = machine.process_frame();
+        assert!(output.trace.is_none(), "disabled tap is not carried");
+
+        machine.mcu_mut().enable_apu_trace();
+        {
+            let output = machine.process_frame();
+            let trace = output.trace.expect("enabled tap is carried");
+            assert!(
+                !trace.channel(ApuTraceChannel::Pulse1).is_empty(),
+                "the frame recorded pulse 1 samples"
+            );
+        }
+
+        machine.mcu_mut().disable_apu_trace();
+        let output = machine.process_frame();
+        assert!(output.trace.is_none(), "closing the tap drops the trace");
     }
 
     #[test]
