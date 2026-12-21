@@ -423,7 +423,7 @@ A front-end shortcut in `nes_gui`: one `HotkeyCommand` (Mute, Hard Reset, Soft R
 _Avoid_: binding (that is controller-only), macro, global hotkey (these only work in the focused app window)
 
 **Font Setting**:
-The one global `nes_gui` UI text size and optional system font family, persisted as `font.json` in the app config directory. A single base size derives egui's text styles and applies them to both themes, so the menu bar, every window and the status bar share it; `pixels_per_point` is never touched, so the emulator image and layout do not scale. Config > Font... previews live; Cancel restores, Accept persists. See ADR 0039 for the size derivation and ADR 0040 for family discovery, fallback and persistence.
+The one global `nes_gui` UI text size and optional system font family, persisted as the `[font]` section of `settings.toml` in the app config directory. A single base size derives egui's text styles and applies them to both themes, so the menu bar, every window and the status bar share it; `pixels_per_point` is never touched, so the emulator image and layout do not scale. Config > Font... previews live; Cancel restores, Accept persists. See ADR 0039 for the size derivation and ADR 0040 for family discovery, fallback and persistence.
 _Avoid_: font scale, zoom (that would imply scaling the image too)
 
 **Turbo**:
@@ -503,7 +503,7 @@ _Avoid_: state (config is not saved), settings
 ## Language — GUI Language
 
 **Language setting**:
-The desktop GUI's interface language, `English` or `简体中文`, persisted as a BCP 47 tag (`en`, `zh-CN`) in `language.json`. A saved choice always wins; only when none is usable does the OS locale decide, mapping any `zh*` tag to Simplified Chinese and everything else to English.
+The desktop GUI's interface language, `English` or `简体中文`, persisted as a BCP 47 tag (`en`, `zh-CN`) in the `[language]` section of `settings.toml`. A saved choice always wins; only when none is usable does the OS locale decide, mapping any `zh*` tag to Simplified Chinese and everything else to English.
 _Avoid_: locale (the OS tag that is mapped, not the stored choice), translation file
 
 **CJK fallback**:
