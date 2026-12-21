@@ -481,7 +481,7 @@ mod tests {
     #[test]
     fn updating_with_removals_deletes_only_the_named_leaves() {
         let store = write_store(
-            "remove",
+            "remove-leaves",
             "[language]\ntag = \"en\" # keep\nsize = 12.0\nkeep = \"yes\"\n",
         );
         let value = Sample {
@@ -506,7 +506,7 @@ mod tests {
     #[test]
     fn a_table_left_empty_by_removals_is_removed() {
         let store = write_store(
-            "prune",
+            "prune-hotkey",
             "[hotkeys.Mute]\nkey = \"M\"\n\n[hotkeys.Exit]\nkey = \"Q\"\n",
         );
         let empty = std::collections::BTreeMap::<&str, &str>::new();
@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn removing_a_leaf_key_keeps_comments_unknown_keys_and_other_sections() {
         let store = write_store(
-            "remove",
+            "remove-font",
             "# top comment\n\n[font]\nsize = 12.0 # keep this\nfamily = \"Alpha\"\nunknown = \"keep\"\n\n[language]\ntag = \"en\"\n",
         );
 
@@ -688,7 +688,7 @@ mod tests {
     #[test]
     fn removing_the_last_leaf_prunes_the_empty_tables_but_not_their_unknown_keys() {
         let store = write_store(
-            "prune",
+            "prune-input",
             "[input.port1.keyboard]\na = \"Z\"\n\n[input.port2.keyboard]\nb = \"X\"\nfuture = \"keep\"\n",
         );
 
