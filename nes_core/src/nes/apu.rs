@@ -315,6 +315,10 @@ impl Apu {
             // the channel outputs: the disabled tap is a single branch.
             if let Some(trace) = self.trace.as_mut() {
                 trace.record(ApuTraceChannel::Pulse1, p1);
+                trace.record(ApuTraceChannel::Pulse2, p2);
+                trace.record(ApuTraceChannel::Triangle, t);
+                trace.record(ApuTraceChannel::Noise, n);
+                trace.record(ApuTraceChannel::Dmc, d);
             }
             let sample = self.mixer.mix_sample(
                 p1 as u16 + p2 as u16 + expansion.pulse1 as u16 + expansion.pulse2 as u16,
