@@ -103,33 +103,30 @@ impl PadPort {
     }
 }
 
+/// The user-facing name and the stable TOML key of an NES button, in one
+/// match so a new button cannot update one and forget the other.
+fn button_texts(button: Button) -> (&'static str, &'static str) {
+    match button {
+        Button::A => ("A", "a"),
+        Button::B => ("B", "b"),
+        Button::Select => ("Select", "select"),
+        Button::Start => ("Start", "start"),
+        Button::Up => ("Up", "up"),
+        Button::Down => ("Down", "down"),
+        Button::Left => ("Left", "left"),
+        Button::Right => ("Right", "right"),
+    }
+}
+
 /// The user-facing name of an NES button, in canonical order.
 pub(crate) fn button_name(button: Button) -> &'static str {
-    match button {
-        Button::A => "A",
-        Button::B => "B",
-        Button::Select => "Select",
-        Button::Start => "Start",
-        Button::Up => "Up",
-        Button::Down => "Down",
-        Button::Left => "Left",
-        Button::Right => "Right",
-    }
+    button_texts(button).0
 }
 
 /// The stable TOML key for an NES button: its name lowercased (`a`, `b`,
 /// `select`, ...). The keyboard, gamepad and Turbo tables all use it.
 fn button_key(button: Button) -> &'static str {
-    match button {
-        Button::A => "a",
-        Button::B => "b",
-        Button::Select => "select",
-        Button::Start => "start",
-        Button::Up => "up",
-        Button::Down => "down",
-        Button::Left => "left",
-        Button::Right => "right",
-    }
+    button_texts(button).1
 }
 
 /// One cell a capture can bind: a NES button on a port, normal or Turbo.
