@@ -499,3 +499,13 @@ _Avoid_: mapper ID (the iNES number, which maps to a tag but is not one)
 **Config**:
 Values set from the ROM header or CLI override that emulation never changes (for example VRC variant, MMC3 IRQ revision, MMC5 WRAM size). Rebuilt on load, never saved.
 _Avoid_: state (config is not saved), settings
+
+## Language — GUI Language
+
+**Language setting**:
+The desktop GUI's interface language, `English` or `简体中文`, persisted as a BCP 47 tag (`en`, `zh-CN`) in `language.json`. A saved choice always wins; only when none is usable does the OS locale decide, mapping any `zh*` tag to Simplified Chinese and everything else to English.
+_Avoid_: locale (the OS tag that is mapped, not the stored choice), translation file
+
+**CJK fallback**:
+A CJK-capable system font appended behind the user's chosen font family while Chinese is active, so Han glyphs render without bundling a font. Discovered once from the system font database and cached; when none exists a warning is logged and Chinese may render as tofu.
+_Avoid_: bundled font, default font

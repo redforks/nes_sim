@@ -11,9 +11,16 @@ mod font;
 mod gamepad;
 mod hotkeys;
 mod input;
+mod language;
 mod monitor;
 mod recent;
 mod routing;
+
+// Catalogs live under the crate root and are embedded at compile time; English
+// is the fallback for any key a translation is missing.
+rust_i18n::i18n!("locales", fallback = "en");
+
+use rust_i18n::t;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -40,14 +47,10 @@ use input::{
     PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
     gamepad_button_name, pad_status, turbo_index,
 };
-use monitor::{ApuMonitor, MinMax, decimate, format_extremes};
+use language::{Language, LanguageConfig};
+use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
 use recent::RecentRoms;
 use routing::HeldKeys;
-
-/// Shown in both config windows: the ownership rule a key collision follows.
-const PRECEDENCE_BANNER: &str = "Controller Bindings win for unmodified keys; \
-keys with Ctrl, Alt, Shift or Cmd are reserved for hotkeys and are not sent to \
-the controller.";
 
 /// Width of the NES visible frame in pixels.
 const FRAME_WIDTH: usize = 256;
@@ -59,8 +62,6 @@ const FRAME_HEIGHT: usize = 240;
 const FRAME_DURATION: Duration = Duration::from_nanos(16_639_357);
 /// Height of one APU Monitor graph, in pixels.
 const MONITOR_GRAPH_HEIGHT: f32 = 70.0;
-/// Static label of the mixed-output graph: name plus its normalized range.
-const MIXED_GRAPH_LABEL: &str = "Mixed  \u{b1}1.0";
 
 /// Converts egui's irregular repaint cadence into the NES frame cadence.
 ///
@@ -148,8 +149,8 @@ impl Halt {
     /// The exact status text for this halt reason.
     fn status_text(self) -> String {
         match self {
-            Self::InvalidInstruction => "Halted: invalid instruction".to_owned(),
-            Self::Stopped(code) => format!("Stopped with code {code}"),
+            Self::InvalidInstruction => t!("status.halted_invalid_instruction").to_string(),
+            Self::Stopped(code) => t!("status.stopped_with_code", code = code).to_string(),
         }
     }
 }
@@ -170,19 +171,39 @@ fn command_button(ui: &mut Ui, label: &str, hint: Option<String>, enabled: bool)
 /// records why a machine stopped stepping.
 enum LoadState {
     Empty {
-        message: Option<String>,
+        message: Option<StatusMessage>,
     },
     Running {
         machine: Box<NesGuiMachine>,
         texture: TextureHandle,
         file_name: String,
         /// Overrides the derived status line (load errors).
-        message: Option<String>,
+        message: Option<StatusMessage>,
         /// A `Stop`/`Halt` result froze the machine: keep the last frame,
         /// stop stepping and stop requesting repaints until another ROM is
         /// loaded.
         halt: Option<Halt>,
     },
+}
+
+/// A status-line override kept as its cause, not as rendered text, so a live
+/// language switch retranslates it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StatusMessage {
+    /// A ROM failed to load; the payload is the raw load error.
+    LoadFailed(String),
+    /// The machine stopped with nothing loaded; the halt text is the status.
+    Halted(Halt),
+}
+
+impl StatusMessage {
+    /// The current-language text.
+    fn text(&self) -> String {
+        match self {
+            Self::LoadFailed(error) => t!("status.failed_to_load", error = error).to_string(),
+            Self::Halted(halt) => halt.status_text(),
+        }
+    }
 }
 
 /// One kind of reset offered by the Control menu.
@@ -245,14 +266,14 @@ impl LoadState {
     /// The status line to display.
     fn status_text(&self) -> String {
         match self {
-            Self::Empty { message: None } => "No ROM loaded".to_owned(),
+            Self::Empty { message: None } => t!("status.no_rom_loaded").to_string(),
             Self::Empty {
                 message: Some(message),
             }
             | Self::Running {
                 message: Some(message),
                 ..
-            } => message.clone(),
+            } => message.text(),
             Self::Running {
                 message: None,
                 halt: Some(halt),
@@ -263,12 +284,12 @@ impl LoadState {
                 halt: None,
                 file_name,
                 ..
-            } => format!("Loaded: {file_name}"),
+            } => t!("status.loaded", file = file_name).to_string(),
         }
     }
 
     /// Replace the override message (load error).
-    fn with_message(mut self, message: Option<String>) -> Self {
+    fn with_message(mut self, message: Option<StatusMessage>) -> Self {
         match &mut self {
             Self::Empty { message: slot } | Self::Running { message: slot, .. } => *slot = message,
         }
@@ -381,7 +402,7 @@ impl LoadState {
     fn freeze(&mut self, halt: Halt) {
         match self {
             Self::Running { halt: slot, .. } => *slot = Some(halt),
-            Self::Empty { message } => *message = Some(halt.status_text()),
+            Self::Empty { message } => *message = Some(StatusMessage::Halted(halt)),
         }
     }
 
@@ -403,7 +424,7 @@ impl LoadState {
                     let machine = Box::new(NesGuiMachine::new(&ines, EmptyPlugin::new()));
                     self.with_machine(machine, file_name, make_texture)
                 }
-                Err(error) => self.with_message(Some(format!("Failed to load: {error}"))),
+                Err(error) => self.with_message(Some(StatusMessage::LoadFailed(error))),
             },
         }
     }
@@ -417,7 +438,8 @@ impl LoadState {
 /// keeps running silently.
 struct GuiAudio {
     output: Option<AudioOutput>,
-    /// Why the device could not open, appended to the status line.
+    /// Why the device could not open, kept raw so the status line renders it
+    /// in the current language.
     error: Option<String>,
     /// Control > Mute: drop frame samples instead of queueing them.
     muted: bool,
@@ -465,10 +487,16 @@ impl GuiAudio {
         }
     }
 
-    /// `base` plus the device-open reason, when there is one.
+    /// `base` plus the device-open reason, rendered now so it follows the
+    /// current language, when there is one.
     fn status_text(&self, base: String) -> String {
         match &self.error {
-            Some(error) => format!("{base} | {error}"),
+            Some(error) => t!(
+                "status.with_error",
+                base = base,
+                error = t!("status.audio_unavailable", error = error)
+            )
+            .to_string(),
             None => base,
         }
     }
@@ -492,11 +520,12 @@ fn push_gained(audio: &mut AudioOutput, samples: &[f32], gain: f32) {
     audio.flush_frame();
 }
 
-/// Open the GUI's cpal output, formatting the failure for the status line.
+/// Open the GUI's cpal output. A failure is returned raw; the status line
+/// renders it in the current language.
 fn open_cpal_audio() -> Result<AudioOutput, String> {
     CpalAudioSink::open()
         .map(|sink| AudioOutput::new(Box::new(sink)))
-        .map_err(|error| format!("audio unavailable: {error:#}"))
+        .map_err(|error| format!("{error:#}"))
 }
 
 /// A pad's display label: its name, or the UUID when gilrs reports no name.
@@ -593,6 +622,78 @@ impl ConfigWindowState {
     }
 }
 
+/// A refused capture or pad pin, stored as data so a live language switch
+/// retranslates a notice that is still on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Notice {
+    /// A controller key is already bound to an unmodified hotkey.
+    KeyBoundToHotkey { key: String, command: HotkeyCommand },
+    /// A captured key or pad button is already bound to another NES cell.
+    KeyBoundToController { name: String, target: BindingTarget },
+    /// A hotkey is already bound to a controller binding.
+    HotkeyBoundToController {
+        hotkey: String,
+        target: BindingTarget,
+    },
+    /// A hotkey is already bound to another GUI command.
+    HotkeyBoundToCommand {
+        hotkey: String,
+        command: HotkeyCommand,
+    },
+    /// The pad is already pinned to another controller port.
+    PadPinned { port: PadPort },
+}
+
+impl Notice {
+    /// The current-language text.
+    fn text(&self) -> String {
+        match self {
+            Self::KeyBoundToHotkey { key, command } => t!(
+                "input.notice.bound_to_hotkey",
+                key = key,
+                hotkey = command.label()
+            )
+            .into_owned(),
+            Self::KeyBoundToController { name, target } => t!(
+                "input.notice.bound_to_controller",
+                name = name,
+                port = target.port.number(),
+                button = target.label()
+            )
+            .into_owned(),
+            Self::HotkeyBoundToController { hotkey, target } => t!(
+                "hotkeys.conflict_controller",
+                hotkey = hotkey,
+                port = target.port.number(),
+                button = target.label()
+            )
+            .to_string(),
+            Self::HotkeyBoundToCommand { hotkey, command } => t!(
+                "hotkeys.conflict_command",
+                hotkey = hotkey,
+                command = command.label()
+            )
+            .to_string(),
+            Self::PadPinned { port } => {
+                t!("input.notice.pad_pinned", port = port.number()).into_owned()
+            }
+        }
+    }
+}
+
+/// The cached CJK fallback lookup, with its three states named so the field
+/// needs no decoding comment.
+#[derive(Debug, Default)]
+enum CjkFallback {
+    /// Discovery has not run yet.
+    #[default]
+    NotLookedUp,
+    /// Discovery ran and no CJK-capable font is installed.
+    NoneInstalled,
+    /// Discovery found this face.
+    Face(font::LoadedFace),
+}
+
 /// The eframe application: menu, load slot, presentation, live audio.
 pub struct NesGuiApp {
     load: LoadState,
@@ -630,12 +731,21 @@ pub struct NesGuiApp {
     /// a system family. One field, so "not installed yet" cannot be confused
     /// with "the built-in font is installed".
     applied_family: Option<Option<String>>,
+    /// Whether the last installed definitions included the CJK fallback, so a
+    /// language change reinstalls even when the family did not change.
+    applied_cjk: bool,
+    /// Interface language, applied to the i18n runtime and the menu.
+    language: Language,
+    /// Persisted language choice, beside `font.json`.
+    language_config: LanguageConfig,
+    /// The discovered CJK fallback face, cached while Chinese is active.
+    cjk_fallback: CjkFallback,
     /// Why the last capture was refused, shown beside its cell.
-    capture_notice: Option<(BindingTarget, String)>,
+    capture_notice: Option<(BindingTarget, Notice)>,
     /// Why the last hotkey capture was refused, shown beside its row.
-    hotkey_notice: Option<(HotkeyCommand, String)>,
+    hotkey_notice: Option<(HotkeyCommand, Notice)>,
     /// Why the last Pad Pin change was refused, shown under that port.
-    pin_notice: Option<(PadPort, String)>,
+    pin_notice: Option<(PadPort, Notice)>,
     /// Latched Turbo A/B state and the combined A/B resolver.
     turbo: TurboState,
     /// Keys whose press reached the controller; a release only reaches it
@@ -659,10 +769,11 @@ impl NesGuiApp {
         };
         let font = FontConfig::load();
         font::apply(&cc.egui_ctx, font.base_size());
-        // A saved family is restored now (that is the only way to know whether
-        // it is still installed); with no saved family, discovery waits for
-        // the picker.
-        let family = font.family().map(str::to_owned);
+        // The saved choice wins; on first run the OS locale decides and the
+        // detected choice is saved once.
+        let mut language_config = LanguageConfig::load();
+        let language = language_config.resolve(sys_locale::get_locale().as_deref());
+        rust_i18n::set_locale(language.tag());
         let mut app = Self {
             load: LoadState::empty(),
             recent: RecentRoms::load(),
@@ -677,7 +788,11 @@ impl NesGuiApp {
             font_window: FontWindow::default(),
             system_fonts: None,
             font_filter: String::new(),
-            applied_family: family.is_none().then_some(None),
+            applied_family: None,
+            applied_cjk: false,
+            language,
+            language_config,
+            cjk_fallback: CjkFallback::NotLookedUp,
             capture_notice: None,
             hotkey_notice: None,
             pin_notice: None,
@@ -686,9 +801,9 @@ impl NesGuiApp {
             gamepads,
             gamepad_error,
         };
-        if let Some(family) = &family {
-            app.install_font(&cc.egui_ctx, Some(family));
-        }
+        // Restore the saved family (the only way to know whether it is still
+        // installed) and install the CJK fallback when Chinese is active.
+        app.sync_preview_font(&cc.egui_ctx);
         app
     }
 
@@ -704,10 +819,12 @@ impl NesGuiApp {
     /// nothing; only a change copies the family name.
     fn sync_preview_font(&mut self, ctx: &egui::Context) {
         let family = self.font_window.preview_family(self.font.family());
-        if self
-            .applied_family
-            .as_ref()
-            .is_some_and(|applied| applied.as_deref() == family)
+        let cjk = self.language.needs_cjk_fallback();
+        if self.applied_cjk == cjk
+            && self
+                .applied_family
+                .as_ref()
+                .is_some_and(|applied| applied.as_deref() == family)
         {
             return;
         }
@@ -715,15 +832,57 @@ impl NesGuiApp {
         self.install_font(ctx, family.as_deref());
     }
 
-    /// Install one family into egui. A family that is no longer installed
-    /// resolves to no face, which silently installs the built-in font; the
-    /// saved name is kept by [`FontConfig`] regardless.
+    /// The CJK fallback face, discovered once while Chinese is active and
+    /// cached. A system without a CJK font logs a warning and renders tofu:
+    /// no font is bundled with the GUI.
+    fn cjk_fallback(&mut self) -> Option<font::LoadedFace> {
+        if let CjkFallback::Face(face) = &self.cjk_fallback {
+            return Some(face.clone());
+        }
+        if matches!(&self.cjk_fallback, CjkFallback::NoneInstalled) {
+            return None;
+        }
+        let discovered = self.system_fonts().cjk_fallback();
+        self.cjk_fallback = match &discovered {
+            Some(face) => CjkFallback::Face(face.clone()),
+            None => {
+                log::warn!("no CJK-capable system font found; Chinese text may not render");
+                CjkFallback::NoneInstalled
+            }
+        };
+        discovered
+    }
+
+    /// Install one family into egui, with the CJK fallback behind it while
+    /// Chinese is active. A family that is no longer installed resolves to no
+    /// face, which silently installs the built-in font; the saved name is
+    /// kept by [`FontConfig`] regardless.
     fn install_font(&mut self, ctx: &egui::Context, family: Option<&str>) {
         let face = family.and_then(|name| self.system_fonts().face(name));
-        ctx.set_fonts(font::definitions(face));
+        let cjk = if self.language.needs_cjk_fallback() {
+            self.cjk_fallback()
+        } else {
+            None
+        };
+        ctx.set_fonts(font::definitions(face, cjk));
         self.applied_family = Some(family.map(str::to_owned));
+        self.applied_cjk = self.language.needs_cjk_fallback();
         // `set_fonts` takes effect on the next pass.
         ctx.request_repaint();
+    }
+
+    /// Switch language live: update the runtime locale, persist the tag and
+    /// reinstall the fonts so a CJK fallback appears or disappears now.
+    fn set_language(&mut self, ctx: &egui::Context, language: Language) {
+        if self.language == language {
+            return;
+        }
+        self.language = language;
+        rust_i18n::set_locale(language.tag());
+        self.language_config.set(language);
+        // The CJK need changed, so the preview sync reinstalls the definitions
+        // even when the family did not.
+        self.sync_preview_font(ctx);
     }
 
     fn load_rom(&mut self, ctx: &egui::Context, input: LoadInput) {
@@ -844,8 +1003,8 @@ impl NesGuiApp {
         let is_mac = ui.ctx().os().is_mac();
         Panel::top("menu_bar").show(ui, |ui| {
             MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    if ui.button("Load").clicked() {
+                ui.menu_button(t!("menu.file"), |ui| {
+                    if ui.button(t!("menu.file.load")).clicked() {
                         let picked = rfd::FileDialog::new()
                             .add_filter("NES ROM", &["nes"])
                             .pick_file();
@@ -859,7 +1018,7 @@ impl NesGuiApp {
 
                     if !self.recent.is_empty() {
                         let mut chosen = None;
-                        ui.menu_button("Recent ROMs", |ui| {
+                        ui.menu_button(t!("menu.file.recent_roms"), |ui| {
                             for path in self.recent.paths() {
                                 if ui.button(rom_display_name(path)).clicked() {
                                     chosen = Some(path.clone());
@@ -867,7 +1026,7 @@ impl NesGuiApp {
                                 }
                             }
                             ui.separator();
-                            if ui.button("Clear Recent").clicked() {
+                            if ui.button(t!("menu.file.clear_recent")).clicked() {
                                 self.recent.clear();
                                 ui.close();
                             }
@@ -878,17 +1037,22 @@ impl NesGuiApp {
                     }
 
                     let hint = self.shortcut_hint(HotkeyCommand::Exit, is_mac);
-                    if command_button(ui, "Exit", hint, true).clicked() {
+                    if command_button(ui, &t!("menu.file.exit"), hint, true).clicked() {
                         self.request_exit(ui.ctx());
                     }
                 });
 
-                ui.menu_button("Control", |ui| {
+                ui.menu_button(t!("menu.control"), |ui| {
                     let muted = self.audio.is_muted();
                     let hint = self.shortcut_hint(HotkeyCommand::Mute, is_mac);
                     // `Button::selected` only tints the row; a check mark is
                     // what makes the toggle state readable in a menu.
-                    let label = if muted { "✔ Mute" } else { "Mute" };
+                    let mute = t!("menu.control.mute");
+                    let label = if muted {
+                        format!("✔ {mute}")
+                    } else {
+                        mute.to_string()
+                    };
                     let mut button = egui::Button::new(label);
                     if let Some(hint) = hint {
                         button = button.shortcut_text(hint);
@@ -900,7 +1064,7 @@ impl NesGuiApp {
                     ui.separator();
                     let enabled = matches!(&self.load, LoadState::Running { .. });
                     let hint = self.shortcut_hint(HotkeyCommand::HardReset, is_mac);
-                    if command_button(ui, "Hard Reset", hint, enabled).clicked() {
+                    if command_button(ui, &t!("menu.control.hard_reset"), hint, enabled).clicked() {
                         reset_machine_and_monitor(
                             &mut self.load,
                             &mut self.monitor,
@@ -909,7 +1073,7 @@ impl NesGuiApp {
                         ui.close();
                     }
                     let hint = self.shortcut_hint(HotkeyCommand::SoftReset, is_mac);
-                    if command_button(ui, "Soft Reset", hint, enabled).clicked() {
+                    if command_button(ui, &t!("menu.control.soft_reset"), hint, enabled).clicked() {
                         reset_machine_and_monitor(
                             &mut self.load,
                             &mut self.monitor,
@@ -919,25 +1083,41 @@ impl NesGuiApp {
                     }
                 });
 
-                ui.menu_button("Config", |ui| {
+                ui.menu_button(t!("menu.config"), |ui| {
                     let hint = self.shortcut_hint(HotkeyCommand::OpenInput, is_mac);
-                    if command_button(ui, "Input...", hint, true).clicked() {
+                    if command_button(ui, &t!("menu.config.input"), hint, true).clicked() {
                         self.open_config(ConfigWindow::Input);
                         ui.close();
                     }
                     let hint = self.shortcut_hint(HotkeyCommand::OpenHotkeys, is_mac);
-                    if command_button(ui, "Hotkeys...", hint, true).clicked() {
+                    if command_button(ui, &t!("menu.config.hotkeys"), hint, true).clicked() {
                         self.open_config(ConfigWindow::Hotkeys);
                         ui.close();
                     }
-                    if ui.button("Font...").clicked() {
+                    if ui.button(t!("menu.config.font")).clicked() {
                         self.font_filter.clear();
                         let current = self.font.choice();
                         self.font_window.begin(current);
                         ui.close();
                     }
+                    ui.menu_button(t!("menu.config.language"), |ui| {
+                        for language in Language::ALL {
+                            // Native labels are never translated: each entry
+                            // is written in the language it selects.
+                            if ui
+                                .radio(self.language == language, language.native_label())
+                                .clicked()
+                            {
+                                self.set_language(ui.ctx(), language);
+                                ui.close();
+                            }
+                        }
+                    });
                     let mut monitor_open = self.monitor.is_open();
-                    if ui.checkbox(&mut monitor_open, "APU Monitor...").changed() {
+                    if ui
+                        .checkbox(&mut monitor_open, t!("menu.config.apu_monitor"))
+                        .changed()
+                    {
                         self.monitor.set_open(monitor_open);
                         ui.close();
                     }
@@ -956,7 +1136,7 @@ impl NesGuiApp {
                 ui.add(Image::from_texture(texture).fit_to_exact_size(size));
             }
             LoadState::Empty { .. } => {
-                ui.label("No ROM loaded");
+                ui.label(t!("status.no_rom_loaded"));
             }
         });
     }
@@ -974,8 +1154,8 @@ impl NesGuiApp {
                 };
                 match capture.kind {
                     BindingKind::Keyboard => {
-                        if let Some(message) = controller_capture_conflict(&self.hotkeys, key) {
-                            self.capture_notice = Some((capture.target, message));
+                        if let Some(notice) = controller_capture_conflict(&self.hotkeys, key) {
+                            self.capture_notice = Some((capture.target, notice));
                             return;
                         }
                         match self.input.capture_key(capture.target, key) {
@@ -986,12 +1166,10 @@ impl NesGuiApp {
                             CaptureResult::Conflict(owner) => {
                                 self.capture_notice = Some((
                                     capture.target,
-                                    format!(
-                                        "{} is already bound to Controller {} {}.",
-                                        key.name(),
-                                        owner.port.number(),
-                                        owner.label()
-                                    ),
+                                    Notice::KeyBoundToController {
+                                        name: key.name().to_owned(),
+                                        target: owner,
+                                    },
                                 ));
                             }
                         }
@@ -1009,8 +1187,8 @@ impl NesGuiApp {
                     return;
                 };
                 let is_mac = ui.ctx().os().is_mac();
-                if let Some(message) = hotkey_capture_conflict(&self.input, hotkey, is_mac) {
-                    self.hotkey_notice = Some((command, message));
+                if let Some(notice) = hotkey_capture_conflict(&self.input, hotkey, is_mac) {
+                    self.hotkey_notice = Some((command, notice));
                     return;
                 }
                 match self.hotkeys.capture(command, hotkey) {
@@ -1021,11 +1199,10 @@ impl NesGuiApp {
                     HotkeyCaptureResult::Conflict(owner) => {
                         self.hotkey_notice = Some((
                             command,
-                            format!(
-                                "{} is already bound to {}.",
-                                hotkey.format(is_mac),
-                                owner.label()
-                            ),
+                            Notice::HotkeyBoundToCommand {
+                                hotkey: hotkey.format(is_mac),
+                                command: owner,
+                            },
                         ));
                     }
                 }
@@ -1069,14 +1246,15 @@ impl NesGuiApp {
                 self.capture_notice = None;
             }
             CaptureResult::Conflict(owner) => {
-                let name = gamepad_button_name(pad_button).unwrap_or("That button");
+                let name = gamepad_button_name(pad_button)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| t!("input.that_button").into_owned());
                 self.capture_notice = Some((
                     capture.target,
-                    format!(
-                        "{name} is already bound to Controller {} {}.",
-                        owner.port.number(),
-                        owner.label()
-                    ),
+                    Notice::KeyBoundToController {
+                        name,
+                        target: owner,
+                    },
                 ));
             }
         }
@@ -1100,12 +1278,13 @@ impl NesGuiApp {
         self.show_config_window(
             ui,
             ConfigWindow::Input,
-            "Input",
+            &t!("input.title"),
             |app, ui, close_requested| {
-                ui.label(PRECEDENCE_BANNER);
+                // The same precedence banner heads the Hotkeys window.
+                ui.label(t!("common.precedence_banner"));
                 ui.separator();
                 for port in PadPort::ALL {
-                    ui.heading(format!("Controller {}", port.number()));
+                    ui.heading(t!("input.controller", port = port.number()));
                     let pinned_name = app.input.pin(port).map(|pin| pin.name.clone());
                     match pad_status(
                         pad_names[port.index()].as_deref(),
@@ -1113,16 +1292,19 @@ impl NesGuiApp {
                         pinned_name.as_deref(),
                     ) {
                         PadStatus::Unavailable(error) => {
-                            ui.colored_label(Color32::RED, format!("Gamepad unavailable: {error}"));
+                            ui.colored_label(
+                                Color32::RED,
+                                t!("input.gamepad_unavailable", error = error),
+                            );
                         }
                         PadStatus::Connected(name) => {
-                            ui.label(format!("Gamepad: {name}"));
+                            ui.label(t!("input.gamepad", name = name));
                         }
                         PadStatus::WaitingFor(name) => {
-                            ui.weak(format!("Waiting for {name}"));
+                            ui.weak(t!("input.waiting_for", name = name));
                         }
                         PadStatus::Waiting => {
-                            ui.weak("No gamepad connected");
+                            ui.weak(t!("input.no_gamepad"));
                         }
                     }
                     app.pin_selector(ui, port, &connected_pads);
@@ -1130,20 +1312,20 @@ impl NesGuiApp {
                         app.binding_row(ui, port, button, false, &pad_names);
                     }
                     ui.add_space(4.0);
-                    ui.label("Turbo");
+                    ui.label(t!("input.turbo"));
                     for button in TURBO_BUTTONS {
                         app.binding_row(ui, port, button, true, &pad_names);
                     }
                     ui.separator();
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Reset Defaults").clicked() {
+                    if ui.button(t!("input.reset_defaults")).clicked() {
                         app.input.reset_defaults();
                         app.config.capture = None;
                         app.capture_notice = None;
                         app.pin_notice = None;
                     }
-                    if ui.button("Close").clicked() {
+                    if ui.button(t!("input.close")).clicked() {
                         *close_requested = true;
                     }
                 });
@@ -1162,48 +1344,48 @@ impl NesGuiApp {
         self.show_config_window(
             ui,
             ConfigWindow::Hotkeys,
-            "Hotkeys",
+            &t!("hotkeys.title"),
             |app, ui, close_requested| {
-                ui.label(PRECEDENCE_BANNER);
+                ui.label(t!("common.precedence_banner"));
                 ui.separator();
                 for command in HotkeyCommand::ALL {
                     ui.horizontal(|ui| {
                         ui.add_sized([96.0, 20.0], egui::Label::new(command.label()));
                         let armed = app.config.capture == Some(CaptureRequest::Hotkey(command));
                         let cell = if armed {
-                            "Press a key... (Esc cancels)".to_owned()
+                            t!("hotkeys.press_a_key").to_string()
                         } else {
                             app.hotkeys
                                 .binding(command)
                                 .map(|hotkey| hotkey.format(is_mac))
-                                .unwrap_or_else(|| "Unbound".to_owned())
+                                .unwrap_or_else(|| t!("hotkeys.unbound").to_string())
                         };
                         if ui.selectable_label(armed, cell).clicked() {
                             app.config.capture = Some(CaptureRequest::Hotkey(command));
                             app.hotkey_notice = None;
                         }
-                        if ui.small_button("Clear").clicked() {
+                        if ui.small_button(t!("hotkeys.clear")).clicked() {
                             app.hotkeys.clear(command);
                             if armed {
                                 app.config.capture = None;
                             }
                             app.hotkey_notice = None;
                         }
-                        if let Some((notice_command, message)) = &app.hotkey_notice
+                        if let Some((notice_command, notice)) = &app.hotkey_notice
                             && *notice_command == command
                         {
-                            ui.colored_label(Color32::RED, message);
+                            ui.colored_label(Color32::RED, notice.text());
                         }
                     });
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Reset Defaults").clicked() {
+                    if ui.button(t!("hotkeys.reset_defaults")).clicked() {
                         app.hotkeys.reset_defaults();
                         app.config.capture = None;
                         app.hotkey_notice = None;
                     }
-                    if ui.button("Close").clicked() {
+                    if ui.button(t!("hotkeys.close")).clicked() {
                         *close_requested = true;
                     }
                 });
@@ -1250,7 +1432,7 @@ impl NesGuiApp {
         let mut cancel_requested = false;
         let mut accept_requested = false;
         let mut chosen_family: Option<String> = None;
-        egui::Window::new("Font")
+        egui::Window::new(t!("font_window.title"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -1259,7 +1441,7 @@ impl NesGuiApp {
                 if ui
                     .add(
                         egui::Slider::new(&mut size, font::MIN_BASE_SIZE..=font::MAX_BASE_SIZE)
-                            .text("Size"),
+                            .text(t!("font_window.size")),
                     )
                     .changed()
                 {
@@ -1269,8 +1451,11 @@ impl NesGuiApp {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label("Family");
-                    ui.text_edit_singleline(&mut self.font_filter);
+                    ui.label(t!("font_window.family"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.font_filter)
+                            .hint_text(t!("font_window.filter_placeholder")),
+                    );
                 });
                 egui::ScrollArea::vertical()
                     .max_height(180.0)
@@ -1287,17 +1472,17 @@ impl NesGuiApp {
                         }
                     });
                 ui.separator();
-                ui.label("Preview");
-                ui.heading("Heading");
-                ui.label("Body text: The quick brown fox jumps over the lazy dog.");
-                ui.small("Small text: 0123456789");
-                ui.monospace("Monospace: 0123456789");
+                ui.label(t!("font_window.preview"));
+                ui.heading(t!("font_window.preview_heading"));
+                ui.label(t!("font_window.preview_body"));
+                ui.small(t!("font_window.preview_small"));
+                ui.monospace(t!("font_window.preview_monospace"));
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(t!("font_window.cancel")).clicked() {
                         cancel_requested = true;
                     }
-                    if ui.button("Accept").clicked() {
+                    if ui.button(t!("font_window.accept")).clicked() {
                         accept_requested = true;
                     }
                 });
@@ -1325,7 +1510,7 @@ impl NesGuiApp {
             return;
         }
         let mut open = true;
-        egui::Window::new("APU Monitor")
+        egui::Window::new(t!("apu_monitor.title"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -1333,7 +1518,7 @@ impl NesGuiApp {
             .show(ui.ctx(), |ui| {
                 ui.horizontal(|ui| {
                     let mut frozen = self.monitor.is_frozen();
-                    if ui.checkbox(&mut frozen, "Freeze").changed() {
+                    if ui.checkbox(&mut frozen, t!("apu_monitor.freeze")).changed() {
                         self.monitor.set_frozen(frozen);
                     }
                     // Live while dragging (the in-memory value applies every
@@ -1341,7 +1526,7 @@ impl NesGuiApp {
                     let mut gain = self.audio_config.gain();
                     let response = ui.add(
                         egui::Slider::new(&mut gain, audio::MIN_GAIN..=audio::MAX_GAIN)
-                            .text("Gain")
+                            .text(t!("apu_monitor.gain"))
                             .fixed_decimals(2),
                     );
                     if gain != self.audio_config.gain() {
@@ -1366,7 +1551,7 @@ impl NesGuiApp {
             LoadState::Empty { .. } => None,
         };
         let Some(trace) = trace else {
-            ui.label("No active APU trace (load a ROM to see channel levels)");
+            ui.label(t!("apu_monitor.no_trace"));
             return;
         };
         egui::ScrollArea::vertical()
@@ -1382,7 +1567,13 @@ impl NesGuiApp {
                 let mixed = self.monitor.mixed();
                 let (oldest, newest) = mixed.slices();
                 debug_assert_eq!(oldest.len() + newest.len(), mixed.len());
-                draw_line_graph(ui, MIXED_GRAPH_LABEL, mixed.extremes(), oldest, newest);
+                draw_line_graph(
+                    ui,
+                    &t!("apu_monitor.mixed"),
+                    mixed.extremes(),
+                    oldest,
+                    newest,
+                );
             });
     }
 
@@ -1391,16 +1582,16 @@ impl NesGuiApp {
     fn pin_selector(&mut self, ui: &mut Ui, port: PadPort, connected: &[ConnectedPad]) {
         let current = self.input.pin(port).cloned();
         let selected_text = current.as_ref().map_or_else(
-            || "Automatic".to_owned(),
+            || t!("input.automatic").into_owned(),
             |pin| pad_label(&pin.name, pin.uuid),
         );
         ui.horizontal(|ui| {
-            ui.label("Pad:");
+            ui.label(t!("input.pad"));
             egui::ComboBox::from_id_salt(("pad_pin", port.index()))
                 .selected_text(selected_text)
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(current.is_none(), "Automatic")
+                        .selectable_label(current.is_none(), t!("input.automatic"))
                         .clicked()
                     {
                         self.change_pin(port, None);
@@ -1409,9 +1600,12 @@ impl NesGuiApp {
                         let selected = current.as_ref().is_some_and(|pin| pin.uuid == pad.uuid);
                         let name = pad_label(&pad.name, pad.uuid);
                         let label = match pad.port {
-                            Some(assigned) if assigned != port => {
-                                format!("{name} (Controller {})", assigned.number())
-                            }
+                            Some(assigned) if assigned != port => t!(
+                                "input.pad_on_controller",
+                                name = name,
+                                port = assigned.number()
+                            )
+                            .into_owned(),
                             _ => name,
                         };
                         if ui.selectable_label(selected, label).clicked() {
@@ -1426,10 +1620,10 @@ impl NesGuiApp {
                     }
                 });
         });
-        if let Some((notice_port, message)) = &self.pin_notice
+        if let Some((notice_port, notice)) = &self.pin_notice
             && *notice_port == port
         {
-            ui.colored_label(Color32::RED, message);
+            ui.colored_label(Color32::RED, notice.text());
         }
     }
 
@@ -1440,13 +1634,7 @@ impl NesGuiApp {
         match self.input.set_pin(port, pin) {
             Ok(()) => self.pin_notice = None,
             Err(owner) => {
-                self.pin_notice = Some((
-                    port,
-                    format!(
-                        "That gamepad is already assigned to Controller {}.",
-                        owner.number()
-                    ),
-                ));
+                self.pin_notice = Some((port, Notice::PadPinned { port: owner }));
             }
         }
     }
@@ -1470,10 +1658,10 @@ impl NesGuiApp {
             ui.add_sized([64.0, 20.0], egui::Label::new(target.label()));
             self.binding_cell(ui, target, BindingKind::Keyboard, pad_names);
             self.binding_cell(ui, target, BindingKind::Gamepad, pad_names);
-            if let Some((notice_target, message)) = &self.capture_notice
+            if let Some((notice_target, notice)) = &self.capture_notice
                 && *notice_target == target
             {
-                ui.colored_label(Color32::RED, message);
+                ui.colored_label(Color32::RED, notice.text());
             }
         });
     }
@@ -1510,18 +1698,18 @@ impl NesGuiApp {
                 .map(str::to_owned),
         };
         let cell = match kind {
-            BindingKind::Keyboard if armed => "Press a key... (Esc cancels)".to_owned(),
+            BindingKind::Keyboard if armed => t!("input.press_key").into_owned(),
             BindingKind::Gamepad if armed && !has_pad => {
-                "No gamepad on this controller; connect one (Esc cancels)".to_owned()
+                t!("input.no_gamepad_capture").into_owned()
             }
-            BindingKind::Gamepad if armed => "Press a pad button... (Esc cancels)".to_owned(),
-            _ => bound.unwrap_or_else(|| "Unbound".to_owned()),
+            BindingKind::Gamepad if armed => t!("input.press_pad_button").into_owned(),
+            _ => bound.unwrap_or_else(|| t!("input.unbound").into_owned()),
         };
         if ui.selectable_label(armed, cell).clicked() {
             self.config.capture = Some(CaptureRequest::Input(Capture { target, kind }));
             self.capture_notice = None;
         }
-        if ui.small_button("Clear").clicked() {
+        if ui.small_button(t!("input.clear")).clicked() {
             match (kind, target.turbo) {
                 (BindingKind::Keyboard, false) => {
                     self.input.clear_keyboard(target.port, target.button)
@@ -1546,31 +1734,28 @@ impl NesGuiApp {
 
 /// Why a controller key capture is refused: an unmodified hotkey already owns
 /// the key. Modified hotkeys may share the base key with a controller Binding.
-fn controller_capture_conflict(hotkeys: &HotkeysConfig, key: egui::Key) -> Option<String> {
-    hotkeys.unmodified_owner(key).map(|owner| {
-        format!(
-            "{} is already bound to the {} hotkey.",
-            key.name(),
-            owner.label()
-        )
-    })
+fn controller_capture_conflict(hotkeys: &HotkeysConfig, key: egui::Key) -> Option<Notice> {
+    hotkeys
+        .unmodified_owner(key)
+        .map(|command| Notice::KeyBoundToHotkey {
+            key: key.name().to_owned(),
+            command,
+        })
 }
 
 /// Why a hotkey capture is refused: an unmodified hotkey would collide with a
 /// controller Binding (normal or Turbo, either port). A modified hotkey is
 /// reserved for hotkeys and may share the base key.
-fn hotkey_capture_conflict(input: &InputConfig, hotkey: Hotkey, is_mac: bool) -> Option<String> {
+fn hotkey_capture_conflict(input: &InputConfig, hotkey: Hotkey, is_mac: bool) -> Option<Notice> {
     if hotkey.modifiers.is_modified() {
         return None;
     }
-    input.keyboard_owner(hotkey.key).map(|owner| {
-        format!(
-            "{} is already bound to Controller {} {}.",
-            hotkey.format(is_mac),
-            owner.port.number(),
-            owner.label()
-        )
-    })
+    input
+        .keyboard_owner(hotkey.key)
+        .map(|target| Notice::HotkeyBoundToController {
+            hotkey: hotkey.format(is_mac),
+            target,
+        })
 }
 
 impl App for NesGuiApp {
@@ -1744,11 +1929,39 @@ impl App for NesGuiApp {
     }
 }
 
+/// The translated channel name, looked up per channel in the catalog. `DMC`
+/// is an abbreviation rather than a word, so both catalogs keep its value
+/// verbatim.
+fn channel_label(channel: ApuTraceChannel) -> String {
+    let label = match channel {
+        ApuTraceChannel::Pulse1 => t!("apu_monitor.channel.pulse_1"),
+        ApuTraceChannel::Pulse2 => t!("apu_monitor.channel.pulse_2"),
+        ApuTraceChannel::Triangle => t!("apu_monitor.channel.triangle"),
+        ApuTraceChannel::Noise => t!("apu_monitor.channel.noise"),
+        ApuTraceChannel::Dmc => t!("apu_monitor.channel.dmc"),
+    };
+    label.to_string()
+}
+
+/// The mixed graph's extremes readout: one catalog entry around the fixed
+/// signed three-decimal numbers, so a translation can reorder the words.
+fn extremes_readout(pair: Option<MinMax<f32>>) -> String {
+    match pair {
+        Some(pair) => t!(
+            "apu_monitor.extremes",
+            min = format_extreme(pair.min),
+            max = format_extreme(pair.max)
+        )
+        .to_string(),
+        None => t!("apu_monitor.extremes_empty").to_string(),
+    }
+}
+
 /// Paint one sample-and-hold step graph over the shared rolling window.
 /// Vertical scale is the channel's raw range, horizontal the full ring.
 fn draw_step_graph(ui: &mut Ui, channel: ApuTraceChannel, oldest: &[u8], newest: &[u8]) {
     ui.horizontal(|ui| {
-        ui.label(channel.name());
+        ui.label(channel_label(channel));
         ui.label(channel.level_range());
     });
     let max = channel.max_level().max(1) as f32;
@@ -1776,7 +1989,7 @@ fn draw_line_graph(
 ) {
     ui.horizontal(|ui| {
         ui.label(label);
-        ui.label(format_extremes(extremes));
+        ui.label(extremes_readout(extremes));
     });
     draw_decimated(
         ui,
@@ -2229,7 +2442,7 @@ mod tests {
         assert!(audio.output_mut().is_none());
         assert_eq!(
             audio.status_text("Loaded: game.nes".to_owned()),
-            "Loaded: game.nes | no default cpal output device"
+            "Loaded: game.nes | audio unavailable: no default cpal output device"
         );
 
         let second = opens.clone();
@@ -2736,7 +2949,7 @@ mod tests {
         let hotkeys = HotkeysConfig::default();
 
         assert_eq!(
-            controller_capture_conflict(&hotkeys, Key::M),
+            controller_capture_conflict(&hotkeys, Key::M).map(|notice| notice.text()),
             Some("M is already bound to the Mute hotkey.".to_owned())
         );
         assert_eq!(
@@ -2752,7 +2965,8 @@ mod tests {
         let input = InputConfig::default();
 
         assert_eq!(
-            hotkey_capture_conflict(&input, Hotkey::new(Key::Z, HotkeyModifiers::NONE), false),
+            hotkey_capture_conflict(&input, Hotkey::new(Key::Z, HotkeyModifiers::NONE), false)
+                .map(|notice| notice.text()),
             Some("Z is already bound to Controller 1 A.".to_owned())
         );
         assert_eq!(
@@ -2772,7 +2986,8 @@ mod tests {
         input.set_turbo_keyboard(PadPort::A, Button::A, Some(Key::T));
 
         assert_eq!(
-            hotkey_capture_conflict(&input, Hotkey::new(Key::T, HotkeyModifiers::NONE), false),
+            hotkey_capture_conflict(&input, Hotkey::new(Key::T, HotkeyModifiers::NONE), false)
+                .map(|notice| notice.text()),
             Some("T is already bound to Controller 1 Turbo A.".to_owned())
         );
     }
