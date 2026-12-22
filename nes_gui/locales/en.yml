@@ -6,6 +6,8 @@ menu.config.input: "Input..."
 menu.config.hotkeys: "Hotkeys..."
 menu.config.font: "Font..."
 menu.config.language: "Language"
+menu.config.palette: "Palette"
+menu.config.palette.about: "About Builtin Palettes..."
 menu.config.apu_monitor: "APU Monitor..."
 
 # File and Control menus (ticket #285).
@@ -96,9 +98,27 @@ status.failed_to_load: "Failed to load: %{error}"
 status.halted_invalid_instruction: "Halted: invalid instruction"
 status.stopped_with_code: "Stopped with code %{code}"
 status.audio_unavailable: "audio unavailable: %{error}"
+status.palette_unavailable: "palette unavailable: %{error}"
 status.with_error: "%{base} | %{error}"
 
 # Turbo status suffix (ticket #290).
 turbo.button: "P%{port} %{button}"
 turbo.suffix: " | Turbo: %{buttons}"
 turbo.separator: ", "
+
+# Palette menu (ticket #308). Builtin labels are presentation; selections store IDs.
+palette.builtin.default: "NES Default"
+palette.builtin.digital_prime: "Digital Prime (FBX)"
+palette.builtin.magnum: "Magnum (FBX)"
+palette.builtin.smooth_v2: "Smooth V2 (FBX)"
+palette.builtin.nes_classic: "NES Classic (FBX)"
+menu.config.palette.load: "Load Palette File..."
+palette.dialog.filter: "NES Palette"
+palette.error.unknown_builtin: "Unknown builtin palette: %{id}"
+palette.error.malformed_selection: "Malformed palette selection: %{selection}"
+palette.error.not_found: "Palette file not found: %{path}"
+palette.error.unreadable: "Cannot read palette file: %{path}"
+palette.error.invalid_length: "Palette file must be 192 bytes, got %{len}: %{path}"
+
+# About message box (ticket #309). The body is English in every locale.
+palette.about.title: "About Builtin Palettes"

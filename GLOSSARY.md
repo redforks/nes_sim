@@ -320,6 +320,28 @@ _Avoid_: pixel detection, photodetection, light detect flag
 A pulled trigger reads held for ~100 ms (178,977 CPU cycles) from the pull, regardless of how long the button stays down; re-pulling mid-hold does not extend it.
 _Avoid_: trigger timeout, debounce
 
+## Language — Video Palette
+
+**Video Palette**:
+The 64-entry RGB rendition applied to PPU color indices when the picture is converted to pixels. It is presentation, not game state: the running NES program never sees it. In core the type is `ColorTheme` (the name is unchanged); the GUI chooses one per session.
+_Avoid_: Palette RAM, color table
+
+**Palette RAM**:
+The PPU's 32-byte palette memory at `$3F00-$3F1F`, where `$3F10/$14/$18/$1C` mirror `$3F00/$04/$08/$0C`, holding NES color indices that the running program writes. It is game state and belongs to a save state; a Video Palette only translates its indices to RGB.
+_Avoid_: palette (alone), PPU palette
+
+**Builtin Palette**:
+A Video Palette shipped inside the GUI, named by a stable kebab-case ID (`default`, `digital-prime`, `magnum`, `smooth-v2`, `nes-classic`) and backed by a compile-time embedded 192-byte payload of 64 RGB triples. The label is presentation and may change or translate; the ID is what a Palette Selection stores.
+_Avoid_: preset, theme
+
+**Custom Palette**:
+A Video Palette loaded from a raw 192-byte `.pal` file the user picks. The path is referenced, never copied, and stored as `file:<path>` in a Palette Selection; the file is read only at startup and when it is picked again, so editing it on disk changes nothing until then. A missing, unreadable or wrongly sized file falls back to the default picture without discarding the saved path.
+_Avoid_: imported palette, user palette
+
+**Palette Selection**:
+The persisted choice of Video Palette: one `[palette] selection` string in the shared `settings.toml`, encoded as `builtin:<id>` or `file:<path>`. An unresolvable saved selection is kept on disk while the picture falls back to the default.
+_Avoid_: palette setting, current palette (for the saved text)
+
 ## Language — Framebuffer Rendering
 
 Core domain for PPU pixel output and host-side presentation. The PPU owns its buffers; there is no `Render`/`ImageRender` trait layer and no PPU zoom-factor generic. Host-side scaling is Window Zoom.
@@ -511,7 +533,7 @@ _Avoid_: state (config is not saved), settings
 ## Language — GUI Settings
 
 **Settings file** (`settings.toml`):
-The one TOML document where every persisted `nes_gui` preference lives, in the platform app config directory: `[input]`, `[font]`, `[audio]` (with the nested `[audio.stereo_widener]` table), `[hotkeys]` and `[language]` as top-level tables. Missing sections, tables and keys mean defaults; unknown keys are ignored on load and preserved on save; comments and formatting survive a GUI write. The **Recent ROMs** list is not a setting and keeps its own text file. ADR 0045 owns the one-file decision.
+The one TOML document where every persisted `nes_gui` preference lives, in the platform app config directory: `[input]`, `[font]`, `[audio]` (with the nested `[audio.stereo_widener]` table), `[hotkeys]`, `[language]` and `[palette]` as top-level tables. Missing sections, tables and keys mean defaults; unknown keys are ignored on load and preserved on save; comments and formatting survive a GUI write. The **Recent ROMs** list is not a setting and keeps its own text file. ADR 0045 owns the one-file decision.
 _Avoid_: config.json, per-setting JSON files, settings.json
 
 ## Language — GUI Language
