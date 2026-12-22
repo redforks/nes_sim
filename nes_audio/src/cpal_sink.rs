@@ -1,10 +1,12 @@
 //! cpal live audio sink.
 //!
 //! cpal is callback-pull: the device asks for interleaved samples on its own
-//! thread. The emulation thread pushes 1024-sample mono chunks into a bounded
-//! channel; the callback drains them, converts mono to the device channel
+//! thread. The emulation thread pushes chunks into a bounded channel, either
+//! 1024 mono samples or 1024 interleaved left/right frames depending on the
+//! opened mode; the callback drains them, converts to the device channel
 //! count, converts to the device sample format, and linearly resamples when
-//! the device rate differs from [`AUDIO_SAMPLE_RATE`].
+//! the device rate differs from [`AUDIO_SAMPLE_RATE`]. The Stereo Widener runs
+//! only in the mono-input mode; the Stereo APU Mix's stereo path bypasses it.
 
 use crate::{
     AUDIO_CHUNK_SAMPLES, AUDIO_SAMPLE_RATE, LiveAudio, MIN_STEREO_WIDTH, clamp_stereo_width,
