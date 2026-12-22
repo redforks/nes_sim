@@ -1378,3 +1378,212 @@ fn stereo_setting_is_host_state_not_part_of_a_save_state() {
         "the snapshot carries no stereo setting"
     );
 }
+
+// --- Noise decorrelation and stereo state lifecycle (spec #311, #321) -----
+
+/// Registers that open the Noise gate with a constant volume and the
+/// fastest shift rate, so both generators evolve quickly.
+fn drive_noise(apu: &mut Apu) {
+    let clock = SystemClock(0);
+    apu.write(0x4015, 0x08, clock); // enable noise
+    apu.write(0x400C, 0x1F, clock); // halt, constant volume 15
+    apu.write(0x400E, 0x00, clock); // shortest period
+    apu.write(0x400F, 0x08, clock); // nonzero length counter
+}
+
+fn assert_stereo_buffers_equal(a: &Apu, b: &Apu, context: &str) {
+    assert_eq!(
+        a.audio_stereo_samples().expect("a has stereo"),
+        b.audio_stereo_samples().expect("b has stereo"),
+        "{context}"
+    );
+}
+
+#[test]
+fn stereo_noise_sides_differ_and_are_nonzero() {
+    let mut apu = Apu::new();
+    apu.set_stereo_mix(true);
+    drive_noise(&mut apu);
+    for _ in 0..20_000 {
+        apu.tick();
+    }
+    let stereo = apu.audio_stereo_samples().expect("enabled stereo buffer");
+    assert!(!stereo.is_empty());
+    let (left, right) = stereo_sums(&apu);
+    assert!(
+        left != 0.0 && right != 0.0,
+        "both noise generators sound: {left}, {right}"
+    );
+    assert!(
+        stereo
+            .chunks(2)
+            .any(|pair| pair[0].to_bits() != pair[1].to_bits()),
+        "the two generators are decorrelated, not a duplicated mono noise"
+    );
+}
+
+#[test]
+fn stereo_noise_follows_the_shared_gate_and_envelope() {
+    let clock = SystemClock(0);
+    // Without a length load the counter stays zero: the shared gate closes
+    // both sides even while both generators keep shifting.
+    let mut gated = Apu::new();
+    gated.set_stereo_mix(true);
+    gated.write(0x4015, 0x08, clock);
+    gated.write(0x400C, 0x1F, clock);
+    gated.write(0x400E, 0x00, clock);
+    for _ in 0..20_000 {
+        gated.tick();
+    }
+    assert!(
+        gated
+            .audio_stereo_samples()
+            .expect("enabled")
+            .iter()
+            .all(|&s| s == 0.0),
+        "zero length gates both noise sides"
+    );
+
+    // Constant volume 0 closes the envelope for both sides.
+    let mut quiet = Apu::new();
+    quiet.set_stereo_mix(true);
+    quiet.write(0x4015, 0x08, clock);
+    quiet.write(0x400C, 0x10, clock);
+    quiet.write(0x400E, 0x00, clock);
+    quiet.write(0x400F, 0x08, clock);
+    for _ in 0..20_000 {
+        quiet.tick();
+    }
+    assert!(
+        quiet
+            .audio_stereo_samples()
+            .expect("enabled")
+            .iter()
+            .all(|&s| s == 0.0),
+        "zero envelope volume silences both noise sides"
+    );
+}
+
+#[test]
+fn stereo_noise_restore_reseeds_the_right_generator_deterministically() {
+    let mut source = Apu::new();
+    source.set_stereo_mix(true);
+    drive_noise(&mut source);
+    for _ in 0..12_000 {
+        source.tick();
+    }
+    let state = source.capture_apu_state();
+
+    // A machine with a different right-generator history restores to the
+    // same stereo sequence as a clean one: the right side is re-seeded from
+    // the saved left state instead of being carried in the snapshot.
+    let mut dirty = Apu::new();
+    dirty.set_stereo_mix(true);
+    drive_noise(&mut dirty);
+    for _ in 0..30_000 {
+        dirty.tick();
+    }
+    dirty.restore_apu_state(&state);
+    dirty.clear_audio_buffer();
+
+    let mut clean = Apu::new();
+    clean.set_stereo_mix(true);
+    clean.restore_apu_state(&state);
+    clean.clear_audio_buffer();
+
+    for _ in 0..5_000 {
+        dirty.tick();
+        clean.tick();
+    }
+    assert_stereo_buffers_equal(&dirty, &clean, "restore is deterministic");
+    let (left, right) = stereo_sums(&clean);
+    assert!(left != 0.0 && right != 0.0, "restored noise still sounds");
+}
+
+#[test]
+fn hard_reset_resets_stereo_noise_state() {
+    let mut reset = Apu::new();
+    reset.set_stereo_mix(true);
+    drive_noise(&mut reset);
+    for _ in 0..12_000 {
+        reset.tick();
+    }
+    reset.reset_hard();
+    drive_noise(&mut reset);
+    for _ in 0..12_000 {
+        reset.tick();
+    }
+
+    let mut fresh = Apu::new();
+    fresh.set_stereo_mix(true);
+    drive_noise(&mut fresh);
+    for _ in 0..12_000 {
+        fresh.tick();
+    }
+    assert_stereo_buffers_equal(
+        &reset,
+        &fresh,
+        "hard reset returns to power-up stereo state",
+    );
+}
+
+#[test]
+fn soft_reset_preserves_stereo_noise_state() {
+    let mut preserved = Apu::new();
+    preserved.set_stereo_mix(true);
+    drive_noise(&mut preserved);
+    for _ in 0..12_000 {
+        preserved.tick();
+    }
+
+    let mut control = Apu::new();
+    control.set_stereo_mix(true);
+    drive_noise(&mut control);
+    for _ in 0..12_000 {
+        control.tick();
+    }
+
+    preserved.reset();
+    // Re-open the channel on both; only `preserved` went through reset.
+    drive_noise(&mut preserved);
+    drive_noise(&mut control);
+    preserved.clear_audio_buffer();
+    control.clear_audio_buffer();
+    for _ in 0..5_000 {
+        preserved.tick();
+        control.tick();
+    }
+    assert_stereo_buffers_equal(
+        &preserved,
+        &control,
+        "soft reset keeps the stereo generators",
+    );
+}
+
+#[test]
+fn toggling_stereo_mix_resets_stereo_noise_state() {
+    let mut toggled = Apu::new();
+    toggled.set_stereo_mix(true);
+    drive_noise(&mut toggled);
+    for _ in 0..12_000 {
+        toggled.tick();
+    }
+    let state = toggled.capture_apu_state();
+
+    toggled.set_stereo_mix(false);
+    toggled.set_stereo_mix(true);
+
+    // A restore performs the same documented reset: DC blockers cleared and
+    // the right generator re-seeded from the saved left state.
+    let mut restored = Apu::new();
+    restored.set_stereo_mix(true);
+    restored.restore_apu_state(&state);
+
+    toggled.clear_audio_buffer();
+    restored.clear_audio_buffer();
+    for _ in 0..5_000 {
+        toggled.tick();
+        restored.tick();
+    }
+    assert_stereo_buffers_equal(&toggled, &restored, "toggle resets like a restore");
+}

@@ -174,6 +174,7 @@ impl Apu {
         self.mixer.restore_mixer_state(&s.mixer);
         // Stereo effect state is host presentation state, not part of the
         // snapshot: drop the blockers so both sides restart deterministically.
+        // (`restore_noise_state` above already re-seeded the right generator.)
         self.stereo_mixer.reset();
         self.expansion = s.expansion;
         self.length_race_clobber = s.length_race_clobber;
@@ -356,6 +357,7 @@ impl Apu {
                     pulse2: p2,
                     triangle: t,
                     noise: n,
+                    noise_right: self.noise.output_right(),
                     dmc: d,
                     expansion_pulse1: expansion.pulse1,
                     expansion_pulse2: expansion.pulse2,
@@ -443,6 +445,7 @@ impl Apu {
         if self.stereo_enabled != enabled {
             self.stereo_enabled = enabled;
             self.stereo_mixer.reset();
+            self.noise.reset_stereo();
         }
     }
 
