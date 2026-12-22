@@ -50,7 +50,7 @@ use input::{
 };
 use language::{Language, LanguageConfig};
 use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
-use palette::{BuiltinPalette, Palette, PaletteError, PaletteSelection};
+use palette::{BuiltinPalette, Palette, PaletteError, PaletteSelection, show_attribution};
 use recent::RecentRoms;
 use routing::HeldKeys;
 
@@ -1265,6 +1265,12 @@ impl NesGuiApp {
                                 self.set_palette(selection);
                                 ui.close();
                             }
+                        }
+                        ui.separator();
+                        if ui.button(t!("menu.config.palette.about")).clicked() {
+                            // Attribution only: it never loads or changes a palette.
+                            show_attribution();
+                            ui.close();
                         }
                     });
                     let mut monitor_open = self.monitor.is_open();
