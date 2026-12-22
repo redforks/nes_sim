@@ -4,6 +4,7 @@ _version: 1
 menu.config: "Config"
 menu.config.input: "Input..."
 menu.config.hotkeys: "Hotkeys..."
+menu.config.rewind: "Rewind..."
 menu.config.font: "Font..."
 menu.config.language: "Language"
 menu.config.palette: "Palette"
@@ -124,3 +125,33 @@ palette.error.invalid_length: "Palette file must be 192 bytes, got %{len}: %{pat
 
 # About message box (ticket #309). The body is English in every locale.
 palette.about.title: "About Builtin Palettes"
+
+# Rewind Mode overlay (ticket #313).
+rewind.overlay: "%{offset}   %{resume}   %{cancel}"
+rewind.offset: "Rewind %{seconds}s"
+rewind.offset_at_oldest: "Rewind %{seconds}s (oldest)"
+rewind.resume: "A Resume"
+rewind.cancel: "B Cancel"
+
+# Rewind settings window (ticket #315).
+rewind.title: "Rewind"
+rewind.enable: "Enable Rewind"
+rewind.overlay_toggle: "Show overlay in Rewind Mode"
+rewind.seconds_suffix: " s"
+rewind.depth: "Depth"
+rewind.memory_estimate: "Estimated memory: %{megabytes} MB"
+rewind.pad_section: "Controller 1 pad"
+rewind.keyboard_section: "Modal keyboard"
+rewind.keyboard_hint: "Rewind enters the mode; Commit and Cancel act only while it is active."
+rewind.command.rewind: "Rewind"
+rewind.command.commit: "Commit"
+rewind.command.cancel: "Cancel"
+rewind.press_key: "Press a key..."
+rewind.press_pad_button: "Press a pad button..."
+rewind.no_gamepad_capture: "No gamepad on Controller 1; connect one"
+rewind.unbound: "Unbound"
+rewind.clear: "Clear"
+rewind.reset_defaults: "Reset Defaults"
+rewind.close: "Close"
+rewind.notice.bound_button: "%{name} is already bound to %{command}."
+rewind.notice.bound_key: "%{key} is already bound to %{command}."

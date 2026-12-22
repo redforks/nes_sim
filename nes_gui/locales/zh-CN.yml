@@ -4,6 +4,7 @@ _version: 1
 menu.config: "配置"
 menu.config.input: "输入..."
 menu.config.hotkeys: "快捷键..."
+menu.config.rewind: "倒带..."
 menu.config.font: "字体..."
 menu.config.language: "语言"
 menu.config.palette: "调色板"
@@ -124,3 +125,33 @@ palette.error.invalid_length: "调色板文件必须为 192 字节，实际为 %
 
 # About message box (ticket #309). The body is English in every locale.
 palette.about.title: "关于内置调色板"
+
+# Rewind Mode overlay (ticket #313).
+rewind.overlay: "%{offset}   %{resume}   %{cancel}"
+rewind.offset: "倒带 %{seconds} 秒"
+rewind.offset_at_oldest: "倒带 %{seconds} 秒（最早）"
+rewind.resume: "A 继续"
+rewind.cancel: "B 取消"
+
+# Rewind settings window (ticket #315).
+rewind.title: "倒带"
+rewind.enable: "启用倒带"
+rewind.overlay_toggle: "在倒带模式中显示叠加信息"
+rewind.seconds_suffix: " 秒"
+rewind.depth: "深度"
+rewind.memory_estimate: "预计内存占用：%{megabytes} MB"
+rewind.pad_section: "1 号手柄按键"
+rewind.keyboard_section: "模态键盘按键"
+rewind.keyboard_hint: "“倒带”进入模式；“确认”和“取消”仅在模式中生效。"
+rewind.command.rewind: "倒带"
+rewind.command.commit: "确认"
+rewind.command.cancel: "取消"
+rewind.press_key: "请按键..."
+rewind.press_pad_button: "请按手柄按键..."
+rewind.no_gamepad_capture: "1 号手柄未连接；请连接一个"
+rewind.unbound: "未绑定"
+rewind.clear: "清除"
+rewind.reset_defaults: "恢复默认"
+rewind.close: "关闭"
+rewind.notice.bound_button: "%{name} 已绑定到 %{command}。"
+rewind.notice.bound_key: "%{key} 已绑定到 %{command}。"

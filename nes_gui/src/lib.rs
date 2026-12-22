@@ -15,6 +15,8 @@ mod language;
 mod monitor;
 mod palette;
 mod recent;
+mod rewind;
+mod rewind_settings;
 mod routing;
 
 // Catalogs live under the crate root and are embedded at compile time; English
@@ -33,8 +35,14 @@ use eframe::egui::{
 };
 use nes_audio::{AudioOutput, CpalAudioSink, MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
 use nes_core::{
-    EmptyPlugin, ExecuteResult, ines::INesFile, nes::NesMcu, nes::apu::ApuTraceChannel,
-    nes::controller::Button, nes::ppu::palette::ColorTheme, nes_machine::NesMachine,
+    EmptyPlugin, ExecuteResult,
+    ines::INesFile,
+    nes::NesMcu,
+    nes::apu::ApuTraceChannel,
+    nes::controller::Button,
+    nes::ppu::palette::ColorTheme,
+    nes_machine::NesMachine,
+    snapshot::{load_state_json, save_state_json},
 };
 
 use audio::{AudioConfig, PlaybackMode};
@@ -44,14 +52,19 @@ use hotkeys::{
     Hotkey, HotkeyCaptureResult, HotkeyCommand, HotkeysConfig, captured_hotkey, dispatch,
 };
 use input::{
-    BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadStatus,
-    PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
+    BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadPresses,
+    PadStatus, PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
     gamepad_button_name, pad_status, turbo_index,
 };
 use language::{Language, LanguageConfig};
 use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
 use palette::{BuiltinPalette, PaletteError, PaletteSelection, PaletteState, show_attribution};
 use recent::RecentRoms;
+use rewind::{
+    CAPTURE_INTERVAL_FRAMES, DEFAULT_DEPTH_SECONDS, RewindBuffer, RewindCommand, RewindEntry,
+    RewindExit, RewindInput,
+};
+use rewind_settings::{MAX_DEPTH_SECONDS, MIN_DEPTH_SECONDS, RewindCaptureResult, RewindConfig};
 use routing::HeldKeys;
 
 /// Width of the NES visible frame in pixels.
@@ -185,6 +198,9 @@ enum LoadState {
         /// stop stepping and stop requesting repaints until another ROM is
         /// loaded.
         halt: Option<Halt>,
+        /// The rolling Rewind Buffer and Rewind Mode cursor. Scoped to this
+        /// machine: a new machine starts empty, and resets clear it.
+        rewind: RewindBuffer,
     },
 }
 
@@ -266,6 +282,65 @@ fn sync_apu_trace(load: &mut LoadState, monitor: &ApuMonitor) {
     }
 }
 
+/// Upload one RGBA frame into the GUI's frame texture.
+fn set_frame_texture(texture: &mut TextureHandle, rgba: &[u8]) {
+    let image = ColorImage::from_rgba_unmultiplied([FRAME_WIDTH, FRAME_HEIGHT], rgba);
+    texture.set(image, TextureOptions::NEAREST);
+}
+
+/// A release edge for every NES button on both ports: used when Rewind Mode
+/// starts or ends so no button is stranded across the pause or the restore.
+fn all_pad_releases() -> impl Iterator<Item = PadEdge> {
+    PadPort::ALL.into_iter().flat_map(|port| {
+        BUTTONS
+            .into_iter()
+            .map(move |button| PadEdge::Release(port, button))
+    })
+}
+
+/// Paint the Rewind Mode overlay near the bottom of the frame: the offset
+/// plus the `A Resume` / `B Cancel` hints, and a timeline bar of the buffered
+/// range with the cursor marked. The text uses the installed text style, so
+/// the Font setting reaches it like every other surface (ADR 0039).
+fn draw_rewind_overlay(ui: &Ui, frame: egui::Rect, text: &str, timeline: f32) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+    let text_size = galley.size();
+    let padding = egui::vec2(12.0, 6.0);
+    let bar_height = 4.0;
+    let gap = 6.0;
+    let width = text_size.x.max(160.0);
+    let size = egui::vec2(width, text_size.y + gap + bar_height) + padding * 2.0;
+    let center = egui::pos2(frame.center().x, frame.bottom() - size.y * 0.5 - 12.0);
+    let background = egui::Rect::from_center_size(center, size);
+    let painter = ui.painter();
+    painter.rect_filled(background, 6.0, Color32::from_black_alpha(180));
+    painter.galley(background.min + padding, galley, Color32::WHITE);
+
+    // The track spans the buffered range (oldest left, newest right); the
+    // filled part is how far back the cursor sits.
+    let bar = egui::Rect::from_min_size(
+        egui::pos2(
+            background.min.x + padding.x,
+            background.min.y + padding.y + text_size.y + gap,
+        ),
+        egui::vec2(width, bar_height),
+    );
+    let radius = bar_height * 0.5;
+    painter.rect_filled(bar, radius, Color32::from_white_alpha(60));
+    let position = timeline.clamp(0.0, 1.0);
+    painter.rect_filled(
+        egui::Rect::from_min_max(
+            bar.min,
+            egui::pos2(bar.min.x + bar.width() * position, bar.max.y),
+        ),
+        radius,
+        Color32::WHITE,
+    );
+}
+
 impl LoadState {
     /// Install a Video Palette on the running machine. A no-op with nothing
     /// loaded: a machine built later receives the active palette after
@@ -288,7 +363,13 @@ impl LoadState {
     /// Apply a Control-menu reset to the running machine and clear any halt,
     /// so stepping and repaints resume. A no-op with nothing loaded.
     fn apply_reset(&mut self, kind: ResetKind) {
-        let Self::Running { machine, halt, .. } = self else {
+        let Self::Running {
+            machine,
+            halt,
+            rewind,
+            ..
+        } = self
+        else {
             return;
         };
         match kind {
@@ -296,6 +377,30 @@ impl LoadState {
             ResetKind::Soft => machine.soft_reset(),
         }
         *halt = None;
+        rewind.clear();
+    }
+
+    /// Resize the running Rewind Buffer to the capacity a depth implies,
+    /// trimming the oldest entries. A no-op with nothing loaded.
+    fn set_rewind_depth(&mut self, depth_seconds: u32) {
+        let active = if let Self::Running { rewind, .. } = self {
+            rewind.set_capacity(rewind::capacity_for_depth(depth_seconds));
+            rewind.is_active()
+        } else {
+            false
+        };
+        // Trimming may have moved the cursor: keep the preview in step.
+        if active {
+            self.show_rewind_preview();
+        }
+    }
+
+    /// Drop the running Rewind Buffer and leave Rewind Mode. A no-op with
+    /// nothing loaded.
+    fn clear_rewind(&mut self) {
+        if let Self::Running { rewind, .. } = self {
+            rewind.clear();
+        }
     }
 
     /// Nothing loaded, no error.
@@ -354,6 +459,7 @@ impl LoadState {
             file_name,
             message: None,
             halt: None,
+            rewind: RewindBuffer::new(DEFAULT_DEPTH_SECONDS),
         }
     }
 
@@ -392,7 +498,22 @@ impl LoadState {
     /// the interleaved left/right buffer, that is the one pushed, folded by
     /// the sink when the device has fewer channels. The monitor always reads
     /// the raw mono samples, before gain.
+    #[cfg(test)]
     fn step_frame(&mut self, audio: Option<&mut AudioOutput>, monitor: &mut ApuMonitor, gain: f32) {
+        self.step_frame_with_capture(audio, monitor, gain, false);
+    }
+
+    /// Step one frame, optionally capturing a Rewind Entry at the Frame
+    /// boundary. The live loop passes the rewind setting; the plain
+    /// [`Self::step_frame`] keeps the pure frame tests free of that
+    /// bookkeeping.
+    fn step_frame_with_capture(
+        &mut self,
+        audio: Option<&mut AudioOutput>,
+        monitor: &mut ApuMonitor,
+        gain: f32,
+        capture_rewind: bool,
+    ) {
         if self.is_halted() {
             return;
         }
@@ -427,16 +548,246 @@ impl LoadState {
                         ),
                     }
                 }
-                let image =
-                    ColorImage::from_rgba_unmultiplied([FRAME_WIDTH, FRAME_HEIGHT], output.frame);
-                texture.set(image, TextureOptions::NEAREST);
+                set_frame_texture(texture, output.frame);
                 Some(result)
             }
             Self::Empty { .. } => None,
         };
 
         if let Some(result) = result {
+            // A completed frame is the one Frame boundary; a halt or reset
+            // mid-frame is not a capturable state.
+            if capture_rewind && matches!(result, ExecuteResult::Continue) {
+                self.capture_rewind();
+            }
             self.record_frame_result(result);
+        }
+    }
+
+    /// Capture one Rewind Entry at the Frame boundary, every
+    /// [`CAPTURE_INTERVAL_FRAMES`] frames. Never captures while Rewind Mode is
+    /// active or while the machine is halted; a failed save is logged and
+    /// skipped, never fatal to emulation.
+    fn capture_rewind(&mut self) -> bool {
+        let Self::Running {
+            machine, rewind, ..
+        } = self
+        else {
+            return false;
+        };
+        let frame_no = machine.frame_no() as u64;
+        if !frame_no.is_multiple_of(CAPTURE_INTERVAL_FRAMES) {
+            return false;
+        }
+        match save_state_json(machine) {
+            Ok(snapshot) => {
+                let preview = machine
+                    .mcu()
+                    .ppu()
+                    .frame_pixels()
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                rewind.capture(RewindEntry {
+                    snapshot,
+                    preview,
+                    frame_no,
+                })
+            }
+            Err(error) => {
+                log::warn!("rewind capture failed at frame {frame_no}: {error}");
+                false
+            }
+        }
+    }
+
+    /// Whether Rewind Mode is active: emulation stays paused until commit or
+    /// cancel.
+    fn rewind_active(&self) -> bool {
+        matches!(self, Self::Running { rewind, .. } if rewind.is_active())
+    }
+
+    /// Enter Rewind Mode at the newest entry and show its preview.
+    fn enter_rewind(&mut self) -> bool {
+        let Self::Running { rewind, .. } = self else {
+            return false;
+        };
+        if !rewind.enter() {
+            return false;
+        }
+        self.show_rewind_preview();
+        true
+    }
+
+    /// Step the cursor back one second (clamped) and show the preview.
+    fn step_rewind(&mut self) -> bool {
+        let Self::Running { rewind, .. } = self else {
+            return false;
+        };
+        if rewind.step_back().is_none() {
+            return false;
+        }
+        self.show_rewind_preview();
+        true
+    }
+
+    /// Advance a held Y press at `now`: one entry per
+    /// [`rewind::HOLD_REPEAT`], clamped at the oldest. Returns whether a
+    /// preview exists.
+    fn hold_rewind(&mut self, now: Instant) -> bool {
+        let Self::Running { rewind, .. } = self else {
+            return false;
+        };
+        if rewind.hold_step(now).is_none() {
+            return false;
+        }
+        self.show_rewind_preview();
+        true
+    }
+
+    /// End a held Y press, so the next hold starts a fresh repeat timer.
+    fn release_rewind_hold(&mut self) {
+        if let Self::Running { rewind, .. } = self {
+            rewind.release_hold();
+        }
+    }
+
+    /// Whether the preview cursor sits on the oldest entry.
+    fn rewind_at_oldest(&self) -> bool {
+        matches!(self, Self::Running { rewind, .. } if rewind.is_at_oldest())
+    }
+
+    /// Whether the preview cursor still sits on the newest entry, so the live
+    /// machine has not been left behind.
+    fn rewind_at_newest(&self) -> bool {
+        matches!(self, Self::Running { rewind, .. } if rewind.is_at_newest())
+    }
+
+    /// Leave Rewind Mode keeping the buffer, without restoring an entry.
+    fn leave_rewind(&mut self) -> bool {
+        match self {
+            Self::Running { rewind, .. } => rewind.leave(),
+            Self::Empty { .. } => false,
+        }
+    }
+
+    /// Show the cursor entry's stored frame in the frame texture.
+    fn show_rewind_preview(&mut self) {
+        let Self::Running {
+            rewind, texture, ..
+        } = self
+        else {
+            return;
+        };
+        if let Some(entry) = rewind.preview() {
+            set_frame_texture(texture, &entry.preview);
+        }
+    }
+
+    /// The emulated frame number the preview shows, for the overlay and
+    /// tests.
+    #[cfg(test)]
+    fn rewind_preview_frame(&self) -> Option<u64> {
+        match self {
+            Self::Running { rewind, .. } => rewind.preview().map(|entry| entry.frame_no),
+            Self::Empty { .. } => None,
+        }
+    }
+
+    /// Seconds between the newest entry and the preview cursor.
+    fn rewind_offset_seconds(&self) -> Option<f64> {
+        match self {
+            Self::Running { rewind, .. } => rewind.offset_seconds(),
+            Self::Empty { .. } => None,
+        }
+    }
+
+    /// Where the cursor sits on the buffered range, for the overlay bar.
+    fn rewind_timeline_position(&self) -> Option<f32> {
+        match self {
+            Self::Running { rewind, .. } => rewind.timeline_position(),
+            Self::Empty { .. } => None,
+        }
+    }
+
+    /// The compact overlay line while Rewind Mode is active: offset plus the
+    /// A/B hints. `None` outside the mode or before a preview exists.
+    fn rewind_overlay_text(&self) -> Option<String> {
+        // One decimal: five entries per emulated second, so whole seconds
+        // would hide the oldest entry's true span.
+        let seconds = format!("{:.1}", self.rewind_offset_seconds()?);
+        let offset = if self.rewind_at_oldest() {
+            t!("rewind.offset_at_oldest", seconds = seconds)
+        } else {
+            t!("rewind.offset", seconds = seconds)
+        };
+        Some(
+            t!(
+                "rewind.overlay",
+                offset = offset,
+                resume = t!("rewind.resume"),
+                cancel = t!("rewind.cancel")
+            )
+            .to_string(),
+        )
+    }
+
+    /// Commit the previewed entry: restore it, and only a healthy restore
+    /// truncates the future and leaves Rewind Mode. The buffer is untouched
+    /// when the restore fails, so the mode stays active on the same cursor.
+    fn commit_rewind(&mut self) -> bool {
+        self.exit_rewind(RewindExit::Commit)
+    }
+
+    /// Cancel Rewind Mode: restore the newest entry and leave the buffer
+    /// unchanged. Only a healthy restore leaves the mode.
+    fn cancel_rewind(&mut self) -> bool {
+        self.exit_rewind(RewindExit::Cancel)
+    }
+
+    /// Restore the entry `exit` targets, then apply the exit. A failed restore
+    /// leaves the mode where it was.
+    fn exit_rewind(&mut self, exit: RewindExit) -> bool {
+        let entry = match self {
+            Self::Running { rewind, .. } => exit.target(rewind),
+            Self::Empty { .. } => None,
+        };
+        let Some(entry) = entry else {
+            return false;
+        };
+        if !self.restore_rewind_entry(&entry) {
+            return false;
+        }
+        if let Self::Running { rewind, .. } = self {
+            exit.apply(rewind);
+        }
+        true
+    }
+
+    /// Restore a Rewind Entry into the running machine. A successful restore
+    /// clears the halt (the restored state is healthy) and leaves the stored
+    /// preview on screen until the next emulated frame replaces it.
+    fn restore_rewind_entry(&mut self, entry: &RewindEntry) -> bool {
+        let Self::Running {
+            machine,
+            halt,
+            texture,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        match load_state_json(machine, &entry.snapshot) {
+            Ok(()) => {
+                *halt = None;
+                set_frame_texture(texture, &entry.preview);
+                true
+            }
+            Err(error) => {
+                log::warn!("rewind restore failed at frame {}: {error}", entry.frame_no);
+                false
+            }
         }
     }
 
@@ -447,8 +798,12 @@ impl LoadState {
         match result {
             ExecuteResult::Continue => {}
             ExecuteResult::ShouldReset => {
-                if let Self::Running { machine, .. } = self {
+                if let Self::Running {
+                    machine, rewind, ..
+                } = self
+                {
                     machine.soft_reset();
+                    rewind.clear();
                 }
             }
             ExecuteResult::Stop(code) => self.freeze(Halt::Stopped(code)),
@@ -503,6 +858,10 @@ struct GuiAudio {
     error: Option<String>,
     /// Control > Mute: drop frame samples instead of queueing them.
     muted: bool,
+    /// Rewind Mode's temporary mute. The sink is muted while either this or
+    /// the user's Mute setting is on; leaving Rewind Mode restores only the
+    /// user's choice.
+    rewind_muted: bool,
     /// The Stereo Width currently applied to the sink; zero while the
     /// widener is off. A failed reopen leaves it unchanged. This mirrors
     /// `AudioConfig::effective_width()` deliberately: ADR 0046 keeps the
@@ -517,6 +876,7 @@ impl GuiAudio {
             output: None,
             error: None,
             muted: false,
+            rewind_muted: false,
             width: 0.0,
         }
     }
@@ -530,7 +890,7 @@ impl GuiAudio {
         }
         match open() {
             Ok(mut output) => {
-                output.set_muted(self.muted);
+                output.set_muted(self.muted || self.rewind_muted);
                 output.set_stereo_width(self.width);
                 self.output = Some(output);
                 self.error = None;
@@ -547,7 +907,7 @@ impl GuiAudio {
     fn reopen(&mut self, open: impl FnOnce() -> Result<AudioOutput, String>, width: f32) -> bool {
         match open() {
             Ok(mut output) => {
-                output.set_muted(self.muted);
+                output.set_muted(self.muted || self.rewind_muted);
                 output.set_stereo_width(width);
                 self.output = Some(output);
                 self.width = width;
@@ -583,7 +943,27 @@ impl GuiAudio {
     fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
         if let Some(output) = self.output.as_mut() {
-            output.set_muted(muted);
+            output.set_muted(self.muted || self.rewind_muted);
+        }
+    }
+
+    /// Rewind Mode's temporary mute, independent of the user's setting.
+    fn set_rewind_muted(&mut self, muted: bool) {
+        self.rewind_muted = muted;
+        if let Some(output) = self.output.as_mut() {
+            output.set_muted(self.muted || self.rewind_muted);
+        }
+    }
+
+    fn rewind_muted(&self) -> bool {
+        self.rewind_muted
+    }
+
+    /// Drop audio already queued in the sink; used when a rewind leaves the
+    /// abandoned future behind.
+    fn discard(&mut self) {
+        if let Some(output) = self.output.as_mut() {
+            output.discard();
         }
     }
 
@@ -609,6 +989,51 @@ impl GuiAudio {
             None => base,
         }
     }
+}
+
+/// End a Rewind Mode session: unmute the sink, discard the abandoned
+/// future's queued audio and re-arm the frame pacer, exactly once.
+///
+/// The temporary rewind mute is the session marker, so a second call (the
+/// same pass, a later pass, or a boundary that already cleaned up) is a
+/// no-op: commit, cancel, config pause and machine boundaries can all call
+/// this without double-discarding or double-rearming.
+fn end_rewind_session(load: &mut LoadState, audio: &mut GuiAudio, pacer: &mut FramePacer) -> bool {
+    load.release_rewind_hold();
+    if !audio.rewind_muted() {
+        return false;
+    }
+    audio.set_rewind_muted(false);
+    audio.discard();
+    *pacer = FramePacer::new(Instant::now());
+    true
+}
+
+/// Leave Rewind Mode when a config window opens: restore the newest entry
+/// only if the player stepped away from it, dropping the buffer if that
+/// restore fails; then end the session so no mute, queued audio or stale
+/// cursor survives the pause.
+///
+/// At the newest entry the live machine is already the newest state: restoring
+/// the entry would silently move it back to the last captured Frame boundary
+/// (up to eleven frames), so the session just ends with the buffer kept.
+fn leave_rewind_for_config(
+    load: &mut LoadState,
+    audio: &mut GuiAudio,
+    pacer: &mut FramePacer,
+) -> bool {
+    if load.rewind_active() {
+        let left = if load.rewind_at_newest() {
+            load.leave_rewind()
+        } else if load.cancel_rewind() {
+            true
+        } else {
+            load.clear_rewind();
+            true
+        };
+        debug_assert!(left && !load.rewind_active(), "the mode always ends here");
+    }
+    end_rewind_session(load, audio, pacer)
 }
 
 /// Samples per stack chunk when gain-scaling one frame, so playback never
@@ -727,6 +1152,29 @@ enum BindingKind {
     Gamepad,
 }
 
+impl BindingKind {
+    /// Whether this cell waits for a pad button rather than a key.
+    fn is_gamepad(self) -> bool {
+        matches!(self, Self::Gamepad)
+    }
+
+    /// The Rewind capture this cell arms for `command`.
+    fn rewind_capture(self, command: RewindCommand) -> CaptureRequest {
+        match self {
+            Self::Keyboard => CaptureRequest::RewindKey(command),
+            Self::Gamepad => CaptureRequest::RewindPad(command),
+        }
+    }
+
+    /// Unbind one Rewind command from this cell's input kind.
+    fn clear_rewind(self, config: &mut RewindConfig, command: RewindCommand) {
+        match self {
+            Self::Keyboard => config.clear_key(command),
+            Self::Gamepad => config.clear_pad(command),
+        }
+    }
+}
+
 /// The cell waiting for the next key or pad button, if a capture is armed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Capture {
@@ -739,6 +1187,21 @@ struct Capture {
 enum CaptureRequest {
     Input(Capture),
     Hotkey(HotkeyCommand),
+    /// A Controller 1 pad button for one Rewind command.
+    RewindPad(RewindCommand),
+    /// A modal keyboard key for one Rewind command.
+    RewindKey(RewindCommand),
+}
+
+impl CaptureRequest {
+    /// Whether this armed capture consumes pad buttons.
+    fn wants_pad(self) -> bool {
+        match self {
+            Self::Input(capture) => capture.kind.is_gamepad(),
+            Self::RewindPad(_) => true,
+            Self::Hotkey(_) | Self::RewindKey(_) => false,
+        }
+    }
 }
 
 /// The config surface that is open, if any. At most one is open at a time.
@@ -746,6 +1209,7 @@ enum CaptureRequest {
 enum ConfigWindow {
     Input,
     Hotkeys,
+    Rewind,
 }
 
 /// The shared state of a config window.
@@ -825,6 +1289,13 @@ enum Notice {
     },
     /// The pad is already pinned to another controller port.
     PadPinned { port: PadPort },
+    /// A captured pad button is already bound to another Rewind command.
+    RewindButtonBound {
+        name: String,
+        command: RewindCommand,
+    },
+    /// A captured key is already bound to another Rewind command.
+    RewindKeyBound { key: String, command: RewindCommand },
 }
 
 impl Notice {
@@ -860,6 +1331,18 @@ impl Notice {
             Self::PadPinned { port } => {
                 t!("input.notice.pad_pinned", port = port.number()).into_owned()
             }
+            Self::RewindButtonBound { name, command } => t!(
+                "rewind.notice.bound_button",
+                name = name,
+                command = command.label()
+            )
+            .into_owned(),
+            Self::RewindKeyBound { key, command } => t!(
+                "rewind.notice.bound_key",
+                key = key,
+                command = command.label()
+            )
+            .into_owned(),
         }
     }
 }
@@ -931,11 +1414,19 @@ pub struct NesGuiApp {
     hotkey_notice: Option<(HotkeyCommand, Notice)>,
     /// Why the last Pad Pin change was refused, shown under that port.
     pin_notice: Option<(PadPort, Notice)>,
+    /// Rewind bindings, depth, overlay and enablement, persisted in the
+    /// shared settings file.
+    rewind_config: RewindConfig,
+    /// Why the last Rewind binding capture was refused, shown beside its row.
+    rewind_notice: Option<(RewindCommand, BindingKind, Notice)>,
     /// Latched Turbo A/B state and the combined A/B resolver.
     turbo: TurboState,
     /// Keys whose press reached the controller; a release only reaches it
     /// for one of these.
     held_keys: HeldKeys,
+    /// A Rewind session released held keys: re-press the ones still down on
+    /// the next pass that is not paused.
+    pending_key_resume: bool,
     /// Physical pads on the two controller ports; `None` when gilrs cannot
     /// initialize, which leaves keyboard input working.
     gamepads: Option<Gamepads>,
@@ -982,8 +1473,11 @@ impl NesGuiApp {
             capture_notice: None,
             hotkey_notice: None,
             pin_notice: None,
+            rewind_config: RewindConfig::load(),
+            rewind_notice: None,
             turbo: TurboState::default(),
             held_keys: HeldKeys::default(),
+            pending_key_resume: false,
             gamepads,
             gamepad_error,
         };
@@ -1084,6 +1578,10 @@ impl NesGuiApp {
         // A failed load never opens or feeds a device; a successful one opens
         // the stream once and keeps it across later reloads and halts.
         if loaded {
+            // The fresh buffer starts at the configured depth, not the
+            // module default.
+            self.load
+                .set_rewind_depth(self.rewind_config.depth_seconds());
             // The stereo settings decide both the device config and the
             // width the fresh stream starts with; the machine gets the core
             // stereo switch after construction.
@@ -1194,6 +1692,58 @@ impl NesGuiApp {
         self.audio.set_muted(!self.audio.is_muted());
     }
 
+    /// The first modal Rewind key pressed this pass, while Rewind Mode owns
+    /// input. OS key repeats are ignored: a hold is driven by the repeat clock.
+    fn rewind_key_command(&self, ui: &Ui) -> Option<RewindCommand> {
+        ui.input(|state| {
+            state.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } => self.rewind_config.key_owner(*key),
+                _ => None,
+            })
+        })
+    }
+
+    /// Whether the modal Rewind key is physically held, for hold-scrub.
+    fn rewind_key_held(&self, ui: &Ui) -> bool {
+        let Some(key) = self.rewind_config.key_binding(RewindCommand::Rewind) else {
+            return false;
+        };
+        ui.input(|state| state.key_down(key))
+    }
+
+    /// Enter Rewind Mode: clear every Turbo latch, suspend keyboard holds,
+    /// release every controller button and mute the sink. Controller input is
+    /// suppressed while the mode is active.
+    fn begin_rewind(&mut self) {
+        let mut immediate = Vec::new();
+        let releases = self.held_keys.suspend(&self.input);
+        self.feed_edges(releases, &mut immediate);
+        immediate.extend(self.turbo.clear_all());
+        self.load.forward_pad_edges(immediate);
+        self.load.forward_pad_edges(all_pad_releases());
+        self.load.release_rewind_hold();
+        self.audio.set_rewind_muted(true);
+    }
+
+    /// Leave Rewind Mode after a commit or cancel: unmute, drop the abandoned
+    /// future's queued audio, re-arm pacing so the pause is not replayed as a
+    /// catch-up burst, and make the physical pad and keyboard authoritative
+    /// again. Held keys are re-pressed on the next unpaused pass, mirroring
+    /// the pad's forget-and-repoll.
+    fn finish_rewind(&mut self) {
+        end_rewind_session(&mut self.load, &mut self.audio, &mut self.pacer);
+        self.load.forward_pad_edges(all_pad_releases());
+        if let Some(gamepads) = &mut self.gamepads {
+            gamepads.forget_held();
+        }
+        self.pending_key_resume = true;
+    }
+
     /// Choose a Video Palette: persist it and recolor the running machine.
     /// A failed selection keeps the previous choice and records the reason.
     fn set_palette(&mut self, selection: PaletteSelection) {
@@ -1208,6 +1758,26 @@ impl NesGuiApp {
         self.config.open(window);
         self.capture_notice = None;
         self.hotkey_notice = None;
+        self.rewind_notice = None;
+    }
+
+    /// Apply a new Rewind depth live: the running buffer resizes (trimming the
+    /// oldest entries) and the setting is persisted by the caller when the
+    /// slider interaction ends.
+    fn set_rewind_depth(&mut self, seconds: u32) {
+        self.rewind_config.set_depth(seconds);
+        self.load
+            .set_rewind_depth(self.rewind_config.depth_seconds());
+    }
+
+    /// Turn rewind on or off, persisting the choice. Disabling clears the
+    /// history and leaves Rewind Mode, so no stale mute or cursor survives.
+    fn set_rewind_enabled(&mut self, enabled: bool) {
+        self.rewind_config.set_enabled(enabled);
+        if !enabled {
+            self.load.clear_rewind();
+            self.finish_rewind();
+        }
     }
 
     /// Ask the viewport to close. File > Exit and the Exit hotkey share it.
@@ -1337,6 +1907,10 @@ impl NesGuiApp {
                         self.open_config(ConfigWindow::Hotkeys);
                         ui.close();
                     }
+                    if ui.button(t!("menu.config.rewind")).clicked() {
+                        self.open_config(ConfigWindow::Rewind);
+                        ui.close();
+                    }
                     if ui.button(t!("menu.config.font")).clicked() {
                         self.font_filter.clear();
                         let current = self.font.choice();
@@ -1408,7 +1982,15 @@ impl NesGuiApp {
                 let scale =
                     (available.x / FRAME_WIDTH as f32).min(available.y / FRAME_HEIGHT as f32);
                 let size = egui::vec2(FRAME_WIDTH as f32 * scale, FRAME_HEIGHT as f32 * scale);
-                ui.add(Image::from_texture(texture).fit_to_exact_size(size));
+                let response = ui.add(Image::from_texture(texture).fit_to_exact_size(size));
+                if self.rewind_config.overlay()
+                    && let (Some(text), Some(timeline)) = (
+                        self.load.rewind_overlay_text(),
+                        self.load.rewind_timeline_position(),
+                    )
+                {
+                    draw_rewind_overlay(ui, response.rect, &text, timeline);
+                }
             }
             LoadState::Empty { .. } => {
                 ui.label(t!("status.no_rom_loaded"));
@@ -1457,6 +2039,25 @@ impl NesGuiApp {
                     }
                 }
             }
+            Some(CaptureRequest::RewindPad(_)) => {
+                // Escape cancels a pad capture, like the NES gamepad cells.
+                if ui.input(|state| {
+                    state.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Key {
+                                key: egui::Key::Escape,
+                                pressed: true,
+                                repeat: false,
+                                ..
+                            }
+                        )
+                    })
+                }) {
+                    self.config.capture = None;
+                    self.rewind_notice = None;
+                }
+            }
             Some(CaptureRequest::Hotkey(command)) => {
                 let Some(hotkey) = ui.input(|state| captured_hotkey(&state.events)) else {
                     return;
@@ -1476,6 +2077,29 @@ impl NesGuiApp {
                             command,
                             Notice::HotkeyBoundToCommand {
                                 hotkey: hotkey.format(is_mac),
+                                command: owner,
+                            },
+                        ));
+                    }
+                }
+            }
+            Some(CaptureRequest::RewindKey(command)) => {
+                let Some(key) = ui.input(|state| captured_key(&state.events)) else {
+                    return;
+                };
+                // Escape is a normal key here: it is the Cancel default. The
+                // armed cell itself cancels a capture.
+                match self.rewind_config.capture_key(command, key) {
+                    RewindCaptureResult::Assigned => {
+                        self.config.capture = None;
+                        self.rewind_notice = None;
+                    }
+                    RewindCaptureResult::Conflict(owner) => {
+                        self.rewind_notice = Some((
+                            command,
+                            BindingKind::Keyboard,
+                            Notice::RewindKeyBound {
+                                key: key.name().to_owned(),
                                 command: owner,
                             },
                         ));
@@ -1506,32 +2130,59 @@ impl NesGuiApp {
     }
 
     /// Feed the first pad button pressed this pass to the armed gamepad
-    /// capture. A conflict is refused per port and names the owning NES
-    /// button.
-    fn handle_gamepad_capture(&mut self, pad_button: gilrs::Button) {
-        let Some(CaptureRequest::Input(capture)) = self.config.capture else {
-            return;
-        };
-        if capture.kind != BindingKind::Gamepad {
-            return;
-        }
-        match self.input.capture_gamepad(capture.target, pad_button) {
-            CaptureResult::Assigned | CaptureResult::Cancelled => {
-                self.config.capture = None;
-                self.capture_notice = None;
+    /// capture. A NES-cell conflict is refused per port and names the owning
+    /// NES button; a Rewind conflict names the owning Rewind command.
+    fn handle_gamepad_capture(&mut self, presses: PadPresses) {
+        match self.config.capture {
+            Some(CaptureRequest::Input(capture)) if capture.kind.is_gamepad() => {
+                let Some(pad_button) = captured_pad_button(capture.target, presses) else {
+                    return;
+                };
+                match self.input.capture_gamepad(capture.target, pad_button) {
+                    CaptureResult::Assigned | CaptureResult::Cancelled => {
+                        self.config.capture = None;
+                        self.capture_notice = None;
+                    }
+                    CaptureResult::Conflict(owner) => {
+                        let name = gamepad_button_name(pad_button)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| t!("input.that_button").into_owned());
+                        self.capture_notice = Some((
+                            capture.target,
+                            Notice::KeyBoundToController {
+                                name,
+                                target: owner,
+                            },
+                        ));
+                    }
+                }
             }
-            CaptureResult::Conflict(owner) => {
-                let name = gamepad_button_name(pad_button)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| t!("input.that_button").into_owned());
-                self.capture_notice = Some((
-                    capture.target,
-                    Notice::KeyBoundToController {
-                        name,
-                        target: owner,
-                    },
-                ));
+            Some(CaptureRequest::RewindPad(command)) => {
+                // Rewind is Controller 1 only, so only that pad's press counts.
+                let Some(press) = presses[PadPort::A.index()] else {
+                    return;
+                };
+                match self.rewind_config.capture_pad(command, press.button) {
+                    RewindCaptureResult::Assigned => {
+                        self.config.capture = None;
+                        self.rewind_notice = None;
+                    }
+                    RewindCaptureResult::Conflict(owner) => {
+                        let name = gamepad_button_name(press.button)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| t!("input.that_button").into_owned());
+                        self.rewind_notice = Some((
+                            command,
+                            BindingKind::Gamepad,
+                            Notice::RewindButtonBound {
+                                name,
+                                command: owner,
+                            },
+                        ));
+                    }
+                }
             }
+            _ => {}
         }
     }
 
@@ -1666,6 +2317,153 @@ impl NesGuiApp {
                 });
             },
         );
+    }
+
+    /// The Config > Rewind... window: enablement, depth, overlay, the memory
+    /// estimate, Controller 1 pad bindings and the modal keyboard bindings.
+    /// The shared config-window state pauses emulation and suppresses
+    /// controller input while it is open.
+    fn show_rewind_window(&mut self, ui: &mut Ui) {
+        let has_pad = self
+            .gamepads
+            .as_ref()
+            .is_some_and(|gamepads| gamepads.pad_names()[PadPort::A.index()].is_some());
+        self.show_config_window(
+            ui,
+            ConfigWindow::Rewind,
+            &t!("rewind.title"),
+            |app, ui, close_requested| {
+                let mut enabled = app.rewind_config.enabled();
+                if ui.checkbox(&mut enabled, t!("rewind.enable")).changed() {
+                    app.set_rewind_enabled(enabled);
+                }
+                let mut overlay = app.rewind_config.overlay();
+                if ui
+                    .checkbox(&mut overlay, t!("rewind.overlay_toggle"))
+                    .changed()
+                {
+                    app.rewind_config.set_overlay(overlay);
+                }
+                ui.horizontal(|ui| {
+                    ui.label(t!("rewind.depth"));
+                    let mut depth = app.rewind_config.depth_seconds();
+                    let response = ui.add(
+                        egui::Slider::new(&mut depth, MIN_DEPTH_SECONDS..=MAX_DEPTH_SECONDS)
+                            .suffix(t!("rewind.seconds_suffix")),
+                    );
+                    if depth != app.rewind_config.depth_seconds() {
+                        app.set_rewind_depth(depth);
+                    }
+                    // Like Output Gain: live while dragging, persisted once.
+                    if response.drag_stopped() || response.lost_focus() {
+                        app.rewind_config.save();
+                    }
+                });
+                let megabytes = app.rewind_memory_estimate() as f64 / (1024.0 * 1024.0);
+                ui.label(t!(
+                    "rewind.memory_estimate",
+                    megabytes = format!("{megabytes:.1}")
+                ));
+                ui.separator();
+                ui.heading(t!("rewind.pad_section"));
+                for command in RewindCommand::ALL {
+                    app.rewind_binding_row(ui, command, BindingKind::Gamepad, has_pad);
+                }
+                ui.separator();
+                ui.heading(t!("rewind.keyboard_section"));
+                ui.label(t!("rewind.keyboard_hint"));
+                for command in RewindCommand::ALL {
+                    app.rewind_binding_row(ui, command, BindingKind::Keyboard, has_pad);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button(t!("rewind.reset_defaults")).clicked() {
+                        app.rewind_config.reset_defaults();
+                        app.config.capture = None;
+                        app.rewind_notice = None;
+                        app.load.set_rewind_depth(app.rewind_config.depth_seconds());
+                    }
+                    if ui.button(t!("rewind.close")).clicked() {
+                        *close_requested = true;
+                    }
+                });
+            },
+        );
+        // The depth slider persists when its interaction ends; a window
+        // closed mid-interaction still saves the last value it applied.
+        if !self.config.is_showing(ConfigWindow::Rewind) {
+            self.rewind_config.save();
+        }
+    }
+
+    /// Estimated Rewind Buffer bytes at the configured depth: the live
+    /// buffer's own mean snapshot size when a machine runs, the nominal size
+    /// otherwise.
+    fn rewind_memory_estimate(&self) -> usize {
+        match &self.load {
+            LoadState::Running { rewind, .. } => rewind.estimated_bytes(),
+            LoadState::Empty { .. } => rewind::estimated_bytes(
+                self.rewind_config.capacity(),
+                rewind::NOMINAL_SNAPSHOT_BYTES,
+            ),
+        }
+    }
+
+    /// One Rewind binding row: the command label, its pad or keyboard cell
+    /// and Clear. Clicking an armed cell cancels its capture.
+    fn rewind_binding_row(
+        &mut self,
+        ui: &mut Ui,
+        command: RewindCommand,
+        kind: BindingKind,
+        has_pad: bool,
+    ) {
+        let request = kind.rewind_capture(command);
+        ui.horizontal(|ui| {
+            ui.add_sized([96.0, 20.0], egui::Label::new(command.label()));
+            let armed = self.config.capture == Some(request);
+            let bound = match kind {
+                BindingKind::Keyboard => self
+                    .rewind_config
+                    .key_binding(command)
+                    .map(|key| key.name().to_owned()),
+                BindingKind::Gamepad => self
+                    .rewind_config
+                    .pad_binding(command)
+                    .and_then(gamepad_button_name)
+                    .map(str::to_owned),
+            };
+            let cell = if armed {
+                match (kind, has_pad) {
+                    (BindingKind::Keyboard, _) => t!("rewind.press_key").into_owned(),
+                    (BindingKind::Gamepad, false) => t!("rewind.no_gamepad_capture").into_owned(),
+                    (BindingKind::Gamepad, true) => t!("rewind.press_pad_button").into_owned(),
+                }
+            } else {
+                bound.unwrap_or_else(|| t!("rewind.unbound").into_owned())
+            };
+            if ui.selectable_label(armed, cell).clicked() {
+                if armed {
+                    self.config.capture = None;
+                } else {
+                    self.config.capture = Some(request);
+                }
+                self.rewind_notice = None;
+            }
+            if ui.small_button(t!("rewind.clear")).clicked() {
+                kind.clear_rewind(&mut self.rewind_config, command);
+                if armed {
+                    self.config.capture = None;
+                }
+                self.rewind_notice = None;
+            }
+            if let Some((notice_command, notice_kind, notice)) = &self.rewind_notice
+                && *notice_command == command
+                && *notice_kind == kind
+            {
+                ui.colored_label(Color32::RED, notice.text());
+            }
+        });
     }
 
     /// Draw a config window and close the shared config state when its
@@ -2099,11 +2897,21 @@ impl App for NesGuiApp {
             self.handle_hotkeys(ui);
         }
 
+        // A menu or hotkey reset clears the buffer and with it the mode; leave
+        // Rewind Mode's temporary mute and pacing behind too, so audio cannot
+        // stay muted after the mode is gone.
+        if self.audio.rewind_muted() && !self.load.rewind_active() {
+            self.finish_rewind();
+        }
+
         // Opening a config window clears every Turbo latch and ends every
         // keyboard hold: the releases are trusted now because no later event
         // will deliver them while the window swallows input. Feed them through
         // the resolver first so a Turbo count drops before its latch clears.
         if !config_was_open && self.config.is_open() {
+            // A config window pauses the machine: Rewind Mode never survives
+            // that pause, so cancel it and end its mute/pacing session now.
+            leave_rewind_for_config(&mut self.load, &mut self.audio, &mut self.pacer);
             let mut immediate = Vec::new();
             let releases = self.held_keys.release_all(&self.input);
             self.feed_edges(releases, &mut immediate);
@@ -2128,26 +2936,19 @@ impl App for NesGuiApp {
         // hotplug and disconnect releases all happen in the adapter; while the
         // window is open its edges are generated but suppressed with all other
         // emulator input.
-        let capturing_pad = matches!(
-            self.config.capture,
-            Some(CaptureRequest::Input(Capture {
-                kind: BindingKind::Gamepad,
-                ..
-            }))
-        );
+        let capturing_pad = self.config.capture.is_some_and(CaptureRequest::wants_pad);
         let mut pad_edges = Vec::new();
         let mut turbo_edges = Vec::new();
+        let mut pad_rewind = gamepad::PadRewind::default();
         if (self.config.is_open() || matches!(self.load, LoadState::Running { .. }))
             && let Some(gamepads) = &mut self.gamepads
         {
-            let poll = gamepads.poll(&self.input, capturing_pad);
+            let poll = gamepads.poll(&self.input, &self.rewind_config, capturing_pad);
             pad_edges = poll.edges;
             turbo_edges = poll.turbo;
-            if capturing_pad
-                && let Some(CaptureRequest::Input(Capture { target, .. })) = self.config.capture
-                && let Some(button) = captured_pad_button(target, poll.presses)
-            {
-                self.handle_gamepad_capture(button);
+            pad_rewind = poll.rewind;
+            if capturing_pad {
+                self.handle_gamepad_capture(poll.presses);
             }
         }
 
@@ -2156,6 +2957,9 @@ impl App for NesGuiApp {
         }
         if self.config.is_showing(ConfigWindow::Hotkeys) {
             self.show_hotkeys_window(ui);
+        }
+        if self.config.is_showing(ConfigWindow::Rewind) {
+            self.show_rewind_window(ui);
         }
         self.show_font_window(ui);
         self.show_apu_monitor(ui);
@@ -2191,40 +2995,105 @@ impl App for NesGuiApp {
                 self.load.forward_pad_edges(releases);
             }
 
-            let key_input =
-                ui.input(|state| self.held_keys.route(&state.events, &self.input, false));
-            let mut immediate = Vec::new();
-            let pending = self.config.take_pending_releases();
-            self.feed_edges(pending, &mut immediate);
-            self.feed_edges(pad_edges, &mut immediate);
-            for edge in turbo_edges {
-                match edge {
-                    TurboEdge::Press(port, button) => self.turbo.toggle(port, button),
-                    TurboEdge::Cancel(port) => immediate.extend(self.turbo.clear_port(port)),
+            // Rewind Mode is modal over Controller 1's pad and the modal
+            // keys: Y or the Rewind key enters or steps, A or Commit resumes,
+            // B or Cancel returns. Every other controller edge is suppressed
+            // while it is active, and the pass that enters or leaves is
+            // suppressed too, so the same A/B press never reaches the NES
+            // controller.
+            let was_rewinding = self.load.rewind_active();
+            // The Rewind key also enters from normal play; Commit and Cancel
+            // are dropped there by the routing.
+            let key_command = self.rewind_key_command(ui);
+            // Only Rewind repeats while held: Commit and Cancel are one-shot.
+            let rewind_held = pad_rewind.held || (was_rewinding && self.rewind_key_held(ui));
+            let rewinding = RewindInput::route(
+                was_rewinding,
+                self.rewind_config.enabled(),
+                pad_rewind.pressed,
+                key_command,
+                rewind_held,
+            );
+            let mut handled = was_rewinding;
+            if was_rewinding {
+                match rewinding.command {
+                    Some(RewindCommand::Rewind) => {
+                        self.load.step_rewind();
+                    }
+                    Some(RewindCommand::Commit) if self.load.commit_rewind() => {
+                        self.finish_rewind();
+                    }
+                    Some(RewindCommand::Cancel) if self.load.cancel_rewind() => {
+                        self.finish_rewind();
+                    }
+                    _ => {}
+                }
+                // Holding Y keeps scrubbing; release stops at once.
+                if self.load.rewind_active() {
+                    if rewinding.held {
+                        self.load.hold_rewind(Instant::now());
+                    } else {
+                        self.load.release_rewind_hold();
+                    }
+                }
+            } else if rewinding.enters && self.load.enter_rewind() {
+                self.begin_rewind();
+                handled = true;
+            }
+
+            if handled {
+                // Paused: keep polling the pad for the next command and
+                // forward nothing to the machine this pass.
+                ui.ctx().request_repaint();
+            } else {
+                let key_input =
+                    ui.input(|state| self.held_keys.route(&state.events, &self.input, false));
+                let mut immediate = Vec::new();
+                let pending = self.config.take_pending_releases();
+                self.feed_edges(pending, &mut immediate);
+                self.feed_edges(pad_edges, &mut immediate);
+                for edge in turbo_edges {
+                    match edge {
+                        TurboEdge::Press(port, button) => self.turbo.toggle(port, button),
+                        TurboEdge::Cancel(port) => immediate.extend(self.turbo.clear_port(port)),
+                    }
+                }
+                self.feed_edges(key_input.edges, &mut immediate);
+                for (port, button) in key_input.turbo {
+                    self.turbo.toggle(port, button);
+                }
+                self.load.forward_pad_edges(immediate);
+
+                // Repaints are event- and display-driven; the pacer decides how many
+                // emulated frames are actually due so audio production matches the
+                // device consuming it. Turbo resolves per frame, never per repaint.
+                let now = Instant::now();
+                for _ in 0..self.pacer.steps(now) {
+                    self.load.forward_pad_edges(self.turbo.step_frame());
+                    self.load.step_frame_with_capture(
+                        self.audio.output_mut(),
+                        &mut self.monitor,
+                        self.audio_config.gain(),
+                        self.rewind_config.enabled(),
+                    );
+                }
+                if self.load.is_halted() {
+                    let releases = self.turbo.clear_all();
+                    self.load.forward_pad_edges(releases);
                 }
             }
-            self.feed_edges(key_input.edges, &mut immediate);
-            for (port, button) in key_input.turbo {
-                self.turbo.toggle(port, button);
-            }
-            self.load.forward_pad_edges(immediate);
+        }
 
-            // Repaints are event- and display-driven; the pacer decides how many
-            // emulated frames are actually due so audio production matches the
-            // device consuming it. Turbo resolves per frame, never per repaint.
-            let now = Instant::now();
-            for _ in 0..self.pacer.steps(now) {
-                self.load.forward_pad_edges(self.turbo.step_frame());
-                self.load.step_frame(
-                    self.audio.output_mut(),
-                    &mut self.monitor,
-                    self.audio_config.gain(),
-                );
-            }
-            if self.load.is_halted() {
-                let releases = self.turbo.clear_all();
-                self.load.forward_pad_edges(releases);
-            }
+        // A Rewind session released held keys. Once the mode and any config
+        // pause are over, re-press the ones still physically down so they work
+        // again without a new press, mirroring the pad's re-poll.
+        if self.pending_key_resume && !self.config.is_open() && !self.load.rewind_active() {
+            self.pending_key_resume = false;
+            let down = ui.input(|state| state.keys_down.clone());
+            let edges = self
+                .held_keys
+                .resume(&self.input, |key| down.contains(&key));
+            self.load.forward_pad_edges(edges);
         }
 
         // The status bar is drawn after stepping: a `Stop`/`Halt` result sets
@@ -2243,7 +3112,7 @@ impl App for NesGuiApp {
 
         self.show_frame(ui);
 
-        if self.load.wants_repaint() && !self.config.is_open() {
+        if self.load.wants_repaint() && !self.config.is_open() && !self.load.rewind_active() {
             ui.ctx()
                 .request_repaint_after(self.pacer.time_until_next(Instant::now()));
         }
@@ -2432,6 +3301,7 @@ mod tests {
         stereo_chunks: Rc<RefCell<Vec<Vec<f32>>>>,
         muted: Rc<Cell<bool>>,
         width: Rc<Cell<f32>>,
+        discarded: Rc<Cell<usize>>,
     }
 
     impl LiveAudio for RecordingSink {
@@ -2449,6 +3319,10 @@ mod tests {
 
         fn set_stereo_width(&mut self, width: f32) {
             self.width.set(width);
+        }
+
+        fn discard(&mut self) {
+            self.discarded.set(self.discarded.get() + 1);
         }
     }
 
@@ -2956,6 +3830,37 @@ mod tests {
         audio.set_stereo_width(0.5);
 
         assert_eq!(sink.width.get(), 0.5);
+    }
+
+    #[test]
+    fn rewind_mute_is_temporary_and_independent_of_the_user_mute() {
+        let mut audio = GuiAudio::new();
+        let (output, sink) = audio_output();
+        audio.ensure_open(|| Ok(output));
+
+        audio.set_rewind_muted(true);
+        assert!(sink.muted.get(), "entering Rewind Mode mutes the sink");
+        audio.set_rewind_muted(false);
+        assert!(
+            !sink.muted.get(),
+            "leaving restores the user's unmuted state"
+        );
+
+        audio.set_muted(true);
+        audio.set_rewind_muted(true);
+        audio.set_rewind_muted(false);
+        assert!(sink.muted.get(), "the user's mute survives leaving rewind");
+    }
+
+    #[test]
+    fn discard_reaches_the_open_sink() {
+        let mut audio = GuiAudio::new();
+        let (output, sink) = audio_output();
+        audio.ensure_open(|| Ok(output));
+
+        audio.discard();
+
+        assert_eq!(sink.discarded.get(), 1);
     }
 
     #[test]
@@ -3791,5 +4696,420 @@ mod tests {
         config.close();
 
         assert_eq!(config.capture, None);
+    }
+
+    /// Step `frames` emulated frames with Rewind capture enabled.
+    fn run_frames(state: &mut LoadState, frames: usize) {
+        let mut monitor = ApuMonitor::new();
+        for _ in 0..frames {
+            state.step_frame_with_capture(None, &mut monitor, 1.0, true);
+        }
+    }
+
+    fn emulated_frame(state: &LoadState) -> u64 {
+        match state {
+            LoadState::Running { machine, .. } => machine.frame_no() as u64,
+            LoadState::Empty { .. } => panic!("expected a running machine"),
+        }
+    }
+
+    fn buffered_entries(state: &LoadState) -> usize {
+        match state {
+            LoadState::Running { rewind, .. } => rewind.len(),
+            LoadState::Empty { .. } => panic!("expected a running machine"),
+        }
+    }
+
+    #[test]
+    fn rewind_captures_one_entry_every_twelfth_frame() {
+        let mut state = running_state();
+        run_frames(&mut state, 11);
+        assert_eq!(buffered_entries(&state), 0, "nothing before the boundary");
+        run_frames(&mut state, 1);
+        assert_eq!(buffered_entries(&state), 1, "first Frame boundary");
+        run_frames(&mut state, 24);
+        assert_eq!(buffered_entries(&state), 3);
+    }
+
+    #[test]
+    fn rewind_steps_back_a_second_and_previews_the_stored_frame() {
+        let mut state = running_state();
+        run_frames(&mut state, 120); // entries at frames 12, 24, ..., 120
+        assert_eq!(buffered_entries(&state), 10);
+
+        assert!(state.enter_rewind());
+        assert_eq!(state.rewind_preview_frame(), Some(120));
+        assert_eq!(state.rewind_offset_seconds(), Some(0.0));
+
+        assert!(state.step_rewind());
+        assert_eq!(state.rewind_preview_frame(), Some(60), "one second back");
+        assert_eq!(state.rewind_offset_seconds(), Some(1.0));
+        assert_eq!(
+            state.rewind_overlay_text().as_deref(),
+            Some("Rewind 1.0s   A Resume   B Cancel")
+        );
+        assert_eq!(
+            emulated_frame(&state),
+            120,
+            "preview does not touch the machine"
+        );
+
+        assert!(state.step_rewind());
+        assert_eq!(
+            state.rewind_preview_frame(),
+            Some(12),
+            "clamped at the oldest"
+        );
+        assert!(state.step_rewind());
+        assert_eq!(state.rewind_preview_frame(), Some(12), "still clamped");
+    }
+
+    #[test]
+    fn rewind_commit_restores_the_preview_and_keeps_older_history() {
+        let mut state = running_state();
+        run_frames(&mut state, 120);
+        assert!(state.enter_rewind());
+        assert!(state.step_rewind());
+        assert_eq!(state.rewind_preview_frame(), Some(60));
+
+        assert!(state.commit_rewind());
+
+        assert!(!state.rewind_active());
+        assert_eq!(
+            emulated_frame(&state),
+            60,
+            "the previewed entry is restored"
+        );
+        assert!(state.enter_rewind());
+        assert_eq!(
+            state.rewind_preview_frame(),
+            Some(60),
+            "newer entries are gone, so the committed entry is newest"
+        );
+        assert!(state.step_rewind());
+        assert_eq!(
+            state.rewind_preview_frame(),
+            Some(12),
+            "older history survived the commit"
+        );
+    }
+
+    #[test]
+    fn rewind_cancel_restores_the_newest_and_keeps_the_buffer() {
+        let mut state = running_state();
+        run_frames(&mut state, 120);
+        assert!(state.enter_rewind());
+        assert!(state.step_rewind());
+        assert_eq!(state.rewind_preview_frame(), Some(60));
+
+        assert!(state.cancel_rewind());
+
+        assert!(!state.rewind_active());
+        assert_eq!(emulated_frame(&state), 120, "newest entry restored");
+        assert_eq!(buffered_entries(&state), 10, "cancel keeps the buffer");
+    }
+
+    #[test]
+    fn rewind_works_from_a_halted_machine_and_commit_resumes_it() {
+        let mut state = running_state();
+        run_frames(&mut state, 24);
+        state.record_frame_result(ExecuteResult::Halt);
+        assert!(state.is_halted());
+
+        assert!(state.enter_rewind());
+        assert!(state.step_rewind());
+        assert!(state.commit_rewind());
+
+        assert!(!state.is_halted(), "a healthy restore clears the halt");
+        assert_eq!(emulated_frame(&state), 12);
+        run_frames(&mut state, 1);
+        assert!(emulated_frame(&state) > 12, "the machine runs again");
+    }
+
+    #[test]
+    fn a_reset_clears_the_rewind_buffer() {
+        let mut state = running_state();
+        run_frames(&mut state, 24);
+        assert_eq!(buffered_entries(&state), 2);
+        state.apply_reset(ResetKind::Soft);
+        assert_eq!(buffered_entries(&state), 0, "soft reset clears");
+
+        let mut state = running_state();
+        run_frames(&mut state, 24);
+        assert_eq!(buffered_entries(&state), 2);
+        state.apply_reset(ResetKind::Hard);
+        assert_eq!(buffered_entries(&state), 0, "hard reset clears");
+    }
+
+    #[test]
+    fn a_rom_load_clears_the_rewind_buffer() {
+        let mut state = running_state();
+        run_frames(&mut state, 24);
+        assert_eq!(buffered_entries(&state), 2);
+
+        state = state.with_load_input(chosen("other.nes", Ok(test_ines())), test_texture);
+
+        assert_eq!(buffered_entries(&state), 0, "history never spans machines");
+    }
+
+    #[test]
+    fn a_frame_loop_soft_reset_clears_rewind_and_leaves_the_mode() {
+        let mut state = running_state();
+        run_frames(&mut state, 24);
+        assert!(state.enter_rewind());
+
+        state.record_frame_result(ExecuteResult::ShouldReset);
+
+        assert!(!state.rewind_active());
+        assert_eq!(buffered_entries(&state), 0);
+        assert_eq!(state.rewind_preview_frame(), None);
+        assert!(!state.enter_rewind(), "no old entry can be restored");
+    }
+
+    #[test]
+    fn a_reset_during_rewind_mode_forgets_every_entry() {
+        for kind in [ResetKind::Hard, ResetKind::Soft] {
+            let mut state = running_state();
+            run_frames(&mut state, 24);
+            assert!(state.enter_rewind());
+
+            state.apply_reset(kind);
+
+            assert!(!state.rewind_active(), "{kind:?} reset ends the mode");
+            assert_eq!(buffered_entries(&state), 0, "{kind:?} reset clears");
+            assert_eq!(state.rewind_preview_frame(), None);
+            assert!(!state.enter_rewind(), "{kind:?}: nothing to restore");
+        }
+    }
+
+    #[test]
+    fn a_rom_load_during_rewind_mode_replaces_the_machine_and_the_mode() {
+        let mut state = running_state();
+        run_frames(&mut state, 24);
+        assert!(state.enter_rewind());
+
+        state = state.with_load_input(chosen("other.nes", Ok(test_ines())), test_texture);
+
+        assert!(!state.rewind_active(), "the old mode does not survive");
+        assert_eq!(buffered_entries(&state), 0, "history never spans machines");
+        assert_eq!(state.rewind_preview_frame(), None);
+        assert!(!state.enter_rewind(), "no entry from the old machine");
+    }
+
+    #[test]
+    fn commit_and_cancel_each_end_the_rewind_session_once() {
+        for commit in [true, false] {
+            let mut state = running_state();
+            run_frames(&mut state, 120);
+            assert!(state.enter_rewind());
+            assert!(state.step_rewind());
+
+            let (output, sink) = audio_output();
+            let mut audio = GuiAudio::new();
+            audio.ensure_open(|| Ok(output));
+            audio.set_rewind_muted(true);
+            let mut pacer = FramePacer::new(Instant::now() - Duration::from_secs(1));
+
+            let restored = if commit {
+                state.commit_rewind()
+            } else {
+                state.cancel_rewind()
+            };
+            assert!(restored);
+            assert!(end_rewind_session(&mut state, &mut audio, &mut pacer));
+            assert!(
+                !end_rewind_session(&mut state, &mut audio, &mut pacer),
+                "a second call must not discard or re-arm again"
+            );
+
+            assert_eq!(sink.discarded.get(), 1, "queued audio dropped once");
+            assert!(!audio.rewind_muted());
+            assert_eq!(
+                pacer.steps(Instant::now()),
+                1,
+                "the pacer is re-armed: no catch-up burst"
+            );
+        }
+    }
+
+    #[test]
+    fn opening_a_config_window_cancels_rewind_and_leaves_no_mode_state() {
+        let mut state = running_state();
+        run_frames(&mut state, 120);
+        assert!(state.enter_rewind());
+        assert!(state.step_rewind());
+        assert_eq!(state.rewind_preview_frame(), Some(60));
+
+        let (output, sink) = audio_output();
+        let mut audio = GuiAudio::new();
+        audio.ensure_open(|| Ok(output));
+        audio.set_rewind_muted(true);
+        let mut pacer = FramePacer::new(Instant::now() - Duration::from_secs(1));
+
+        assert!(leave_rewind_for_config(&mut state, &mut audio, &mut pacer));
+
+        assert!(!state.rewind_active(), "the mode does not survive");
+        assert_eq!(state.rewind_preview_frame(), None);
+        assert_eq!(emulated_frame(&state), 120, "cancel restores newest");
+        assert_eq!(buffered_entries(&state), 10, "cancel keeps the buffer");
+        assert!(!audio.rewind_muted());
+        assert_eq!(sink.discarded.get(), 1);
+        assert_eq!(pacer.steps(Instant::now()), 1, "pacing restarts");
+
+        assert!(
+            !leave_rewind_for_config(&mut state, &mut audio, &mut pacer),
+            "closing the window has nothing left to clean up"
+        );
+        assert_eq!(sink.discarded.get(), 1);
+    }
+
+    #[test]
+    fn opening_a_config_window_at_the_newest_entry_keeps_the_live_machine() {
+        let mut state = running_state();
+        run_frames(&mut state, 125); // live frame 125, newest entry 120
+
+        assert!(state.enter_rewind());
+        assert!(state.rewind_at_newest());
+
+        let (output, sink) = audio_output();
+        let mut audio = GuiAudio::new();
+        audio.ensure_open(|| Ok(output));
+        audio.set_rewind_muted(true);
+        let mut pacer = FramePacer::new(Instant::now() - Duration::from_secs(1));
+
+        assert!(leave_rewind_for_config(&mut state, &mut audio, &mut pacer));
+
+        assert_eq!(
+            emulated_frame(&state),
+            125,
+            "opening a window must not silently rewind to the last capture"
+        );
+        assert!(!state.rewind_active(), "the mode does not survive");
+        assert_eq!(buffered_entries(&state), 10, "the buffer is kept");
+        assert!(!audio.rewind_muted());
+        assert_eq!(sink.discarded.get(), 1, "queued audio dropped once");
+        assert_eq!(pacer.steps(Instant::now()), 1, "pacing restarts");
+    }
+
+    #[test]
+    fn the_config_pause_keeps_the_machine_runnable_after_it_closes() {
+        let mut state = running_state();
+        run_frames(&mut state, 120);
+        assert!(state.enter_rewind());
+        assert!(state.step_rewind());
+
+        let (output, _sink) = audio_output();
+        let mut audio = GuiAudio::new();
+        audio.ensure_open(|| Ok(output));
+        audio.set_rewind_muted(true);
+        let mut pacer = FramePacer::new(Instant::now());
+        leave_rewind_for_config(&mut state, &mut audio, &mut pacer);
+
+        // Closing the window re-arms the pacer and the machine steps again
+        // from the restored newest frame, with no rewind state involved.
+        let pacer = FramePacer::new(Instant::now());
+        run_frames(&mut state, 12);
+
+        assert_eq!(emulated_frame(&state), 132, "emulation resumes");
+        assert!(!state.rewind_active());
+        assert_eq!(
+            pacer.time_until_next(Instant::now()),
+            Duration::ZERO,
+            "a fresh pacer is immediately due"
+        );
+    }
+
+    #[test]
+    fn holding_y_scrubs_on_the_repeat_clock_and_release_stops() {
+        let mut state = running_state();
+        run_frames(&mut state, 120); // entries at frames 12..120
+        assert!(state.enter_rewind());
+        let start = Instant::now();
+
+        assert!(state.step_rewind(), "the tap steps one second");
+        assert_eq!(state.rewind_preview_frame(), Some(60));
+
+        assert!(state.hold_rewind(start), "arming keeps the preview");
+        assert_eq!(state.rewind_preview_frame(), Some(60), "no step yet");
+        assert!(state.hold_rewind(start + Duration::from_millis(49)));
+        assert_eq!(state.rewind_preview_frame(), Some(60), "not due");
+        assert!(state.hold_rewind(start + Duration::from_millis(50)));
+        assert_eq!(state.rewind_preview_frame(), Some(48), "4x: one entry");
+        assert!(state.hold_rewind(start + Duration::from_millis(100)));
+        assert_eq!(state.rewind_preview_frame(), Some(36));
+
+        state.release_rewind_hold();
+        assert!(state.hold_rewind(start + Duration::from_millis(500)));
+        assert_eq!(
+            state.rewind_preview_frame(),
+            Some(36),
+            "release stops immediately; a new hold re-arms"
+        );
+        assert!(state.hold_rewind(start + Duration::from_millis(550)));
+        assert_eq!(state.rewind_preview_frame(), Some(24));
+    }
+
+    #[test]
+    fn the_hold_clamps_at_the_oldest_entry_and_the_overlay_shows_the_maximum() {
+        let mut state = running_state();
+        run_frames(&mut state, 120);
+        assert!(state.enter_rewind());
+        let start = Instant::now();
+        state.step_rewind();
+
+        for millis in (0..=1000).step_by(50) {
+            state.hold_rewind(start + Duration::from_millis(millis));
+        }
+
+        assert_eq!(state.rewind_preview_frame(), Some(12), "the oldest entry");
+        assert_eq!(
+            state.rewind_overlay_text().as_deref(),
+            Some("Rewind 1.8s (oldest)   A Resume   B Cancel")
+        );
+        // Further rewind input is a no-op, never a wrap.
+        state.hold_rewind(start + Duration::from_secs(60));
+        assert_eq!(state.rewind_preview_frame(), Some(12));
+        assert!(state.commit_rewind(), "the clamped entry commits");
+    }
+
+    #[test]
+    fn disabling_rewind_clears_the_history_and_leaves_the_mode() {
+        let mut state = running_state();
+        run_frames(&mut state, 24);
+        assert!(state.enter_rewind());
+
+        state.clear_rewind();
+
+        assert_eq!(buffered_entries(&state), 0);
+        assert!(!state.rewind_active());
+    }
+
+    #[test]
+    fn changing_depth_resizes_the_running_buffer_and_trims_the_oldest() {
+        let mut state = running_state();
+        run_frames(&mut state, 720); // 60 entries, capped at the 10 s capacity of 50
+        assert_eq!(buffered_entries(&state), 50);
+
+        state.set_rewind_depth(5);
+
+        assert_eq!(buffered_entries(&state), 25, "5 seconds of entries");
+        assert!(state.enter_rewind());
+        assert_eq!(
+            state.rewind_preview_frame(),
+            Some(720),
+            "the newest entry survives the trim"
+        );
+    }
+
+    #[test]
+    fn capture_is_refused_while_rewind_mode_is_active() {
+        let mut state = running_state();
+        run_frames(&mut state, 24);
+        assert!(state.enter_rewind());
+        let before = buffered_entries(&state);
+
+        run_frames(&mut state, 24);
+
+        assert_eq!(buffered_entries(&state), before);
     }
 }

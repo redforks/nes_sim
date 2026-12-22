@@ -74,6 +74,12 @@ pub trait LiveAudio {
     /// Set the Stereo Width applied to the live output. The default is a
     /// no-op for sinks without a stereo stage; the cpal sink overrides it.
     fn set_stereo_width(&mut self, _width: f32) {}
+
+    /// Drop audio already queued for playback without reopening the stream.
+    /// The default is a no-op for sinks that do not buffer; a buffered sink
+    /// overrides it. It is independent of mute and Stereo Width, which keep
+    /// their settings, and later pushes play normally.
+    fn discard(&mut self) {}
 }
 
 /// Accumulates interleaved left/right samples and releases whole-frame
@@ -181,6 +187,13 @@ impl AudioOutput {
     pub fn set_stereo_width(&mut self, width: f32) {
         self.sink.set_stereo_width(width);
     }
+
+    /// Drop the audio already queued in the sink without reopening the
+    /// stream. Mute and Stereo Width are untouched, and later pushes play
+    /// normally.
+    pub fn discard(&mut self) {
+        self.sink.discard();
+    }
 }
 
 #[cfg(test)]
@@ -196,6 +209,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeSink {
         chunks: Rc<RefCell<Vec<Vec<f32>>>>,
+        discards: Rc<Cell<usize>>,
         muted: Rc<Cell<bool>>,
         stereo_width: Rc<Cell<f32>>,
     }
@@ -211,6 +225,11 @@ mod tests {
 
         fn set_stereo_width(&mut self, width: f32) {
             self.stereo_width.set(width);
+        }
+
+        fn discard(&mut self) {
+            self.chunks.borrow_mut().clear();
+            self.discards.set(self.discards.get() + 1);
         }
     }
 
@@ -296,6 +315,51 @@ mod tests {
 
         output.set_stereo_width(0.0);
         assert_eq!(sink.stereo_width.get(), 0.0);
+    }
+
+    #[test]
+    fn discard_drops_queued_chunks_and_keeps_mute_and_width() {
+        let (mut output, sink) = output();
+        output.push_samples(&samples(0..AUDIO_CHUNK_SAMPLES));
+        output.push_samples(&samples(0..AUDIO_CHUNK_SAMPLES));
+        output.set_muted(true);
+        output.set_stereo_width(0.75);
+        assert_eq!(sink.chunks.borrow().len(), 2);
+
+        output.discard();
+
+        assert!(
+            sink.chunks.borrow().is_empty(),
+            "every queued chunk is gone"
+        );
+        assert_eq!(sink.discards.get(), 1);
+        assert!(sink.muted.get(), "discard is independent of mute");
+        assert_eq!(
+            sink.stereo_width.get(),
+            0.75,
+            "discard is independent of stereo width"
+        );
+
+        // Later pushes play normally.
+        output.push_samples(&samples(0..AUDIO_CHUNK_SAMPLES));
+        assert_eq!(
+            sink.chunks.borrow().as_slice(),
+            &[samples(0..AUDIO_CHUNK_SAMPLES)]
+        );
+    }
+
+    #[test]
+    fn discard_is_a_no_op_for_a_sink_without_a_queue() {
+        struct MinimalSink;
+
+        impl LiveAudio for MinimalSink {
+            fn push(&mut self, _chunk: &[f32]) {}
+        }
+
+        // The trait default must let a sink that only pushes still compile
+        // and be discarded.
+        let mut output = AudioOutput::new(Box::new(MinimalSink));
+        output.discard();
     }
 
     #[test]

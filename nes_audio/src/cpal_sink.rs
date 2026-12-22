@@ -32,6 +32,16 @@ const QUEUE_CHUNKS: usize = (AUDIO_SAMPLE_RATE as usize) / 2 / AUDIO_CHUNK_SAMPL
 /// One interleaved left/right frame as the feeder carries it.
 type StereoFrame = [f32; 2];
 
+/// One queued chunk tagged with the sink generation that pushed it.
+///
+/// A discard bumps the generation instead of reaching into the channel, so
+/// the callback can drop chunks queued before it while chunks pushed
+/// afterwards still play.
+struct QueuedChunk {
+    generation: u32,
+    samples: Vec<f32>,
+}
+
 /// Delay of the widened copy, in milliseconds.
 const WIDENER_DELAY_MS: f32 = 4.0;
 /// Corner of the one-pole high-pass that keeps bass centered.
@@ -44,6 +54,9 @@ const WIDENER_HIGH_PASS_HZ: f32 = 400.0;
 struct PlaybackControls {
     muted: Arc<AtomicBool>,
     stereo_width: Arc<AtomicU32>,
+    /// Bumped by every discard; queued chunks carry the value they were
+    /// pushed under, so the callback can tell stale audio from new.
+    generation: Arc<AtomicU32>,
 }
 
 impl PlaybackControls {
@@ -51,6 +64,7 @@ impl PlaybackControls {
         Self {
             muted: Arc::new(AtomicBool::new(false)),
             stereo_width: Arc::new(AtomicU32::new(MIN_STEREO_WIDTH.to_bits())),
+            generation: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -70,13 +84,27 @@ impl PlaybackControls {
     fn stereo_width(&self) -> f32 {
         f32::from_bits(self.stereo_width.load(Ordering::Relaxed))
     }
+
+    /// Mark every chunk queued so far as stale. Mute and Stereo Width are
+    /// separate settings and stay untouched.
+    fn discard(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn generation(&self) -> u32 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    fn generation_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.generation)
+    }
 }
 
 /// Live cpal output stream.
 pub struct CpalAudioSink {
     /// Dropping the stream stops playback; the field only keeps it alive.
     _stream: Stream,
-    tx: SyncSender<Vec<f32>>,
+    tx: SyncSender<QueuedChunk>,
     /// Whether the queue carries mono samples or interleaved left/right
     /// frames, decided when the stream is opened.
     input: InputMode,
@@ -111,7 +139,7 @@ impl CpalAudioSink {
             .default_output_device()
             .context("no default cpal output device")?;
         let config = choose_output_config(&device, request)?;
-        let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
+        let (tx, rx) = mpsc::sync_channel::<QueuedChunk>(QUEUE_CHUNKS);
         let controls = PlaybackControls::new();
         let stream = build_stream(&device, &config, rx, input, controls.clone())?;
         stream
@@ -126,18 +154,29 @@ impl CpalAudioSink {
     }
 }
 
+impl CpalAudioSink {
+    /// Queue one chunk under the current generation. A full queue means the
+    /// device is behind, so the newest chunk is dropped (queue pressure); a
+    /// disconnected receiver means the stream is gone and there is nothing
+    /// left to feed.
+    fn enqueue(&mut self, samples: Vec<f32>) {
+        let chunk = QueuedChunk {
+            generation: self.controls.generation(),
+            samples,
+        };
+        let _ = self.tx.try_send(chunk);
+    }
+}
+
 impl LiveAudio for CpalAudioSink {
     fn push(&mut self, chunk: &[f32]) {
-        // A full queue means the device is behind: drop this chunk on queue
-        // pressure. A disconnected receiver means the stream is gone; there
-        // is nothing left to feed.
         let payload = match self.input {
             InputMode::Mono => chunk.to_vec(),
             // A mono push into a stereo-input stream duplicates each sample,
             // so the feeder still sees whole pairs.
             InputMode::Stereo => chunk.iter().flat_map(|&sample| [sample, sample]).collect(),
         };
-        let _ = self.tx.try_send(payload);
+        self.enqueue(payload);
     }
 
     fn push_stereo(&mut self, chunk: &[f32]) {
@@ -151,7 +190,7 @@ impl LiveAudio for CpalAudioSink {
                 .map(|pair| (pair[0] + pair[1]) * 0.5)
                 .collect(),
         };
-        let _ = self.tx.try_send(payload);
+        self.enqueue(payload);
     }
 
     fn set_muted(&mut self, muted: bool) {
@@ -160,6 +199,10 @@ impl LiveAudio for CpalAudioSink {
 
     fn set_stereo_width(&mut self, width: f32) {
         self.controls.set_stereo_width(width);
+    }
+
+    fn discard(&mut self) {
+        self.controls.discard();
     }
 }
 
@@ -312,7 +355,7 @@ fn is_supported_sample_format(format: SampleFormat) -> bool {
 fn build_stream(
     device: &Device,
     config: &SupportedStreamConfig,
-    rx: Receiver<Vec<f32>>,
+    rx: Receiver<QueuedChunk>,
     input: InputMode,
     controls: PlaybackControls,
 ) -> Result<Stream> {
@@ -358,7 +401,7 @@ struct PlaybackState {
 fn build_typed_stream<T>(
     device: &Device,
     config: StreamConfig,
-    rx: Receiver<Vec<f32>>,
+    rx: Receiver<QueuedChunk>,
     input: InputMode,
     error_callback: impl FnMut(cpal::Error) + Send + 'static,
     controls: PlaybackControls,
@@ -367,10 +410,8 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
-    let mut feeder = match input {
-        InputMode::Mono => SampleFeeder::new(rx, config.sample_rate),
-        InputMode::Stereo => SampleFeeder::stereo(rx, config.sample_rate),
-    };
+    let mut feeder =
+        SampleFeeder::with_generation(rx, config.sample_rate, input, controls.generation_handle());
     // The delay length and high-pass coefficient depend on the device rate,
     // after resampling; allocate the delay line here, never in the callback.
     let mut state = PlaybackState {
@@ -497,7 +538,7 @@ impl StereoWidener {
 /// for the Stereo APU Mix. Both sides of a pair share one resampling position
 /// and step, so the pair stays aligned.
 struct SampleFeeder {
-    rx: Receiver<Vec<f32>>,
+    rx: Receiver<QueuedChunk>,
     current: Vec<f32>,
     offset: usize,
     /// What the queue carries: the one source of truth for the frame length.
@@ -508,20 +549,37 @@ struct SampleFeeder {
     pos: f64,
     /// Lookahead buffer used only when resampling.
     pending: VecDeque<StereoFrame>,
+    /// The sink's discard generation, shared with the pushing side.
+    generation: Arc<AtomicU32>,
+    /// The generation `current`, `pending` and `pos` belong to.
+    seen_generation: u32,
 }
 
 impl SampleFeeder {
-    fn new(rx: Receiver<Vec<f32>>, device_rate: u32) -> Self {
+    #[cfg(test)]
+    fn new(rx: Receiver<QueuedChunk>, device_rate: u32) -> Self {
         Self::with_input(rx, device_rate, InputMode::Mono)
     }
 
-    fn stereo(rx: Receiver<Vec<f32>>, device_rate: u32) -> Self {
+    #[cfg(test)]
+    fn stereo(rx: Receiver<QueuedChunk>, device_rate: u32) -> Self {
         Self::with_input(rx, device_rate, InputMode::Stereo)
     }
 
-    fn with_input(rx: Receiver<Vec<f32>>, device_rate: u32, input: InputMode) -> Self {
+    #[cfg(test)]
+    fn with_input(rx: Receiver<QueuedChunk>, device_rate: u32, input: InputMode) -> Self {
+        Self::with_generation(rx, device_rate, input, Arc::new(AtomicU32::new(0)))
+    }
+
+    fn with_generation(
+        rx: Receiver<QueuedChunk>,
+        device_rate: u32,
+        input: InputMode,
+        generation: Arc<AtomicU32>,
+    ) -> Self {
         let step = (device_rate != AUDIO_SAMPLE_RATE as u32)
             .then(|| AUDIO_SAMPLE_RATE as f64 / device_rate as f64);
+        let seen_generation = generation.load(Ordering::Relaxed);
         Self {
             rx,
             current: Vec::new(),
@@ -530,7 +588,23 @@ impl SampleFeeder {
             step,
             pos: 0.0,
             pending: VecDeque::new(),
+            generation,
+            seen_generation,
         }
+    }
+
+    /// Take a new discard generation: audio staged under an older one is
+    /// stale, so the partially played chunk and the resampler lookahead are
+    /// dropped. A no-op while the generation is unchanged.
+    fn adopt_generation(&mut self, generation: u32) {
+        if generation == self.seen_generation {
+            return;
+        }
+        self.seen_generation = generation;
+        self.current.clear();
+        self.offset = 0;
+        self.pending.clear();
+        self.pos = 0.0;
     }
 
     fn is_stereo(&self) -> bool {
@@ -545,6 +619,7 @@ impl SampleFeeder {
 
     /// Next frame as `[left, right]`; a mono stream repeats its sample.
     fn next_frame(&mut self) -> StereoFrame {
+        self.adopt_generation(self.generation.load(Ordering::Relaxed));
         if self.step.is_some() {
             self.next_resampled()
         } else {
@@ -570,7 +645,12 @@ impl SampleFeeder {
             }
             match self.rx.try_recv() {
                 Ok(chunk) => {
-                    self.current = chunk;
+                    // Queued before the latest discard: stale, never played.
+                    if chunk.generation < self.seen_generation {
+                        continue;
+                    }
+                    self.adopt_generation(chunk.generation);
+                    self.current = chunk.samples;
                     self.offset = 0;
                 }
                 Err(_) => return None,
@@ -627,15 +707,22 @@ mod tests {
     use super::*;
     use cpal::SupportedBufferSize;
 
+    fn queued(generation: u32, samples: &[f32]) -> QueuedChunk {
+        QueuedChunk {
+            generation,
+            samples: samples.to_vec(),
+        }
+    }
+
     fn feeder_with(samples: &[f32], device_rate: u32) -> SampleFeeder {
         let (tx, rx) = mpsc::sync_channel(4);
-        tx.send(samples.to_vec()).unwrap();
+        tx.send(queued(0, samples)).unwrap();
         SampleFeeder::new(rx, device_rate)
     }
 
     fn stereo_feeder_with(samples: &[f32], device_rate: u32) -> SampleFeeder {
         let (tx, rx) = mpsc::sync_channel(4);
-        tx.send(samples.to_vec()).unwrap();
+        tx.send(queued(0, samples)).unwrap();
         SampleFeeder::stereo(rx, device_rate)
     }
 
@@ -654,6 +741,50 @@ mod tests {
         let mut feeder = feeder_with(&[0.25, -0.5], AUDIO_SAMPLE_RATE as u32);
         assert_eq!(feeder.next_sample(), 0.25);
         assert_eq!(feeder.next_sample(), -0.5);
+    }
+
+    #[test]
+    fn discard_drops_queued_chunks_and_later_chunks_play() {
+        let generation = Arc::new(AtomicU32::new(0));
+        let (tx, rx) = mpsc::sync_channel(4);
+        tx.send(queued(0, &[1.0, 2.0])).unwrap();
+        tx.send(queued(0, &[3.0, 4.0])).unwrap();
+        let mut feeder = SampleFeeder::with_generation(
+            rx,
+            AUDIO_SAMPLE_RATE as u32,
+            InputMode::Mono,
+            generation.clone(),
+        );
+        assert_eq!(feeder.next_sample(), 1.0);
+
+        generation.fetch_add(1, Ordering::Relaxed);
+        tx.send(queued(1, &[5.0, 6.0])).unwrap();
+
+        assert_eq!(feeder.next_sample(), 5.0, "the staged tail was dropped");
+        assert_eq!(
+            feeder.next_sample(),
+            6.0,
+            "the chunk queued before the discard was dropped, the later one played"
+        );
+        assert_eq!(feeder.next_raw(), None);
+    }
+
+    #[test]
+    fn discard_clears_the_resampler_lookahead() {
+        let generation = Arc::new(AtomicU32::new(0));
+        let (tx, rx) = mpsc::sync_channel(4);
+        tx.send(queued(0, &[0.0, 1.0, 2.0])).unwrap();
+        let mut feeder =
+            SampleFeeder::with_generation(rx, 88_200, InputMode::Mono, generation.clone());
+        assert_eq!(feeder.next_sample(), 0.0, "interpolated with the lookahead");
+
+        generation.fetch_add(1, Ordering::Relaxed);
+
+        assert_eq!(
+            feeder.next_sample(),
+            0.0,
+            "the stale lookahead frame must not interpolate into the next output"
+        );
     }
 
     #[test]
