@@ -128,5 +128,6 @@ palette.about.title: "About Builtin Palettes"
 # Rewind Mode overlay (ticket #313).
 rewind.overlay: "%{offset}   %{resume}   %{cancel}"
 rewind.offset: "Rewind %{seconds}s"
+rewind.offset_at_oldest: "Rewind %{seconds}s (oldest)"
 rewind.resume: "A Resume"
 rewind.cancel: "B Cancel"
