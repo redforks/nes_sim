@@ -16,12 +16,18 @@ also reaches the game. And leaving the mode must deal with the audio already
 queued for the abandoned future and with the frame pacer, or resume plays stale
 sound or a catch-up burst.
 
+The feature was delivered in sub-tickets: audio discard (#312), the buffer and
+mode (#313), hold-to-scrub (#314), the Rewind settings window (#315), lifecycle
+hardening (#316) and this ADR/glossary record (#317).
+
 ## Decision
 
 - **Pure module, GUI-owned wiring.** `nes_gui/src/rewind.rs` owns the ring
-  buffer and the mode cursor and knows nothing about egui, gilrs or audio.
-  `LoadState` owns one `Rewind` per running machine and wires it to the frame
-  loop; the app owns the pad commands and the audio/pacer side effects.
+  buffer and the mode cursor and knows nothing about egui, gilrs or audio;
+  `nes_gui/src/rewind_settings.rs` owns the persisted pad and keyboard
+  bindings, depth, overlay and enablement. `LoadState` owns one `Rewind` per
+  running machine and wires it to the frame loop; the app owns the pad and
+  keyboard commands and the audio/pacer side effects.
 
 - **Entry is the whole restore unit.** A `RewindEntry` holds the Snapshot DTO
   JSON from `snapshot::save_state_json`, the RGBA preview frame
@@ -37,14 +43,18 @@ sound or a catch-up burst.
 
 - **Capacity from depth.** `capacity = floor(depth_seconds * 60 / 12)`,
   minimum 1: 50 entries at the 10-second default. A `VecDeque` drops the
-  oldest entry when full. Depth is a constant until the Rewind window (#315)
-  makes it a setting.
+  oldest entry when full. Depth is a persisted setting (5 to 60 seconds,
+  default 10) in the Rewind window (#315); resizing the ring trims the oldest
+  entries first and an active cursor follows its entry, ending the mode if
+  nothing survives.
 
 - **Explicit mode cursor.** `cursor: Option<usize>` is `Some` exactly while
   Rewind Mode is active. Entering requires a non-empty buffer and starts at the
   newest entry. A Y tap subtracts 5 entries (one second) and saturates at the
-  oldest index. Capture is refused while the cursor exists, so history cannot
-  move under a preview.
+  oldest index. Holding Y scrubs faster (#314): after the press edge, one
+  entry every 50 ms (four times playback), with the timer parked at the oldest
+  entry so a long hold cannot accumulate a backlog. Capture is refused while
+  the cursor exists, so history cannot move under a preview.
 
 - **Preview only, restore on exit.** Stepping updates the cursor and uploads
   the stored RGBA preview into the frame texture; the machine is untouched
@@ -59,23 +69,37 @@ sound or a catch-up burst.
   after a commit.
 
 - **Modal Controller 1 input.** Only the pad on Controller 1 drives the mode;
-  defaults are Y = Rewind, A = Commit, B = Cancel (rebindable in #315). While
-  the mode is active, every other NES edge is suppressed, the frame loop does
-  not step, and repaints continue so pad polling keeps working. Entering clears
-  Turbo latches, ends keyboard holds, releases every controller button and
-  mutes the sink. Leaving unmutes, discards queued audio, re-arms the pacer and
+  defaults are Y = Rewind, A = Commit, B = Cancel, rebindable in the Rewind
+  window (#315). While the mode is active, every other NES edge is suppressed,
+  the frame loop does not step, and repaints continue so pad polling keeps
+  working. Entering clears Turbo latches, ends keyboard holds, releases every
+  controller button and mutes the sink. Leaving unmutes, discards queued audio
+  (`nes_audio`'s discard, #312), re-arms the pacer and
   releases every button again before forgetting pad held state, so the next
   poll re-presses what is physically down. The pass that enters or leaves is
   suppressed too.
 
-- **Machine-scoped history.** The buffer lives in the `Running` slot, so a ROM
-  load starts a new empty one, and hard reset, soft reset (including an
-  `ExecuteResult::ShouldReset`) clear it. A GUI save-state load must clear it
-  when the GUI gains one (#316).
+- **Modal keyboard bindings, separate from Hotkeys.** The Rewind window binds
+  one key per command, defaulting to Backspace = Rewind, Enter = Commit and
+  Escape = Cancel, persisted with the pad bindings in `[rewind]` of the shared
+  settings file. They are not Hotkeys (ADR 0041): Enter is already NES Start on
+  port 1 by default, and Escape is reserved for capture cancel and window
+  dismissal. They act only while Rewind Mode is active; pad input wins if both
+  arrive in one pass; Rewind repeats while held (pad or key) but Commit and
+  Cancel are one-shot.
+
+- **Machine-scoped history and mode lifetime.** The buffer lives in the
+  `Running` slot, so a ROM load starts a new empty one; hard reset, soft reset
+  (including an `ExecuteResult::ShouldReset`) and disabling rewind clear it and
+  leave Rewind Mode. Opening a config window also ends the mode: it cancels
+  back to the newest entry (the buffer is kept) or drops the buffer if the
+  restore fails. There is no GUI save-state load yet (out of scope for #307);
+  when one arrives it must clear the buffer the same way. (#316)
 
 - **Overlay.** A compact translucent pill near the bottom of the frame shows
-  the offset in seconds plus `A Resume` / `B Cancel`, localized through the
-  catalog. It is drawn only while the mode is active.
+  the offset in seconds (marked at the oldest entry) plus `A Resume` /
+  `B Cancel`, localized through the catalog. It is drawn only while the mode is
+  active and can be disabled in the Rewind window (#315).
 
 ## Considered Options
 
@@ -100,6 +124,16 @@ sound or a catch-up burst.
   Rewind Mode would then clobber the player's choice. The sink mute is the OR
   of the user setting and a temporary rewind mute.
 
+- **Reuse the Hotkey system for the modal keys.** Rejected: Hotkeys drive GUI
+  commands globally, while Enter is already NES Start on port 1 and Escape is
+  reserved for capture cancel and window dismissal. Modal bindings must act
+  only during Rewind Mode, so they get their own persisted table (ADR 0041).
+
+- **Keep Rewind Mode open across a config window.** Rejected: the machine is
+  paused and the window swallows input, so the mode's mute and cursor would
+  outlive the session; cancelling (or clearing on a failed restore) is the only
+  clean exit.
+
 ## Consequences
 
 - Memory is bounded by depth: about 1.7 MB of state plus about 12 MB of
@@ -111,6 +145,9 @@ sound or a catch-up burst.
   unrelated format work only while `SAVE_FORMAT_VERSION` matches. A version
   bump silently empties the buffer's usefulness; the restore error path keeps
   the mode from crashing.
-- Holding Y to scrub faster (#314), the Rewind settings window (#315) and
-  lifecycle hardening such as config-window interaction (#316) build on this
-  cursor without changing the buffer contract.
+- Hold-to-scrub (#314), the Rewind settings window (#315) and lifecycle
+  hardening (#316) build on this cursor without changing the buffer contract;
+  #317 records it here and in the glossary.
+- The modal keys never fire outside Rewind Mode, so Enter stays NES Start and
+  Escape stays a capture/window key during normal play and normal hotkey
+  dispatch.

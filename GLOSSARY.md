@@ -405,23 +405,23 @@ _Avoid_: duplicated stereo noise, random seed
 Core domain for the GUI's rolling history and the mode that walks it.
 
 **Rewind Mode**:
-The modal `nes_gui` state entered with pad Y (Controller 1) that pauses emulation and mutes playback until the player commits with A or cancels with B. While it is active the cursor selects a **Rewind Entry**, the stored preview frame is shown with an overlay of the offset and the A/B hints, and all NES controller input is suppressed (Turbo latches cleared on entry, routing restored on exit). Repeated Y taps step back one second. It works from a running or halted machine. ADR 0049 owns the contract.
-_Avoid_: rewind buffer (that is the history, not the mode), undo mode
+The modal `nes_gui` state that pauses emulation and mutes playback while the player walks back through the **Rewind Buffer** with a cursor. Pad Y enters it and steps back, A commits and B cancels; pad and modal keyboard bindings both drive those commands, and all NES controller input is suppressed until the mode ends. The stored preview frame is shown with an overlay of the offset. It can be entered from a running or halted machine. ADR 0049 owns the contract.
+_Avoid_: rewind buffer (that is the history, not the mode), undo mode, pause menu
 
 **Rewind Buffer**:
-The bounded ring of **Rewind Entries** kept for one machine lifetime. Capacity is `floor(depth_seconds * 60 / 12)` (minimum 1), so the 10-second default holds 50 entries; the oldest entry is evicted when full. Scoped to the running machine: it is cleared on ROM load, hard reset, soft reset and (when the GUI gains one) save-state load, and it never captures while Rewind Mode is active.
-_Avoid_: save-state list, history file (it is never persisted)
+The bounded, in-memory rolling history of **Rewind Entries** for one machine lifetime, sized from the configured rewind depth; it discards the oldest entry when full. It never spans a ROM load or a reset, it does not record while Rewind Mode is active, and it is never persisted. ADR 0049 owns the contract.
+_Avoid_: save-state list, history file, undo stack
 
 **Rewind Entry**:
-One captured Frame boundary in the Rewind Buffer: the Snapshot DTO JSON from the existing save API, the RGBA preview frame (`256*240*4`), and the emulated frame number. Captured every 12 emulated frames at the point `process_frame` returns, where the save point is valid. The preview is stored separately because the Snapshot DTO excludes the framebuffer.
-_Avoid_: save state (that is the file format), snapshot (the DTO inside the entry)
+One Frame boundary in the Rewind Buffer: everything needed to preview and restore that moment, namely an emulator snapshot, the matching preview frame and the emulated frame number. The preview is part of the entry because a snapshot alone does not include the picture.
+_Avoid_: save state (that is the on-disk format), snapshot (the emulator state inside the entry)
 
-**Rewind Commit**:
-The A action in Rewind Mode: restore the cursor entry, discard every newer entry, keep the older history, discard queued audio, re-arm the frame pacer and resume. The restore only proceeds when the saved state loads healthily; a halt is cleared by a successful restore. There is no redo, so the discarded future is gone.
+**Commit**:
+The A action in Rewind Mode: resume from the previewed entry, which becomes the newest entry; newer history is discarded and older history is kept. Queued audio for the abandoned future is dropped and pacing restarts. There is no redo.
 _Avoid_: resume (that is the visible effect), redo
 
-**Rewind Cancel**:
-The B action in Rewind Mode: restore the newest entry, leave the buffer unchanged, discard queued audio, re-arm the frame pacer and resume. Same audio and pacing handling as **Rewind Commit**, but no history is discarded.
+**Cancel**:
+The B action in Rewind Mode: resume from the newest entry and leave the Rewind Buffer unchanged, with the same audio discarding and pacing reset as **Commit**.
 _Avoid_: undo (that is the commit), stop
 
 ## Language — Video Sinks and Frame Driving
