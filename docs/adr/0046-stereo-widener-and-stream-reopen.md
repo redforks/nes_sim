@@ -1,5 +1,10 @@
 # Stereo Widener and stream reopen
 
+> Amended: the [Stereo APU Mix](0048-stereo-apu-mix.md) is mutually exclusive
+> with the widener (enabling either turns the other off), and its live sink
+> path reuses the reopen lifecycle below while bypassing the widener. The
+> widener contract itself is unchanged.
+
 ## Context
 
 ADR 0034 gave the desktop front ends one shared live audio sink, and ADR 0038
