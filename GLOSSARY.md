@@ -334,8 +334,12 @@ _Avoid_: palette (alone), PPU palette
 A Video Palette shipped inside the GUI, named by a stable kebab-case ID (`default`, `digital-prime`, `magnum`, `smooth-v2`, `nes-classic`) and backed by a compile-time embedded 192-byte payload of 64 RGB triples. The label is presentation and may change or translate; the ID is what a Palette Selection stores.
 _Avoid_: preset, theme
 
+**Custom Palette**:
+A Video Palette loaded from a raw 192-byte `.pal` file the user picks. The path is referenced, never copied, and stored as `file:<path>` in a Palette Selection; the file is read only at startup and when it is picked again, so editing it on disk changes nothing until then. A missing, unreadable or wrongly sized file falls back to the default picture without discarding the saved path.
+_Avoid_: imported palette, user palette
+
 **Palette Selection**:
-The persisted choice of Video Palette: one `[palette] selection` string in the shared `settings.toml`, encoded as `builtin:<id>` (later also `file:<path>`). An unresolvable saved selection is kept on disk while the picture falls back to the default.
+The persisted choice of Video Palette: one `[palette] selection` string in the shared `settings.toml`, encoded as `builtin:<id>` or `file:<path>`. An unresolvable saved selection is kept on disk while the picture falls back to the default.
 _Avoid_: palette setting, current palette (for the saved text)
 
 ## Language — Framebuffer Rendering

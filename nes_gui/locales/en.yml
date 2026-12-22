@@ -112,8 +112,13 @@ palette.builtin.digital_prime: "Digital Prime (FBX)"
 palette.builtin.magnum: "Magnum (FBX)"
 palette.builtin.smooth_v2: "Smooth V2 (FBX)"
 palette.builtin.nes_classic: "NES Classic (FBX)"
+menu.config.palette.load: "Load Palette File..."
+palette.dialog.filter: "NES Palette"
 palette.error.unknown_builtin: "Unknown builtin palette: %{id}"
 palette.error.malformed_selection: "Malformed palette selection: %{selection}"
 
 # About message box (ticket #309). The body is English in every locale.
 palette.about.title: "About Builtin Palettes"
+palette.error.not_found: "Palette file not found: %{path}"
+palette.error.unreadable: "Cannot read palette file: %{path}"
+palette.error.invalid_length: "Palette file must be 192 bytes, got %{len}: %{path}"
