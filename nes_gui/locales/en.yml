@@ -124,3 +124,9 @@ palette.error.invalid_length: "Palette file must be 192 bytes, got %{len}: %{pat
 
 # About message box (ticket #309). The body is English in every locale.
 palette.about.title: "About Builtin Palettes"
+
+# Rewind Mode overlay (ticket #313).
+rewind.overlay: "%{offset}   %{resume}   %{cancel}"
+rewind.offset: "Rewind %{seconds}s"
+rewind.resume: "A Resume"
+rewind.cancel: "B Cancel"

@@ -12,6 +12,23 @@ use crate::input::{
     BUTTONS, InputConfig, PadEdge, PadPort, PadPress, PadPresses, PadUuid, TURBO_BUTTONS,
     TurboEdge, changed_edges,
 };
+use crate::rewind::RewindCommand;
+
+/// The default pad buttons for the Rewind commands on Controller 1, in
+/// [`RewindCommand`] order: Xbox-style Y, A, B. Ticket #315 makes them
+/// configurable; until then they are fixed.
+const REWIND_BUTTONS: [(RewindCommand, gilrs::Button); 3] = [
+    (RewindCommand::Rewind, gilrs::Button::North),
+    (RewindCommand::Commit, gilrs::Button::South),
+    (RewindCommand::Cancel, gilrs::Button::East),
+];
+
+/// A Rewind command pressed on a pad this pass, tagged with its port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PadRewindPress {
+    pub(crate) port: PadPort,
+    pub(crate) command: RewindCommand,
+}
 
 /// A connected pad and the NES buttons it held at the last poll.
 #[derive(Clone, Copy)]
@@ -20,12 +37,17 @@ struct Slot {
     held: [bool; 8],
     /// Turbo triggers held at the last poll, indexed like [`TURBO_BUTTONS`].
     turbo_held: [bool; 2],
+    /// Rewind command buttons held at the last poll, indexed like
+    /// [`REWIND_BUTTONS`].
+    rewind_held: [bool; REWIND_BUTTONS.len()],
 }
 
-/// One poll's controller edges, Turbo edges and capture presses.
+/// One poll's controller edges, Turbo edges, Rewind presses and capture
+/// presses.
 pub(crate) struct PadPoll {
     pub(crate) edges: Vec<PadEdge>,
     pub(crate) turbo: Vec<TurboEdge>,
+    pub(crate) rewind: Vec<PadRewindPress>,
     pub(crate) presses: PadPresses,
 }
 
@@ -107,6 +129,7 @@ impl Gamepads {
     pub(crate) fn poll(&mut self, input: &InputConfig, capture: bool) -> PadPoll {
         let mut edges = Vec::new();
         let mut turbo = Vec::new();
+        let mut rewind = Vec::new();
         let mut presses: PadPresses = [None; PadPort::ALL.len()];
         let mut captured: Vec<(GamepadId, gilrs::Button)> = Vec::new();
         while let Some(event) = self.gilrs.next_event() {
@@ -156,10 +179,18 @@ impl Gamepads {
                 }
                 slot.turbo_held[index] = turbo_pressed;
             }
+            for (index, (command, button)) in REWIND_BUTTONS.into_iter().enumerate() {
+                let pressed = gamepad.is_pressed(button);
+                if pressed && !slot.rewind_held[index] {
+                    rewind.push(PadRewindPress { port, command });
+                }
+                slot.rewind_held[index] = pressed;
+            }
         }
         PadPoll {
             edges,
             turbo,
+            rewind,
             presses,
         }
     }
@@ -210,6 +241,7 @@ impl Gamepads {
                 id: *id,
                 held: [false; 8],
                 turbo_held: [false; 2],
+                rewind_held: [false; REWIND_BUTTONS.len()],
             });
             log::info!("gamepad: {name} assigned to Controller {}", port.number());
         }

@@ -124,3 +124,9 @@ palette.error.invalid_length: "调色板文件必须为 192 字节，实际为 %
 
 # About message box (ticket #309). The body is English in every locale.
 palette.about.title: "关于内置调色板"
+
+# Rewind Mode overlay (ticket #313).
+rewind.overlay: "%{offset}   %{resume}   %{cancel}"
+rewind.offset: "倒带 %{seconds} 秒"
+rewind.resume: "A 继续"
+rewind.cancel: "B 取消"
