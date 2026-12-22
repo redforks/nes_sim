@@ -7,6 +7,7 @@ menu.config.hotkeys: "快捷键..."
 menu.config.font: "字体..."
 menu.config.language: "语言"
 menu.config.palette: "调色板"
+menu.config.palette.about: "关于内置调色板..."
 menu.config.apu_monitor: "APU 监视器..."
 
 # File and Control menus (ticket #285).
@@ -113,3 +114,6 @@ palette.builtin.smooth_v2: "Smooth V2 (FBX)"
 palette.builtin.nes_classic: "NES Classic (FBX)"
 palette.error.unknown_builtin: "未知内置调色板：%{id}"
 palette.error.malformed_selection: "调色板选择格式无效：%{selection}"
+
+# About message box (ticket #309). The body is English in every locale.
+palette.about.title: "关于内置调色板"

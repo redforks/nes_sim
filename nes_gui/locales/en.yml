@@ -7,6 +7,7 @@ menu.config.hotkeys: "Hotkeys..."
 menu.config.font: "Font..."
 menu.config.language: "Language"
 menu.config.palette: "Palette"
+menu.config.palette.about: "About Builtin Palettes..."
 menu.config.apu_monitor: "APU Monitor..."
 
 # File and Control menus (ticket #285).
@@ -113,3 +114,6 @@ palette.builtin.smooth_v2: "Smooth V2 (FBX)"
 palette.builtin.nes_classic: "NES Classic (FBX)"
 palette.error.unknown_builtin: "Unknown builtin palette: %{id}"
 palette.error.malformed_selection: "Malformed palette selection: %{selection}"
+
+# About message box (ticket #309). The body is English in every locale.
+palette.about.title: "About Builtin Palettes"
