@@ -42,12 +42,15 @@ struct Slot {
     rewind_held: [bool; REWIND_BUTTONS.len()],
 }
 
-/// One poll's controller edges, Turbo edges, Rewind presses and capture
-/// presses.
+/// One poll's controller edges, Turbo edges, Rewind presses (held and newly
+/// pressed) and capture presses.
 pub(crate) struct PadPoll {
     pub(crate) edges: Vec<PadEdge>,
     pub(crate) turbo: Vec<TurboEdge>,
+    /// Rewind command buttons that went down this poll: the tap edges.
     pub(crate) rewind: Vec<PadRewindPress>,
+    /// Rewind command buttons that are down right now, for hold-repeat.
+    pub(crate) rewind_held: Vec<PadRewindPress>,
     pub(crate) presses: PadPresses,
 }
 
@@ -130,6 +133,7 @@ impl Gamepads {
         let mut edges = Vec::new();
         let mut turbo = Vec::new();
         let mut rewind = Vec::new();
+        let mut rewind_held = Vec::new();
         let mut presses: PadPresses = [None; PadPort::ALL.len()];
         let mut captured: Vec<(GamepadId, gilrs::Button)> = Vec::new();
         while let Some(event) = self.gilrs.next_event() {
@@ -181,8 +185,11 @@ impl Gamepads {
             }
             for (index, (command, button)) in REWIND_BUTTONS.into_iter().enumerate() {
                 let pressed = gamepad.is_pressed(button);
-                if pressed && !slot.rewind_held[index] {
-                    rewind.push(PadRewindPress { port, command });
+                if pressed {
+                    if !slot.rewind_held[index] {
+                        rewind.push(PadRewindPress { port, command });
+                    }
+                    rewind_held.push(PadRewindPress { port, command });
                 }
                 slot.rewind_held[index] = pressed;
             }
@@ -191,6 +198,7 @@ impl Gamepads {
             edges,
             turbo,
             rewind,
+            rewind_held,
             presses,
         }
     }
@@ -255,6 +263,8 @@ impl Gamepads {
             slot.held = [false; 8];
             // `turbo_held` is kept: a trigger still down across the pause must
             // not look like a fresh press and re-latch on the next poll.
+            // `rewind_held` is kept for the same reason: a still-held Y must
+            // not re-enter Rewind Mode right after a commit.
         }
     }
 }
