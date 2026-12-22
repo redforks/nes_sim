@@ -13,6 +13,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use eframe::egui;
 use nes_core::nes::ppu::palette::ColorTheme;
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,7 @@ const PALETTE_LEN: usize = 192;
 /// The bytes of one Video Palette, named so the length is spelled once.
 type PalettePayload = [u8; PALETTE_LEN];
 
-/// The attribution body of the About Builtin Palettes message box.
+/// The attribution body of the About Builtin Palettes modal.
 ///
 /// Deliberately English in every locale: it is a credit and copyright
 /// statement, and a translation could alter what it says. Only the menu item
@@ -38,21 +39,57 @@ Digital Prime, Magnum, Smooth V2 and NES Classic.\n\n\
 Source: https://www.firebrandx.com/nespalettes.html\n\n\
 Palette copyright belongs to the original author.";
 
-/// The title and body of the About Builtin Palettes message box. The title
+/// The title and body of the About Builtin Palettes modal. The title
 /// follows the interface language; the body never does.
 fn attribution() -> (String, &'static str) {
     (t!("palette.about.title").to_string(), ATTRIBUTION)
 }
 
-/// Show the native attribution message box. Reading it changes no palette
-/// state, so the active Video Palette is untouched.
-pub(crate) fn show_attribution() {
-    let (title, body) = attribution();
-    rfd::MessageDialog::new()
-        .set_title(title)
-        .set_description(body)
-        .set_level(rfd::MessageLevel::Info)
-        .show();
+/// The About Builtin Palettes modal: its open state and its rendering.
+///
+/// Drawn with egui rather than a native message box. `rfd`'s Linux
+/// xdg-portal backend implements a message box by spawning `zenity`, which is
+/// not guaranteed to be installed, and silently returns when it is missing.
+/// The attribution is plain text, so the app's own toolkit is enough.
+#[derive(Debug, Default)]
+pub(crate) struct AttributionDialog {
+    open: bool,
+}
+
+impl AttributionDialog {
+    /// Open the dialog on the next frame.
+    pub(crate) fn open(&mut self) {
+        self.open = true;
+    }
+
+    /// Whether the dialog is showing.
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Draw the modal while it is open. Reading it changes no palette state,
+    /// so the active Video Palette is untouched.
+    pub(crate) fn show(&mut self, ctx: &egui::Context) {
+        if !self.is_open() {
+            return;
+        }
+        let (title, body) = attribution();
+        let response =
+            egui::Modal::new(egui::Id::unique("about_builtin_palettes")).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.heading(title);
+                ui.separator();
+                ui.label(body);
+                ui.add_space(8.0);
+                ui.button(t!("palette.about.close")).clicked()
+            });
+        if response.inner
+            || response.backdrop_response.clicked()
+            || ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            self.open = false;
+        }
+    }
 }
 
 /// The prefix of a custom selection: the rest is the `.pal` file path.
@@ -631,6 +668,54 @@ mod tests {
         assert!(
             !has_cjk(body),
             "the attribution body must stay English: {body}"
+        );
+    }
+
+    /// Every text run egui emitted this frame, concatenated.
+    fn rendered_text(output: &egui::FullOutput) -> String {
+        fn collect(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push_str(text.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn the_attribution_modal_renders_its_credit_only_while_open() {
+        let ctx = egui::Context::default();
+        let mut dialog = AttributionDialog::default();
+        assert!(!dialog.is_open());
+
+        let mut closed = ctx.run_pass(egui::RawInput::default(), |ctx| dialog.show(ctx));
+        assert!(!rendered_text(&closed).contains("Firebrandx"));
+        closed.textures_delta.clear();
+
+        dialog.open();
+        assert!(dialog.is_open());
+        // An area settles its size on the first pass and paints on the next.
+        let mut first = ctx.run_pass(egui::RawInput::default(), |ctx| dialog.show(ctx));
+        first.textures_delta.clear();
+        let mut open = ctx.run_pass(egui::RawInput::default(), |ctx| dialog.show(ctx));
+        open.textures_delta.clear();
+        let text = rendered_text(&open);
+        assert!(text.contains("Firebrandx (FBX)"), "{text}");
+        assert!(
+            text.contains("https://www.firebrandx.com/nespalettes.html"),
+            "{text}"
         );
     }
 

@@ -73,3 +73,14 @@ an emulation concern. The CLI's `--palette <path>` stays path-only.
   background reload.
 - The core default and the GUI copy are kept in sync by a test, not by
   construction, so a core change must update the GUI asset.
+
+## Amendment: the About box is an in-app modal
+
+The About Builtin Palettes box is drawn with egui (`AttributionDialog`)
+instead of `rfd::MessageDialog`. On Linux, `rfd`'s xdg-desktop-portal backend
+implements a message box by spawning `zenity`; when `zenity` is absent the call
+logs an error and returns, so the menu item did nothing. The file dialogs keep
+using `rfd`, because the portal serves those directly. The attribution is plain
+text, the app already owns an egui context, and the modal works on every
+platform without an external helper. The title is localized; the body stays
+English.
