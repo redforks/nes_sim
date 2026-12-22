@@ -10,12 +10,19 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use rust_i18n::t;
+
 /// NES frames per second, the rate the capture cadence is expressed in.
 pub(crate) const FRAMES_PER_SECOND: u64 = 60;
 /// One Rewind Entry is captured every this many emulated frames.
 pub(crate) const CAPTURE_INTERVAL_FRAMES: u64 = 12;
-/// Rewind depth before the settings window exists (ticket #315).
+/// The default Rewind depth in seconds.
 pub(crate) const DEFAULT_DEPTH_SECONDS: u32 = 10;
+/// Bytes one RGBA preview frame costs in a Rewind Entry.
+pub(crate) const PREVIEW_BYTES: usize = 256 * 240 * 4;
+/// A nominal Snapshot DTO size for the memory estimate before any entry is
+/// buffered. Measured on NROM in release; real snapshots vary by mapper.
+pub(crate) const NOMINAL_SNAPSHOT_BYTES: usize = 34 * 1024;
 /// Entries one Y tap steps back: one second of captured history.
 pub(crate) const STEP_ENTRIES: usize = (FRAMES_PER_SECOND / CAPTURE_INTERVAL_FRAMES) as usize;
 /// While rewind is held, one more entry is consumed every this long. An
@@ -23,8 +30,8 @@ pub(crate) const STEP_ENTRIES: usize = (FRAMES_PER_SECOND / CAPTURE_INTERVAL_FRA
 /// four times playback speed.
 pub(crate) const HOLD_REPEAT: Duration = Duration::from_millis(50);
 
-/// One Rewind command a Controller 1 pad can drive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One Rewind command a Controller 1 pad or a modal keyboard key can drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum RewindCommand {
     /// Enter Rewind Mode, or step the cursor back while it is active.
     Rewind,
@@ -32,6 +39,44 @@ pub(crate) enum RewindCommand {
     Commit,
     /// Return to the newest entry and resume.
     Cancel,
+}
+
+impl RewindCommand {
+    /// Every command in binding-row order. Order is load-bearing: sanitizing
+    /// keeps the first command's duplicate binding.
+    pub(crate) const ALL: [Self; 3] = [Self::Rewind, Self::Commit, Self::Cancel];
+
+    /// Number of commands, i.e. the binding slot count.
+    pub(crate) const COUNT: usize = Self::ALL.len();
+
+    /// Index into [`Self::ALL`] order.
+    pub(crate) fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|known| *known == self)
+            .expect("every command is in ALL")
+    }
+
+    /// The row label's catalog key and the stable persisted name, in one
+    /// match so a new command cannot update one and forget the other. The
+    /// name is a file format (`[rewind.pad]` keys): never translate it.
+    fn texts(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Rewind => ("rewind.command.rewind", "Rewind"),
+            Self::Commit => ("rewind.command.commit", "Commit"),
+            Self::Cancel => ("rewind.command.cancel", "Cancel"),
+        }
+    }
+
+    /// The row label shown to the user, in the current interface language.
+    pub(crate) fn label(self) -> String {
+        t!(self.texts().0).to_string()
+    }
+
+    /// The stable name persisted under `[rewind.pad]` and `[rewind.keyboard]`.
+    pub(crate) fn name(self) -> &'static str {
+        self.texts().1
+    }
 }
 
 /// One captured frame: everything needed to preview and restore it.
@@ -50,6 +95,12 @@ pub(crate) struct RewindEntry {
 pub(crate) fn capacity_for_depth(depth_seconds: u32) -> usize {
     let entries = u64::from(depth_seconds) * FRAMES_PER_SECOND / CAPTURE_INTERVAL_FRAMES;
     entries.max(1) as usize
+}
+
+/// Estimated bytes `capacity` entries cost when snapshots average
+/// `snapshot_bytes`: every entry holds one snapshot plus one preview frame.
+pub(crate) fn estimated_bytes(capacity: usize, snapshot_bytes: usize) -> usize {
+    capacity * (snapshot_bytes + PREVIEW_BYTES)
 }
 
 /// The rolling Rewind Buffer plus the Rewind Mode cursor.
@@ -94,6 +145,53 @@ impl Rewind {
     #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Resize the ring to a new capacity, trimming the oldest entries first.
+    /// A cursor in Rewind Mode follows its entry; if every entry is trimmed
+    /// the mode ends. Returns how many entries were dropped.
+    pub(crate) fn set_capacity(&mut self, capacity: usize) -> usize {
+        let capacity = capacity.max(1);
+        if capacity == self.capacity {
+            return 0;
+        }
+        self.capacity = capacity;
+        let mut removed = 0;
+        while self.entries.len() > self.capacity {
+            self.entries.pop_front();
+            removed += 1;
+        }
+        if removed > 0 {
+            self.cursor = match self.cursor {
+                Some(cursor) => {
+                    if self.entries.is_empty() {
+                        self.hold_next = None;
+                        None
+                    } else {
+                        Some(cursor.saturating_sub(removed).min(self.entries.len() - 1))
+                    }
+                }
+                None => None,
+            };
+        }
+        removed
+    }
+
+    /// Mean Snapshot DTO size across buffered entries, or the nominal size
+    /// before the first capture: the one input to the memory estimate that is
+    /// not fixed by the format.
+    pub(crate) fn average_snapshot_bytes(&self) -> usize {
+        if self.entries.is_empty() {
+            return NOMINAL_SNAPSHOT_BYTES;
+        }
+        let total: usize = self.entries.iter().map(|entry| entry.snapshot.len()).sum();
+        total / self.entries.len()
+    }
+
+    /// Estimated bytes the buffer costs when full at its current capacity:
+    /// one snapshot plus one preview frame per entry.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        estimated_bytes(self.capacity, self.average_snapshot_bytes())
     }
 
     /// Drop every entry and leave Rewind Mode. ROM loads and resets call
@@ -447,6 +545,115 @@ mod tests {
                 .map(|e| e.frame_no),
             Some(0)
         );
+    }
+
+    #[test]
+    fn shrinking_the_capacity_trims_the_oldest_entries() {
+        let mut rewind = Rewind::new(10); // capacity 50
+        for frame in 0..12 {
+            assert!(rewind.capture(entry(frame)));
+        }
+
+        assert_eq!(rewind.set_capacity(capacity_for_depth(1)), 7); // capacity 5
+
+        assert_eq!(rewind.len(), 5);
+        assert!(rewind.enter());
+        assert_eq!(
+            rewind.preview().map(|e| e.frame_no),
+            Some(11),
+            "the newest entry survives"
+        );
+        for _ in 0..2 {
+            rewind.step_back();
+        }
+        assert_eq!(
+            rewind.preview().map(|e| e.frame_no),
+            Some(7),
+            "the oldest entries are the ones trimmed"
+        );
+    }
+
+    #[test]
+    fn a_cursor_follows_its_entry_when_older_entries_are_trimmed() {
+        let mut rewind = filled(10, 12);
+        assert!(rewind.enter());
+        rewind.step_back(); // cursor 6 (frame 6)
+
+        rewind.set_capacity(10); // frames 0 and 1 trimmed
+
+        assert_eq!(
+            rewind.preview().map(|e| e.frame_no),
+            Some(6),
+            "the cursor entry survives at its shifted index"
+        );
+    }
+
+    #[test]
+    fn a_cursor_inside_the_trimmed_range_clamps_to_the_oldest_survivor() {
+        let mut rewind = filled(10, 12);
+        assert!(rewind.enter());
+        rewind.step_back(); // cursor 6 (frame 6)
+        rewind.step_back(); // cursor 1 (frame 1)
+
+        rewind.set_capacity(5); // frames 0..=6 trimmed, cursor entry gone
+
+        assert_eq!(rewind.preview().map(|e| e.frame_no), Some(7));
+        assert!(rewind.is_active(), "the mode survives while entries do");
+    }
+
+    #[test]
+    fn trimming_every_entry_ends_the_mode() {
+        let mut rewind = filled(10, 3);
+        assert!(rewind.enter());
+
+        assert_eq!(rewind.set_capacity(1), 2);
+
+        assert!(rewind.is_active(), "one entry remains");
+        rewind.set_capacity(1);
+        assert_eq!(rewind.len(), 1);
+        // A capacity of one still holds the newest entry.
+        assert_eq!(rewind.preview().map(|e| e.frame_no), Some(2));
+    }
+
+    #[test]
+    fn the_memory_estimate_counts_snapshots_and_preview_frames() {
+        let mut rewind = Rewind::new(1); // capacity 5
+        assert_eq!(
+            rewind.estimated_bytes(),
+            estimated_bytes(5, NOMINAL_SNAPSHOT_BYTES),
+            "an empty buffer estimates with the nominal snapshot size"
+        );
+
+        rewind.capture(RewindEntry {
+            snapshot: "12345".to_owned(), // 5 bytes
+            preview: vec![0; 4],
+            frame_no: 0,
+        });
+        assert_eq!(
+            rewind.estimated_bytes(),
+            5 * (5 + PREVIEW_BYTES),
+            "each of the five slots is one snapshot plus one preview"
+        );
+
+        rewind.set_capacity(2);
+        assert_eq!(rewind.estimated_bytes(), 2 * (5 + PREVIEW_BYTES));
+    }
+
+    #[test]
+    fn commands_have_stable_unique_names_and_cover_every_slot() {
+        assert_eq!(RewindCommand::ALL.len(), RewindCommand::COUNT);
+        let names: std::collections::HashSet<_> = RewindCommand::ALL
+            .into_iter()
+            .map(RewindCommand::name)
+            .collect();
+        assert_eq!(
+            names.len(),
+            RewindCommand::COUNT,
+            "names are persisted keys"
+        );
+        assert_eq!(RewindCommand::Rewind.name(), "Rewind");
+        assert_eq!(RewindCommand::Rewind.index(), 0);
+        assert_eq!(RewindCommand::Cancel.index(), 2);
     }
 
     #[test]

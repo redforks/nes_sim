@@ -16,6 +16,7 @@ mod monitor;
 mod palette;
 mod recent;
 mod rewind;
+mod rewind_settings;
 mod routing;
 
 // Catalogs live under the crate root and are embedded at compile time; English
@@ -51,8 +52,8 @@ use hotkeys::{
     Hotkey, HotkeyCaptureResult, HotkeyCommand, HotkeysConfig, captured_hotkey, dispatch,
 };
 use input::{
-    BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadStatus,
-    PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
+    BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadPresses,
+    PadStatus, PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
     gamepad_button_name, pad_status, turbo_index,
 };
 use language::{Language, LanguageConfig};
@@ -60,6 +61,7 @@ use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
 use palette::{BuiltinPalette, PaletteError, PaletteSelection, PaletteState, show_attribution};
 use recent::RecentRoms;
 use rewind::{CAPTURE_INTERVAL_FRAMES, DEFAULT_DEPTH_SECONDS, Rewind, RewindCommand, RewindEntry};
+use rewind_settings::{MAX_DEPTH_SECONDS, MIN_DEPTH_SECONDS, RewindCaptureResult, RewindConfig};
 use routing::HeldKeys;
 
 /// Width of the NES visible frame in pixels.
@@ -348,6 +350,29 @@ impl LoadState {
         rewind.clear();
     }
 
+    /// Resize the running Rewind Buffer to the capacity a depth implies,
+    /// trimming the oldest entries. A no-op with nothing loaded.
+    fn set_rewind_depth(&mut self, depth_seconds: u32) {
+        let active = if let Self::Running { rewind, .. } = self {
+            rewind.set_capacity(rewind::capacity_for_depth(depth_seconds));
+            rewind.is_active()
+        } else {
+            false
+        };
+        // Trimming may have moved the cursor: keep the preview in step.
+        if active {
+            self.show_rewind_preview();
+        }
+    }
+
+    /// Drop the running Rewind Buffer and leave Rewind Mode. A no-op with
+    /// nothing loaded.
+    fn clear_rewind(&mut self) {
+        if let Self::Running { rewind, .. } = self {
+            rewind.clear();
+        }
+    }
+
     /// Nothing loaded, no error.
     fn empty() -> Self {
         Self::Empty { message: None }
@@ -456,8 +481,9 @@ impl LoadState {
         audio: Option<&mut AudioOutput>,
         monitor: &mut ApuMonitor,
         gain: f32,
+        capture_rewind: bool,
     ) {
-        self.step_frame_inner(audio, monitor, gain, true);
+        self.step_frame_inner(audio, monitor, gain, capture_rewind);
     }
 
     fn step_frame_inner(
@@ -1070,6 +1096,10 @@ struct Capture {
 enum CaptureRequest {
     Input(Capture),
     Hotkey(HotkeyCommand),
+    /// A Controller 1 pad button for one Rewind command.
+    RewindPad(RewindCommand),
+    /// A modal keyboard key for one Rewind command.
+    RewindKey(RewindCommand),
 }
 
 /// The config surface that is open, if any. At most one is open at a time.
@@ -1077,6 +1107,7 @@ enum CaptureRequest {
 enum ConfigWindow {
     Input,
     Hotkeys,
+    Rewind,
 }
 
 /// The shared state of a config window.
@@ -1156,6 +1187,13 @@ enum Notice {
     },
     /// The pad is already pinned to another controller port.
     PadPinned { port: PadPort },
+    /// A captured pad button is already bound to another Rewind command.
+    RewindButtonBound {
+        name: String,
+        command: RewindCommand,
+    },
+    /// A captured key is already bound to another Rewind command.
+    RewindKeyBound { key: String, command: RewindCommand },
 }
 
 impl Notice {
@@ -1191,6 +1229,18 @@ impl Notice {
             Self::PadPinned { port } => {
                 t!("input.notice.pad_pinned", port = port.number()).into_owned()
             }
+            Self::RewindButtonBound { name, command } => t!(
+                "rewind.notice.bound_button",
+                name = name,
+                command = command.label()
+            )
+            .into_owned(),
+            Self::RewindKeyBound { key, command } => t!(
+                "rewind.notice.bound_key",
+                key = key,
+                command = command.label()
+            )
+            .into_owned(),
         }
     }
 }
@@ -1262,6 +1312,11 @@ pub struct NesGuiApp {
     hotkey_notice: Option<(HotkeyCommand, Notice)>,
     /// Why the last Pad Pin change was refused, shown under that port.
     pin_notice: Option<(PadPort, Notice)>,
+    /// Rewind bindings, depth, overlay and enablement, persisted in the
+    /// shared settings file.
+    rewind_config: RewindConfig,
+    /// Why the last Rewind binding capture was refused, shown beside its row.
+    rewind_notice: Option<(RewindCommand, BindingKind, Notice)>,
     /// Latched Turbo A/B state and the combined A/B resolver.
     turbo: TurboState,
     /// Keys whose press reached the controller; a release only reaches it
@@ -1313,6 +1368,8 @@ impl NesGuiApp {
             capture_notice: None,
             hotkey_notice: None,
             pin_notice: None,
+            rewind_config: RewindConfig::load(),
+            rewind_notice: None,
             turbo: TurboState::default(),
             held_keys: HeldKeys::default(),
             gamepads,
@@ -1415,6 +1472,10 @@ impl NesGuiApp {
         // A failed load never opens or feeds a device; a successful one opens
         // the stream once and keeps it across later reloads and halts.
         if loaded {
+            // The fresh buffer starts at the configured depth, not the
+            // module default.
+            self.load
+                .set_rewind_depth(self.rewind_config.depth_seconds());
             // The stereo settings decide both the device config and the
             // width the fresh stream starts with; the machine gets the core
             // stereo switch after construction.
@@ -1525,6 +1586,30 @@ impl NesGuiApp {
         self.audio.set_muted(!self.audio.is_muted());
     }
 
+    /// The first modal Rewind key pressed this pass, while Rewind Mode owns
+    /// input. OS key repeats are ignored: a hold is driven by the repeat clock.
+    fn rewind_key_command(&self, ui: &Ui) -> Option<RewindCommand> {
+        ui.input(|state| {
+            state.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } => self.rewind_config.key_owner(*key),
+                _ => None,
+            })
+        })
+    }
+
+    /// Whether the modal Rewind key is physically held, for hold-scrub.
+    fn rewind_key_held(&self, ui: &Ui) -> bool {
+        let Some(key) = self.rewind_config.key_binding(RewindCommand::Rewind) else {
+            return false;
+        };
+        ui.input(|state| state.key_down(key))
+    }
+
     /// Enter Rewind Mode: clear every Turbo latch, end keyboard holds, release
     /// every controller button and mute the sink. Controller input is
     /// suppressed while the mode is active.
@@ -1567,6 +1652,28 @@ impl NesGuiApp {
         self.config.open(window);
         self.capture_notice = None;
         self.hotkey_notice = None;
+        self.rewind_notice = None;
+    }
+
+    /// Apply a new Rewind depth live: the running buffer resizes (trimming the
+    /// oldest entries) and the setting is persisted by the caller when the
+    /// slider interaction ends.
+    fn set_rewind_depth(&mut self, seconds: u32) {
+        self.rewind_config.set_depth(seconds);
+        self.load
+            .set_rewind_depth(self.rewind_config.depth_seconds());
+    }
+
+    /// Turn rewind on or off, persisting the choice. Disabling clears the
+    /// history and leaves Rewind Mode, so no stale mute or cursor survives.
+    fn set_rewind_enabled(&mut self, enabled: bool) {
+        self.rewind_config.set_enabled(enabled);
+        if !enabled {
+            if self.load.rewind_active() {
+                self.finish_rewind();
+            }
+            self.load.clear_rewind();
+        }
     }
 
     /// Ask the viewport to close. File > Exit and the Exit hotkey share it.
@@ -1696,6 +1803,10 @@ impl NesGuiApp {
                         self.open_config(ConfigWindow::Hotkeys);
                         ui.close();
                     }
+                    if ui.button(t!("menu.config.rewind")).clicked() {
+                        self.open_config(ConfigWindow::Rewind);
+                        ui.close();
+                    }
                     if ui.button(t!("menu.config.font")).clicked() {
                         self.font_filter.clear();
                         let current = self.font.choice();
@@ -1768,7 +1879,9 @@ impl NesGuiApp {
                     (available.x / FRAME_WIDTH as f32).min(available.y / FRAME_HEIGHT as f32);
                 let size = egui::vec2(FRAME_WIDTH as f32 * scale, FRAME_HEIGHT as f32 * scale);
                 let response = ui.add(Image::from_texture(texture).fit_to_exact_size(size));
-                if let Some(text) = self.load.rewind_overlay_text() {
+                if self.rewind_config.overlay()
+                    && let Some(text) = self.load.rewind_overlay_text()
+                {
                     draw_rewind_overlay(ui, response.rect, &text);
                 }
             }
@@ -1819,6 +1932,25 @@ impl NesGuiApp {
                     }
                 }
             }
+            Some(CaptureRequest::RewindPad(_)) => {
+                // Escape cancels a pad capture, like the NES gamepad cells.
+                if ui.input(|state| {
+                    state.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Key {
+                                key: egui::Key::Escape,
+                                pressed: true,
+                                repeat: false,
+                                ..
+                            }
+                        )
+                    })
+                }) {
+                    self.config.capture = None;
+                    self.rewind_notice = None;
+                }
+            }
             Some(CaptureRequest::Hotkey(command)) => {
                 let Some(hotkey) = ui.input(|state| captured_hotkey(&state.events)) else {
                     return;
@@ -1838,6 +1970,29 @@ impl NesGuiApp {
                             command,
                             Notice::HotkeyBoundToCommand {
                                 hotkey: hotkey.format(is_mac),
+                                command: owner,
+                            },
+                        ));
+                    }
+                }
+            }
+            Some(CaptureRequest::RewindKey(command)) => {
+                let Some(key) = ui.input(|state| captured_key(&state.events)) else {
+                    return;
+                };
+                // Escape is a normal key here: it is the Cancel default. The
+                // armed cell itself cancels a capture.
+                match self.rewind_config.capture_key(command, key) {
+                    RewindCaptureResult::Assigned => {
+                        self.config.capture = None;
+                        self.rewind_notice = None;
+                    }
+                    RewindCaptureResult::Conflict(owner) => {
+                        self.rewind_notice = Some((
+                            command,
+                            BindingKind::Keyboard,
+                            Notice::RewindKeyBound {
+                                key: key.name().to_owned(),
                                 command: owner,
                             },
                         ));
@@ -1868,32 +2023,59 @@ impl NesGuiApp {
     }
 
     /// Feed the first pad button pressed this pass to the armed gamepad
-    /// capture. A conflict is refused per port and names the owning NES
-    /// button.
-    fn handle_gamepad_capture(&mut self, pad_button: gilrs::Button) {
-        let Some(CaptureRequest::Input(capture)) = self.config.capture else {
-            return;
-        };
-        if capture.kind != BindingKind::Gamepad {
-            return;
-        }
-        match self.input.capture_gamepad(capture.target, pad_button) {
-            CaptureResult::Assigned | CaptureResult::Cancelled => {
-                self.config.capture = None;
-                self.capture_notice = None;
+    /// capture. A NES-cell conflict is refused per port and names the owning
+    /// NES button; a Rewind conflict names the owning Rewind command.
+    fn handle_gamepad_capture(&mut self, presses: PadPresses) {
+        match self.config.capture {
+            Some(CaptureRequest::Input(capture)) if capture.kind == BindingKind::Gamepad => {
+                let Some(pad_button) = captured_pad_button(capture.target, presses) else {
+                    return;
+                };
+                match self.input.capture_gamepad(capture.target, pad_button) {
+                    CaptureResult::Assigned | CaptureResult::Cancelled => {
+                        self.config.capture = None;
+                        self.capture_notice = None;
+                    }
+                    CaptureResult::Conflict(owner) => {
+                        let name = gamepad_button_name(pad_button)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| t!("input.that_button").into_owned());
+                        self.capture_notice = Some((
+                            capture.target,
+                            Notice::KeyBoundToController {
+                                name,
+                                target: owner,
+                            },
+                        ));
+                    }
+                }
             }
-            CaptureResult::Conflict(owner) => {
-                let name = gamepad_button_name(pad_button)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| t!("input.that_button").into_owned());
-                self.capture_notice = Some((
-                    capture.target,
-                    Notice::KeyBoundToController {
-                        name,
-                        target: owner,
-                    },
-                ));
+            Some(CaptureRequest::RewindPad(command)) => {
+                // Rewind is Controller 1 only, so only that pad's press counts.
+                let Some(press) = presses[PadPort::A.index()] else {
+                    return;
+                };
+                match self.rewind_config.capture_pad(command, press.button) {
+                    RewindCaptureResult::Assigned => {
+                        self.config.capture = None;
+                        self.rewind_notice = None;
+                    }
+                    RewindCaptureResult::Conflict(owner) => {
+                        let name = gamepad_button_name(press.button)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| t!("input.that_button").into_owned());
+                        self.rewind_notice = Some((
+                            command,
+                            BindingKind::Gamepad,
+                            Notice::RewindButtonBound {
+                                name,
+                                command: owner,
+                            },
+                        ));
+                    }
+                }
             }
+            _ => {}
         }
     }
 
@@ -2028,6 +2210,159 @@ impl NesGuiApp {
                 });
             },
         );
+    }
+
+    /// The Config > Rewind... window: enablement, depth, overlay, the memory
+    /// estimate, Controller 1 pad bindings and the modal keyboard bindings.
+    /// The shared config-window state pauses emulation and suppresses
+    /// controller input while it is open.
+    fn show_rewind_window(&mut self, ui: &mut Ui) {
+        let has_pad = self
+            .gamepads
+            .as_ref()
+            .is_some_and(|gamepads| gamepads.pad_names()[PadPort::A.index()].is_some());
+        self.show_config_window(
+            ui,
+            ConfigWindow::Rewind,
+            &t!("rewind.title"),
+            |app, ui, close_requested| {
+                let mut enabled = app.rewind_config.enabled();
+                if ui.checkbox(&mut enabled, t!("rewind.enable")).changed() {
+                    app.set_rewind_enabled(enabled);
+                }
+                let mut overlay = app.rewind_config.overlay();
+                if ui
+                    .checkbox(&mut overlay, t!("rewind.overlay_toggle"))
+                    .changed()
+                {
+                    app.rewind_config.set_overlay(overlay);
+                }
+                ui.horizontal(|ui| {
+                    ui.label(t!("rewind.depth"));
+                    let mut depth = app.rewind_config.depth_seconds();
+                    let response = ui.add(
+                        egui::Slider::new(&mut depth, MIN_DEPTH_SECONDS..=MAX_DEPTH_SECONDS)
+                            .suffix(t!("rewind.seconds_suffix")),
+                    );
+                    if depth != app.rewind_config.depth_seconds() {
+                        app.set_rewind_depth(depth);
+                    }
+                    // Like Output Gain: live while dragging, persisted once.
+                    if response.drag_stopped() || response.lost_focus() {
+                        app.rewind_config.save();
+                    }
+                });
+                let megabytes = app.rewind_memory_estimate() as f64 / (1024.0 * 1024.0);
+                ui.label(t!(
+                    "rewind.memory_estimate",
+                    megabytes = format!("{megabytes:.1}")
+                ));
+                ui.separator();
+                ui.heading(t!("rewind.pad_section"));
+                for command in RewindCommand::ALL {
+                    app.rewind_binding_row(ui, command, BindingKind::Gamepad, has_pad);
+                }
+                ui.separator();
+                ui.heading(t!("rewind.keyboard_section"));
+                ui.label(t!("rewind.keyboard_hint"));
+                for command in RewindCommand::ALL {
+                    app.rewind_binding_row(ui, command, BindingKind::Keyboard, has_pad);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button(t!("rewind.reset_defaults")).clicked() {
+                        app.rewind_config.reset_defaults();
+                        app.config.capture = None;
+                        app.rewind_notice = None;
+                        app.load.set_rewind_depth(app.rewind_config.depth_seconds());
+                    }
+                    if ui.button(t!("rewind.close")).clicked() {
+                        *close_requested = true;
+                    }
+                });
+            },
+        );
+        // The depth slider persists when its interaction ends; a window
+        // closed mid-interaction still saves the last value it applied.
+        if !self.config.is_showing(ConfigWindow::Rewind) {
+            self.rewind_config.save();
+        }
+    }
+
+    /// Estimated Rewind Buffer bytes at the configured depth: the live
+    /// buffer's own mean snapshot size when a machine runs, the nominal size
+    /// otherwise.
+    fn rewind_memory_estimate(&self) -> usize {
+        match &self.load {
+            LoadState::Running { rewind, .. } => rewind.estimated_bytes(),
+            LoadState::Empty { .. } => rewind::estimated_bytes(
+                self.rewind_config.capacity(),
+                rewind::NOMINAL_SNAPSHOT_BYTES,
+            ),
+        }
+    }
+
+    /// One Rewind binding row: the command label, its pad or keyboard cell
+    /// and Clear. Clicking an armed cell cancels its capture.
+    fn rewind_binding_row(
+        &mut self,
+        ui: &mut Ui,
+        command: RewindCommand,
+        kind: BindingKind,
+        has_pad: bool,
+    ) {
+        let request = match kind {
+            BindingKind::Keyboard => CaptureRequest::RewindKey(command),
+            BindingKind::Gamepad => CaptureRequest::RewindPad(command),
+        };
+        ui.horizontal(|ui| {
+            ui.add_sized([96.0, 20.0], egui::Label::new(command.label()));
+            let armed = self.config.capture == Some(request);
+            let bound = match kind {
+                BindingKind::Keyboard => self
+                    .rewind_config
+                    .key_binding(command)
+                    .map(|key| key.name().to_owned()),
+                BindingKind::Gamepad => self
+                    .rewind_config
+                    .pad_binding(command)
+                    .and_then(gamepad_button_name)
+                    .map(str::to_owned),
+            };
+            let cell = if armed {
+                match (kind, has_pad) {
+                    (BindingKind::Keyboard, _) => t!("rewind.press_key").into_owned(),
+                    (BindingKind::Gamepad, false) => t!("rewind.no_gamepad_capture").into_owned(),
+                    (BindingKind::Gamepad, true) => t!("rewind.press_pad_button").into_owned(),
+                }
+            } else {
+                bound.unwrap_or_else(|| t!("rewind.unbound").into_owned())
+            };
+            if ui.selectable_label(armed, cell).clicked() {
+                if armed {
+                    self.config.capture = None;
+                } else {
+                    self.config.capture = Some(request);
+                }
+                self.rewind_notice = None;
+            }
+            if ui.small_button(t!("rewind.clear")).clicked() {
+                match kind {
+                    BindingKind::Keyboard => self.rewind_config.clear_key(command),
+                    BindingKind::Gamepad => self.rewind_config.clear_pad(command),
+                }
+                if armed {
+                    self.config.capture = None;
+                }
+                self.rewind_notice = None;
+            }
+            if let Some((notice_command, notice_kind, notice)) = &self.rewind_notice
+                && *notice_command == command
+                && *notice_kind == kind
+            {
+                ui.colored_label(Color32::RED, notice.text());
+            }
+        });
     }
 
     /// Draw a config window and close the shared config state when its
@@ -2502,7 +2837,7 @@ impl App for NesGuiApp {
             Some(CaptureRequest::Input(Capture {
                 kind: BindingKind::Gamepad,
                 ..
-            }))
+            })) | Some(CaptureRequest::RewindPad(_))
         );
         let mut pad_edges = Vec::new();
         let mut turbo_edges = Vec::new();
@@ -2511,16 +2846,13 @@ impl App for NesGuiApp {
         if (self.config.is_open() || matches!(self.load, LoadState::Running { .. }))
             && let Some(gamepads) = &mut self.gamepads
         {
-            let poll = gamepads.poll(&self.input, capturing_pad);
+            let poll = gamepads.poll(&self.input, &self.rewind_config, capturing_pad);
             pad_edges = poll.edges;
             turbo_edges = poll.turbo;
             pad_rewind = poll.rewind;
             pad_rewind_held = poll.rewind_held;
-            if capturing_pad
-                && let Some(CaptureRequest::Input(Capture { target, .. })) = self.config.capture
-                && let Some(button) = captured_pad_button(target, poll.presses)
-            {
-                self.handle_gamepad_capture(button);
+            if capturing_pad {
+                self.handle_gamepad_capture(poll.presses);
             }
         }
 
@@ -2529,6 +2861,9 @@ impl App for NesGuiApp {
         }
         if self.config.is_showing(ConfigWindow::Hotkeys) {
             self.show_hotkeys_window(ui);
+        }
+        if self.config.is_showing(ConfigWindow::Rewind) {
+            self.show_rewind_window(ui);
         }
         self.show_font_window(ui);
         self.show_apu_monitor(ui);
@@ -2570,15 +2905,23 @@ impl App for NesGuiApp {
             // is suppressed too, so the same A/B press never reaches the NES
             // controller.
             let was_rewinding = self.load.rewind_active();
-            let command = pad_rewind
+            let pad_command = pad_rewind
                 .into_iter()
                 .find(|press| press.port == PadPort::A)
                 .map(|press| press.command);
-            // Only Controller 1's pad drives Rewind Mode, and only Y repeats
-            // while held: A and B are one-shot commands.
+            // Modal keyboard keys act only while Rewind Mode is active; pad
+            // input wins when both arrive in one pass.
+            let key_command = if was_rewinding {
+                self.rewind_key_command(ui)
+            } else {
+                None
+            };
+            let command = pad_command.or(key_command);
+            // Only Rewind repeats while held: Commit and Cancel are one-shot.
             let rewind_held = pad_rewind_held
                 .iter()
-                .any(|press| press.port == PadPort::A && press.command == RewindCommand::Rewind);
+                .any(|press| press.port == PadPort::A && press.command == RewindCommand::Rewind)
+                || (was_rewinding && self.rewind_key_held(ui));
             let mut handled = was_rewinding;
             if was_rewinding {
                 match command {
@@ -2601,7 +2944,10 @@ impl App for NesGuiApp {
                         self.load.release_rewind_hold();
                     }
                 }
-            } else if command == Some(RewindCommand::Rewind) && self.load.enter_rewind() {
+            } else if self.rewind_config.enabled()
+                && command == Some(RewindCommand::Rewind)
+                && self.load.enter_rewind()
+            {
                 self.begin_rewind();
                 handled = true;
             }
@@ -2639,6 +2985,7 @@ impl App for NesGuiApp {
                         self.audio.output_mut(),
                         &mut self.monitor,
                         self.audio_config.gain(),
+                        self.rewind_config.enabled(),
                     );
                 }
                 if self.load.is_halted() {
@@ -4254,7 +4601,7 @@ mod tests {
     fn run_frames(state: &mut LoadState, frames: usize) {
         let mut monitor = ApuMonitor::new();
         for _ in 0..frames {
-            state.step_frame_recording(None, &mut monitor, 1.0);
+            state.step_frame_recording(None, &mut monitor, 1.0, true);
         }
     }
 
@@ -4455,6 +4802,35 @@ mod tests {
         state.hold_rewind(start + Duration::from_secs(60));
         assert_eq!(state.rewind_preview_frame(), Some(12));
         assert!(state.commit_rewind(), "the clamped entry commits");
+    }
+
+    #[test]
+    fn disabling_rewind_clears_the_history_and_leaves_the_mode() {
+        let mut state = running_state();
+        run_frames(&mut state, 24);
+        assert!(state.enter_rewind());
+
+        state.clear_rewind();
+
+        assert_eq!(buffered_entries(&state), 0);
+        assert!(!state.rewind_active());
+    }
+
+    #[test]
+    fn changing_depth_resizes_the_running_buffer_and_trims_the_oldest() {
+        let mut state = running_state();
+        run_frames(&mut state, 720); // 60 entries, capped at the 10 s capacity of 50
+        assert_eq!(buffered_entries(&state), 50);
+
+        state.set_rewind_depth(5);
+
+        assert_eq!(buffered_entries(&state), 25, "5 seconds of entries");
+        assert!(state.enter_rewind());
+        assert_eq!(
+            state.rewind_preview_frame(),
+            Some(720),
+            "the newest entry survives the trim"
+        );
     }
 
     #[test]
