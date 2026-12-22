@@ -116,9 +116,9 @@ menu.config.palette.load: "加载调色板文件..."
 palette.dialog.filter: "NES 调色板"
 palette.error.unknown_builtin: "未知内置调色板：%{id}"
 palette.error.malformed_selection: "调色板选择格式无效：%{selection}"
-
-# About message box (ticket #309). The body is English in every locale.
-palette.about.title: "关于内置调色板"
 palette.error.not_found: "找不到调色板文件：%{path}"
 palette.error.unreadable: "无法读取调色板文件：%{path}"
 palette.error.invalid_length: "调色板文件必须为 192 字节，实际为 %{len}：%{path}"
+
+# About message box (ticket #309). The body is English in every locale.
+palette.about.title: "关于内置调色板"
