@@ -29,6 +29,9 @@ use std::{
 /// Half a second of audio in chunks: the queue-pressure budget.
 const QUEUE_CHUNKS: usize = (AUDIO_SAMPLE_RATE as usize) / 2 / AUDIO_CHUNK_SAMPLES;
 
+/// One interleaved left/right frame as the feeder carries it.
+type StereoFrame = [f32; 2];
+
 /// Delay of the widened copy, in milliseconds.
 const WIDENER_DELAY_MS: f32 = 4.0;
 /// Corner of the one-pole high-pass that keeps bass centered.
@@ -94,11 +97,12 @@ impl CpalAudioSink {
         Self::open_request(ChannelRequest::Stereo, InputMode::Mono)
     }
 
-    /// Open the Stereo APU Mix path: the same two-channel device request as
-    /// [`Self::open_stereo`], but the queue carries interleaved left/right
-    /// frames and the widener is bypassed.
+    /// Open the Stereo APU Mix path: the queue carries interleaved
+    /// left/right frames and the widener is bypassed. One- and two-channel
+    /// devices are both usable (two preferred); a one-channel device receives
+    /// the `(L+R)/2` fold-down.
     pub fn open_stereo_mix() -> Result<Self> {
-        Self::open_request(ChannelRequest::Stereo, InputMode::Stereo)
+        Self::open_request(ChannelRequest::StereoMix, InputMode::Stereo)
     }
 
     fn open_request(request: ChannelRequest, input: InputMode) -> Result<Self> {
@@ -168,6 +172,20 @@ enum InputMode {
     Stereo,
 }
 
+impl InputMode {
+    /// Interleaved samples per frame: 1 for mono, 2 for stereo.
+    fn frame_len(self) -> usize {
+        match self {
+            Self::Mono => 1,
+            Self::Stereo => 2,
+        }
+    }
+
+    fn is_stereo(self) -> bool {
+        self == Self::Stereo
+    }
+}
+
 /// What the opener needs from the device's channel count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChannelRequest {
@@ -176,6 +194,9 @@ enum ChannelRequest {
     MonoPreferred,
     /// The Stereo Widener is on: only a two-channel config can carry L/R.
     Stereo,
+    /// The Stereo APU Mix is on: one channel folds `(L+R)/2`, two carry the
+    /// pair, and two is preferred.
+    StereoMix,
 }
 
 impl ChannelRequest {
@@ -184,6 +205,33 @@ impl ChannelRequest {
         match self {
             Self::MonoPreferred => true,
             Self::Stereo => channels == 2,
+            Self::StereoMix => matches!(channels, 1 | 2),
+        }
+    }
+
+    /// Tie-break among accepted ranges; lower wins. Only the Stereo APU Mix
+    /// sees both one and two channels, and there two is the real stereo path
+    /// while one is a fold-down fallback.
+    fn channel_rank(self, channels: u16) -> u8 {
+        match self {
+            Self::StereoMix if channels == 2 => 0,
+            Self::StereoMix => 1,
+            // Fewest channels for the mono preference; the stereo request
+            // only ever sees two.
+            _ => channels as u8,
+        }
+    }
+
+    /// Sort key for one accepted range. The Stereo APU Mix prefers the channel
+    /// count before the sample format (two channels is a real pair, one is a
+    /// fallback); every other request keeps the established format-first
+    /// order.
+    fn preference_key(self, config: &SupportedStreamConfig) -> (u8, u8) {
+        let format = sample_format_rank(config.sample_format()).unwrap_or(u8::MAX);
+        let channels = self.channel_rank(config.channels());
+        match self {
+            Self::StereoMix => (channels, format),
+            _ => (format, channels),
         }
     }
 }
@@ -191,9 +239,11 @@ impl ChannelRequest {
 /// The device's default config, or a 44100 Hz variant when one is offered.
 ///
 /// 44.1 kHz avoids resampling (the NES rate); among 44100-capable ranges we
-/// prefer f32, then i16/u16, then (for a mono request) the fewest channels.
-/// A stereo request never falls back to a mono default: it fails, so the
-/// caller can report the device and revert the toggle.
+/// prefer f32, then i16/u16, then the request's channel preference (fewest
+/// for mono, the two-channel pair for the Stereo APU Mix). The widener
+/// request never falls back to a mono default: it fails, so the caller can
+/// report the device and revert the toggle. The mix accepts a one- or
+/// two-channel default because one channel can still fold down.
 fn choose_output_config(device: &Device, request: ChannelRequest) -> Result<SupportedStreamConfig> {
     let default = device
         .default_output_config()
@@ -213,6 +263,11 @@ fn choose_output_config(device: &Device, request: ChannelRequest) -> Result<Supp
             default.channels(),
             if default.channels() == 1 { "" } else { "s" }
         ),
+        ChannelRequest::StereoMix if matches!(default.channels(), 1 | 2) => Ok(default),
+        ChannelRequest::StereoMix => anyhow::bail!(
+            "no one- or two-channel cpal output config (the default has {} channels)",
+            default.channels()
+        ),
     }
 }
 
@@ -227,12 +282,7 @@ fn preferred_44100(
         .filter(|range| is_supported_sample_format(range.sample_format()))
         .filter(|range| request.accepts(range.channels()))
         .filter_map(|range| range.try_with_sample_rate(AUDIO_SAMPLE_RATE as u32))
-        .min_by_key(|config| {
-            (
-                sample_format_rank(config.sample_format()),
-                config.channels(),
-            )
-        })
+        .min_by_key(|config| request.preference_key(config))
 }
 
 /// Rank of a sample format `build_stream` can drive, best first; `None` for a
@@ -450,33 +500,33 @@ struct SampleFeeder {
     rx: Receiver<Vec<f32>>,
     current: Vec<f32>,
     offset: usize,
-    /// Interleaved samples per frame: 1 for mono, 2 for stereo.
-    frame_len: usize,
+    /// What the queue carries: the one source of truth for the frame length.
+    input: InputMode,
     /// Input samples per output sample; `None` when the device runs at 44.1 kHz.
     step: Option<f64>,
     /// Fractional position between `pending[0]` and `pending[1]`.
     pos: f64,
     /// Lookahead buffer used only when resampling.
-    pending: VecDeque<[f32; 2]>,
+    pending: VecDeque<StereoFrame>,
 }
 
 impl SampleFeeder {
     fn new(rx: Receiver<Vec<f32>>, device_rate: u32) -> Self {
-        Self::with_frame_len(rx, device_rate, 1)
+        Self::with_input(rx, device_rate, InputMode::Mono)
     }
 
     fn stereo(rx: Receiver<Vec<f32>>, device_rate: u32) -> Self {
-        Self::with_frame_len(rx, device_rate, 2)
+        Self::with_input(rx, device_rate, InputMode::Stereo)
     }
 
-    fn with_frame_len(rx: Receiver<Vec<f32>>, device_rate: u32, frame_len: usize) -> Self {
+    fn with_input(rx: Receiver<Vec<f32>>, device_rate: u32, input: InputMode) -> Self {
         let step = (device_rate != AUDIO_SAMPLE_RATE as u32)
             .then(|| AUDIO_SAMPLE_RATE as f64 / device_rate as f64);
         Self {
             rx,
             current: Vec::new(),
             offset: 0,
-            frame_len,
+            input,
             step,
             pos: 0.0,
             pending: VecDeque::new(),
@@ -484,7 +534,7 @@ impl SampleFeeder {
     }
 
     fn is_stereo(&self) -> bool {
-        self.frame_len == 2
+        self.input.is_stereo()
     }
 
     /// Next mono sample (the left component of the next frame).
@@ -494,7 +544,7 @@ impl SampleFeeder {
     }
 
     /// Next frame as `[left, right]`; a mono stream repeats its sample.
-    fn next_frame(&mut self) -> [f32; 2] {
+    fn next_frame(&mut self) -> StereoFrame {
         if self.step.is_some() {
             self.next_resampled()
         } else {
@@ -504,10 +554,10 @@ impl SampleFeeder {
 
     /// Next input frame, or `None` while the device callback outruns the
     /// emulation thread (the caller fills silence).
-    fn next_raw_frame(&mut self) -> Option<[f32; 2]> {
+    fn next_raw_frame(&mut self) -> Option<StereoFrame> {
         loop {
             if self.offset < self.current.len() {
-                if self.frame_len == 2 && self.offset + 1 < self.current.len() {
+                if self.input.frame_len() == 2 && self.offset + 1 < self.current.len() {
                     let frame = [self.current[self.offset], self.current[self.offset + 1]];
                     self.offset += 2;
                     return Some(frame);
@@ -528,7 +578,7 @@ impl SampleFeeder {
         }
     }
 
-    fn next_resampled(&mut self) -> [f32; 2] {
+    fn next_resampled(&mut self) -> StereoFrame {
         while self.pending.len() < 2 {
             match self.next_raw_frame() {
                 Some(frame) => self.pending.push_back(frame),
@@ -924,6 +974,32 @@ mod tests {
     fn a_stereo_request_finds_no_config_among_mono_ranges() {
         let ranges = [range(1, SampleFormat::F32), range(1, SampleFormat::I16)];
         assert_eq!(preferred_44100(&ranges, ChannelRequest::Stereo), None);
+    }
+
+    #[test]
+    fn a_stereo_mix_request_prefers_two_channels_over_a_one_channel_fold_down() {
+        let ranges = [range(1, SampleFormat::F32), range(2, SampleFormat::I16)];
+        let chosen =
+            preferred_44100(&ranges, ChannelRequest::StereoMix).expect("44100 is supported");
+        assert_eq!(
+            chosen.channels(),
+            2,
+            "the real stereo pair wins over the mono fold-down, even at a worse format"
+        );
+    }
+
+    #[test]
+    fn a_stereo_mix_request_accepts_a_one_channel_device() {
+        let ranges = [range(1, SampleFormat::F32)];
+        let chosen =
+            preferred_44100(&ranges, ChannelRequest::StereoMix).expect("one channel can fold down");
+        assert_eq!(chosen.channels(), 1);
+    }
+
+    #[test]
+    fn a_stereo_mix_request_rejects_more_than_two_channels() {
+        let ranges = [range(6, SampleFormat::F32)];
+        assert_eq!(preferred_44100(&ranges, ChannelRequest::StereoMix), None);
     }
 
     #[test]
