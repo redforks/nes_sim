@@ -77,7 +77,10 @@ pub(super) struct ChannelLevels {
     pub(super) pulse1: u8,
     pub(super) pulse2: u8,
     pub(super) triangle: u8,
+    /// Noise level for the left side (the mono generator).
     pub(super) noise: u8,
+    /// Noise level for the right side (the decorrelated stereo generator).
+    pub(super) noise_right: u8,
     pub(super) dmc: u8,
     pub(super) expansion_pulse1: u8,
     pub(super) expansion_pulse2: u8,
@@ -144,7 +147,7 @@ impl StereoMixer {
                 + levels.expansion_pulse1 as f32 * pans.expansion_pulse1.right
                 + levels.expansion_pulse2 as f32 * pans.expansion_pulse2.right,
             levels.triangle as f32 * pans.triangle.right / 8227.0
-                + levels.noise as f32 * pans.noise.right / 12241.0
+                + levels.noise_right as f32 * pans.noise.right / 12241.0
                 + levels.dmc as f32 * pans.dmc.right / 22638.0
                 + levels.expansion_pcm as f32 * pans.expansion_pcm.right / 22638.0,
         );
@@ -379,6 +382,7 @@ mod tests {
             pulse2: 0,
             triangle: 0,
             noise: 0,
+            noise_right: 0,
             dmc: 0,
             expansion_pulse1: 0,
             expansion_pulse2: 0,
@@ -458,10 +462,6 @@ mod tests {
                 ..silent()
             },
             ChannelLevels {
-                noise: 15,
-                ..silent()
-            },
-            ChannelLevels {
                 expansion_pcm: 255,
                 ..silent()
             },
@@ -469,6 +469,16 @@ mod tests {
             let (left, right) = pan_of(source, &CHANNEL_PANS);
             assert_eq!(left.to_bits(), right.to_bits(), "{source:?} is centered");
         }
+        // Noise is the exception: its two generators are decorrelated, but
+        // each side still receives its own generator at unity.
+        let noise = ChannelLevels {
+            noise: 15,
+            noise_right: 3,
+            ..silent()
+        };
+        let (left, right) = pan_of(noise, &CHANNEL_PANS);
+        assert_eq!(left.to_bits(), mix(0, 0, 15, 0, 0).to_bits());
+        assert_eq!(right.to_bits(), mix(0, 0, 3, 0, 0).to_bits());
         // And the centered triangle/DMC sides equal the mono sample.
         let triangle = ChannelLevels {
             triangle: 9,
@@ -498,6 +508,7 @@ mod tests {
                                 pulse2: pulse,
                                 triangle,
                                 noise,
+                                noise_right: noise,
                                 dmc,
                                 expansion_pulse1: pulse,
                                 expansion_pulse2: pulse,
@@ -530,6 +541,7 @@ mod tests {
             pulse2: 15,
             triangle: 15,
             noise: 15,
+            noise_right: 15,
             dmc: 127,
             expansion_pulse1: 15,
             expansion_pulse2: 15,
