@@ -968,6 +968,39 @@ impl GuiAudio {
     }
 }
 
+/// End a Rewind Mode session: unmute the sink, discard the abandoned
+/// future's queued audio and re-arm the frame pacer, exactly once.
+///
+/// The temporary rewind mute is the session marker, so a second call (the
+/// same pass, a later pass, or a boundary that already cleaned up) is a
+/// no-op: commit, cancel, config pause and machine boundaries can all call
+/// this without double-discarding or double-rearming.
+fn end_rewind_session(load: &mut LoadState, audio: &mut GuiAudio, pacer: &mut FramePacer) -> bool {
+    load.release_rewind_hold();
+    if !audio.rewind_muted() {
+        return false;
+    }
+    audio.set_rewind_muted(false);
+    audio.discard();
+    *pacer = FramePacer::new(Instant::now());
+    true
+}
+
+/// Leave Rewind Mode when a config window opens: cancel back to the newest
+/// entry (the buffer is kept), or drop the buffer if the restore fails, then
+/// end the session so no mute, queued audio or stale cursor survives the
+/// pause.
+fn leave_rewind_for_config(
+    load: &mut LoadState,
+    audio: &mut GuiAudio,
+    pacer: &mut FramePacer,
+) -> bool {
+    if load.rewind_active() && !load.cancel_rewind() {
+        load.clear_rewind();
+    }
+    end_rewind_session(load, audio, pacer)
+}
+
 /// Samples per stack chunk when gain-scaling one frame, so playback never
 /// allocates on the audio path.
 const GAIN_CHUNK: usize = 256;
@@ -1628,10 +1661,7 @@ impl NesGuiApp {
     /// future's queued audio, re-arm pacing so the pause is not replayed as a
     /// catch-up burst, and make the physical pad authoritative again.
     fn finish_rewind(&mut self) {
-        self.load.release_rewind_hold();
-        self.audio.set_rewind_muted(false);
-        self.audio.discard();
-        self.pacer = FramePacer::new(Instant::now());
+        end_rewind_session(&mut self.load, &mut self.audio, &mut self.pacer);
         self.load.forward_pad_edges(all_pad_releases());
         if let Some(gamepads) = &mut self.gamepads {
             gamepads.forget_held();
@@ -1669,10 +1699,8 @@ impl NesGuiApp {
     fn set_rewind_enabled(&mut self, enabled: bool) {
         self.rewind_config.set_enabled(enabled);
         if !enabled {
-            if self.load.rewind_active() {
-                self.finish_rewind();
-            }
             self.load.clear_rewind();
+            self.finish_rewind();
         }
     }
 
@@ -2808,6 +2836,9 @@ impl App for NesGuiApp {
         // will deliver them while the window swallows input. Feed them through
         // the resolver first so a Turbo count drops before its latch clears.
         if !config_was_open && self.config.is_open() {
+            // A config window pauses the machine: Rewind Mode never survives
+            // that pause, so cancel it and end its mute/pacing session now.
+            leave_rewind_for_config(&mut self.load, &mut self.audio, &mut self.pacer);
             let mut immediate = Vec::new();
             let releases = self.held_keys.release_all(&self.input);
             self.feed_edges(releases, &mut immediate);
@@ -4749,6 +4780,145 @@ mod tests {
         state = state.with_load_input(chosen("other.nes", Ok(test_ines())), test_texture);
 
         assert_eq!(buffered_entries(&state), 0, "history never spans machines");
+    }
+
+    #[test]
+    fn a_frame_loop_soft_reset_clears_rewind_and_leaves_the_mode() {
+        let mut state = running_state();
+        run_frames(&mut state, 24);
+        assert!(state.enter_rewind());
+
+        state.record_frame_result(ExecuteResult::ShouldReset);
+
+        assert!(!state.rewind_active());
+        assert_eq!(buffered_entries(&state), 0);
+        assert_eq!(state.rewind_preview_frame(), None);
+        assert!(!state.enter_rewind(), "no old entry can be restored");
+    }
+
+    #[test]
+    fn a_reset_during_rewind_mode_forgets_every_entry() {
+        for kind in [ResetKind::Hard, ResetKind::Soft] {
+            let mut state = running_state();
+            run_frames(&mut state, 24);
+            assert!(state.enter_rewind());
+
+            state.apply_reset(kind);
+
+            assert!(!state.rewind_active(), "{kind:?} reset ends the mode");
+            assert_eq!(buffered_entries(&state), 0, "{kind:?} reset clears");
+            assert_eq!(state.rewind_preview_frame(), None);
+            assert!(!state.enter_rewind(), "{kind:?}: nothing to restore");
+        }
+    }
+
+    #[test]
+    fn a_rom_load_during_rewind_mode_replaces_the_machine_and_the_mode() {
+        let mut state = running_state();
+        run_frames(&mut state, 24);
+        assert!(state.enter_rewind());
+
+        state = state.with_load_input(chosen("other.nes", Ok(test_ines())), test_texture);
+
+        assert!(!state.rewind_active(), "the old mode does not survive");
+        assert_eq!(buffered_entries(&state), 0, "history never spans machines");
+        assert_eq!(state.rewind_preview_frame(), None);
+        assert!(!state.enter_rewind(), "no entry from the old machine");
+    }
+
+    #[test]
+    fn commit_and_cancel_each_end_the_rewind_session_once() {
+        for commit in [true, false] {
+            let mut state = running_state();
+            run_frames(&mut state, 120);
+            assert!(state.enter_rewind());
+            assert!(state.step_rewind());
+
+            let (output, sink) = audio_output();
+            let mut audio = GuiAudio::new();
+            audio.ensure_open(|| Ok(output));
+            audio.set_rewind_muted(true);
+            let mut pacer = FramePacer::new(Instant::now() - Duration::from_secs(1));
+
+            let restored = if commit {
+                state.commit_rewind()
+            } else {
+                state.cancel_rewind()
+            };
+            assert!(restored);
+            assert!(end_rewind_session(&mut state, &mut audio, &mut pacer));
+            assert!(
+                !end_rewind_session(&mut state, &mut audio, &mut pacer),
+                "a second call must not discard or re-arm again"
+            );
+
+            assert_eq!(sink.discarded.get(), 1, "queued audio dropped once");
+            assert!(!audio.rewind_muted());
+            assert_eq!(
+                pacer.steps(Instant::now()),
+                1,
+                "the pacer is re-armed: no catch-up burst"
+            );
+        }
+    }
+
+    #[test]
+    fn opening_a_config_window_cancels_rewind_and_leaves_no_mode_state() {
+        let mut state = running_state();
+        run_frames(&mut state, 120);
+        assert!(state.enter_rewind());
+        assert!(state.step_rewind());
+        assert_eq!(state.rewind_preview_frame(), Some(60));
+
+        let (output, sink) = audio_output();
+        let mut audio = GuiAudio::new();
+        audio.ensure_open(|| Ok(output));
+        audio.set_rewind_muted(true);
+        let mut pacer = FramePacer::new(Instant::now() - Duration::from_secs(1));
+
+        assert!(leave_rewind_for_config(&mut state, &mut audio, &mut pacer));
+
+        assert!(!state.rewind_active(), "the mode does not survive");
+        assert_eq!(state.rewind_preview_frame(), None);
+        assert_eq!(emulated_frame(&state), 120, "cancel restores newest");
+        assert_eq!(buffered_entries(&state), 10, "cancel keeps the buffer");
+        assert!(!audio.rewind_muted());
+        assert_eq!(sink.discarded.get(), 1);
+        assert_eq!(pacer.steps(Instant::now()), 1, "pacing restarts");
+
+        assert!(
+            !leave_rewind_for_config(&mut state, &mut audio, &mut pacer),
+            "closing the window has nothing left to clean up"
+        );
+        assert_eq!(sink.discarded.get(), 1);
+    }
+
+    #[test]
+    fn the_config_pause_keeps_the_machine_runnable_after_it_closes() {
+        let mut state = running_state();
+        run_frames(&mut state, 120);
+        assert!(state.enter_rewind());
+        assert!(state.step_rewind());
+
+        let (output, _sink) = audio_output();
+        let mut audio = GuiAudio::new();
+        audio.ensure_open(|| Ok(output));
+        audio.set_rewind_muted(true);
+        let mut pacer = FramePacer::new(Instant::now());
+        leave_rewind_for_config(&mut state, &mut audio, &mut pacer);
+
+        // Closing the window re-arms the pacer and the machine steps again
+        // from the restored newest frame, with no rewind state involved.
+        let pacer = FramePacer::new(Instant::now());
+        run_frames(&mut state, 12);
+
+        assert_eq!(emulated_frame(&state), 132, "emulation resumes");
+        assert!(!state.rewind_active());
+        assert_eq!(
+            pacer.time_until_next(Instant::now()),
+            Duration::ZERO,
+            "a fresh pacer is immediately due"
+        );
     }
 
     #[test]
