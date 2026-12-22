@@ -587,6 +587,32 @@ impl LoadState {
         true
     }
 
+    /// Advance a held Y press at `now`: one entry per
+    /// [`rewind::HOLD_REPEAT`], clamped at the oldest. Returns whether a
+    /// preview exists.
+    fn hold_rewind(&mut self, now: Instant) -> bool {
+        let Self::Running { rewind, .. } = self else {
+            return false;
+        };
+        if rewind.hold_step(now).is_none() {
+            return false;
+        }
+        self.show_rewind_preview();
+        true
+    }
+
+    /// End a held Y press, so the next hold starts a fresh repeat timer.
+    fn release_rewind_hold(&mut self) {
+        if let Self::Running { rewind, .. } = self {
+            rewind.release_hold();
+        }
+    }
+
+    /// Whether the preview cursor sits on the oldest entry.
+    fn rewind_at_oldest(&self) -> bool {
+        matches!(self, Self::Running { rewind, .. } if rewind.is_at_oldest())
+    }
+
     /// Show the cursor entry's stored frame in the frame texture.
     fn show_rewind_preview(&mut self) {
         let Self::Running {
@@ -622,10 +648,15 @@ impl LoadState {
     /// A/B hints. `None` outside the mode or before a preview exists.
     fn rewind_overlay_text(&self) -> Option<String> {
         let seconds = self.rewind_offset_seconds()?;
+        let offset = if self.rewind_at_oldest() {
+            t!("rewind.offset_at_oldest", seconds = seconds)
+        } else {
+            t!("rewind.offset", seconds = seconds)
+        };
         Some(
             t!(
                 "rewind.overlay",
-                offset = t!("rewind.offset", seconds = seconds),
+                offset = offset,
                 resume = t!("rewind.resume"),
                 cancel = t!("rewind.cancel")
             )
@@ -1504,6 +1535,7 @@ impl NesGuiApp {
         immediate.extend(self.turbo.clear_all());
         self.load.forward_pad_edges(immediate);
         self.load.forward_pad_edges(all_pad_releases());
+        self.load.release_rewind_hold();
         self.audio.set_rewind_muted(true);
     }
 
@@ -1511,6 +1543,7 @@ impl NesGuiApp {
     /// future's queued audio, re-arm pacing so the pause is not replayed as a
     /// catch-up burst, and make the physical pad authoritative again.
     fn finish_rewind(&mut self) {
+        self.load.release_rewind_hold();
         self.audio.set_rewind_muted(false);
         self.audio.discard();
         self.pacer = FramePacer::new(Instant::now());
@@ -2474,6 +2507,7 @@ impl App for NesGuiApp {
         let mut pad_edges = Vec::new();
         let mut turbo_edges = Vec::new();
         let mut pad_rewind = Vec::new();
+        let mut pad_rewind_held = Vec::new();
         if (self.config.is_open() || matches!(self.load, LoadState::Running { .. }))
             && let Some(gamepads) = &mut self.gamepads
         {
@@ -2481,6 +2515,7 @@ impl App for NesGuiApp {
             pad_edges = poll.edges;
             turbo_edges = poll.turbo;
             pad_rewind = poll.rewind;
+            pad_rewind_held = poll.rewind_held;
             if capturing_pad
                 && let Some(CaptureRequest::Input(Capture { target, .. })) = self.config.capture
                 && let Some(button) = captured_pad_button(target, poll.presses)
@@ -2539,6 +2574,11 @@ impl App for NesGuiApp {
                 .into_iter()
                 .find(|press| press.port == PadPort::A)
                 .map(|press| press.command);
+            // Only Controller 1's pad drives Rewind Mode, and only Y repeats
+            // while held: A and B are one-shot commands.
+            let rewind_held = pad_rewind_held
+                .iter()
+                .any(|press| press.port == PadPort::A && press.command == RewindCommand::Rewind);
             let mut handled = was_rewinding;
             if was_rewinding {
                 match command {
@@ -2552,6 +2592,14 @@ impl App for NesGuiApp {
                         self.finish_rewind();
                     }
                     _ => {}
+                }
+                // Holding Y keeps scrubbing; release stops at once.
+                if self.load.rewind_active() {
+                    if rewind_held {
+                        self.load.hold_rewind(Instant::now());
+                    } else {
+                        self.load.release_rewind_hold();
+                    }
                 }
             } else if command == Some(RewindCommand::Rewind) && self.load.enter_rewind() {
                 self.begin_rewind();
@@ -4354,6 +4402,59 @@ mod tests {
         state = state.with_load_input(chosen("other.nes", Ok(test_ines())), test_texture);
 
         assert_eq!(buffered_entries(&state), 0, "history never spans machines");
+    }
+
+    #[test]
+    fn holding_y_scrubs_on_the_repeat_clock_and_release_stops() {
+        let mut state = running_state();
+        run_frames(&mut state, 120); // entries at frames 12..120
+        assert!(state.enter_rewind());
+        let start = Instant::now();
+
+        assert!(state.step_rewind(), "the tap steps one second");
+        assert_eq!(state.rewind_preview_frame(), Some(60));
+
+        assert!(state.hold_rewind(start), "arming keeps the preview");
+        assert_eq!(state.rewind_preview_frame(), Some(60), "no step yet");
+        assert!(state.hold_rewind(start + Duration::from_millis(49)));
+        assert_eq!(state.rewind_preview_frame(), Some(60), "not due");
+        assert!(state.hold_rewind(start + Duration::from_millis(50)));
+        assert_eq!(state.rewind_preview_frame(), Some(48), "4x: one entry");
+        assert!(state.hold_rewind(start + Duration::from_millis(100)));
+        assert_eq!(state.rewind_preview_frame(), Some(36));
+
+        state.release_rewind_hold();
+        assert!(state.hold_rewind(start + Duration::from_millis(500)));
+        assert_eq!(
+            state.rewind_preview_frame(),
+            Some(36),
+            "release stops immediately; a new hold re-arms"
+        );
+        assert!(state.hold_rewind(start + Duration::from_millis(550)));
+        assert_eq!(state.rewind_preview_frame(), Some(24));
+    }
+
+    #[test]
+    fn the_hold_clamps_at_the_oldest_entry_and_the_overlay_shows_the_maximum() {
+        let mut state = running_state();
+        run_frames(&mut state, 120);
+        assert!(state.enter_rewind());
+        let start = Instant::now();
+        state.step_rewind();
+
+        for millis in (0..=1000).step_by(50) {
+            state.hold_rewind(start + Duration::from_millis(millis));
+        }
+
+        assert_eq!(state.rewind_preview_frame(), Some(12), "the oldest entry");
+        assert_eq!(
+            state.rewind_overlay_text().as_deref(),
+            Some("Rewind 1s (oldest)   A Resume   B Cancel")
+        );
+        // Further rewind input is a no-op, never a wrap.
+        state.hold_rewind(start + Duration::from_secs(60));
+        assert_eq!(state.rewind_preview_frame(), Some(12));
+        assert!(state.commit_rewind(), "the clamped entry commits");
     }
 
     #[test]
