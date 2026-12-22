@@ -1,3 +1,5 @@
+use super::pan::ChannelPans;
+
 const CPU_CLOCK_HZ: u32 = 1_789_773;
 
 /// Sampled nonlinear-mix curves: the per-entry scalar expressions below are
@@ -64,6 +66,90 @@ pub(super) struct Mixer {
     sample_rate: u32,
     dc_last_input: f32,
     dc_last_output: f32,
+}
+
+/// One channel level set as the mixer consumes it: the raw per-channel
+/// outputs (0-15 for pulse/triangle/noise, 0-127 for DMC, plus the MMC5
+/// expansion levels). Shared by the mono and stereo paths so both always
+/// read the same channel values.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ChannelLevels {
+    pub(super) pulse1: u8,
+    pub(super) pulse2: u8,
+    pub(super) triangle: u8,
+    pub(super) noise: u8,
+    pub(super) dmc: u8,
+    pub(super) expansion_pulse1: u8,
+    pub(super) expansion_pulse2: u8,
+    pub(super) expansion_pcm: u8,
+}
+
+/// One DC-blocking high-pass stage with the mono path's coefficient and
+/// output clamp. The Stereo APU Mix owns one per side; their state is host
+/// presentation state and is deliberately excluded from save states.
+#[derive(Debug, Default, Clone, Copy)]
+struct DcBlocker {
+    last_input: f32,
+    last_output: f32,
+}
+
+impl DcBlocker {
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        dc_block(input, &mut self.last_input, &mut self.last_output)
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// The Stereo APU Mix's own output stage: two independent DC blockers (and
+/// therefore two independent clamps), one per side.
+#[derive(Debug, Default)]
+pub(super) struct StereoMixer {
+    left: DcBlocker,
+    right: DcBlocker,
+}
+
+impl StereoMixer {
+    /// Drop both sides' filter memory. Called when the setting toggles, on
+    /// hard reset, and on save-state restore (the state is not saved).
+    pub(super) fn reset(&mut self) {
+        self.left.reset();
+        self.right.reset();
+    }
+
+    /// Mix one sample into an interleaved L/R pair (`(left, right)`).
+    ///
+    /// Pan weights scale each channel's raw level before the nonlinear
+    /// curves, and each curve runs once per side. With every weight at
+    /// unity the weighted sums are bit-identical to the mono path's integer
+    /// sums, so the pair reproduces the mono sample exactly.
+    #[inline]
+    pub(super) fn mix_sample(&mut self, levels: ChannelLevels, pans: &ChannelPans) -> (f32, f32) {
+        let left = mix_weighted(
+            levels.pulse1 as f32 * pans.pulse1.left
+                + levels.pulse2 as f32 * pans.pulse2.left
+                + levels.expansion_pulse1 as f32 * pans.expansion_pulse1.left
+                + levels.expansion_pulse2 as f32 * pans.expansion_pulse2.left,
+            levels.triangle as f32 * pans.triangle.left / 8227.0
+                + levels.noise as f32 * pans.noise.left / 12241.0
+                + levels.dmc as f32 * pans.dmc.left / 22638.0
+                + levels.expansion_pcm as f32 * pans.expansion_pcm.left / 22638.0,
+        );
+        let right = mix_weighted(
+            levels.pulse1 as f32 * pans.pulse1.right
+                + levels.pulse2 as f32 * pans.pulse2.right
+                + levels.expansion_pulse1 as f32 * pans.expansion_pulse1.right
+                + levels.expansion_pulse2 as f32 * pans.expansion_pulse2.right,
+            levels.triangle as f32 * pans.triangle.right / 8227.0
+                + levels.noise as f32 * pans.noise.right / 12241.0
+                + levels.dmc as f32 * pans.dmc.right / 22638.0
+                + levels.expansion_pcm as f32 * pans.expansion_pcm.right / 22638.0,
+        );
+        (self.left.process(left), self.right.process(right))
+    }
 }
 
 /// Full [`Mixer`] state for save-states (ticket #184): the resample
@@ -137,11 +223,38 @@ impl Mixer {
         expansion_pcm: u8,
     ) -> f32 {
         let input = mix(pulse, triangle, noise, dmc, expansion_pcm);
-        let output = input - self.dc_last_input + (0.995 * self.dc_last_output);
-        self.dc_last_input = input;
-        self.dc_last_output = output;
-        output.clamp(-1.0, 1.0)
+        dc_block(input, &mut self.dc_last_input, &mut self.dc_last_output)
     }
+}
+
+/// One DC-blocking high-pass step, shared by the mono and stereo paths so
+/// their coefficients can never drift apart. The caller owns the filter
+/// memory; the output is clamped to the device range.
+#[inline]
+fn dc_block(input: f32, last_input: &mut f32, last_output: &mut f32) -> f32 {
+    let output = input - *last_input + (0.995 * *last_output);
+    *last_input = input;
+    *last_output = output;
+    output.clamp(-1.0, 1.0)
+}
+
+/// Weighted counterpart of [`mix`] for the stereo sides: the same two
+/// nonlinear curves, evaluated from `f32` raw sums so fractional pan gains
+/// can feed them. At integer inputs the scalar expressions are bit-identical
+/// to the table entries (pinned by `mix_tables_match_formula`).
+#[inline]
+fn mix_weighted(pulse: f32, tnd_input: f32) -> f32 {
+    let pulse_mix = if pulse == 0.0 {
+        0.0
+    } else {
+        95.88 / ((8128.0 / pulse) + 100.0)
+    };
+    let tnd_mix = if tnd_input == 0.0 {
+        0.0
+    } else {
+        159.79 / ((1.0 / tnd_input) + 100.0)
+    };
+    pulse_mix + tnd_mix
 }
 
 fn mix(pulse: u16, triangle: u8, noise: u8, dmc: u8, expansion_pcm: u8) -> f32 {
