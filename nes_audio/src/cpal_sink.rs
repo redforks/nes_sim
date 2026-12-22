@@ -72,13 +72,16 @@ pub struct CpalAudioSink {
     /// Dropping the stream stops playback; the field only keeps it alive.
     _stream: Stream,
     tx: SyncSender<Vec<f32>>,
+    /// Whether the queue carries mono samples or interleaved left/right
+    /// frames, decided when the stream is opened.
+    input: InputMode,
     /// The playback settings shared with the audio callback.
     controls: PlaybackControls,
 }
 
 impl CpalAudioSink {
     pub fn open() -> Result<Self> {
-        Self::open_request(ChannelRequest::MonoPreferred)
+        Self::open_request(ChannelRequest::MonoPreferred, InputMode::Mono)
     }
 
     /// Open a stream that can carry the Stereo Widener's left/right pair: a
@@ -86,10 +89,17 @@ impl CpalAudioSink {
     /// two-channel default. A device with no two-channel config fails instead
     /// of silently playing mono.
     pub fn open_stereo() -> Result<Self> {
-        Self::open_request(ChannelRequest::Stereo)
+        Self::open_request(ChannelRequest::Stereo, InputMode::Mono)
     }
 
-    fn open_request(request: ChannelRequest) -> Result<Self> {
+    /// Open the Stereo APU Mix path: the same two-channel device request as
+    /// [`Self::open_stereo`], but the queue carries interleaved left/right
+    /// frames and the widener is bypassed.
+    pub fn open_stereo_mix() -> Result<Self> {
+        Self::open_request(ChannelRequest::Stereo, InputMode::Stereo)
+    }
+
+    fn open_request(request: ChannelRequest, input: InputMode) -> Result<Self> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -97,13 +107,14 @@ impl CpalAudioSink {
         let config = choose_output_config(&device, request)?;
         let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
         let controls = PlaybackControls::new();
-        let stream = build_stream(&device, &config, rx, controls.clone())?;
+        let stream = build_stream(&device, &config, rx, input, controls.clone())?;
         stream
             .play()
             .context("failed to start cpal output stream")?;
         Ok(Self {
             _stream: stream,
             tx,
+            input,
             controls,
         })
     }
@@ -114,7 +125,27 @@ impl LiveAudio for CpalAudioSink {
         // A full queue means the device is behind: drop this chunk on queue
         // pressure. A disconnected receiver means the stream is gone; there
         // is nothing left to feed.
-        let _ = self.tx.try_send(chunk.to_vec());
+        let payload = match self.input {
+            InputMode::Mono => chunk.to_vec(),
+            // A mono push into a stereo-input stream duplicates each sample,
+            // so the feeder still sees whole pairs.
+            InputMode::Stereo => chunk.iter().flat_map(|&sample| [sample, sample]).collect(),
+        };
+        let _ = self.tx.try_send(payload);
+    }
+
+    fn push_stereo(&mut self, chunk: &[f32]) {
+        let payload = match self.input {
+            InputMode::Stereo => chunk.to_vec(),
+            // A stereo push into a mono stream folds each pair down.
+            InputMode::Mono => chunk
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| (pair[0] + pair[1]) * 0.5)
+                .collect(),
+        };
+        let _ = self.tx.try_send(payload);
     }
 
     fn set_muted(&mut self, muted: bool) {
@@ -124,6 +155,15 @@ impl LiveAudio for CpalAudioSink {
     fn set_stereo_width(&mut self, width: f32) {
         self.controls.set_stereo_width(width);
     }
+}
+
+/// What the sink's sample queue carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputMode {
+    /// One f32 per frame; the widener may expand it at the device.
+    Mono,
+    /// Interleaved left/right pairs from the Stereo APU Mix.
+    Stereo,
 }
 
 /// What the opener needs from the device's channel count.
@@ -221,6 +261,7 @@ fn build_stream(
     device: &Device,
     config: &SupportedStreamConfig,
     rx: Receiver<Vec<f32>>,
+    input: InputMode,
     controls: PlaybackControls,
 ) -> Result<Stream> {
     let stream_config = config.config();
@@ -229,7 +270,14 @@ fn build_stream(
     // once instead of ten times.
     macro_rules! build {
         ($sample:ty) => {
-            build_typed_stream::<$sample>(device, stream_config, rx, error_callback, controls)
+            build_typed_stream::<$sample>(
+                device,
+                stream_config,
+                rx,
+                input,
+                error_callback,
+                controls,
+            )
         };
     }
     match config.sample_format() {
@@ -259,6 +307,7 @@ fn build_typed_stream<T>(
     device: &Device,
     config: StreamConfig,
     rx: Receiver<Vec<f32>>,
+    input: InputMode,
     error_callback: impl FnMut(cpal::Error) + Send + 'static,
     controls: PlaybackControls,
 ) -> Result<Stream>
@@ -266,7 +315,10 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
-    let mut feeder = SampleFeeder::new(rx, config.sample_rate);
+    let mut feeder = match input {
+        InputMode::Mono => SampleFeeder::new(rx, config.sample_rate),
+        InputMode::Stereo => SampleFeeder::stereo(rx, config.sample_rate),
+    };
     // The delay length and high-pass coefficient depend on the device rate,
     // after resampling; allocate the delay line here, never in the callback.
     let mut state = PlaybackState {
@@ -288,13 +340,16 @@ where
         .context("failed to build cpal output stream")
 }
 
-/// Fill interleaved `data` from the mono feeder, widening into the first
-/// channel pair and converting to the device sample format.
+/// Fill interleaved `data` from the feeder, widening mono into the first
+/// channel pair or placing an already-interleaved stereo pair, then convert
+/// to the device sample format.
 ///
-/// One channel bypasses the widener and carries the clamped mono sample. Two
-/// or more channels carry the widened left/right pair; any channel past the
-/// pair is silent. Muted frames still pull the feeder and advance the widener
-/// state, but every channel is written as zero.
+/// One channel carries the mono sample, or the stereo fold-down
+/// `(L+R)/2`. Two or more channels carry the left/right pair; any channel
+/// past the pair is silent. A stereo feeder bypasses the widener (the Stereo
+/// APU Mix has already placed the channels). Muted frames still pull the
+/// feeder and advance the widener state, but every channel is written as
+/// zero.
 fn fill_output<T>(
     data: &mut [T],
     channels: usize,
@@ -304,23 +359,28 @@ fn fill_output<T>(
     T: Sample + FromSample<f32>,
 {
     for frame in data.chunks_mut(channels) {
-        let sample = feeder.next_sample();
-        // Always run the widener on a stereo-capable frame, even while muted:
-        // its delay line and high-pass state stay in step with the stream, so
-        // unmuting resumes instead of replaying a stale burst.
-        let (left, right) = if channels >= 2 {
+        let input = feeder.next_frame();
+        // Always run the widener on a stereo-capable mono frame, even while
+        // muted: its delay line and high-pass state stay in step with the
+        // stream, so unmuting resumes instead of replaying a stale burst.
+        let (left, right) = if feeder.is_stereo() {
+            (input[0].clamp(-1.0, 1.0), input[1].clamp(-1.0, 1.0))
+        } else if channels >= 2 {
+            let sample = input[0];
             let side = state.widener.next_side(sample);
             (
                 (sample + state.width * side).clamp(-1.0, 1.0),
                 (sample - state.width * side).clamp(-1.0, 1.0),
             )
         } else {
-            let mono = sample.clamp(-1.0, 1.0);
+            let mono = input[0].clamp(-1.0, 1.0);
             (mono, mono)
         };
         for (channel, slot) in frame.iter_mut().enumerate() {
             let value = if state.muted {
                 0.0
+            } else if channels == 1 {
+                (left + right) * 0.5
             } else if channel == 0 {
                 left
             } else if channel == 1 {
@@ -379,48 +439,82 @@ impl StereoWidener {
     }
 }
 
-/// Pulls mono f32 samples from the chunk channel, resampling when needed.
+/// Pulls f32 frames from the chunk channel, resampling when needed.
+///
+/// A frame is one sample for a mono stream or one interleaved left/right pair
+/// for the Stereo APU Mix. Both sides of a pair share one resampling position
+/// and step, so the pair stays aligned.
 struct SampleFeeder {
     rx: Receiver<Vec<f32>>,
     current: Vec<f32>,
     offset: usize,
+    /// Interleaved samples per frame: 1 for mono, 2 for stereo.
+    frame_len: usize,
     /// Input samples per output sample; `None` when the device runs at 44.1 kHz.
     step: Option<f64>,
     /// Fractional position between `pending[0]` and `pending[1]`.
     pos: f64,
     /// Lookahead buffer used only when resampling.
-    pending: VecDeque<f32>,
+    pending: VecDeque<[f32; 2]>,
 }
 
 impl SampleFeeder {
     fn new(rx: Receiver<Vec<f32>>, device_rate: u32) -> Self {
+        Self::with_frame_len(rx, device_rate, 1)
+    }
+
+    fn stereo(rx: Receiver<Vec<f32>>, device_rate: u32) -> Self {
+        Self::with_frame_len(rx, device_rate, 2)
+    }
+
+    fn with_frame_len(rx: Receiver<Vec<f32>>, device_rate: u32, frame_len: usize) -> Self {
         let step = (device_rate != AUDIO_SAMPLE_RATE as u32)
             .then(|| AUDIO_SAMPLE_RATE as f64 / device_rate as f64);
         Self {
             rx,
             current: Vec::new(),
             offset: 0,
+            frame_len,
             step,
             pos: 0.0,
             pending: VecDeque::new(),
         }
     }
 
+    fn is_stereo(&self) -> bool {
+        self.frame_len == 2
+    }
+
+    /// Next mono sample (the left component of the next frame).
+    #[cfg(test)]
     fn next_sample(&mut self) -> f32 {
+        self.next_frame()[0]
+    }
+
+    /// Next frame as `[left, right]`; a mono stream repeats its sample.
+    fn next_frame(&mut self) -> [f32; 2] {
         if self.step.is_some() {
             self.next_resampled()
         } else {
-            self.next_raw().unwrap_or(0.0)
+            self.next_raw_frame().unwrap_or([0.0; 2])
         }
     }
 
-    /// Next input sample, or `None` while the device callback outruns the
+    /// Next input frame, or `None` while the device callback outruns the
     /// emulation thread (the caller fills silence).
-    fn next_raw(&mut self) -> Option<f32> {
+    fn next_raw_frame(&mut self) -> Option<[f32; 2]> {
         loop {
-            if let Some(sample) = self.current.get(self.offset) {
+            if self.offset < self.current.len() {
+                if self.frame_len == 2 && self.offset + 1 < self.current.len() {
+                    let frame = [self.current[self.offset], self.current[self.offset + 1]];
+                    self.offset += 2;
+                    return Some(frame);
+                }
+                // Mono, or a dangling sample at the end of a stereo chunk:
+                // carry it on both sides so nothing is dropped.
+                let sample = self.current[self.offset];
                 self.offset += 1;
-                return Some(*sample);
+                return Some([sample, sample]);
             }
             match self.rx.try_recv() {
                 Ok(chunk) => {
@@ -432,27 +526,30 @@ impl SampleFeeder {
         }
     }
 
-    fn next_resampled(&mut self) -> f32 {
+    fn next_resampled(&mut self) -> [f32; 2] {
         while self.pending.len() < 2 {
-            match self.next_raw() {
-                Some(sample) => self.pending.push_back(sample),
+            match self.next_raw_frame() {
+                Some(frame) => self.pending.push_back(frame),
                 None => break,
             }
         }
         let Some(&a) = self.pending.front() else {
-            return 0.0;
+            return [0.0; 2];
         };
         let out = match self.pending.get(1) {
-            Some(&b) => a + (b - a) * self.pos as f32,
+            Some(&b) => [
+                a[0] + (b[0] - a[0]) * self.pos as f32,
+                a[1] + (b[1] - a[1]) * self.pos as f32,
+            ],
             // At an exact sample position the next sample has zero weight, so
             // the last buffered sample is still exact.
             None if self.pos == 0.0 => a,
             // Otherwise wait for the next sample; silence covers the gap.
-            None => return 0.0,
+            None => return [0.0; 2],
         };
         let step = match self.step {
             Some(step) => step,
-            None => return self.next_raw().unwrap_or(0.0),
+            None => return self.next_raw_frame().unwrap_or([0.0; 2]),
         };
         self.pos += step;
         while self.pos >= 1.0 {
@@ -465,6 +562,12 @@ impl SampleFeeder {
         }
         out
     }
+
+    /// Next raw mono sample (for tests that assert queue draining).
+    #[cfg(test)]
+    fn next_raw(&mut self) -> Option<f32> {
+        self.next_raw_frame().map(|frame| frame[0])
+    }
 }
 
 #[cfg(test)]
@@ -476,6 +579,12 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(4);
         tx.send(samples.to_vec()).unwrap();
         SampleFeeder::new(rx, device_rate)
+    }
+
+    fn stereo_feeder_with(samples: &[f32], device_rate: u32) -> SampleFeeder {
+        let (tx, rx) = mpsc::sync_channel(4);
+        tx.send(samples.to_vec()).unwrap();
+        SampleFeeder::stereo(rx, device_rate)
     }
 
     fn range(channels: u16, format: SampleFormat) -> SupportedStreamConfigRange {
@@ -516,6 +625,66 @@ mod tests {
         let mut feeder = feeder_with(&[0.0, 1.0, 2.0, 3.0], 22_050);
         let out: Vec<f32> = (0..2).map(|_| feeder.next_sample()).collect();
         assert_eq!(out, vec![0.0, 2.0]);
+    }
+
+    #[test]
+    fn stereo_frames_keep_their_pair_aligned_through_resampling() {
+        // 88.2 kHz output: half an input frame per output frame. Both sides
+        // interpolate at the same position, so the difference inside each
+        // pair stays constant (here 1.0) at every step.
+        let mut feeder = stereo_feeder_with(&[0.0, 1.0, 2.0, 3.0], 88_200);
+        let out: Vec<[f32; 2]> = (0..3).map(|_| feeder.next_frame()).collect();
+        assert_eq!(out, [[0.0, 1.0], [1.0, 2.0], [2.0, 3.0]]);
+    }
+
+    #[test]
+    fn a_one_channel_device_folds_a_stereo_pair_to_its_average() {
+        let mut feeder = stereo_feeder_with(&[0.5, -0.25], AUDIO_SAMPLE_RATE as u32);
+        let mut state = playback_state(1.0);
+        let mut out = [0.0f32; 1];
+        fill_output(&mut out, 1, &mut feeder, &mut state);
+        assert_eq!(out, [0.125]);
+    }
+
+    #[test]
+    fn a_stereo_device_gets_the_pair_on_its_first_two_channels() {
+        let mut feeder = stereo_feeder_with(&[0.25, -0.5, 0.75, -0.25], AUDIO_SAMPLE_RATE as u32);
+        let mut state = playback_state(1.0);
+        let mut out = [0.0f32; 12];
+        fill_output(&mut out, 6, &mut feeder, &mut state);
+        assert_eq!(
+            out,
+            [
+                0.25, -0.5, 0.0, 0.0, 0.0, 0.0, 0.75, -0.25, 0.0, 0.0, 0.0, 0.0
+            ]
+        );
+    }
+
+    #[test]
+    fn stereo_input_bypasses_the_widener() {
+        // With full width a mono feeder would spread these samples; the
+        // already-placed pair must pass through untouched (both in range).
+        let input = [0.5, 0.25, -0.5, -0.25, 0.5, 0.25];
+        let mut feeder = stereo_feeder_with(&input, AUDIO_SAMPLE_RATE as u32);
+        let mut state = playback_state(1.0);
+        let mut out = vec![0.0f32; input.len()];
+        fill_output(&mut out, 2, &mut feeder, &mut state);
+        assert_eq!(out.as_slice(), input.as_slice());
+    }
+
+    #[test]
+    fn muted_stereo_output_is_silence_but_still_drains_the_queue() {
+        let mut feeder = stereo_feeder_with(&[1.0, 2.0], AUDIO_SAMPLE_RATE as u32);
+        let mut state = playback_state(0.0);
+        state.muted = true;
+        let mut out = [0.0f32; 2];
+        fill_output(&mut out, 2, &mut feeder, &mut state);
+        assert_eq!(out, [0.0, 0.0]);
+        assert_eq!(
+            feeder.next_raw(),
+            None,
+            "muted playback consumed the frames"
+        );
     }
 
     fn widener() -> StereoWidener {
