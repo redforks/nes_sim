@@ -6,6 +6,7 @@ mod frame_sequencer;
 pub(crate) mod helper;
 mod mixer;
 mod noise;
+mod pan;
 mod pulse;
 pub(crate) mod registers;
 mod trace;
@@ -25,8 +26,9 @@ use crate::{SystemClock, nes::dmc_dma::DmcDmaType};
 use dmc::Dmc;
 use frame_sequencer::{FrameSequenceState, FrameSequencer};
 use helper::{DeadlineTimer, Divider, Envelope, LengthControl};
-use mixer::Mixer;
+use mixer::{ChannelLevels, Mixer, StereoMixer};
 use noise::Noise;
+use pan::CHANNEL_PANS;
 use pulse::Pulse;
 use triangle::Triangle;
 
@@ -66,6 +68,17 @@ pub struct Apu {
     /// now borrow each frame's buffer instead; see the drain contract on
     /// [`crate::NesMachine::process_frame`].
     audio_buffer: Vec<f32>,
+    /// Whether the Stereo APU Mix is enabled (host presentation state, off
+    /// by default and never serialized). Decides whether `tick` fills the
+    /// interleaved stereo buffer and whether `FrameOutput` carries it.
+    stereo_enabled: bool,
+    /// The stereo output stage: two DC blockers (one per side) with their
+    /// own clamps. Its state is excluded from save states.
+    stereo_mixer: StereoMixer,
+    /// Interleaved left/right samples for the current frame, paired with
+    /// `audio_buffer` (two entries per mono sample). Only filled while
+    /// `stereo_enabled`; cleared with the mono buffer at frame start.
+    audio_stereo_buffer: Vec<f32>,
     /// Latest expansion-audio levels, latched by `set_expansion_mix` ahead
     /// of `tick` so the mixer sees them without changing `tick`'s shape.
     expansion: ExpansionMix,
@@ -159,6 +172,9 @@ impl Apu {
         self.frame_sequencer
             .restore_frame_counter_state(&s.frame_counter);
         self.mixer.restore_mixer_state(&s.mixer);
+        // Stereo effect state is host presentation state, not part of the
+        // snapshot: drop the blockers so both sides restart deterministically.
+        self.stereo_mixer.reset();
         self.expansion = s.expansion;
         self.length_race_clobber = s.length_race_clobber;
         // Debug history never comes from a snapshot.
@@ -199,6 +215,9 @@ impl Apu {
             dmc: Dmc::default(),
             mixer: Mixer::new(Self::SAMPLE_RATE),
             audio_buffer: Vec::new(),
+            stereo_enabled: false,
+            stereo_mixer: StereoMixer::default(),
+            audio_stereo_buffer: Vec::new(),
             expansion: ExpansionMix::default(),
             frame_sequencer: FrameSequencer::default(),
             tick_count: 0,
@@ -253,6 +272,8 @@ impl Apu {
         self.dmc = Dmc::default();
         self.mixer = Mixer::new(Self::SAMPLE_RATE);
         self.audio_buffer.clear();
+        self.stereo_mixer.reset();
+        self.audio_stereo_buffer.clear();
         self.expansion = ExpansionMix::default();
         self.frame_sequencer = FrameSequencer::default();
         // Fresh power-up channels anchor their timer deadlines at epoch 0.
@@ -328,6 +349,22 @@ impl Apu {
                 expansion.pcm,
             );
             self.audio_buffer.push(sample);
+            // Stereo work is skipped entirely while the option is off.
+            if self.stereo_enabled {
+                let levels = ChannelLevels {
+                    pulse1: p1,
+                    pulse2: p2,
+                    triangle: t,
+                    noise: n,
+                    dmc: d,
+                    expansion_pulse1: expansion.pulse1,
+                    expansion_pulse2: expansion.pulse2,
+                    expansion_pcm: expansion.pcm,
+                };
+                let (left, right) = self.stereo_mixer.mix_sample(levels, &CHANNEL_PANS);
+                self.audio_stereo_buffer.push(left);
+                self.audio_stereo_buffer.push(right);
+            }
         }
         self.refresh_next_event();
     }
@@ -392,9 +429,36 @@ impl Apu {
         bytemuck::cast_slice(&self.audio_buffer)
     }
 
-    /// Drop buffered samples at the start of the next frame.
+    /// Drop buffered samples at the start of the next frame, mono and
+    /// stereo together so both buffers keep the one-frame drain contract.
     pub(super) fn clear_audio_buffer(&mut self) {
         self.audio_buffer.clear();
+        self.audio_stereo_buffer.clear();
+    }
+
+    /// Enable or disable the Stereo APU Mix. Host presentation state: not
+    /// persisted and not part of save states. Toggling resets the stereo
+    /// output stage so the new setting starts from clean filters.
+    pub fn set_stereo_mix(&mut self, enabled: bool) {
+        if self.stereo_enabled != enabled {
+            self.stereo_enabled = enabled;
+            self.stereo_mixer.reset();
+        }
+    }
+
+    /// Whether the Stereo APU Mix is enabled.
+    pub fn stereo_mix_enabled(&self) -> bool {
+        self.stereo_enabled
+    }
+
+    /// Interleaved left/right samples for the current frame, or `None`
+    /// while the Stereo APU Mix is disabled.
+    pub(crate) fn audio_stereo_samples(&self) -> Option<&[f32]> {
+        if self.stereo_enabled {
+            Some(&self.audio_stereo_buffer)
+        } else {
+            None
+        }
     }
 
     /// Start recording raw channel levels (APU Monitor). Idempotent: an
