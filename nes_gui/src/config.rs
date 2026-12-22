@@ -446,8 +446,33 @@ impl Store {
     }
 }
 
+/// Temp-settings helpers shared by the settings modules' tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::{Path, PathBuf};
+
+    /// A unique store path under the temp dir, cleaned by the caller.
+    pub(crate) fn temp_store(tag: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("nes_gui_settings_{}_{tag}", std::process::id()))
+            .join("settings.toml")
+    }
+
+    pub(crate) fn write_store(tag: &str, body: &str) -> PathBuf {
+        let store = temp_store(tag);
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(&store, body).unwrap();
+        store
+    }
+
+    pub(crate) fn cleanup(store: &Path) {
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::{cleanup, temp_store, write_store};
     use super::*;
     use serde::{Deserialize, Serialize};
 
@@ -459,24 +484,6 @@ mod tests {
         tag: Option<String>,
         #[serde(default)]
         size: Option<f32>,
-    }
-
-    /// A unique store path under the temp dir, cleaned by the caller.
-    fn temp_store(tag: &str) -> PathBuf {
-        std::env::temp_dir()
-            .join(format!("nes_gui_config_{}_{tag}", std::process::id()))
-            .join("settings.toml")
-    }
-
-    fn write_store(tag: &str, body: &str) -> PathBuf {
-        let store = temp_store(tag);
-        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
-        std::fs::write(&store, body).unwrap();
-        store
-    }
-
-    fn cleanup(store: &Path) {
-        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 
     #[test]
