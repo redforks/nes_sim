@@ -13,6 +13,7 @@ mod hotkeys;
 mod input;
 mod language;
 mod monitor;
+mod palette;
 mod recent;
 mod routing;
 
@@ -33,7 +34,7 @@ use eframe::egui::{
 use nes_audio::{AudioOutput, CpalAudioSink, MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
 use nes_core::{
     EmptyPlugin, ExecuteResult, ines::INesFile, nes::NesMcu, nes::apu::ApuTraceChannel,
-    nes::controller::Button, nes_machine::NesMachine,
+    nes::controller::Button, nes::ppu::palette::ColorTheme, nes_machine::NesMachine,
 };
 
 use audio::AudioConfig;
@@ -49,6 +50,7 @@ use input::{
 };
 use language::{Language, LanguageConfig};
 use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
+use palette::{BuiltinPalette, Palette, PaletteError, PaletteSelection};
 use recent::RecentRoms;
 use routing::HeldKeys;
 
@@ -206,6 +208,20 @@ impl StatusMessage {
     }
 }
 
+/// Append the palette-unavailable reason to a status line, in the same shape
+/// as the audio-error suffix. No recorded error leaves the line untouched.
+fn palette_status(base: String, error: Option<&PaletteError>) -> String {
+    match error {
+        Some(error) => t!(
+            "status.with_error",
+            base = base,
+            error = t!("status.palette_unavailable", error = error.reason())
+        )
+        .to_string(),
+        None => base,
+    }
+}
+
 /// One kind of reset offered by the Control menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResetKind {
@@ -245,6 +261,15 @@ fn sync_apu_trace(load: &mut LoadState, monitor: &ApuMonitor) {
 }
 
 impl LoadState {
+    /// Install a Video Palette on the running machine. A no-op with nothing
+    /// loaded: a machine built later receives the active palette after
+    /// construction.
+    fn set_color_theme(&mut self, theme: ColorTheme) {
+        if let Self::Running { machine, .. } = self {
+            machine.set_color_theme(theme);
+        }
+    }
+
     /// Apply a Control-menu reset to the running machine and clear any halt,
     /// so stepping and repaints resume. A no-op with nothing loaded.
     fn apply_reset(&mut self, kind: ResetKind) {
@@ -806,6 +831,8 @@ pub struct NesGuiApp {
     /// Config > APU Monitor... window state and the GUI-owned mixed ring.
     /// Runtime-only, like the config window's open flag.
     monitor: ApuMonitor,
+    /// Config > Palette choice, persisted in the shared settings file.
+    palette: Palette,
     /// Global UI font size, persisted in the shared settings file.
     font: FontConfig,
     /// Config > Font... is showing; its draft previews live.
@@ -873,6 +900,7 @@ impl NesGuiApp {
             config: ConfigWindowState::default(),
             audio_config: AudioConfig::load(),
             monitor: ApuMonitor::new(),
+            palette: Palette::load(),
             font,
             font_window: FontWindow::default(),
             system_fonts: None,
@@ -995,6 +1023,9 @@ impl NesGuiApp {
             self.audio.ensure_open(|| open_cpal_audio(stereo));
             // A ROM load builds a new machine with a fresh tap.
             self.monitor.clear_history();
+            // The new machine starts with the active palette, so a choice
+            // made before the load carries over.
+            self.load.set_color_theme(self.palette.theme());
             // A load is a fresh start: the machine is replaced, so a Turbo
             // release edge has no one to reach and the whole resolver resets.
             // The pacing gap since the last frame is not replayed either.
@@ -1062,6 +1093,14 @@ impl NesGuiApp {
     /// Toggle Control > Mute. The menu item and the Mute hotkey share it.
     fn toggle_mute(&mut self) {
         self.audio.set_muted(!self.audio.is_muted());
+    }
+
+    /// Choose a Video Palette: persist it and recolor the running machine.
+    /// A failed selection keeps the previous choice and records the reason.
+    fn set_palette(&mut self, selection: PaletteSelection) {
+        if let Ok(theme) = self.palette.select(selection) {
+            self.load.set_color_theme(theme);
+        }
     }
 
     /// Open a config surface, dropping any stale capture state. The menu and
@@ -1214,6 +1253,16 @@ impl NesGuiApp {
                                 .clicked()
                             {
                                 self.set_language(ui.ctx(), language);
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.menu_button(t!("menu.config.palette"), |ui| {
+                        let active = self.palette.active();
+                        for builtin in BuiltinPalette::ALL {
+                            let selection = PaletteSelection::Builtin(builtin);
+                            if ui.radio(active == selection, builtin.label()).clicked() {
+                                self.set_palette(selection);
                                 ui.close();
                             }
                         }
@@ -2045,7 +2094,10 @@ impl App for NesGuiApp {
         // its status during the step, and the halted pass requests no further
         // repaint, so drawing it earlier would leave the old text on screen.
         Panel::bottom("status_bar").show(ui, |ui| {
-            let mut status = self.audio.status_text(self.load.status_text());
+            let mut status = palette_status(
+                self.audio.status_text(self.load.status_text()),
+                self.palette.error(),
+            );
             if let Some(suffix) = self.turbo.status_suffix() {
                 status.push_str(&suffix);
             }
@@ -2265,6 +2317,79 @@ mod tests {
 
     fn running_state() -> LoadState {
         LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture)
+    }
+
+    /// The top-left RGBA pixel of the next rendered frame.
+    fn first_frame_pixel(state: &mut LoadState) -> [u8; 4] {
+        let LoadState::Running { machine, .. } = state else {
+            panic!("expected a running machine");
+        };
+        let output = machine.process_frame();
+        output.frame[0..4]
+            .try_into()
+            .expect("the frame starts with a whole RGBA pixel")
+    }
+
+    #[test]
+    fn selecting_a_palette_recolors_the_next_frame() {
+        let mut default_state = running_state();
+        let default_pixel = first_frame_pixel(&mut default_state);
+
+        let mut recolored = running_state();
+        recolored.set_color_theme(
+            PaletteSelection::Builtin(BuiltinPalette::DigitalPrime)
+                .resolve()
+                .expect("a builtin resolves"),
+        );
+
+        assert_ne!(
+            first_frame_pixel(&mut recolored),
+            default_pixel,
+            "the next rendered frame uses the chosen palette"
+        );
+    }
+
+    #[test]
+    fn a_palette_chosen_before_a_load_reaches_the_new_machine() {
+        let mut palette = Palette::default();
+        palette
+            .select(PaletteSelection::Builtin(BuiltinPalette::Magnum))
+            .expect("a builtin resolves");
+
+        let mut loaded =
+            LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture);
+        // This is the load wiring: the new machine receives the active palette
+        // after construction.
+        loaded.set_color_theme(palette.theme());
+
+        let mut default_state = running_state();
+        assert_ne!(
+            first_frame_pixel(&mut loaded),
+            first_frame_pixel(&mut default_state)
+        );
+    }
+
+    #[test]
+    fn setting_a_palette_with_nothing_loaded_is_a_no_op() {
+        let mut state = LoadState::empty();
+
+        state.set_color_theme(PaletteSelection::default().resolve().unwrap());
+
+        assert!(matches!(state, LoadState::Empty { .. }));
+    }
+
+    #[test]
+    fn palette_status_appends_the_localized_reason() {
+        let error = PaletteError::UnknownBuiltin("nope".to_owned());
+
+        assert_eq!(
+            palette_status("Loaded: game.nes".to_owned(), Some(&error)),
+            "Loaded: game.nes | palette unavailable: Unknown builtin palette: nope"
+        );
+        assert_eq!(
+            palette_status("Loaded: game.nes".to_owned(), None),
+            "Loaded: game.nes"
+        );
     }
 
     #[test]
