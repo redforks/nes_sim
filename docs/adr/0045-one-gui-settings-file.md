@@ -1,8 +1,10 @@
 # One GUI settings file in TOML
 
 > Amended: `[audio]` later gained the nested `[audio.stereo_widener]` table
-> (see [ADR 0046](0046-stereo-widener-and-stream-reopen.md)). The one-file
-> decision is unchanged; the table count below is the historical record.
+> (see [ADR 0046](0046-stereo-widener-and-stream-reopen.md)), and `[palette]`
+> became a sixth top-level table (see
+> [ADR 0047](0047-gui-video-palette.md)). The one-file decision is unchanged;
+> the table count below is the historical record.
 
 ## Context
 
