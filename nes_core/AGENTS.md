@@ -28,7 +28,7 @@ Core emulation library for the NES emulator. This crate has no std dependency ex
   - `lower_ram`: 2KB internal RAM (mirrored across $0000-$1FFF)
   - `ppu`: Picture Unit with scanline-accurate timing; owns the RGBA framebuffer (see Rendering below)
   - `cartridge`: PRG/CHR ROM with mapper support
-  - `apu`: Audio Unit with 5 channels; owns the mono mix buffer (see Machine & Frame Execution below)
+  - `apu`: Audio Unit with 5 channels; owns the mix buffers, the mono mix plus the optional interleaved stereo buffer (see Machine & Frame Execution below)
   - `controller`: Game controller input
 - Memory map routing in `read()`/`write()` methods
 - The old per-sample `AudioDriver` `push_sample`/`flush` callbacks are retired: sinks borrow each frame's owned buffers instead (see the drain contract under Machine & Frame Execution)
@@ -54,7 +54,7 @@ audio.flush_frame();
 - PPU:CPU ratio of 3:1 (one CPU instruction = 3 PPU ticks)
 - NMI generation from PPU VBlank
 - No tick-count guard on `process_frame()`: PPU timing always advances in `tick`, so the vblank-entry event fires within one frame (~89k dots)
-- Fixed audio rate at `Apu::SAMPLE_RATE` (`44_100`, no setter); live and WAV-header rates derive from it. The PPU owns its framebuffer (`Box<[Pixel; 256 * 240]>`, row-major; `Pixel` is a `#[repr(transparent)]` RGBA `[u8; 4]`), written once per frame at the VBL set dot and served zero-copy via `frame_bytes()` / `frame_pixels()`. The APU owns its mono mix buffer (`Vec<f32>` at `Apu::SAMPLE_RATE`), filled by `tick`, cleared at each `process_frame` start, served via `audio_samples()` / `audio_bytes()`.
+- Fixed audio rate at `Apu::SAMPLE_RATE` (`44_100`, no setter); live and WAV-header rates derive from it. The PPU owns its framebuffer (`Box<[Pixel; 256 * 240]>`, row-major; `Pixel` is a `#[repr(transparent)]` RGBA `[u8; 4]`), written once per frame at the VBL set dot and served zero-copy via `frame_bytes()` / `frame_pixels()`. The APU owns its mix buffers (`Vec<f32>` at `Apu::SAMPLE_RATE`): the mono mix, filled by `tick`, cleared at each `process_frame` start, served via `audio_samples()` / `audio_bytes()`, and the optional interleaved stereo buffer that only the Stereo APU Mix fills.
 
 ### Cartridge System (`src/nes/mapper.rs`, `mapper/`)
 

@@ -1,11 +1,13 @@
-//! The GUI's playback settings: one linear Output Gain and the optional
-//! Stereo Widener, persisted as `[audio] gain` and `[audio.stereo_widener]` in
-//! the shared `settings.toml`, plus the pure gain-and-clamp applied to the
-//! samples on their way to the live audio sink.
+//! The GUI's playback settings: one linear Output Gain, the optional Stereo
+//! Widener and the optional Stereo APU Mix, persisted as `[audio] gain`,
+//! `[audio.stereo_widener]` and `[audio.stereo_mix]` in the shared
+//! `settings.toml`, plus the pure gain-and-clamp applied to the samples on
+//! their way to the live audio sink.
 //!
-//! Both are output preferences, not monitor state: they shape playback even
-//! while the APU Monitor is closed, and never touch the trace tap, the mixed
-//! ring or the graphs, which stay at the ROM's raw levels.
+//! All three are output preferences, not monitor state: they shape playback
+//! even while the APU Monitor is closed, and never touch the trace tap, the
+//! mixed ring or the graphs, which stay at the ROM's raw levels. The Stereo
+//! Widener and the Stereo APU Mix are mutually exclusive strategies.
 
 use std::path::PathBuf;
 
