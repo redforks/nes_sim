@@ -1176,3 +1176,438 @@ fn hard_reset_and_state_restore_clear_the_trace_but_soft_reset_keeps_it() {
         "hard reset drops the history"
     );
 }
+
+// --- Stereo APU Mix contract (spec #311, ticket #318) ---------------------
+
+/// Registers that make every channel produce something so the identity and
+/// clamp checks run on a real signal instead of silence.
+fn drive_all_channels(apu: &mut Apu) {
+    let clock = SystemClock(0);
+    apu.write(0x4015, 0x0F, clock); // pulse 1/2, triangle, noise
+    apu.write(0x4000, 0x9F, clock); // pulse 1: 50% duty, halt, volume 15
+    apu.write(0x4002, 0x10, clock);
+    apu.write(0x4003, 0x08, clock);
+    apu.write(0x4004, 0x9F, clock); // pulse 2
+    apu.write(0x4006, 0x20, clock);
+    apu.write(0x4007, 0x08, clock);
+    apu.write(0x4008, 0x7F, clock); // triangle: linear counter max
+    apu.write(0x400A, 0x40, clock);
+    apu.write(0x400B, 0x08, clock);
+    apu.write(0x400C, 0x1F, clock); // noise: halt, constant volume 15
+    apu.write(0x400E, 0x04, clock);
+    apu.write(0x400F, 0x08, clock);
+    apu.write(0x4011, 0x40, clock); // DMC DAC mid-scale
+}
+
+#[test]
+fn stereo_mix_is_off_by_default_and_has_no_buffer() {
+    let mut apu = Apu::new();
+    for _ in 0..10_000 {
+        apu.tick();
+    }
+    assert!(!apu.audio_samples().is_empty(), "mono still emits");
+    assert!(!apu.stereo_mix_enabled(), "off by default");
+    assert!(
+        apu.audio_stereo_samples().is_none(),
+        "no stereo buffer while the setting is off"
+    );
+}
+
+#[test]
+fn stereo_mix_interleaves_one_left_right_pair_per_mono_sample() {
+    let mut apu = Apu::new();
+    apu.set_stereo_mix(true);
+    drive_all_channels(&mut apu);
+    for _ in 0..10_000 {
+        apu.tick();
+    }
+    let stereo = apu.audio_stereo_samples().expect("enabled stereo buffer");
+    assert_eq!(
+        stereo.len(),
+        apu.audio_samples().len() * 2,
+        "one L/R pair per mono sample"
+    );
+}
+
+#[test]
+fn centered_channel_stereo_pair_is_bit_identical_to_mono() {
+    let mut apu = Apu::new();
+    apu.set_stereo_mix(true);
+    let clock = SystemClock(0);
+    // Triangle is centered under the fixed placement, so both stereo sides
+    // must reproduce the mono sample bit-for-bit.
+    apu.write(0x4015, 0x04, clock);
+    apu.write(0x4008, 0x7F, clock);
+    apu.write(0x400A, 0x40, clock);
+    apu.write(0x400B, 0x08, clock);
+    for _ in 0..20_000 {
+        apu.tick();
+    }
+    let mono = apu.audio_samples();
+    let stereo = apu.audio_stereo_samples().expect("enabled stereo buffer");
+    assert!(!mono.is_empty());
+    assert!(mono.iter().any(|&m| m != 0.0), "the centered source sounds");
+    for (i, &m) in mono.iter().enumerate() {
+        assert_eq!(stereo[2 * i].to_bits(), m.to_bits(), "left sample {i}");
+        assert_eq!(stereo[2 * i + 1].to_bits(), m.to_bits(), "right sample {i}");
+    }
+}
+
+/// Sum the left and right sides of the stereo buffer.
+fn stereo_sums(apu: &Apu) -> (f64, f64) {
+    let stereo = apu.audio_stereo_samples().expect("enabled stereo buffer");
+    stereo.chunks(2).fold((0.0, 0.0), |(l, r), pair| {
+        (l + pair[0] as f64, r + pair[1] as f64)
+    })
+}
+
+#[test]
+fn pulse_placement_separates_left_and_right() {
+    // The channel timer keeps its power-up deadline across period writes,
+    // so run past the initial u16::MAX period to hear the new one.
+    for (enable, control, timer, leans_left) in [
+        (0x01u8, 0x4000u16, 0x4002u16, true),
+        (0x02, 0x4004, 0x4006, false),
+    ] {
+        let mut apu = Apu::new();
+        apu.set_stereo_mix(true);
+        let clock = SystemClock(0);
+        apu.write(0x4015, enable, clock);
+        apu.write(control, 0x9F, clock);
+        apu.write(timer, 0x40, clock);
+        apu.write(timer + 1, 0x00, clock);
+        for _ in 0..70_000 {
+            apu.tick();
+        }
+        let (left, right) = stereo_sums(&apu);
+        if leans_left {
+            assert!(left > right, "pulse 1 leans left: {left} vs {right}");
+        } else {
+            assert!(right > left, "pulse 2 leans right: {left} vs {right}");
+        }
+    }
+}
+
+#[test]
+fn mmc5_pulse_placement_mirrors_the_apu_pulses() {
+    for (pulse1, leans_left) in [(15u8, true), (0, false)] {
+        let mut apu = Apu::new();
+        apu.set_stereo_mix(true);
+        apu.set_expansion_mix(ExpansionMix {
+            pulse1,
+            pulse2: 15 - pulse1,
+            pcm: 0,
+        });
+        for _ in 0..2_000 {
+            apu.tick();
+        }
+        let (left, right) = stereo_sums(&apu);
+        if leans_left {
+            assert!(left > right, "MMC5 pulse 1 leans left: {left} vs {right}");
+        } else {
+            assert!(right > left, "MMC5 pulse 2 leans right: {left} vs {right}");
+        }
+    }
+}
+
+#[test]
+fn each_stereo_side_is_clamped_after_its_dc_blocker() {
+    let mut apu = Apu::new();
+    apu.set_stereo_mix(true);
+    // Push the mix past full scale: max DMC DAC, max triangle/noise volume
+    // and both pulse channels at their highest constant volume.
+    drive_all_channels(&mut apu);
+    apu.write(0x4011, 0x7F, SystemClock(0));
+    // MMC5 expansion at full scale pushes the mix past 1.0 for certain.
+    apu.set_expansion_mix(ExpansionMix {
+        pulse1: 15,
+        pulse2: 15,
+        pcm: 255,
+    });
+    for _ in 0..20_000 {
+        apu.tick();
+    }
+    let stereo = apu.audio_stereo_samples().expect("enabled stereo buffer");
+    assert!(
+        stereo.iter().all(|s| (-1.0..=1.0).contains(s)),
+        "every stereo sample is in range"
+    );
+    assert!(
+        stereo.iter().any(|&s| s == 1.0 || s == -1.0),
+        "the per-side clamp actually engages"
+    );
+}
+
+#[test]
+fn clearing_the_frame_buffer_clears_mono_and_stereo() {
+    let mut apu = Apu::new();
+    apu.set_stereo_mix(true);
+    drive_all_channels(&mut apu);
+    for _ in 0..1_000 {
+        apu.tick();
+    }
+    assert!(!apu.audio_samples().is_empty());
+    assert!(!apu.audio_stereo_samples().expect("enabled").is_empty());
+
+    apu.clear_audio_buffer();
+    assert!(apu.audio_samples().is_empty());
+    assert!(
+        apu.audio_stereo_samples().expect("enabled").is_empty(),
+        "the stereo buffer drains with the mono buffer"
+    );
+}
+
+#[test]
+fn toggling_stereo_mix_between_ticks_keeps_the_pairing_contract() {
+    let mut apu = Apu::new();
+    drive_all_channels(&mut apu);
+    // Toggle on, off and on again between ticks: the gap while off emits mono
+    // samples with no stereo partner, so a toggle must restart the frame
+    // rather than leave a short stereo buffer behind.
+    for enabled in [true, false, true] {
+        for _ in 0..500 {
+            apu.tick();
+        }
+        apu.set_stereo_mix(enabled);
+    }
+    for _ in 0..500 {
+        apu.tick();
+    }
+    let stereo = apu.audio_stereo_samples().expect("enabled stereo buffer");
+    assert_eq!(
+        stereo.len(),
+        apu.audio_samples().len() * 2,
+        "one L/R pair per mono sample after toggling"
+    );
+}
+
+#[test]
+fn stereo_setting_is_host_state_not_part_of_a_save_state() {
+    let mut source = Apu::new();
+    source.set_stereo_mix(true);
+    let state = source.capture_apu_state();
+
+    let mut same_machine = Apu::new();
+    same_machine.set_stereo_mix(true);
+    same_machine.restore_apu_state(&state);
+    assert!(
+        same_machine.stereo_mix_enabled(),
+        "restore leaves the running host setting alone"
+    );
+
+    let mut fresh = Apu::new();
+    fresh.restore_apu_state(&state);
+    assert!(
+        !fresh.stereo_mix_enabled(),
+        "the snapshot carries no stereo setting"
+    );
+}
+
+// --- Noise decorrelation and stereo state lifecycle (spec #311, #321) -----
+
+/// Registers that open the Noise gate with a constant volume and the
+/// fastest shift rate, so both generators evolve quickly.
+fn drive_noise(apu: &mut Apu) {
+    let clock = SystemClock(0);
+    apu.write(0x4015, 0x08, clock); // enable noise
+    apu.write(0x400C, 0x1F, clock); // halt, constant volume 15
+    apu.write(0x400E, 0x00, clock); // shortest period
+    apu.write(0x400F, 0x08, clock); // nonzero length counter
+}
+
+fn assert_stereo_buffers_equal(a: &Apu, b: &Apu, context: &str) {
+    assert_eq!(
+        a.audio_stereo_samples().expect("a has stereo"),
+        b.audio_stereo_samples().expect("b has stereo"),
+        "{context}"
+    );
+}
+
+#[test]
+fn stereo_noise_sides_differ_and_are_nonzero() {
+    let mut apu = Apu::new();
+    apu.set_stereo_mix(true);
+    drive_noise(&mut apu);
+    for _ in 0..20_000 {
+        apu.tick();
+    }
+    let stereo = apu.audio_stereo_samples().expect("enabled stereo buffer");
+    assert!(!stereo.is_empty());
+    let (left, right) = stereo_sums(&apu);
+    assert!(
+        left != 0.0 && right != 0.0,
+        "both noise generators sound: {left}, {right}"
+    );
+    assert!(
+        stereo
+            .chunks(2)
+            .any(|pair| pair[0].to_bits() != pair[1].to_bits()),
+        "the two generators are decorrelated, not a duplicated mono noise"
+    );
+}
+
+#[test]
+fn stereo_noise_follows_the_shared_gate_and_envelope() {
+    let clock = SystemClock(0);
+    // Without a length load the counter stays zero: the shared gate closes
+    // both sides even while both generators keep shifting.
+    let mut gated = Apu::new();
+    gated.set_stereo_mix(true);
+    gated.write(0x4015, 0x08, clock);
+    gated.write(0x400C, 0x1F, clock);
+    gated.write(0x400E, 0x00, clock);
+    for _ in 0..20_000 {
+        gated.tick();
+    }
+    assert!(
+        gated
+            .audio_stereo_samples()
+            .expect("enabled")
+            .iter()
+            .all(|&s| s == 0.0),
+        "zero length gates both noise sides"
+    );
+
+    // Constant volume 0 closes the envelope for both sides.
+    let mut quiet = Apu::new();
+    quiet.set_stereo_mix(true);
+    quiet.write(0x4015, 0x08, clock);
+    quiet.write(0x400C, 0x10, clock);
+    quiet.write(0x400E, 0x00, clock);
+    quiet.write(0x400F, 0x08, clock);
+    for _ in 0..20_000 {
+        quiet.tick();
+    }
+    assert!(
+        quiet
+            .audio_stereo_samples()
+            .expect("enabled")
+            .iter()
+            .all(|&s| s == 0.0),
+        "zero envelope volume silences both noise sides"
+    );
+}
+
+#[test]
+fn stereo_noise_restore_reseeds_the_right_generator_deterministically() {
+    let mut source = Apu::new();
+    source.set_stereo_mix(true);
+    drive_noise(&mut source);
+    for _ in 0..12_000 {
+        source.tick();
+    }
+    let state = source.capture_apu_state();
+
+    // A machine with a different right-generator history restores to the
+    // same stereo sequence as a clean one: the right side is re-seeded from
+    // the saved left state instead of being carried in the snapshot.
+    let mut dirty = Apu::new();
+    dirty.set_stereo_mix(true);
+    drive_noise(&mut dirty);
+    for _ in 0..30_000 {
+        dirty.tick();
+    }
+    dirty.restore_apu_state(&state);
+    dirty.clear_audio_buffer();
+
+    let mut clean = Apu::new();
+    clean.set_stereo_mix(true);
+    clean.restore_apu_state(&state);
+    clean.clear_audio_buffer();
+
+    for _ in 0..5_000 {
+        dirty.tick();
+        clean.tick();
+    }
+    assert_stereo_buffers_equal(&dirty, &clean, "restore is deterministic");
+    let (left, right) = stereo_sums(&clean);
+    assert!(left != 0.0 && right != 0.0, "restored noise still sounds");
+}
+
+#[test]
+fn hard_reset_resets_stereo_noise_state() {
+    let mut reset = Apu::new();
+    reset.set_stereo_mix(true);
+    drive_noise(&mut reset);
+    for _ in 0..12_000 {
+        reset.tick();
+    }
+    reset.reset_hard();
+    drive_noise(&mut reset);
+    for _ in 0..12_000 {
+        reset.tick();
+    }
+
+    let mut fresh = Apu::new();
+    fresh.set_stereo_mix(true);
+    drive_noise(&mut fresh);
+    for _ in 0..12_000 {
+        fresh.tick();
+    }
+    assert_stereo_buffers_equal(
+        &reset,
+        &fresh,
+        "hard reset returns to power-up stereo state",
+    );
+}
+
+#[test]
+fn soft_reset_preserves_stereo_noise_state() {
+    let mut preserved = Apu::new();
+    preserved.set_stereo_mix(true);
+    drive_noise(&mut preserved);
+    for _ in 0..12_000 {
+        preserved.tick();
+    }
+
+    let mut control = Apu::new();
+    control.set_stereo_mix(true);
+    drive_noise(&mut control);
+    for _ in 0..12_000 {
+        control.tick();
+    }
+
+    preserved.reset();
+    // Re-open the channel on both; only `preserved` went through reset.
+    drive_noise(&mut preserved);
+    drive_noise(&mut control);
+    preserved.clear_audio_buffer();
+    control.clear_audio_buffer();
+    for _ in 0..5_000 {
+        preserved.tick();
+        control.tick();
+    }
+    assert_stereo_buffers_equal(
+        &preserved,
+        &control,
+        "soft reset keeps the stereo generators",
+    );
+}
+
+#[test]
+fn toggling_stereo_mix_resets_stereo_noise_state() {
+    let mut toggled = Apu::new();
+    toggled.set_stereo_mix(true);
+    drive_noise(&mut toggled);
+    for _ in 0..12_000 {
+        toggled.tick();
+    }
+    let state = toggled.capture_apu_state();
+
+    toggled.set_stereo_mix(false);
+    toggled.set_stereo_mix(true);
+
+    // A restore performs the same documented reset: DC blockers cleared and
+    // the right generator re-seeded from the saved left state.
+    let mut restored = Apu::new();
+    restored.set_stereo_mix(true);
+    restored.restore_apu_state(&state);
+
+    toggled.clear_audio_buffer();
+    restored.clear_audio_buffer();
+    for _ in 0..5_000 {
+        toggled.tick();
+        restored.tick();
+    }
+    assert_stereo_buffers_equal(&toggled, &restored, "toggle resets like a restore");
+}

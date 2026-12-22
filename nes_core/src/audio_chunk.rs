@@ -1,11 +1,13 @@
 //! Shared chunked audio-push routine for all three audio sinks
 //! (live playback, web worklet, test-runner capture).
 //!
-//! Every sink accumulates pushed `f32` mono samples and releases them in
+//! Every mono sink accumulates pushed `f32` samples and releases them in
 //! fixed-size chunks of [`AUDIO_CHUNK_SAMPLES`], so queue thresholds and
 //! browser buffering change in one place and all sinks share one cadence.
-//! The per-sink emit policy (live queue-pressure drop, worklet post, WAV
-//! append) stays in each sink; only the chunk-boundary loop lives here.
+//! (The live sink's interleaved-stereo path has its own whole-frame chunker in
+//! `nes_audio`.) The per-sink emit policy (live queue-pressure drop, worklet
+//! post, WAV append) stays in each sink; only the chunk-boundary loop lives
+//! here.
 
 /// Samples per emitted chunk: the playback cadence all sinks share.
 /// (Live sinks consume `f32` frames; the web worklet and the WAV capture

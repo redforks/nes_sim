@@ -41,12 +41,31 @@ pub fn clamp_stereo_width(width: f32) -> f32 {
 /// Shared desktop chunk cadence, re-exported for the backends.
 pub use nes_core::audio_chunk::AUDIO_CHUNK_SAMPLES;
 
+/// Interleaved stereo samples per emitted chunk: one frame is one left/right
+/// pair, so a chunk carries [`AUDIO_CHUNK_SAMPLES`] whole frames and never
+/// splits a pair.
+pub const AUDIO_STEREO_CHUNK_SAMPLES: usize = AUDIO_CHUNK_SAMPLES * 2;
+
 /// Live audio output a backend feeds, one chunk at a time.
 ///
 /// The cpal stream implements it; [`AudioOutput`] only sees this seam, so
 /// chunking stays backend-independent and testable with a fake sink.
 pub trait LiveAudio {
     fn push(&mut self, chunk: &[f32]);
+
+    /// Push interleaved left/right frames. The default folds each pair to
+    /// `(L+R)/2` and feeds the mono path, so a sink with no stereo stage still
+    /// plays; the cpal sink overrides it to map the pair onto the device.
+    fn push_stereo(&mut self, chunk: &[f32]) {
+        let mut mono = [0.0f32; AUDIO_CHUNK_SAMPLES];
+        for frames in chunk.chunks(AUDIO_STEREO_CHUNK_SAMPLES) {
+            for (slot, pair) in mono.iter_mut().zip(frames.as_chunks::<2>().0) {
+                *slot = (pair[0] + pair[1]) * 0.5;
+            }
+            let len = frames.len() / 2;
+            self.push(&mono[..len]);
+        }
+    }
 
     /// Silence playback without stopping the stream. The default is a no-op
     /// for sinks that do not buffer; a buffered sink overrides it.
@@ -57,6 +76,48 @@ pub trait LiveAudio {
     fn set_stereo_width(&mut self, _width: f32) {}
 }
 
+/// Accumulates interleaved left/right samples and releases whole-frame
+/// chunks. The staging length is always even because every push carries
+/// whole pairs and the chunk size is even, so an emitted chunk never splits
+/// a pair.
+#[derive(Debug, Default, Clone)]
+struct ChunkedStereoPush {
+    staging: Vec<f32>,
+}
+
+impl ChunkedStereoPush {
+    fn new() -> Self {
+        Self {
+            staging: Vec::with_capacity(AUDIO_STEREO_CHUNK_SAMPLES),
+        }
+    }
+
+    /// Append interleaved frames, emitting every full chunk in order.
+    /// A trailing partial chunk stays staged.
+    fn push(&mut self, samples: &[f32], mut emit: impl FnMut(&[f32])) {
+        // Only whole pairs join the staging buffer; a dangling sample can
+        // never shift later pairs by one.
+        let whole = samples.len() / 2 * 2;
+        self.staging.extend_from_slice(&samples[..whole]);
+        let full = self.staging.len() / AUDIO_STEREO_CHUNK_SAMPLES * AUDIO_STEREO_CHUNK_SAMPLES;
+        for chunk in self.staging[..full]
+            .as_chunks::<AUDIO_STEREO_CHUNK_SAMPLES>()
+            .0
+        {
+            emit(chunk);
+        }
+        self.staging.drain(..full);
+    }
+
+    /// Release the staged partial tail, if any.
+    fn flush(&mut self, mut emit: impl FnMut(&[f32])) {
+        if !self.staging.is_empty() {
+            emit(&self.staging);
+            self.staging.clear();
+        }
+    }
+}
+
 /// One live sink fed at the shared desktop chunk cadence.
 ///
 /// Owns the chunker so every front end pushes frame samples and flushes the
@@ -64,6 +125,7 @@ pub trait LiveAudio {
 pub struct AudioOutput {
     sink: Box<dyn LiveAudio>,
     chunker: ChunkedAudioPush,
+    stereo_chunker: ChunkedStereoPush,
 }
 
 impl AudioOutput {
@@ -71,21 +133,43 @@ impl AudioOutput {
         Self {
             sink,
             chunker: ChunkedAudioPush::new(),
+            stereo_chunker: ChunkedStereoPush::new(),
         }
     }
 
     /// Feed one frame's mono samples; full 1024-sample chunks go to the sink
     /// in order and a partial tail stays staged.
     pub fn push_samples(&mut self, samples: &[f32]) {
-        let Self { sink, chunker } = self;
+        let Self { sink, chunker, .. } = self;
         chunker.push(samples, |chunk| sink.push(chunk));
     }
 
     /// Release the staged partial tail at frame end. No-op when the frame
     /// ended on a chunk boundary.
     pub fn flush_frame(&mut self) {
-        let Self { sink, chunker } = self;
+        let Self { sink, chunker, .. } = self;
         chunker.flush(|chunk| sink.push(chunk));
+    }
+
+    /// Feed one frame's interleaved left/right samples; chunks are whole
+    /// frames, so a pair never splits, and a partial tail stays staged.
+    pub fn push_stereo_samples(&mut self, samples: &[f32]) {
+        let Self {
+            sink,
+            stereo_chunker,
+            ..
+        } = self;
+        stereo_chunker.push(samples, |chunk| sink.push_stereo(chunk));
+    }
+
+    /// Release the staged stereo tail at frame end.
+    pub fn flush_stereo_frame(&mut self) {
+        let Self {
+            sink,
+            stereo_chunker,
+            ..
+        } = self;
+        stereo_chunker.flush(|chunk| sink.push_stereo(chunk));
     }
 
     /// Mute or unmute the sink without dropping the stream.
@@ -223,5 +307,54 @@ mod tests {
             sink.chunks.borrow().as_slice(),
             &[samples(0..AUDIO_CHUNK_SAMPLES)]
         );
+    }
+
+    #[test]
+    fn stereo_chunks_carry_whole_frames() {
+        let (mut output, sink) = output();
+        let input: Vec<f32> = (0..AUDIO_STEREO_CHUNK_SAMPLES).map(|i| i as f32).collect();
+
+        output.push_stereo_samples(&input);
+
+        // The fake sink has no stereo stage, so the default fold-down
+        // receives the whole chunk: one mono sample per input pair.
+        let expected: Vec<f32> = input
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| (pair[0] + pair[1]) * 0.5)
+            .collect();
+        assert_eq!(sink.chunks.borrow().as_slice(), &[expected]);
+    }
+
+    #[test]
+    fn a_stereo_pair_is_never_split_across_pushes() {
+        let (mut output, sink) = output();
+
+        // One and a half pairs: only the whole pair is staged.
+        output.push_stereo_samples(&[1.0, 3.0, 5.0]);
+        assert!(sink.chunks.borrow().is_empty());
+
+        output.push_stereo_samples(&[7.0, 9.0]);
+        output.flush_stereo_frame();
+
+        assert_eq!(
+            sink.chunks.borrow().as_slice(),
+            &[vec![2.0, 8.0]],
+            "the dropped dangling sample never shifts the next pair"
+        );
+    }
+
+    #[test]
+    fn stereo_flush_releases_a_partial_tail() {
+        let (mut output, sink) = output();
+        output.push_stereo_samples(&[0.5, -0.5]);
+        assert!(sink.chunks.borrow().is_empty());
+
+        output.flush_stereo_frame();
+        assert_eq!(sink.chunks.borrow().as_slice(), &[vec![0.0]]);
+
+        output.flush_stereo_frame();
+        assert_eq!(sink.chunks.borrow().len(), 1);
     }
 }

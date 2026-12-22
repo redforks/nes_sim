@@ -37,7 +37,7 @@ use nes_core::{
     nes::controller::Button, nes::ppu::palette::ColorTheme, nes_machine::NesMachine,
 };
 
-use audio::AudioConfig;
+use audio::{AudioConfig, PlaybackMode};
 use font::{FontConfig, FontWindow};
 use gamepad::{ConnectedPad, Gamepads};
 use hotkeys::{
@@ -276,6 +276,15 @@ impl LoadState {
         }
     }
 
+    /// Turn the core's Stereo APU Mix on or off for the running machine. A
+    /// no-op with nothing loaded: a machine built later receives the setting
+    /// after construction.
+    fn set_stereo_mix(&mut self, enabled: bool) {
+        if let Self::Running { machine, .. } = self {
+            machine.set_stereo_mix(enabled);
+        }
+    }
+
     /// Apply a Control-menu reset to the running machine and clear any halt,
     /// so stepping and repaints resume. A no-op with nothing loaded.
     fn apply_reset(&mut self, kind: ResetKind) {
@@ -379,8 +388,10 @@ impl LoadState {
     ///
     /// No-op while nothing is loaded or the machine is halted. A running
     /// frame's samples go to `audio` (push, then flush the frame tail), scaled
-    /// by `gain`; empty and halted states push nothing. The monitor always
-    /// reads the raw samples, before gain.
+    /// by `gain`; empty and halted states push nothing. When the frame carries
+    /// the interleaved left/right buffer, that is the one pushed, folded by
+    /// the sink when the device has fewer channels. The monitor always reads
+    /// the raw mono samples, before gain.
     fn step_frame(&mut self, audio: Option<&mut AudioOutput>, monitor: &mut ApuMonitor, gain: f32) {
         if self.is_halted() {
             return;
@@ -394,10 +405,27 @@ impl LoadState {
                 let result = output.status;
                 // The monitor reads the frame's mixed samples even when the
                 // audio device is missing or muted: it never depends on the
-                // cpal stream.
+                // cpal stream, and it stays mono.
                 monitor.push_mixed(output.audio);
                 if let Some(audio) = audio {
-                    push_gained(audio, output.audio, gain);
+                    // The buffer's presence is the one truth about the layout:
+                    // no separate flag can disagree with it.
+                    match output.audio_stereo {
+                        Some(stereo) => push_gained(
+                            audio,
+                            stereo,
+                            gain,
+                            AudioOutput::push_stereo_samples,
+                            AudioOutput::flush_stereo_frame,
+                        ),
+                        None => push_gained(
+                            audio,
+                            output.audio,
+                            gain,
+                            AudioOutput::push_samples,
+                            AudioOutput::flush_frame,
+                        ),
+                    }
                 }
                 let image =
                     ColorImage::from_rgba_unmultiplied([FRAME_WIDTH, FRAME_HEIGHT], output.frame);
@@ -590,41 +618,77 @@ const GAIN_CHUNK: usize = 256;
 /// Push one frame's samples through the Output Gain, then release the frame
 /// tail. The buffer is a fixed stack array; the sink's chunker already
 /// accepts arbitrary slice lengths.
-fn push_gained(audio: &mut AudioOutput, samples: &[f32], gain: f32) {
+///
+/// `push` and `flush` are the mono or stereo pair of [`AudioOutput`] methods,
+/// so the gain loop is written once for both layouts.
+fn push_gained(
+    audio: &mut AudioOutput,
+    samples: &[f32],
+    gain: f32,
+    push: impl Fn(&mut AudioOutput, &[f32]),
+    flush: impl Fn(&mut AudioOutput),
+) {
     let mut scaled = [0.0f32; GAIN_CHUNK];
     for chunk in samples.chunks(GAIN_CHUNK) {
         for (out, &sample) in scaled.iter_mut().zip(chunk) {
             *out = audio::apply_gain(sample, gain);
         }
-        audio.push_samples(&scaled[..chunk.len()]);
+        push(audio, &scaled[..chunk.len()]);
     }
-    audio.flush_frame();
+    flush(audio);
 }
 
-/// Apply a Stereo Widener toggle to the live stream: the seam behind
-/// [`NesGuiApp::set_stereo_enabled`], with `open` injected so the lifecycle is
-/// testable.
+/// Which mutually exclusive stereo effect a toggle addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StereoChoice {
+    Widener,
+    Mix,
+}
+
+impl StereoChoice {
+    fn enabled(self, config: &AudioConfig) -> bool {
+        match self {
+            Self::Widener => config.stereo_enabled(),
+            Self::Mix => config.stereo_mix_enabled(),
+        }
+    }
+
+    /// Set the flag; [`AudioConfig`] enforces the mutual exclusion.
+    fn set(self, config: &mut AudioConfig, enabled: bool) {
+        match self {
+            Self::Widener => config.set_stereo_enabled(enabled),
+            Self::Mix => config.set_stereo_mix_enabled(enabled),
+        }
+    }
+}
+
+/// Apply a stereo-effect toggle to the live stream: the seam behind both
+/// [`NesGuiApp::set_stereo_enabled`] and [`NesGuiApp::set_stereo_mix_enabled`],
+/// with `open` injected so the reopen lifecycle is testable.
 ///
 /// Enabling or disabling needs a different device config, so an open stream is
-/// reopened through `open`; only a successful swap keeps the new toggle. A
-/// failed reopen reverts it, keeps the old stream and leaves the device reason
-/// in the status line. With no stream open the choice just applies on the next
-/// open. Returns whether the toggle stands and should be persisted.
-fn apply_stereo_toggle(
+/// reopened through `open`, which receives the mode the tentative settings ask
+/// for. Only a successful swap keeps the new toggles. A failed reopen reverts
+/// both flags, keeps the old stream and leaves the device reason in the status
+/// line. With no stream open the choice just applies on the next open. Returns
+/// whether the change stands and should be persisted.
+fn apply_stereo_setting(
     audio: &mut GuiAudio,
     config: &mut AudioConfig,
+    choice: StereoChoice,
     enabled: bool,
-    open: impl FnOnce() -> Result<AudioOutput, String>,
+    open: impl FnOnce(PlaybackMode) -> Result<AudioOutput, String>,
 ) -> bool {
-    let previous = config.stereo_enabled();
-    if enabled == previous {
+    if choice.enabled(config) == enabled {
         return false;
     }
-    config.set_stereo_enabled(enabled);
+    let previous = (config.stereo_enabled(), config.stereo_mix_enabled());
+    choice.set(config, enabled);
+    let mode = config.playback_mode();
     let width = config.effective_width();
     if audio.is_open() {
-        if !audio.reopen(open, width) {
-            config.set_stereo_enabled(previous);
+        if !audio.reopen(|| open(mode), width) {
+            config.restore_stereo_flags(previous.0, previous.1);
             return false;
         }
     } else {
@@ -634,15 +698,14 @@ fn apply_stereo_toggle(
     true
 }
 
-/// Open the GUI's cpal output. `stereo` asks for a two-channel config for the
-/// Stereo Widener; otherwise the existing mono-preferring choice is kept. A
-/// failure is returned raw; the status line renders it in the current
-/// language.
-fn open_cpal_audio(stereo: bool) -> Result<AudioOutput, String> {
-    let sink = if stereo {
-        CpalAudioSink::open_stereo()
-    } else {
-        CpalAudioSink::open()
+/// Open the GUI's cpal output for `mode`: a stereo-capable config when a
+/// stereo effect is on, the mono-preferring choice otherwise. A failure is
+/// returned raw; the status line renders it in the current language.
+fn open_cpal_audio(mode: PlaybackMode) -> Result<AudioOutput, String> {
+    let sink = match mode {
+        PlaybackMode::Mono => CpalAudioSink::open(),
+        PlaybackMode::Widener => CpalAudioSink::open_stereo(),
+        PlaybackMode::StereoMix => CpalAudioSink::open_stereo_mix(),
     };
     sink.map(|sink| AudioOutput::new(Box::new(sink)))
         .map_err(|error| format!("{error:#}"))
@@ -1021,12 +1084,15 @@ impl NesGuiApp {
         // A failed load never opens or feeds a device; a successful one opens
         // the stream once and keeps it across later reloads and halts.
         if loaded {
-            // The widener settings decide both the device config and the
-            // width the fresh stream starts with.
-            let stereo = self.audio_config.stereo_enabled();
+            // The stereo settings decide both the device config and the
+            // width the fresh stream starts with; the machine gets the core
+            // stereo switch after construction.
+            let mode = self.audio_config.playback_mode();
             self.audio
                 .set_stereo_width(self.audio_config.effective_width());
-            self.audio.ensure_open(|| open_cpal_audio(stereo));
+            self.audio.ensure_open(|| open_cpal_audio(mode));
+            self.load
+                .set_stereo_mix(self.audio_config.stereo_mix_enabled());
             // A ROM load builds a new machine with a fresh tap.
             self.monitor.clear_history();
             // The new machine starts with the active palette, so a choice
@@ -1085,14 +1151,41 @@ impl NesGuiApp {
             .map(|hotkey| hotkey.format(is_mac))
     }
 
-    /// Toggle the Stereo Widener. Enabling or disabling needs a different
-    /// device config, so the live stream is reopened; only a successful swap
-    /// is persisted. A failed reopen reverts the toggle and leaves the device
-    /// reason in the status line.
+    /// Toggle the Stereo Widener. Enabling turns the Stereo APU Mix off (the
+    /// two are mutually exclusive), so the stream reopens in the widener's
+    /// mode; only a successful swap is persisted. A failed reopen reverts both
+    /// toggles and leaves the device reason in the status line.
     fn set_stereo_enabled(&mut self, enabled: bool) {
-        let open = || open_cpal_audio(enabled);
-        if apply_stereo_toggle(&mut self.audio, &mut self.audio_config, enabled, open) {
+        if apply_stereo_setting(
+            &mut self.audio,
+            &mut self.audio_config,
+            StereoChoice::Widener,
+            enabled,
+            open_cpal_audio,
+        ) {
             self.audio_config.save_stereo_widener();
+            self.audio_config.save_stereo_mix();
+            self.load
+                .set_stereo_mix(self.audio_config.stereo_mix_enabled());
+        }
+    }
+
+    /// Toggle the Stereo APU Mix. Enabling turns the Stereo Widener off and
+    /// reopens the stream for the stereo input path; only a successful swap is
+    /// persisted and forwarded to the machine. A failed reopen reverts both
+    /// toggles and leaves the device reason in the status line.
+    fn set_stereo_mix_enabled(&mut self, enabled: bool) {
+        if apply_stereo_setting(
+            &mut self.audio,
+            &mut self.audio_config,
+            StereoChoice::Mix,
+            enabled,
+            open_cpal_audio,
+        ) {
+            self.audio_config.save_stereo_mix();
+            self.audio_config.save_stereo_widener();
+            self.load
+                .set_stereo_mix(self.audio_config.stereo_mix_enabled());
         }
     }
 
@@ -1718,32 +1811,48 @@ impl NesGuiApp {
                         self.audio_config.save_gain();
                     }
                 });
+                ui.separator();
+                ui.label(t!("apu_monitor.stereo"));
                 ui.horizontal(|ui| {
-                    // Toggling reopens the stream for the widener's device
-                    // config; the slider applies live and persists when the
-                    // interaction ends, matching Output Gain.
-                    let mut enabled = self.audio_config.stereo_enabled();
+                    // The Stereo section holds both mutually exclusive
+                    // strategies: the core's per-channel mix and the
+                    // sink-side widener.
+                    let mut mix = self.audio_config.stereo_mix_enabled();
                     if ui
-                        .checkbox(&mut enabled, t!("apu_monitor.stereo_widener"))
+                        .checkbox(&mut mix, t!("apu_monitor.stereo_mix"))
                         .changed()
                     {
-                        self.set_stereo_enabled(enabled);
+                        self.set_stereo_mix_enabled(mix);
                     }
-                    let mut width = self.audio_config.stereo_width();
-                    let response = ui.add_enabled(
-                        self.audio_config.stereo_enabled(),
-                        egui::Slider::new(&mut width, MIN_STEREO_WIDTH..=MAX_STEREO_WIDTH)
-                            .text(t!("apu_monitor.stereo_width"))
-                            .fixed_decimals(2),
-                    );
-                    if width != self.audio_config.stereo_width() {
-                        self.audio_config.set_stereo_width(width);
-                        let effective = self.audio_config.effective_width();
-                        self.audio.set_stereo_width(effective);
-                    }
-                    if response.drag_stopped() || response.lost_focus() {
-                        self.audio_config.save_stereo_widener();
-                    }
+                    let widener_available = !self.audio_config.stereo_mix_enabled();
+                    ui.add_enabled_ui(widener_available, |ui| {
+                        // Toggling reopens the stream for the widener's
+                        // device config; the slider applies live and
+                        // persists when the interaction ends, matching
+                        // Output Gain.
+                        let mut enabled = self.audio_config.stereo_enabled();
+                        if ui
+                            .checkbox(&mut enabled, t!("apu_monitor.stereo_widener"))
+                            .changed()
+                        {
+                            self.set_stereo_enabled(enabled);
+                        }
+                        let mut width = self.audio_config.stereo_width();
+                        let response = ui.add_enabled(
+                            self.audio_config.stereo_enabled(),
+                            egui::Slider::new(&mut width, MIN_STEREO_WIDTH..=MAX_STEREO_WIDTH)
+                                .text(t!("apu_monitor.stereo_width"))
+                                .fixed_decimals(2),
+                        );
+                        if width != self.audio_config.stereo_width() {
+                            self.audio_config.set_stereo_width(width);
+                            let effective = self.audio_config.effective_width();
+                            self.audio.set_stereo_width(effective);
+                        }
+                        if response.drag_stopped() || response.lost_focus() {
+                            self.audio_config.save_stereo_widener();
+                        }
+                    });
                 });
                 self.draw_apu_monitor(ui);
             });
@@ -2320,6 +2429,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct RecordingSink {
         chunks: Rc<RefCell<Vec<Vec<f32>>>>,
+        stereo_chunks: Rc<RefCell<Vec<Vec<f32>>>>,
         muted: Rc<Cell<bool>>,
         width: Rc<Cell<f32>>,
     }
@@ -2327,6 +2437,10 @@ mod tests {
     impl LiveAudio for RecordingSink {
         fn push(&mut self, chunk: &[f32]) {
             self.chunks.borrow_mut().push(chunk.to_vec());
+        }
+
+        fn push_stereo(&mut self, chunk: &[f32]) {
+            self.stereo_chunks.borrow_mut().push(chunk.to_vec());
         }
 
         fn set_muted(&mut self, muted: bool) {
@@ -2432,6 +2546,43 @@ mod tests {
             !sink.chunks.borrow().is_empty(),
             "the frame's flushed tail reaches the sink"
         );
+    }
+
+    #[test]
+    fn a_running_frame_forwards_its_stereo_buffer_when_the_mix_is_on() {
+        let mut state = running_state();
+        state.set_stereo_mix(true);
+        let (mut audio, sink) = audio_output();
+
+        state.step_frame(Some(&mut audio), &mut ApuMonitor::new(), 1.0);
+
+        let stereo = sink.stereo_chunks.borrow();
+        assert!(!stereo.is_empty(), "the stereo path reaches the sink");
+        assert!(
+            stereo.iter().all(|chunk| chunk.len() % 2 == 0),
+            "every chunk carries whole left/right frames"
+        );
+        assert!(
+            sink.chunks.borrow().is_empty(),
+            "the mono path is not used while the mix is on"
+        );
+    }
+
+    #[test]
+    fn stereo_mix_setting_reaches_the_machine() {
+        let mut state = running_state();
+
+        state.set_stereo_mix(true);
+        let LoadState::Running { machine, .. } = &state else {
+            panic!("expected a running machine");
+        };
+        assert!(machine.stereo_mix_enabled());
+
+        state.set_stereo_mix(false);
+        let LoadState::Running { machine, .. } = &state else {
+            panic!("expected a running machine");
+        };
+        assert!(!machine.stereo_mix_enabled());
     }
 
     #[test]
@@ -2631,7 +2782,13 @@ mod tests {
     fn gain_scales_and_clamps_samples_before_the_sink() {
         let (mut audio, sink) = audio_output();
 
-        push_gained(&mut audio, &[0.25, -0.25, 0.75, -0.75], 2.0);
+        push_gained(
+            &mut audio,
+            &[0.25, -0.25, 0.75, -0.75],
+            2.0,
+            AudioOutput::push_samples,
+            AudioOutput::flush_frame,
+        );
 
         assert_eq!(flattened(&sink), vec![0.5, -0.5, 1.0, -1.0]);
     }
@@ -2640,9 +2797,37 @@ mod tests {
     fn zero_gain_sends_silence_to_the_sink() {
         let (mut audio, sink) = audio_output();
 
-        push_gained(&mut audio, &[0.25, -0.75], 0.0);
+        push_gained(
+            &mut audio,
+            &[0.25, -0.75],
+            0.0,
+            AudioOutput::push_samples,
+            AudioOutput::flush_frame,
+        );
 
         assert_eq!(flattened(&sink), vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn stereo_gain_scales_and_clamps_pairs_before_the_sink() {
+        let (mut audio, sink) = audio_output();
+
+        push_gained(
+            &mut audio,
+            &[0.25, -0.25, 0.75, -0.75],
+            2.0,
+            AudioOutput::push_stereo_samples,
+            AudioOutput::flush_stereo_frame,
+        );
+
+        let flat: Vec<f32> = sink
+            .stereo_chunks
+            .borrow()
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(flat, vec![0.5, -0.5, 1.0, -1.0]);
     }
 
     #[test]
@@ -2824,7 +3009,10 @@ mod tests {
         let mut config = AudioConfig::default();
 
         let (new_output, new_sink) = audio_output();
-        let applied = apply_stereo_toggle(&mut audio, &mut config, true, || Ok(new_output));
+        let applied =
+            apply_stereo_setting(&mut audio, &mut config, StereoChoice::Widener, true, |_| {
+                Ok(new_output)
+            });
 
         assert!(applied, "a successful reopen keeps the toggle");
         assert!(config.stereo_enabled());
@@ -2849,9 +3037,10 @@ mod tests {
         audio.ensure_open(|| Ok(old_output));
         let mut config = AudioConfig::default();
 
-        let applied = apply_stereo_toggle(&mut audio, &mut config, true, || {
-            Err("no two-channel cpal output config".to_owned())
-        });
+        let applied =
+            apply_stereo_setting(&mut audio, &mut config, StereoChoice::Widener, true, |_| {
+                Err("no two-channel cpal output config".to_owned())
+            });
 
         assert!(!applied);
         assert!(
@@ -2867,6 +3056,107 @@ mod tests {
             audio.status_text("Loaded: game.nes".to_owned()),
             "Loaded: game.nes | audio unavailable: no two-channel cpal output config"
         );
+    }
+
+    #[test]
+    fn enabling_the_stereo_mix_turns_the_widener_off_and_reopens() {
+        let mut audio = GuiAudio::new();
+        let (old_output, old_sink) = audio_output();
+        audio.ensure_open(|| Ok(old_output));
+        audio.set_muted(true);
+        let mut config = AudioConfig::default();
+        config.set_stereo_enabled(true);
+        config.set_stereo_width(0.8);
+
+        let (new_output, new_sink) = audio_output();
+        let applied =
+            apply_stereo_setting(&mut audio, &mut config, StereoChoice::Mix, true, |_| {
+                Ok(new_output)
+            });
+
+        assert!(applied);
+        assert!(config.stereo_mix_enabled());
+        assert!(!config.stereo_enabled(), "the widener is turned off first");
+        assert!(new_sink.muted.get(), "Mute is reapplied");
+        assert_eq!(new_sink.width.get(), 0.0, "the widener width is zeroed");
+        audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
+        assert!(!new_sink.chunks.borrow().is_empty());
+        assert!(
+            old_sink.chunks.borrow().is_empty(),
+            "the old stream is dropped"
+        );
+    }
+
+    #[test]
+    fn a_failed_stereo_mix_reopen_reverts_both_toggles() {
+        let mut audio = GuiAudio::new();
+        let (old_output, old_sink) = audio_output();
+        audio.ensure_open(|| Ok(old_output));
+        let mut config = AudioConfig::default();
+        config.set_stereo_enabled(true);
+
+        let applied =
+            apply_stereo_setting(&mut audio, &mut config, StereoChoice::Mix, true, |_| {
+                Err("no two-channel cpal output config".to_owned())
+            });
+
+        assert!(!applied);
+        assert!(!config.stereo_mix_enabled(), "the mix toggle is reverted");
+        assert!(config.stereo_enabled(), "the widener toggle is restored");
+        audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
+        assert!(
+            !old_sink.chunks.borrow().is_empty(),
+            "the old stream is still fed"
+        );
+        assert_eq!(
+            audio.status_text("Loaded: game.nes".to_owned()),
+            "Loaded: game.nes | audio unavailable: no two-channel cpal output config"
+        );
+    }
+
+    #[test]
+    fn stereo_mix_without_an_open_stream_applies_on_the_next_open() {
+        let mut audio = GuiAudio::new();
+        let mut config = AudioConfig::default();
+
+        assert!(apply_stereo_setting(
+            &mut audio,
+            &mut config,
+            StereoChoice::Mix,
+            true,
+            |_| panic!("nothing to reopen when no stream is open"),
+        ));
+        assert!(config.stereo_mix_enabled());
+        assert_eq!(audio.width(), 0.0);
+    }
+
+    #[test]
+    fn a_widener_toggle_reopens_in_widener_mode_and_stops_the_mix() {
+        let mut audio = GuiAudio::new();
+        let (old_output, _old_sink) = audio_output();
+        audio.ensure_open(|| Ok(old_output));
+        let mut config = AudioConfig::default();
+        config.set_stereo_mix_enabled(true);
+
+        let (new_output, new_sink) = audio_output();
+        let opened = Rc::new(RefCell::new(None));
+        let seen = opened.clone();
+        let applied = apply_stereo_setting(
+            &mut audio,
+            &mut config,
+            StereoChoice::Widener,
+            true,
+            move |mode| {
+                *seen.borrow_mut() = Some(mode);
+                Ok(new_output)
+            },
+        );
+
+        assert!(applied);
+        assert_eq!(*opened.borrow(), Some(PlaybackMode::Widener));
+        assert!(config.stereo_enabled());
+        assert!(!config.stereo_mix_enabled(), "the mix is turned off first");
+        assert_eq!(new_sink.width.get(), config.effective_width());
     }
 
     #[test]
