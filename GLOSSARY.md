@@ -400,6 +400,30 @@ _Avoid_: balance knob (there is no user control), volume, stereo width
 The Stereo APU Mix's rule that the left and right Noise differ in sequence instead of duplicating one generator: both sides follow the same Noise channel controls but run separate generator sequences, so the noise sounds wide rather than doubled. Only the mono sequence belongs to a save state; the other side is re-derived deterministically on restore.
 _Avoid_: duplicated stereo noise, random seed
 
+## Language — Rewind
+
+Core domain for the GUI's rolling history and the mode that walks it.
+
+**Rewind Mode**:
+The modal `nes_gui` state that pauses emulation and mutes playback while the player walks back through the **Rewind Buffer** with a cursor. Pad Y enters it and steps back, A commits and B cancels; pad and modal keyboard bindings both drive those commands, and all NES controller input is suppressed until the mode ends. The stored preview frame is shown with an overlay of the offset. It can be entered from a running or halted machine. ADR 0049 owns the contract.
+_Avoid_: rewind buffer (that is the history, not the mode), undo mode, pause menu
+
+**Rewind Buffer**:
+The bounded, in-memory rolling history of **Rewind Entries** for one machine lifetime, sized from the configured rewind depth; it discards the oldest entry when full. It never spans a ROM load or a reset, it does not record while Rewind Mode is active, and it is never persisted. ADR 0049 owns the contract.
+_Avoid_: save-state list, history file, undo stack
+
+**Rewind Entry**:
+One Frame boundary in the Rewind Buffer: everything needed to preview and restore that moment, namely an emulator snapshot, the matching preview frame and the emulated frame number. The preview is part of the entry because a snapshot alone does not include the picture.
+_Avoid_: save state (that is the on-disk format), snapshot (the emulator state inside the entry)
+
+**Commit**:
+The A action in Rewind Mode: resume from the previewed entry, which becomes the newest entry; newer history is discarded and older history is kept. Queued audio for the abandoned future is dropped and pacing restarts. There is no redo.
+_Avoid_: resume (that is the visible effect), redo
+
+**Cancel**:
+The B action in Rewind Mode: resume from the newest entry and leave the Rewind Buffer unchanged, with the same audio discarding and pacing reset as **Commit**.
+_Avoid_: undo (that is the commit), stop
+
 ## Language — Video Sinks and Frame Driving
 
 Core domain for choosing where frames go and the per-frame policy every front end shares.
@@ -545,7 +569,7 @@ _Avoid_: state (config is not saved), settings
 ## Language — GUI Settings
 
 **Settings file** (`settings.toml`):
-The one TOML document where every persisted `nes_gui` preference lives, in the platform app config directory: `[input]`, `[font]`, `[audio]` (with the nested `[audio.stereo_widener]` and `[audio.stereo_mix]` tables), `[hotkeys]`, `[language]` and `[palette]` as top-level tables. Missing sections, tables and keys mean defaults; unknown keys are ignored on load and preserved on save; comments and formatting survive a GUI write. The **Recent ROMs** list is not a setting and keeps its own text file. ADR 0045 owns the one-file decision.
+The one TOML document where every persisted `nes_gui` preference lives, in the platform app config directory: `[input]`, `[font]`, `[audio]` (with the nested `[audio.stereo_widener]` and `[audio.stereo_mix]` tables), `[hotkeys]`, `[language]`, `[palette]` and `[rewind]` (with the nested `[rewind.pad]` and `[rewind.keyboard]` binding tables) as top-level tables. Missing sections, tables and keys mean defaults; unknown keys are ignored on load and preserved on save; comments and formatting survive a GUI write. The **Recent ROMs** list is not a setting and keeps its own text file. ADR 0045 owns the one-file decision.
 _Avoid_: config.json, per-setting JSON files, settings.json
 
 ## Language — GUI Language
