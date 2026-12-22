@@ -292,6 +292,7 @@ fn mix(pulse: u16, triangle: u8, noise: u8, dmc: u8, expansion_pcm: u8) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nes::apu::CHANNEL_PANS;
 
     /// The lookup tables must be bit-identical to the scalar expressions
     /// they replace: entry-wise equality plus the same left-associative
@@ -366,5 +367,176 @@ mod tests {
                 }
             }
         }
+    }
+
+    // --- Stereo placement (spec #311, ticket #320) -----------------------
+
+    /// A level set with every channel silent, so each test drives exactly
+    /// one source.
+    fn silent() -> ChannelLevels {
+        ChannelLevels {
+            pulse1: 0,
+            pulse2: 0,
+            triangle: 0,
+            noise: 0,
+            dmc: 0,
+            expansion_pulse1: 0,
+            expansion_pulse2: 0,
+            expansion_pcm: 0,
+        }
+    }
+
+    fn pan_of(source: ChannelLevels, pans: &ChannelPans) -> (f32, f32) {
+        StereoMixer::default().mix_sample(source, pans)
+    }
+
+    #[test]
+    fn panned_pulses_differ_between_sides_without_boosting() {
+        let pulse1 = ChannelLevels {
+            pulse1: 15,
+            ..silent()
+        };
+        let (left, right) = pan_of(pulse1, &CHANNEL_PANS);
+        assert!(left > right, "pulse 1 leans left: {left} vs {right}");
+        // The panned-to side is untouched; the other side is attenuated by
+        // the pan weight applied to the raw level before the curve.
+        assert_eq!(left.to_bits(), mix(15, 0, 0, 0, 0).to_bits());
+        assert_eq!(right.to_bits(), mix_weighted(15.0 * 0.75, 0.0).to_bits());
+
+        let pulse2 = ChannelLevels {
+            pulse2: 15,
+            ..silent()
+        };
+        let (left, right) = pan_of(pulse2, &CHANNEL_PANS);
+        assert!(right > left, "pulse 2 leans right: {left} vs {right}");
+        assert_eq!(right.to_bits(), mix(15, 0, 0, 0, 0).to_bits());
+        assert_eq!(left.to_bits(), mix_weighted(15.0 * 0.75, 0.0).to_bits());
+    }
+
+    #[test]
+    fn mmc5_pulses_mirror_the_apu_pulse_placement() {
+        for level in [1u8, 7, 15] {
+            let apu1 = ChannelLevels {
+                pulse1: level,
+                ..silent()
+            };
+            let mmc51 = ChannelLevels {
+                expansion_pulse1: level,
+                ..silent()
+            };
+            assert_eq!(
+                pan_of(apu1, &CHANNEL_PANS),
+                pan_of(mmc51, &CHANNEL_PANS),
+                "MMC5 pulse 1 mirrors APU pulse 1 at {level}"
+            );
+
+            let apu2 = ChannelLevels {
+                pulse2: level,
+                ..silent()
+            };
+            let mmc52 = ChannelLevels {
+                expansion_pulse2: level,
+                ..silent()
+            };
+            assert_eq!(
+                pan_of(apu2, &CHANNEL_PANS),
+                pan_of(mmc52, &CHANNEL_PANS),
+                "MMC5 pulse 2 mirrors APU pulse 2 at {level}"
+            );
+        }
+    }
+
+    #[test]
+    fn triangle_dmc_noise_and_pcm_stay_centered() {
+        for source in [
+            ChannelLevels {
+                triangle: 15,
+                ..silent()
+            },
+            ChannelLevels {
+                dmc: 127,
+                ..silent()
+            },
+            ChannelLevels {
+                noise: 15,
+                ..silent()
+            },
+            ChannelLevels {
+                expansion_pcm: 255,
+                ..silent()
+            },
+        ] {
+            let (left, right) = pan_of(source, &CHANNEL_PANS);
+            assert_eq!(left.to_bits(), right.to_bits(), "{source:?} is centered");
+        }
+        // And the centered triangle/DMC sides equal the mono sample.
+        let triangle = ChannelLevels {
+            triangle: 9,
+            ..silent()
+        };
+        let (left, right) = pan_of(triangle, &CHANNEL_PANS);
+        assert_eq!(left.to_bits(), mix(0, 9, 0, 0, 0).to_bits());
+        assert_eq!(right.to_bits(), mix(0, 9, 0, 0, 0).to_bits());
+        let dmc = ChannelLevels {
+            dmc: 64,
+            ..silent()
+        };
+        let (left, right) = pan_of(dmc, &CHANNEL_PANS);
+        assert_eq!(left.to_bits(), mix(0, 0, 0, 64, 0).to_bits());
+        assert_eq!(right.to_bits(), mix(0, 0, 0, 64, 0).to_bits());
+    }
+
+    #[test]
+    fn centered_pans_are_bit_identical_to_the_mono_mix() {
+        for pulse in [0u8, 1, 7, 15] {
+            for triangle in [0u8, 1, 15] {
+                for noise in [0u8, 3, 15] {
+                    for dmc in [0u8, 64, 127] {
+                        for pcm in [0u8, 128, 255] {
+                            let levels = ChannelLevels {
+                                pulse1: pulse,
+                                pulse2: pulse,
+                                triangle,
+                                noise,
+                                dmc,
+                                expansion_pulse1: pulse,
+                                expansion_pulse2: pulse,
+                                expansion_pcm: pcm,
+                            };
+                            let (left, right) = pan_of(levels, &ChannelPans::CENTERED);
+                            // Compare against the mono *output* stage (DC
+                            // blocker + clamp), not the raw curve.
+                            let mono = Mixer::new(44_100).mix_sample(
+                                pulse as u16 * 4,
+                                triangle,
+                                noise,
+                                dmc,
+                                pcm,
+                            );
+                            assert_eq!(left.to_bits(), mono.to_bits());
+                            assert_eq!(right.to_bits(), mono.to_bits());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_stereo_side_clamps_independently() {
+        // Levels that drive the mix past full scale on both sides.
+        let hot = ChannelLevels {
+            pulse1: 15,
+            pulse2: 15,
+            triangle: 15,
+            noise: 15,
+            dmc: 127,
+            expansion_pulse1: 15,
+            expansion_pulse2: 15,
+            expansion_pcm: 255,
+        };
+        let (left, right) = pan_of(hot, &CHANNEL_PANS);
+        assert_eq!(left, 1.0, "left side clamps");
+        assert_eq!(right, 1.0, "right side clamps");
     }
 }

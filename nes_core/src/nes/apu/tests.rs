@@ -1230,19 +1230,83 @@ fn stereo_mix_interleaves_one_left_right_pair_per_mono_sample() {
 }
 
 #[test]
-fn centered_stereo_pair_is_bit_identical_to_mono() {
+fn centered_channel_stereo_pair_is_bit_identical_to_mono() {
     let mut apu = Apu::new();
     apu.set_stereo_mix(true);
-    drive_all_channels(&mut apu);
+    let clock = SystemClock(0);
+    // Triangle is centered under the fixed placement, so both stereo sides
+    // must reproduce the mono sample bit-for-bit.
+    apu.write(0x4015, 0x04, clock);
+    apu.write(0x4008, 0x7F, clock);
+    apu.write(0x400A, 0x40, clock);
+    apu.write(0x400B, 0x08, clock);
     for _ in 0..20_000 {
         apu.tick();
     }
     let mono = apu.audio_samples();
     let stereo = apu.audio_stereo_samples().expect("enabled stereo buffer");
     assert!(!mono.is_empty());
+    assert!(mono.iter().any(|&m| m != 0.0), "the centered source sounds");
     for (i, &m) in mono.iter().enumerate() {
         assert_eq!(stereo[2 * i].to_bits(), m.to_bits(), "left sample {i}");
         assert_eq!(stereo[2 * i + 1].to_bits(), m.to_bits(), "right sample {i}");
+    }
+}
+
+/// Sum the left and right sides of the stereo buffer.
+fn stereo_sums(apu: &Apu) -> (f64, f64) {
+    let stereo = apu.audio_stereo_samples().expect("enabled stereo buffer");
+    stereo.chunks(2).fold((0.0, 0.0), |(l, r), pair| {
+        (l + pair[0] as f64, r + pair[1] as f64)
+    })
+}
+
+#[test]
+fn pulse_placement_separates_left_and_right() {
+    // The channel timer keeps its power-up deadline across period writes,
+    // so run past the initial u16::MAX period to hear the new one.
+    for (enable, control, timer, leans_left) in [
+        (0x01u8, 0x4000u16, 0x4002u16, true),
+        (0x02, 0x4004, 0x4006, false),
+    ] {
+        let mut apu = Apu::new();
+        apu.set_stereo_mix(true);
+        let clock = SystemClock(0);
+        apu.write(0x4015, enable, clock);
+        apu.write(control, 0x9F, clock);
+        apu.write(timer, 0x40, clock);
+        apu.write(timer + 1, 0x00, clock);
+        for _ in 0..70_000 {
+            apu.tick();
+        }
+        let (left, right) = stereo_sums(&apu);
+        if leans_left {
+            assert!(left > right, "pulse 1 leans left: {left} vs {right}");
+        } else {
+            assert!(right > left, "pulse 2 leans right: {left} vs {right}");
+        }
+    }
+}
+
+#[test]
+fn mmc5_pulse_placement_mirrors_the_apu_pulses() {
+    for (pulse1, leans_left) in [(15u8, true), (0, false)] {
+        let mut apu = Apu::new();
+        apu.set_stereo_mix(true);
+        apu.set_expansion_mix(ExpansionMix {
+            pulse1,
+            pulse2: 15 - pulse1,
+            pcm: 0,
+        });
+        for _ in 0..2_000 {
+            apu.tick();
+        }
+        let (left, right) = stereo_sums(&apu);
+        if leans_left {
+            assert!(left > right, "MMC5 pulse 1 leans left: {left} vs {right}");
+        } else {
+            assert!(right > left, "MMC5 pulse 2 leans right: {left} vs {right}");
+        }
     }
 }
 
