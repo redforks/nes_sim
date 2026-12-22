@@ -128,5 +128,6 @@ palette.about.title: "关于内置调色板"
 # Rewind Mode overlay (ticket #313).
 rewind.overlay: "%{offset}   %{resume}   %{cancel}"
 rewind.offset: "倒带 %{seconds} 秒"
+rewind.offset_at_oldest: "倒带 %{seconds} 秒（最早）"
 rewind.resume: "A 继续"
 rewind.cancel: "B 取消"

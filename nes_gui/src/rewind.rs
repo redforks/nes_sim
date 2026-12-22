@@ -8,6 +8,7 @@
 //! unit-tested without hardware.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 /// NES frames per second, the rate the capture cadence is expressed in.
 pub(crate) const FRAMES_PER_SECOND: u64 = 60;
@@ -17,6 +18,10 @@ pub(crate) const CAPTURE_INTERVAL_FRAMES: u64 = 12;
 pub(crate) const DEFAULT_DEPTH_SECONDS: u32 = 10;
 /// Entries one Y tap steps back: one second of captured history.
 pub(crate) const STEP_ENTRIES: usize = (FRAMES_PER_SECOND / CAPTURE_INTERVAL_FRAMES) as usize;
+/// While rewind is held, one more entry is consumed every this long. An
+/// entry spans 12 frames (200 ms of emulated time), so 50 ms per entry is
+/// four times playback speed.
+pub(crate) const HOLD_REPEAT: Duration = Duration::from_millis(50);
 
 /// One Rewind command a Controller 1 pad can drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +61,8 @@ pub(crate) struct Rewind {
     entries: VecDeque<RewindEntry>,
     capacity: usize,
     cursor: Option<usize>,
+    /// When the next held step is due; `None` while rewind is not held.
+    hold_next: Option<Instant>,
 }
 
 impl Rewind {
@@ -65,6 +72,7 @@ impl Rewind {
             entries: VecDeque::new(),
             capacity: capacity_for_depth(depth_seconds),
             cursor: None,
+            hold_next: None,
         }
     }
 
@@ -93,6 +101,7 @@ impl Rewind {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.cursor = None;
+        self.hold_next = None;
     }
 
     /// Record one entry, evicting the oldest when full. Refused while
@@ -115,6 +124,7 @@ impl Rewind {
             return false;
         }
         self.cursor = Some(self.entries.len() - 1);
+        self.hold_next = None;
         true
     }
 
@@ -136,6 +146,43 @@ impl Rewind {
         self.preview()
     }
 
+    /// Whether the cursor sits on the oldest buffered entry, where rewind
+    /// input is a no-op.
+    pub(crate) fn is_at_oldest(&self) -> bool {
+        self.cursor == Some(0)
+    }
+
+    /// Advance a held Rewind press at `now`. The first call arms the repeat
+    /// timer without stepping (the press edge already stepped); each later
+    /// call at or past [`HOLD_REPEAT`] consumes one entry, catching up if the
+    /// clock jumped, and clamps at the oldest entry. Returns the entry now
+    /// previewed.
+    pub(crate) fn hold_step(&mut self, now: Instant) -> Option<&RewindEntry> {
+        let mut cursor = self.cursor?;
+        match self.hold_next {
+            None => self.hold_next = Some(now + HOLD_REPEAT),
+            Some(mut next) => {
+                while now >= next && cursor > 0 {
+                    cursor -= 1;
+                    next += HOLD_REPEAT;
+                }
+                // At the oldest entry there is nothing left to consume: park
+                // the timer so a long hold cannot accumulate a backlog.
+                if cursor == 0 {
+                    next = now + HOLD_REPEAT;
+                }
+                self.cursor = Some(cursor);
+                self.hold_next = Some(next);
+            }
+        }
+        self.preview()
+    }
+
+    /// End a held Rewind press: the next hold starts a fresh repeat timer.
+    pub(crate) fn release_hold(&mut self) {
+        self.hold_next = None;
+    }
+
     /// Seconds between the newest entry and the cursor, for the overlay.
     pub(crate) fn offset_seconds(&self) -> Option<u64> {
         let cursor = self.cursor?;
@@ -150,6 +197,7 @@ impl Rewind {
         let cursor = self.cursor?;
         self.entries.truncate(cursor + 1);
         self.cursor = None;
+        self.hold_next = None;
         self.entries.back().cloned()
     }
 
@@ -158,6 +206,7 @@ impl Rewind {
     pub(crate) fn cancel(&mut self) -> Option<RewindEntry> {
         self.cursor?;
         self.cursor = None;
+        self.hold_next = None;
         self.entries.back().cloned()
     }
 }
@@ -292,6 +341,112 @@ mod tests {
         assert_eq!(rewind.len(), 20);
         assert!(rewind.enter());
         assert_eq!(rewind.preview().map(|e| e.frame_no), Some(19));
+    }
+
+    #[test]
+    fn holding_consumes_one_entry_every_fifty_milliseconds() {
+        let mut rewind = filled(10, 20);
+        assert!(rewind.enter());
+        let start = Instant::now();
+
+        // The first held pass only arms the timer: the press already stepped.
+        assert_eq!(
+            rewind.hold_step(start).map(|e| e.frame_no),
+            Some(19),
+            "arming does not step"
+        );
+        assert_eq!(
+            rewind
+                .hold_step(start + Duration::from_millis(49))
+                .map(|e| e.frame_no),
+            Some(19),
+            "not due yet"
+        );
+        assert_eq!(
+            rewind
+                .hold_step(start + Duration::from_millis(50))
+                .map(|e| e.frame_no),
+            Some(18),
+            "one entry at 50 ms"
+        );
+        assert_eq!(
+            rewind
+                .hold_step(start + Duration::from_millis(99))
+                .map(|e| e.frame_no),
+            Some(18),
+            "one step per interval"
+        );
+        assert_eq!(
+            rewind
+                .hold_step(start + Duration::from_millis(100))
+                .map(|e| e.frame_no),
+            Some(17),
+            "two intervals, two entries"
+        );
+        // A clock jump catches up rather than dropping the missed intervals.
+        assert_eq!(
+            rewind
+                .hold_step(start + Duration::from_millis(250))
+                .map(|e| e.frame_no),
+            Some(14),
+            "three more intervals"
+        );
+    }
+
+    #[test]
+    fn releasing_stops_the_hold_immediately() {
+        let mut rewind = filled(10, 20);
+        assert!(rewind.enter());
+        let start = Instant::now();
+        rewind.hold_step(start);
+        rewind.hold_step(start + Duration::from_millis(50));
+
+        rewind.release_hold();
+
+        // A fresh hold re-arms instead of consuming the old schedule.
+        assert_eq!(
+            rewind
+                .hold_step(start + Duration::from_millis(200))
+                .map(|e| e.frame_no),
+            Some(18)
+        );
+        assert_eq!(
+            rewind
+                .hold_step(start + Duration::from_millis(249))
+                .map(|e| e.frame_no),
+            Some(18)
+        );
+        assert_eq!(
+            rewind
+                .hold_step(start + Duration::from_millis(250))
+                .map(|e| e.frame_no),
+            Some(17)
+        );
+    }
+
+    #[test]
+    fn the_hold_clamps_at_the_oldest_entry() {
+        let mut rewind = filled(10, 3); // entries 0..=2
+        assert!(rewind.enter());
+        let start = Instant::now();
+
+        let mut cursor = None;
+        for millis in (0..=1000).step_by(50) {
+            cursor = rewind
+                .hold_step(start + Duration::from_millis(millis))
+                .map(|e| e.frame_no);
+        }
+
+        assert_eq!(cursor, Some(0), "clamped, never wrapped");
+        assert!(rewind.is_at_oldest());
+        assert_eq!(rewind.offset_seconds(), Some(0), "the maximum offset");
+        // Further input stays a no-op.
+        assert_eq!(
+            rewind
+                .hold_step(start + Duration::from_secs(60))
+                .map(|e| e.frame_no),
+            Some(0)
+        );
     }
 
     #[test]
