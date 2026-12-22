@@ -440,12 +440,16 @@ impl Apu {
 
     /// Enable or disable the Stereo APU Mix. Host presentation state: not
     /// persisted and not part of save states. Toggling resets the stereo
-    /// output stage so the new setting starts from clean filters.
+    /// output stage and restarts the in-flight frame: both audio buffers are
+    /// cleared together, so the stereo pair always stays matched to the mono
+    /// buffer (the frame contract holds even when toggled between ticks).
     pub fn set_stereo_mix(&mut self, enabled: bool) {
         if self.stereo_enabled != enabled {
             self.stereo_enabled = enabled;
             self.stereo_mixer.reset();
             self.noise.reset_stereo();
+            self.audio_buffer.clear();
+            self.audio_stereo_buffer.clear();
         }
     }
 
