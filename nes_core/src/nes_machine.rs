@@ -10,14 +10,21 @@ use crate::{
 ///
 /// `frame` is the PPU RGBA bytes (`256*240*4`, row-major) and `audio` is
 /// the mixed mono samples (`f32`, [`crate::nes::apu::Apu::SAMPLE_RATE`])
-/// for the frame. This struct is the per-frame read: consumers that step
-/// with [`NesMachine::process_frame`] take pixels and samples from here
-/// and never re-borrow the machine. [`Self::audio_bytes`] is the
-/// little-endian `f32` byte view of `audio` for encoders.
+/// for the frame. `audio_stereo` is the optional interleaved left/right
+/// buffer (`L, R, L, R, ...`, two entries per mono sample), present only
+/// while the Stereo APU Mix is enabled; `audio` stays the mono mix either
+/// way. This struct is the per-frame read: consumers that step with
+/// [`NesMachine::process_frame`] take pixels and samples from here and
+/// never re-borrow the machine. [`Self::audio_bytes`] is the little-endian
+/// `f32` byte view of the mono `audio` for encoders.
 pub struct FrameOutput<'a> {
     pub status: ExecuteResult,
     pub frame: &'a [u8],
     pub audio: &'a [f32],
+    /// Interleaved left/right samples for this frame, present only while
+    /// the Stereo APU Mix is enabled. Same frame count as `audio`: exactly
+    /// two entries per mono sample.
+    pub audio_stereo: Option<&'a [f32]>,
     /// Runtime APU channel trace for this frame, present only while the
     /// APU Monitor has the tap enabled (spec #272). Web and CLI consumers
     /// ignore it.
@@ -143,11 +150,13 @@ where
         // Reborrow as shared: both slices derive from `&self`.
         let frame: &[u8] = mcu.ppu().frame_bytes();
         let audio: &[f32] = mcu.apu().audio_samples();
+        let audio_stereo = mcu.apu().audio_stereo_samples();
         let trace = mcu.apu().trace();
         FrameOutput {
             status,
             frame,
             audio,
+            audio_stereo,
             trace,
         }
     }
@@ -380,6 +389,19 @@ where
         self.cpu.reset_hard();
     }
 
+    /// Enable or disable the Stereo APU Mix (host presentation state, off
+    /// by default). While enabled, [`FrameOutput::audio_stereo`] carries the
+    /// interleaved left/right buffer; the mono buffer is unchanged. Not
+    /// persisted and not part of save states.
+    pub fn set_stereo_mix(&mut self, enabled: bool) {
+        self.bus.mcu_mut().apu_mut().set_stereo_mix(enabled);
+    }
+
+    /// Whether the Stereo APU Mix is enabled.
+    pub fn stereo_mix_enabled(&self) -> bool {
+        self.bus.mcu().apu().stereo_mix_enabled()
+    }
+
     /// Mixed samples buffered so far (`f32` mono, [`crate::nes::apu::Apu::SAMPLE_RATE`]).
     ///
     /// Kept for tick-stepped capture (e.g. `--dump-audio`): that loop
@@ -553,6 +575,68 @@ mod tests {
             output.audio_bytes(),
             expected,
             "byte view must match the sample slice exactly"
+        );
+    }
+
+    #[test]
+    fn process_frame_carries_interleaved_stereo_only_when_enabled() {
+        let file = test_nes_file();
+        let mut machine = NesMachine::new(&file, EmptyPlugin::new());
+
+        let off = machine.process_frame();
+        assert!(
+            off.audio_stereo.is_none(),
+            "the stereo buffer is absent while the setting is off"
+        );
+
+        machine.set_stereo_mix(true);
+        assert!(machine.stereo_mix_enabled());
+        let on = machine.process_frame();
+        let stereo = on.audio_stereo.expect("enabled stereo buffer");
+        assert_eq!(stereo.len(), on.audio.len() * 2, "interleaved L/R pairs");
+        for (i, &mono) in on.audio.iter().enumerate() {
+            assert_eq!(stereo[2 * i].to_bits(), mono.to_bits(), "left {i}");
+            assert_eq!(stereo[2 * i + 1].to_bits(), mono.to_bits(), "right {i}");
+        }
+    }
+
+    #[test]
+    fn mono_audio_is_bit_identical_whether_stereo_is_on_or_off() {
+        let file = test_nes_file();
+        let mut off = NesMachine::new(&file, EmptyPlugin::new());
+        let mut on = NesMachine::new(&file, EmptyPlugin::new());
+        on.set_stereo_mix(true);
+
+        for frame in 0..2 {
+            let a = off.process_frame();
+            let b = on.process_frame();
+            assert_eq!(a.audio.len(), b.audio.len(), "frame {frame} length");
+            for (i, (&x, &y)) in a.audio.iter().zip(b.audio.iter()).enumerate() {
+                assert_eq!(
+                    x.to_bits(),
+                    y.to_bits(),
+                    "frame {frame} mono sample {i} changed with stereo on"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stereo_buffer_drains_once_per_frame() {
+        let file = test_nes_file();
+        let mut machine = NesMachine::new(&file, EmptyPlugin::new());
+        machine.set_stereo_mix(true);
+
+        let first = machine.process_frame();
+        let first_len = first.audio_stereo.expect("enabled").len();
+        assert!(first_len > 0);
+
+        let second = machine.process_frame();
+        let second_stereo = second.audio_stereo.expect("enabled");
+        assert_eq!(
+            second_stereo.len(),
+            second.audio.len() * 2,
+            "the frame starts empty; without the clear it would hold two frames"
         );
     }
 
