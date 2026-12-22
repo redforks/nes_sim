@@ -6,11 +6,12 @@
 //! restoring a save state must not recolor the game.
 //!
 //! The selection is one string in the shared `settings.toml`:
-//! `[palette] selection = "builtin:<id>"`. Labels are never persisted, so a
-//! catalog label can change or translate without invalidating a saved choice.
+//! `[palette] selection = "builtin:<id>"` or `"file:<path>"`. Labels are never
+//! persisted, so a catalog label can change or translate without invalidating
+//! a saved choice.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nes_core::nes::ppu::palette::ColorTheme;
 use rust_i18n::t;
@@ -47,6 +48,9 @@ pub(crate) fn show_attribution() {
         .set_level(rfd::MessageLevel::Info)
         .show();
 }
+
+/// The prefix of a custom selection: the rest is the `.pal` file path.
+const CUSTOM_PREFIX: &str = "file:";
 
 /// One Video Palette shipped inside the GUI.
 ///
@@ -111,11 +115,6 @@ impl BuiltinPalette {
         }
     }
 
-    /// The Video Palette as the core color theme.
-    pub(crate) fn theme(self) -> ColorTheme {
-        ColorTheme::load_from_pal_buf(self.payload())
-    }
-
     /// The builtin named by a stable ID.
     pub(crate) fn from_id(id: &str) -> Result<Self, PaletteError> {
         Self::ALL
@@ -126,9 +125,12 @@ impl BuiltinPalette {
 }
 
 /// The persisted choice of Video Palette, as a typed value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PaletteSelection {
     Builtin(BuiltinPalette),
+    /// A raw 192-byte `.pal` file the user picked. The path is referenced,
+    /// never copied: the file stays under the user's control.
+    Custom(PathBuf),
 }
 
 impl Default for PaletteSelection {
@@ -139,32 +141,61 @@ impl Default for PaletteSelection {
 
 impl PaletteSelection {
     /// The stable text stored in `settings.toml`.
-    pub(crate) fn encode(self) -> String {
+    pub(crate) fn encode(&self) -> String {
         match self {
             Self::Builtin(builtin) => format!("{BUILTIN_PREFIX}{}", builtin.id()),
+            Self::Custom(path) => format!("{CUSTOM_PREFIX}{}", path.to_string_lossy()),
         }
     }
 
-    /// Decode a saved selection. Unknown prefixes, an empty ID and an unknown
-    /// builtin ID are distinct, explicit failures.
+    /// Decode a saved selection. Unknown prefixes, an empty ID or path and an
+    /// unknown builtin ID are distinct, explicit failures.
     pub(crate) fn parse(text: &str) -> Result<Self, PaletteError> {
         let text = text.trim();
-        let Some(id) = text.strip_prefix(BUILTIN_PREFIX) else {
-            return Err(PaletteError::MalformedSelection(text.to_owned()));
-        };
-        if id.is_empty() {
-            return Err(PaletteError::MalformedSelection(text.to_owned()));
+        if let Some(id) = text.strip_prefix(BUILTIN_PREFIX) {
+            if id.is_empty() {
+                return Err(PaletteError::MalformedSelection(text.to_owned()));
+            }
+            return Ok(Self::Builtin(BuiltinPalette::from_id(id)?));
         }
-        Ok(Self::Builtin(BuiltinPalette::from_id(id)?))
+        if let Some(path) = text.strip_prefix(CUSTOM_PREFIX) {
+            if path.is_empty() {
+                return Err(PaletteError::MalformedSelection(text.to_owned()));
+            }
+            return Ok(Self::Custom(PathBuf::from(path)));
+        }
+        Err(PaletteError::MalformedSelection(text.to_owned()))
     }
 
-    /// The core color theme for the selection. Building it can only fail when
-    /// a future selection kind (a custom file) cannot be read.
-    pub(crate) fn resolve(self) -> Result<ColorTheme, PaletteError> {
+    /// The 192-byte payload this selection renders with. A custom file is
+    /// read here, so callers decide when a file is (re)loaded.
+    fn payload(&self) -> Result<[u8; 192], PaletteError> {
         match self {
-            Self::Builtin(builtin) => Ok(builtin.theme()),
+            Self::Builtin(builtin) => Ok(*builtin.payload()),
+            Self::Custom(path) => read_custom_palette(path),
         }
     }
+}
+
+/// Read and validate one custom `.pal` file: exactly 192 raw bytes.
+fn read_custom_palette(path: &Path) -> Result<[u8; 192], PaletteError> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PaletteError::NotFound(path.to_path_buf()));
+        }
+        Err(error) => {
+            return Err(PaletteError::Unreadable {
+                path: path.to_path_buf(),
+                cause: error.to_string(),
+            });
+        }
+    };
+    let len = bytes.len();
+    bytes.try_into().map_err(|_| PaletteError::InvalidLength {
+        path: path.to_path_buf(),
+        len,
+    })
 }
 
 /// Why a saved or picked palette could not be used.
@@ -174,6 +205,12 @@ pub(crate) enum PaletteError {
     MalformedSelection(String),
     /// A `builtin:` selection named an ID not in the catalog.
     UnknownBuiltin(String),
+    /// A `file:` selection names a path that does not exist.
+    NotFound(PathBuf),
+    /// The custom file exists but cannot be read (a directory, permissions).
+    Unreadable { path: PathBuf, cause: String },
+    /// The custom file is not exactly 192 bytes.
+    InvalidLength { path: PathBuf, len: usize },
 }
 
 impl PaletteError {
@@ -184,6 +221,20 @@ impl PaletteError {
                 t!("palette.error.malformed_selection", selection = text).to_string()
             }
             Self::UnknownBuiltin(id) => t!("palette.error.unknown_builtin", id = id).to_string(),
+            Self::NotFound(path) => {
+                t!("palette.error.not_found", path = path.display().to_string()).to_string()
+            }
+            Self::Unreadable { path, .. } => t!(
+                "palette.error.unreadable",
+                path = path.display().to_string()
+            )
+            .to_string(),
+            Self::InvalidLength { path, len } => t!(
+                "palette.error.invalid_length",
+                path = path.display().to_string(),
+                len = len
+            )
+            .to_string(),
         }
     }
 }
@@ -195,6 +246,15 @@ impl fmt::Display for PaletteError {
                 write!(f, "malformed palette selection {text:?}")
             }
             Self::UnknownBuiltin(id) => write!(f, "unknown builtin palette {id:?}"),
+            Self::NotFound(path) => write!(f, "palette file not found: {}", path.display()),
+            Self::Unreadable { path, cause } => {
+                write!(f, "cannot read palette file {}: {cause}", path.display())
+            }
+            Self::InvalidLength { path, len } => write!(
+                f,
+                "palette file {} is {len} bytes, expected 192",
+                path.display()
+            ),
         }
     }
 }
@@ -204,7 +264,8 @@ impl fmt::Display for PaletteError {
 /// `store` is where mutations write; it is not part of the file.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PaletteConfig {
-    /// Saved selection text (`builtin:<id>`). Missing means no saved choice.
+    /// Saved selection text (`builtin:<id>` or `file:<path>`). Missing means
+    /// no saved choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selection: Option<String>,
     #[serde(skip)]
@@ -229,7 +290,7 @@ impl PaletteConfig {
     }
 
     /// Persist one valid selection.
-    fn set(&mut self, selection: PaletteSelection) {
+    fn set(&mut self, selection: &PaletteSelection) {
         self.selection = Some(selection.encode());
         self.store
             .update_section(&["palette"], self, "palette config");
@@ -238,16 +299,33 @@ impl PaletteConfig {
 
 /// The palette in effect: the saved choice when it resolves, otherwise the
 /// default, plus why a saved choice was rejected.
-#[derive(Debug, Default)]
+///
+/// The active payload is cached at load/selection time on purpose: editing a
+/// custom `.pal` file on disk must not recolor the game until it is picked
+/// again or the app restarts.
+#[derive(Debug)]
 pub(crate) struct Palette {
     config: PaletteConfig,
     active: PaletteSelection,
+    /// The 192 bytes the active selection resolved to, cached.
+    payload: [u8; 192],
     error: Option<PaletteError>,
 }
 
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            config: PaletteConfig::default(),
+            active: PaletteSelection::default(),
+            payload: *BuiltinPalette::Default.payload(),
+            error: None,
+        }
+    }
+}
+
 impl Palette {
-    /// Load the saved selection. A malformed or unknown saved ID keeps its
-    /// text on disk, renders the default and records the reason.
+    /// Load the saved selection. A malformed or unresolvable saved selection
+    /// keeps its text on disk, renders the default and records the reason.
     pub(crate) fn load() -> Self {
         Self::load_from(config::settings_path())
     }
@@ -255,26 +333,33 @@ impl Palette {
     /// The test seam behind [`Self::load`].
     pub(crate) fn load_from(store: Option<PathBuf>) -> Self {
         let config = PaletteConfig::load_from(store);
-        let (active, error) = match config.saved_selection() {
-            None => (PaletteSelection::default(), None),
-            Some(text) => match PaletteSelection::parse(text) {
-                Ok(selection) => (selection, None),
-                Err(error) => {
-                    log::warn!("cannot use saved palette selection {text:?}: {error}");
-                    (PaletteSelection::default(), Some(error))
-                }
-            },
-        };
-        Self {
+        let mut palette = Self {
             config,
-            active,
-            error,
+            ..Self::default()
+        };
+        let Some(text) = palette.config.saved_selection() else {
+            return palette;
+        };
+        let resolved = PaletteSelection::parse(text).and_then(|selection| {
+            let payload = selection.payload()?;
+            Ok((selection, payload))
+        });
+        match resolved {
+            Ok((selection, payload)) => {
+                palette.active = selection;
+                palette.payload = payload;
+            }
+            Err(error) => {
+                log::warn!("cannot use saved palette selection {text:?}: {error}");
+                palette.error = Some(error);
+            }
         }
+        palette
     }
 
     /// The selection driving the picture.
     pub(crate) fn active(&self) -> PaletteSelection {
-        self.active
+        self.active.clone()
     }
 
     /// Why the last saved or picked selection failed, until a later success.
@@ -282,26 +367,25 @@ impl Palette {
         self.error.as_ref()
     }
 
-    /// The color theme for the active selection.
+    /// The color theme for the active selection, from the cached payload.
     pub(crate) fn theme(&self) -> ColorTheme {
-        self.active
-            .resolve()
-            .expect("the active selection is always resolvable")
+        ColorTheme::load_from_pal_buf(&self.payload)
     }
 
-    /// Choose a palette. The choice is persisted only after it resolves; a
-    /// failure keeps the previous selection and palette and records the
-    /// reason.
+    /// Choose a palette. The file is read (again) and the choice persisted
+    /// only after it resolves; a failure keeps the previous selection and
+    /// palette and records the reason.
     pub(crate) fn select(
         &mut self,
         selection: PaletteSelection,
     ) -> Result<ColorTheme, PaletteError> {
-        match selection.resolve() {
-            Ok(theme) => {
-                self.config.set(selection);
+        match selection.payload() {
+            Ok(payload) => {
+                self.config.set(&selection);
                 self.active = selection;
+                self.payload = payload;
                 self.error = None;
-                Ok(theme)
+                Ok(ColorTheme::load_from_pal_buf(&payload))
             }
             Err(error) => {
                 log::warn!("cannot apply palette selection {selection:?}: {error}");
@@ -334,6 +418,24 @@ mod tests {
 
     fn cleanup(store: &Path) {
         std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+
+    /// A unique directory under the temp dir for one test's `.pal` files.
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("nes_gui_pal_file_{}_{tag}", std::process::id()))
+    }
+
+    /// Write `bytes` as a custom palette file and return its path.
+    fn write_pal(tag: &str, bytes: &[u8]) -> PathBuf {
+        let dir = temp_dir(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("custom.pal");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn cleanup_pal(path: &Path) {
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -392,14 +494,7 @@ mod tests {
             PaletteSelection::parse("builtin:nope"),
             Err(PaletteError::UnknownBuiltin("nope".to_owned()))
         );
-        for text in [
-            "",
-            "   ",
-            "default",
-            "builtin:",
-            "file:/tmp/custom.pal",
-            "other:default",
-        ] {
+        for text in ["", "   ", "default", "builtin:", "file:", "other:default"] {
             assert!(
                 matches!(
                     PaletteSelection::parse(text),
@@ -415,10 +510,10 @@ mod tests {
     }
 
     #[test]
-    fn every_builtin_resolves_to_a_theme() {
-        for builtin in BuiltinPalette::ALL {
-            assert!(PaletteSelection::Builtin(builtin).resolve().is_ok());
-        }
+    fn custom_selection_text_round_trips() {
+        let selection = PaletteSelection::Custom(PathBuf::from("/tmp/my colors.pal"));
+        assert_eq!(selection.encode(), "file:/tmp/my colors.pal");
+        assert_eq!(PaletteSelection::parse(&selection.encode()), Ok(selection));
     }
 
     #[test]
@@ -435,7 +530,7 @@ mod tests {
     fn the_settings_section_round_trips_through_a_temporary_file() {
         let path = temp_store("round-trip");
         let mut config = PaletteConfig::load_from(Some(path.clone()));
-        config.set(PaletteSelection::Builtin(BuiltinPalette::Magnum));
+        config.set(&PaletteSelection::Builtin(BuiltinPalette::Magnum));
 
         let body = std::fs::read_to_string(&path).unwrap();
         assert!(body.contains("[palette]"), "{body}");
@@ -458,7 +553,7 @@ mod tests {
         );
 
         PaletteConfig::load_from(Some(path.clone()))
-            .set(PaletteSelection::Builtin(BuiltinPalette::NesClassic));
+            .set(&PaletteSelection::Builtin(BuiltinPalette::NesClassic));
 
         let body = std::fs::read_to_string(&path).unwrap();
         assert!(body.contains("[language]"), "{body}");
@@ -576,5 +671,187 @@ mod tests {
                 .contains("builtin:smooth-v2")
         );
         cleanup(&path);
+    }
+
+    #[test]
+    fn a_valid_custom_file_applies_and_persists() {
+        let store = temp_store("custom-apply");
+        let bytes: [u8; 192] = std::array::from_fn(|i| (i % 251) as u8);
+        let pal = write_pal("apply", &bytes);
+        let mut palette = Palette::load_from(Some(store.clone()));
+
+        palette
+            .select(PaletteSelection::Custom(pal.clone()))
+            .expect("a 192-byte file is valid");
+
+        assert_eq!(palette.active(), PaletteSelection::Custom(pal.clone()));
+        assert_eq!(palette.payload, bytes);
+        assert_eq!(palette.error(), None);
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(
+            body.contains(&format!("selection = \"file:{}\"", pal.display())),
+            "{body}"
+        );
+        cleanup_pal(&pal);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_custom_selection_round_trips_through_a_temporary_settings_file() {
+        let store = temp_store("custom-round-trip");
+        let selection = PaletteSelection::Custom(PathBuf::from("/tmp/my colors.pal"));
+
+        let mut config = PaletteConfig::load_from(Some(store.clone()));
+        config.set(&selection);
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(
+            body.contains("selection = \"file:/tmp/my colors.pal\""),
+            "{body}"
+        );
+        assert_eq!(
+            PaletteConfig::load_from(Some(store.clone())).saved_selection(),
+            Some("file:/tmp/my colors.pal")
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_saved_custom_file_is_active_at_startup() {
+        let store = temp_store("custom-startup");
+        let bytes = [9u8; 192];
+        let pal = write_pal("startup", &bytes);
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(
+            &store,
+            format!("[palette]\nselection = \"file:{}\"\n", pal.display()),
+        )
+        .unwrap();
+
+        let palette = Palette::load_from(Some(store.clone()));
+
+        assert_eq!(palette.active(), PaletteSelection::Custom(pal.clone()));
+        assert_eq!(palette.payload, bytes);
+        assert_eq!(palette.error(), None);
+        cleanup_pal(&pal);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_missing_custom_file_is_rejected() {
+        let path = temp_dir("missing").join("absent.pal");
+
+        let Err(error) = PaletteSelection::Custom(path.clone()).payload() else {
+            panic!("rejected");
+        };
+
+        assert_eq!(error, PaletteError::NotFound(path));
+    }
+
+    #[test]
+    fn an_unreadable_custom_path_is_rejected() {
+        // A directory is the portable "cannot read this as a file" case.
+        let dir = temp_dir("unreadable");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let Err(error) = PaletteSelection::Custom(dir.clone()).payload() else {
+            panic!("rejected");
+        };
+
+        assert!(
+            matches!(&error, PaletteError::Unreadable { path, .. } if path == &dir),
+            "{error:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn short_and_long_custom_files_are_rejected() {
+        for (tag, len) in [("short", 191), ("long", 193)] {
+            let path = write_pal(tag, &vec![0u8; len]);
+            let Err(error) = PaletteSelection::Custom(path.clone()).payload() else {
+                panic!("rejected");
+            };
+            assert_eq!(
+                error,
+                PaletteError::InvalidLength {
+                    path: path.clone(),
+                    len
+                }
+            );
+            cleanup_pal(&path);
+        }
+    }
+
+    #[test]
+    fn a_bad_saved_custom_file_renders_the_default_and_keeps_the_selection() {
+        let store = temp_store("custom-bad-startup");
+        let missing = temp_dir("bad-startup").join("gone.pal");
+        let saved = format!("file:{}", missing.display());
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(&store, format!("[palette]\nselection = \"{saved}\"\n")).unwrap();
+
+        let palette = Palette::load_from(Some(store.clone()));
+
+        assert_eq!(palette.active(), PaletteSelection::default());
+        assert_eq!(palette.payload, *BuiltinPalette::Default.payload());
+        assert_eq!(palette.error(), Some(&PaletteError::NotFound(missing)));
+        assert_eq!(palette.config.saved_selection(), Some(saved.as_str()));
+        cleanup(&store);
+    }
+
+    #[test]
+    fn re_picking_the_same_path_reloads_it_from_disk() {
+        let store = temp_store("custom-repick");
+        let pal = write_pal("repick", &[1u8; 192]);
+        let mut palette = Palette::load_from(Some(store.clone()));
+        palette
+            .select(PaletteSelection::Custom(pal.clone()))
+            .unwrap();
+
+        std::fs::write(&pal, [2u8; 192]).unwrap();
+        assert_eq!(
+            palette.payload, [1u8; 192],
+            "editing the file does not reload it"
+        );
+
+        palette
+            .select(PaletteSelection::Custom(pal.clone()))
+            .expect("picking the same path reads it again");
+        assert_eq!(palette.payload, [2u8; 192]);
+        cleanup_pal(&pal);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_failed_custom_pick_keeps_the_previous_palette_and_selection() {
+        let store = temp_store("custom-keep");
+        let good = write_pal("keep-good", &[3u8; 192]);
+        let bad = write_pal("keep-bad", &[0u8; 10]);
+        let mut palette = Palette::load_from(Some(store.clone()));
+        palette
+            .select(PaletteSelection::Custom(good.clone()))
+            .unwrap();
+
+        let Err(error) = palette.select(PaletteSelection::Custom(bad)) else {
+            panic!("a 10-byte file is rejected");
+        };
+
+        assert!(matches!(error, PaletteError::InvalidLength { len: 10, .. }));
+        assert_eq!(palette.active(), PaletteSelection::Custom(good.clone()));
+        assert_eq!(palette.payload, [3u8; 192]);
+        assert!(palette.error().is_some());
+        assert!(
+            std::fs::read_to_string(&store)
+                .unwrap()
+                .contains(&format!("file:{}", good.display()))
+        );
+
+        palette
+            .select(PaletteSelection::Builtin(BuiltinPalette::Magnum))
+            .expect("a builtin always resolves");
+        assert_eq!(palette.error(), None, "a later success clears the reason");
+        cleanup_pal(&good);
+        cleanup(&store);
     }
 }

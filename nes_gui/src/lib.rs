@@ -1272,6 +1272,22 @@ impl NesGuiApp {
                             show_attribution();
                             ui.close();
                         }
+                        // The custom entry is status, not a choice: the file
+                        // dialog is the only reload action.
+                        if let PaletteSelection::Custom(path) = &active {
+                            ui.label(rom_display_name(path))
+                                .on_hover_text(path.display().to_string());
+                        }
+                        if ui.button(t!("menu.config.palette.load")).clicked() {
+                            let filter = t!("palette.dialog.filter").to_string();
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter(&filter, &["pal"])
+                                .pick_file()
+                            {
+                                self.set_palette(PaletteSelection::Custom(path));
+                            }
+                            ui.close();
+                        }
                     });
                     let mut monitor_open = self.monitor.is_open();
                     if ui
@@ -2342,9 +2358,10 @@ mod tests {
         let default_pixel = first_frame_pixel(&mut default_state);
 
         let mut recolored = running_state();
+        let mut palette = Palette::default();
         recolored.set_color_theme(
-            PaletteSelection::Builtin(BuiltinPalette::DigitalPrime)
-                .resolve()
+            palette
+                .select(PaletteSelection::Builtin(BuiltinPalette::DigitalPrime))
                 .expect("a builtin resolves"),
         );
 
@@ -2379,7 +2396,7 @@ mod tests {
     fn setting_a_palette_with_nothing_loaded_is_a_no_op() {
         let mut state = LoadState::empty();
 
-        state.set_color_theme(PaletteSelection::default().resolve().unwrap());
+        state.set_color_theme(Palette::default().theme());
 
         assert!(matches!(state, LoadState::Empty { .. }));
     }
