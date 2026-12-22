@@ -21,6 +21,33 @@ use crate::config::{self, Store};
 /// The prefix of a builtin selection.
 const BUILTIN_PREFIX: &str = "builtin:";
 
+/// The attribution body of the About Builtin Palettes message box.
+///
+/// Deliberately English in every locale: it is a credit and copyright
+/// statement, and a translation could alter what it says. Only the menu item
+/// and the dialog title are localized.
+const ATTRIBUTION: &str = "Builtin NES palettes by Firebrandx (FBX):\n\
+Digital Prime, Magnum, Smooth V2 and NES Classic.\n\n\
+Source: https://www.firebrandx.com/nespalettes.html\n\n\
+Palette copyright belongs to the original author.";
+
+/// The title and body of the About Builtin Palettes message box. The title
+/// follows the interface language; the body never does.
+fn attribution() -> (String, &'static str) {
+    (t!("palette.about.title").to_string(), ATTRIBUTION)
+}
+
+/// Show the native attribution message box. Reading it changes no palette
+/// state, so the active Video Palette is untouched.
+pub(crate) fn show_attribution() {
+    let (title, body) = attribution();
+    rfd::MessageDialog::new()
+        .set_title(title)
+        .set_description(body)
+        .set_level(rfd::MessageLevel::Info)
+        .show();
+}
+
 /// One Video Palette shipped inside the GUI.
 ///
 /// The variant set is the catalog: adding a palette is one variant, one
@@ -485,6 +512,47 @@ mod tests {
         );
         assert_eq!(palette.config.saved_selection(), Some("not a selection"));
         cleanup(&path);
+    }
+
+    #[test]
+    fn the_attribution_credits_the_author_the_four_builtins_and_the_source() {
+        let (_, body) = attribution();
+
+        assert!(body.contains("Firebrandx (FBX)"), "{body}");
+        for name in ["Digital Prime", "Magnum", "Smooth V2", "NES Classic"] {
+            assert!(body.contains(name), "{name} is not credited in: {body}");
+        }
+        assert!(
+            body.contains("https://www.firebrandx.com/nespalettes.html"),
+            "{body}"
+        );
+        assert!(
+            body.contains("Palette copyright belongs to the original author"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn the_attribution_title_is_localized_but_the_body_is_not() {
+        let (_, body) = attribution();
+        let english = t!("palette.about.title", locale = "en").to_string();
+        let chinese = t!("palette.about.title", locale = "zh-CN").to_string();
+
+        assert_ne!(english, chinese, "the dialog title must be translated");
+        assert!(has_cjk(&chinese), "{chinese}");
+        assert!(
+            !has_cjk(body),
+            "the attribution body must stay English: {body}"
+        );
+    }
+
+    /// Whether the text contains a CJK character (Han, CJK punctuation or a
+    /// full-width form), the visible mark of a translated Chinese string.
+    fn has_cjk(text: &str) -> bool {
+        text.chars().any(|c| {
+            matches!(c,
+                '\u{3000}'..='\u{303f}' | '\u{4e00}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}')
+        })
     }
 
     #[test]
