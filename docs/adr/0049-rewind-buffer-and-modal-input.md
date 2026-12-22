@@ -25,7 +25,7 @@ hardening (#316) and this ADR/glossary record (#317).
 - **Pure module, GUI-owned wiring.** `nes_gui/src/rewind.rs` owns the ring
   buffer and the mode cursor and knows nothing about egui, gilrs or audio;
   `nes_gui/src/rewind_settings.rs` owns the persisted pad and keyboard
-  bindings, depth, overlay and enablement. `LoadState` owns one `Rewind` per
+  bindings, depth, overlay and enablement. `LoadState` owns one `RewindBuffer` per
   running machine and wires it to the frame loop; the app owns the pad and
   keyboard commands and the audio/pacer side effects.
 
@@ -84,9 +84,10 @@ hardening (#316) and this ADR/glossary record (#317).
   Escape = Cancel, persisted with the pad bindings in `[rewind]` of the shared
   settings file. They are not Hotkeys (ADR 0041): Enter is already NES Start on
   port 1 by default, and Escape is reserved for capture cancel and window
-  dismissal. They act only while Rewind Mode is active; pad input wins if both
-  arrive in one pass; Rewind repeats while held (pad or key) but Commit and
-  Cancel are one-shot.
+  dismissal. Rewind is also the keyboard enter path from normal play, so the
+  feature works without a pad; Commit and Cancel act only while Rewind Mode is
+  active. Pad input wins if both arrive in one pass; Rewind repeats while held
+  (pad or key) but Commit and Cancel are one-shot.
 
 - **Machine-scoped history and mode lifetime.** The buffer lives in the
   `Running` slot, so a ROM load starts a new empty one; hard reset, soft reset
@@ -97,7 +98,8 @@ hardening (#316) and this ADR/glossary record (#317).
   when one arrives it must clear the buffer the same way. (#316)
 
 - **Overlay.** A compact translucent pill near the bottom of the frame shows
-  the offset in seconds (marked at the oldest entry) plus `A Resume` /
+  the offset in seconds with one decimal (marked at the oldest entry), a
+  timeline bar of the buffered range with the cursor marked, and `A Resume` /
   `B Cancel`, localized through the catalog. It is drawn only while the mode is
   active and can be disabled in the Rewind window (#315).
 
