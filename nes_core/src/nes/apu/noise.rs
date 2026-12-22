@@ -57,13 +57,13 @@ pub(super) struct Noise {
     shifter: Shifter,
     /// Stereo-only right generator: never serialized; re-seeded from the
     /// left one on power-up, restore, hard reset and Stereo Mix toggle.
-    right_shifter: Shifter,
+    right_noise: Shifter,
 }
 
 impl Default for Noise {
     fn default() -> Self {
         let shifter = Shifter::default();
-        let right_shifter = Shifter {
+        let right_noise = Shifter {
             val: right_seed(shifter.val),
         };
         Self {
@@ -75,7 +75,7 @@ impl Default for Noise {
             envelope_output: Envelope::default().output(),
             short_mode: false,
             shifter,
-            right_shifter,
+            right_noise,
         }
     }
 }
@@ -143,7 +143,7 @@ impl Noise {
     /// the Stereo Mix toggle, hard reset and save restore; soft reset leaves
     /// it alone like the rest of the mono APU state.
     pub(super) fn reset_stereo(&mut self) {
-        self.right_shifter.val = right_seed(self.shifter.val);
+        self.right_noise.val = right_seed(self.shifter.val);
     }
 }
 
@@ -193,7 +193,7 @@ impl Noise {
                 (LEFT_TAP_LONG, RIGHT_TAP_LONG)
             };
             self.shifter.tick(left_tap);
-            self.right_shifter.tick(right_tap);
+            self.right_noise.tick(right_tap);
         }
     }
 
@@ -214,7 +214,7 @@ impl Noise {
     /// Right side of the Stereo APU Mix: the same shared gate and envelope,
     /// read against the second generator. Unity per side, no extra gain.
     pub(super) fn output_right(&self) -> u8 {
-        self.output_of(self.right_shifter.val)
+        self.output_of(self.right_noise.val)
     }
 
     #[inline(always)]
@@ -235,15 +235,31 @@ impl Noise {
 mod tests {
     use super::*;
 
-    fn period(tap: u8) -> usize {
-        let mut shifter = Shifter::default();
-        let start = shifter.val;
+    fn period_from(tap: u8, start: u16) -> usize {
+        let mut shifter = Shifter { val: start };
         let mut steps = 0;
         loop {
             shifter.tick(tap);
             steps += 1;
             if shifter.val == start {
                 return steps;
+            }
+        }
+    }
+
+    fn period(tap: u8) -> usize {
+        period_from(tap, Shifter::default().val)
+    }
+
+    /// One period of the sequence a generator visits from `start`.
+    fn sequence(tap: u8, start: u16) -> Vec<u16> {
+        let mut shifter = Shifter { val: start };
+        let mut out = Vec::new();
+        loop {
+            out.push(shifter.val);
+            shifter.tick(tap);
+            if shifter.val == start {
+                return out;
             }
         }
     }
@@ -267,5 +283,24 @@ mod tests {
             differed |= left.val != right.val;
         }
         assert!(differed);
+    }
+
+    #[test]
+    fn right_generator_uses_a_different_short_mode_polynomial() {
+        // Short mode is the NES's 93-step sequence for the left generator;
+        // the right one runs its own polynomial with the same period but a
+        // different state order, so it is not just a phase shift.
+        assert_eq!(period(LEFT_TAP_SHORT), 93);
+        let right_start = right_seed(Shifter::default().val);
+        assert_eq!(period_from(RIGHT_TAP_SHORT, right_start), 93);
+
+        let left = sequence(LEFT_TAP_SHORT, Shifter::default().val);
+        let right = sequence(RIGHT_TAP_SHORT, right_start);
+        assert_ne!(left, right);
+        assert!(
+            !(0..left.len())
+                .any(|shift| (0..left.len()).all(|i| left[(i + shift) % left.len()] == right[i])),
+            "the right short sequence is a phase shift of the left one"
+        );
     }
 }
