@@ -2,7 +2,9 @@
 //! is unit-testable.
 //!
 //! See ADR 0042 for the monitor contract: the core owns the channel trace,
-//! this module owns the window state and the mixed-output ring.
+//! this module owns the window state and the mixed-output ring. The ring holds
+//! the mono mix even when the Stereo APU Mix drives playback (ADR 0048), so the
+//! monitor shows ROM output rather than the playback placement.
 
 use nes_core::nes::apu::TRACE_CAPACITY;
 

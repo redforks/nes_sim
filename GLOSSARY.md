@@ -351,7 +351,7 @@ Owned RGBA pixel store `Box<[Pixel; 256 * 240]>` on the PPU, row-major at 256 by
 _Avoid_: RgbaImage, image buffer (ambiguous), raw bytes (when meaning typed pixels)
 
 **FrameOutput**:
-Borrowed per-frame read `FrameOutput<'a> { status, frame: &'a [u8], audio: &'a [f32], trace: Option<&'a ApuTrace> }` returned by `NesMachine::process_frame`. `frame` is the framebuffer bytes (`256*240*4`); `audio` is that frame's mixed mono samples; `audio_bytes()` is the zero-copy little-endian `f32` byte view of `audio` for encoders; `trace` is the APU channel trace only while the APU Trace Tap is enabled. Per-frame consumers read here and never re-borrow the machine; the machine-level `audio_samples()` remains only for tick-stepped capture (see Drain cadence).
+Borrowed per-frame read `FrameOutput<'a> { status, frame: &'a [u8], audio: &'a [f32], audio_stereo: Option<&'a [f32]>, trace: Option<&'a ApuTrace> }` returned by `NesMachine::process_frame`. `frame` is the framebuffer bytes (`256*240*4`); `audio` is that frame's mixed mono samples; `audio_stereo` is the optional interleaved left/right buffer (two entries per mono sample) present only while the Stereo APU Mix is enabled; `audio_bytes()` is the zero-copy little-endian `f32` byte view of the mono `audio` for encoders; `trace` is the APU channel trace only while the APU Trace Tap is enabled. Per-frame consumers read here and never re-borrow the machine; the machine-level `audio_samples()` remains only for tick-stepped capture (see Drain cadence).
 _Avoid_: re-borrowing the machine per frame, `ImageRender<N>` (retired), `Render` trait (retired)
 
 **Drain cadence**:
@@ -373,20 +373,32 @@ Runtime-gated recording inside the APU of one raw pre-mixer level per channel fo
 _Avoid_: APU capture, audio recorder (it records channel levels, not the mix)
 
 **APU Monitor**:
-The non-modal `nes_gui` Config > APU Monitor... window: a live, read-only scope over the APU Trace Tap plus a GUI-owned mixed-output ring, drawn as stacked graphs sharing one time window. Emulation keeps running while it is open; ADR 0042 owns the contract.
+The non-modal `nes_gui` Config > APU Monitor... window: a live, read-only scope over the APU Trace Tap plus a GUI-owned mixed-output ring, drawn as stacked graphs sharing one time window. The mixed graph reads the mono mix, so it shows ROM output rather than the Stereo APU Mix's playback placement. Emulation keeps running while it is open; ADR 0042 owns the contract.
 _Avoid_: oscilloscope (no trigger or zoom), spectrum analyzer (time domain)
 
 **Output Gain**:
-The `nes_gui` playback multiplier applied to the mixed mono samples on their way to the live audio sink: linear, `0.0..=4.0`, default `1.0`, persisted as `[audio] gain` in `settings.toml` and applied even while the APU Monitor is closed. It scales the sink path only, after the monitor tap, so the APU Trace Tap, the mixed ring, the graphs and the Min/Max readout stay at the ROM's raw levels; the scaled sample is then clamped to `-1.0..=1.0`. Mute still silences the sink. ADR 0043 owns the contract.
+The `nes_gui` playback multiplier applied to the mixed samples (mono, or interleaved stereo when the Stereo APU Mix is on) on their way to the live audio sink: linear, `0.0..=4.0`, default `1.0`, persisted as `[audio] gain` in `settings.toml` and applied even while the APU Monitor is closed. It scales the sink path only, after the monitor tap, so the APU Trace Tap, the mixed ring, the graphs and the Min/Max readout stay at the ROM's raw levels; the scaled sample is then clamped to `-1.0..=1.0`. Mute still silences the sink. ADR 0043 owns the contract.
 _Avoid_: volume (it is a linear multiplier, not a level control), dB (there is no decibel scale)
 
 **Stereo Widener**:
-The optional `nes_gui` live-playback effect that spreads the mono mix across the device's first channel pair with a complementary comb: a 4 ms delayed copy is high-passed (one-pole at 400 Hz) into a side signal, added to the left channel and subtracted from the right, so the mono sum stays the original mix and bass stays centered. Off by default, toggled in the APU Monitor window, and persisted as `[audio.stereo_widener] enabled` in `settings.toml`. It runs only in the cpal sink after the monitor tap, so the APU Trace Tap, graphs, trace, recording and core output stay mono and unchanged. Toggling reopens the stream with a two-channel config; a failed reopen keeps the old stream and reverts the toggle. ADR 0046 owns the contract.
+The optional `nes_gui` live-playback effect that spreads the mono mix across the device's first channel pair with a complementary comb: a 4 ms delayed copy is high-passed (one-pole at 400 Hz) into a side signal, added to the left channel and subtracted from the right, so the mono sum stays the original mix and bass stays centered. Off by default, toggled in the APU Monitor window, and persisted as `[audio.stereo_widener] enabled` in `settings.toml`. It runs only in the cpal sink after the monitor tap, so the APU Trace Tap, graphs, trace, recording and core output stay mono and unchanged. Toggling reopens the stream with a two-channel config; a failed reopen keeps the old stream and reverts the toggle. Mutually exclusive with the Stereo APU Mix: enabling either turns the other off, and the widener controls are disabled while the mix is on. ADR 0046 owns the contract.
 _Avoid_: pseudo-stereo, stereoizer, chorus (it is a widener, not a modulated effect)
 
 **Stereo Width**:
 The Stereo Widener's strength, `0.0..=1.0`, default `0.5`, persisted as `[audio.stereo_widener] width`. Its bounds and clamp live once in `nes_audio`; on load and on the sink setter a non-finite value (`NaN` or an infinity) collapses to zero, so a corrupt setting never widens. Zero is no widening (bit-identical to plain mono duplication for in-range input on a two-channel device; the clamp and explicit channel mapping own the out-of-range and multi-channel cases); one is the full high-passed side signal. It has no effect while the Stereo Widener is off. The APU Monitor's slider shows it beside Output Gain.
 _Avoid_: stereo (the widener is the effect), pan (it widens the image; it does not place a source)
+
+**Stereo APU Mix**:
+The optional per-channel stereo output of the NES APU: while enabled, the APU also produces an interleaved left/right buffer beside the unchanged mono mix, placing Pulse 1 slightly left, Pulse 2 slightly right, keeping Triangle and DMC centered, and widening Noise across both sides. Off by default, exposed only by the `nes_gui`, and mutually exclusive with the Stereo Widener. It is playback presentation state: excluded from save states and movie formats, and the mono mix is bit-identical whether it is on or off. ADR 0048 owns the contract.
+_Avoid_: stereo widener (that spreads the mono mix instead), surround sound, stereo recording
+
+**Channel Pan**:
+A channel's fixed left/right placement in the Stereo APU Mix, expressed as a pair of gains where the panned-to side stays at unity and the opposite side attenuates. Center is unity on both sides and the extremes silence one side. Attenuation only: panning never boosts a channel.
+_Avoid_: balance knob (there is no user control), volume, stereo width
+
+**Noise Decorrelation**:
+The Stereo APU Mix's rule that the left and right Noise differ in sequence instead of duplicating one generator: both sides follow the same Noise channel controls but run separate generator sequences, so the noise sounds wide rather than doubled. Only the mono sequence belongs to a save state; the other side is re-derived deterministically on restore.
+_Avoid_: duplicated stereo noise, random seed
 
 ## Language — Video Sinks and Frame Driving
 
@@ -533,7 +545,7 @@ _Avoid_: state (config is not saved), settings
 ## Language — GUI Settings
 
 **Settings file** (`settings.toml`):
-The one TOML document where every persisted `nes_gui` preference lives, in the platform app config directory: `[input]`, `[font]`, `[audio]` (with the nested `[audio.stereo_widener]` table), `[hotkeys]`, `[language]` and `[palette]` as top-level tables. Missing sections, tables and keys mean defaults; unknown keys are ignored on load and preserved on save; comments and formatting survive a GUI write. The **Recent ROMs** list is not a setting and keeps its own text file. ADR 0045 owns the one-file decision.
+The one TOML document where every persisted `nes_gui` preference lives, in the platform app config directory: `[input]`, `[font]`, `[audio]` (with the nested `[audio.stereo_widener]` and `[audio.stereo_mix]` tables), `[hotkeys]`, `[language]` and `[palette]` as top-level tables. Missing sections, tables and keys mean defaults; unknown keys are ignored on load and preserved on save; comments and formatting survive a GUI write. The **Recent ROMs** list is not a setting and keeps its own text file. ADR 0045 owns the one-file decision.
 _Avoid_: config.json, per-setting JSON files, settings.json
 
 ## Language — GUI Language
