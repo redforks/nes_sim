@@ -48,6 +48,15 @@ impl Default for StereoWidenerConfig {
     }
 }
 
+/// The `[audio.stereo_mix]` table: whether the core's per-channel Stereo APU
+/// Mix feeds the live sink. Off by default and independent of gain and the
+/// Stereo Widener, so a malformed table falls back alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StereoMixConfig {
+    #[serde(default)]
+    pub(crate) enabled: bool,
+}
+
 /// The `[audio]` table as this module writes it. Reading it ignores the
 /// nested `stereo_widener` table, which is loaded separately so a malformed
 /// one cannot reset gain.
@@ -69,6 +78,7 @@ impl Default for GainSection {
 pub(crate) struct AudioConfig {
     gain: f32,
     stereo_widener: StereoWidenerConfig,
+    stereo_mix: StereoMixConfig,
     store: Store,
 }
 
@@ -77,14 +87,15 @@ impl Default for AudioConfig {
         Self {
             gain: DEFAULT_GAIN,
             stereo_widener: StereoWidenerConfig::default(),
+            stereo_mix: StereoMixConfig::default(),
             store: Store::default(),
         }
     }
 }
 
 impl AudioConfig {
-    /// Load `[audio]` and `[audio.stereo_widener]` from the shared settings
-    /// file, falling back to defaults independently.
+    /// Load `[audio]`, `[audio.stereo_widener]` and `[audio.stereo_mix]`
+    /// from the shared settings file, falling back to defaults independently.
     pub(crate) fn load() -> Self {
         Self::load_from(config::settings_path())
     }
@@ -93,8 +104,8 @@ impl AudioConfig {
     ///
     /// A missing file, section or key means the default; a stored value
     /// outside the slider range is clamped. Each table is read on its own, so
-    /// a malformed `stereo_widener` costs only the widener, not gain. The
-    /// store is kept so the next change writes the file.
+    /// a malformed `stereo_widener` or `stereo_mix` costs only that section,
+    /// not gain. The store is kept so the next change writes the file.
     pub(crate) fn load_from(store: Option<PathBuf>) -> Self {
         let store = Store::at(store);
         let gain = store
@@ -104,9 +115,13 @@ impl AudioConfig {
         let stereo_widener = store
             .read_section::<StereoWidenerConfig>(&["audio", "stereo_widener"], "stereo widener")
             .unwrap_or_default();
+        let stereo_mix = store
+            .read_section::<StereoMixConfig>(&["audio", "stereo_mix"], "stereo mix")
+            .unwrap_or_default();
         let mut config = Self {
             gain,
             stereo_widener,
+            stereo_mix,
             store,
         };
         config.sanitize();
@@ -144,6 +159,16 @@ impl AudioConfig {
         self.stereo_widener.width = clamp_stereo_width(width);
     }
 
+    /// Whether the Stereo APU Mix is switched on.
+    pub(crate) fn stereo_mix_enabled(&self) -> bool {
+        self.stereo_mix.enabled
+    }
+
+    /// Change the Stereo Mix toggle in memory without touching the file.
+    pub(crate) fn set_stereo_mix_enabled(&mut self, enabled: bool) {
+        self.stereo_mix.enabled = enabled;
+    }
+
     /// The width the sink should apply: the configured width only while the
     /// effect is on, otherwise zero (no widening).
     pub(crate) fn effective_width(&self) -> f32 {
@@ -169,6 +194,13 @@ impl AudioConfig {
             &self.stereo_widener,
             "stereo widener",
         );
+    }
+
+    /// Write the Stereo Mix table back, leaving gain, the widener, comments
+    /// and unknown keys alone.
+    pub(crate) fn save_stereo_mix(&self) {
+        self.store
+            .update_section(&["audio", "stereo_mix"], &self.stereo_mix, "stereo mix");
     }
 
     /// Repair values the UI cannot honour: outside the slider range or
@@ -527,6 +559,115 @@ mod tests {
         assert_eq!(config.stereo_width(), MIN_STEREO_WIDTH);
         config.set_stereo_width(f32::INFINITY);
         assert_eq!(config.stereo_width(), MIN_STEREO_WIDTH);
+    }
+
+    #[test]
+    fn stereo_mix_defaults_are_off() {
+        assert!(!AudioConfig::default().stereo_mix_enabled());
+    }
+
+    #[test]
+    fn a_missing_stereo_mix_section_yields_the_default() {
+        let store = write_store(
+            "mix_missing",
+            "[audio]\ngain = 2.0\n\n[audio.stereo_widener]\nenabled = true\nwidth = 0.75\n",
+        );
+
+        let config = AudioConfig::load_from(Some(store.clone()));
+        assert_eq!(config.gain(), 2.0);
+        assert!(config.stereo_enabled());
+        assert_eq!(config.stereo_width(), 0.75);
+        assert!(!config.stereo_mix_enabled());
+        cleanup(&store);
+    }
+
+    #[test]
+    fn stereo_mix_round_trips() {
+        let store = temp_store("mix_roundtrip");
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+        config.set_stereo_mix_enabled(true);
+        config.save_stereo_mix();
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(body.contains("[audio.stereo_mix]"), "{body}");
+        assert!(body.contains("enabled = true"), "{body}");
+        assert!(AudioConfig::load_from(Some(store.clone())).stereo_mix_enabled());
+
+        config.set_stereo_mix_enabled(false);
+        config.save_stereo_mix();
+        assert!(!AudioConfig::load_from(Some(store.clone())).stereo_mix_enabled());
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_malformed_stereo_mix_section_falls_back_alone() {
+        let store = write_store(
+            "mix_malformed",
+            "[audio]\ngain = 2.5\n\n[audio.stereo_widener]\nenabled = true\nwidth = 0.6\n\n[audio.stereo_mix]\nenabled = \"yes\"\n",
+        );
+
+        let config = AudioConfig::load_from(Some(store.clone()));
+        assert_eq!(config.gain(), 2.5, "gain is untouched");
+        assert!(config.stereo_enabled(), "the widener is untouched");
+        assert_eq!(config.stereo_width(), 0.6);
+        assert!(!config.stereo_mix_enabled());
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_non_table_stereo_mix_section_falls_back_alone() {
+        let store = write_store("mix_not_a_table", "[audio]\ngain = 3.0\nstereo_mix = 5\n");
+
+        let config = AudioConfig::load_from(Some(store.clone()));
+        assert_eq!(config.gain(), 3.0);
+        assert!(!config.stereo_mix_enabled());
+        cleanup(&store);
+    }
+
+    #[test]
+    fn saving_stereo_mix_keeps_comments_unknown_keys_and_other_sections() {
+        let store = write_store(
+            "mix_preserve",
+            "# my settings\n\n[audio]\ngain = 0.5 # chosen\n\n[audio.stereo_widener]\nenabled = true\nwidth = 0.4\n\n[audio.stereo_mix]\nenabled = false # default\nfuture = 1 # newer build\n\n[language]\ntag = \"en\"\n",
+        );
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+
+        config.set_stereo_mix_enabled(true);
+        config.save_stereo_mix();
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        for kept in [
+            "# my settings",
+            "gain = 0.5 # chosen",
+            "[audio.stereo_widener]",
+            "width = 0.4",
+            "enabled = true # default",
+            "future = 1 # newer build",
+            "[language]",
+            "tag = \"en\"",
+        ] {
+            assert!(body.contains(kept), "{kept:?} lost from:\n{body}");
+        }
+        cleanup(&store);
+    }
+
+    #[test]
+    fn saving_gain_or_widener_keeps_the_stereo_mix_section() {
+        let store = temp_store("mix_isolation");
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+        config.set_stereo_mix_enabled(true);
+        config.save_stereo_mix();
+
+        config.set_gain(1.5);
+        config.save_gain();
+        config.set_stereo_enabled(true);
+        config.save_stereo_widener();
+
+        let reloaded = AudioConfig::load_from(Some(store.clone()));
+        assert_eq!(reloaded.gain(), 1.5);
+        assert!(reloaded.stereo_enabled());
+        assert!(reloaded.stereo_mix_enabled());
+        cleanup(&store);
     }
 
     #[test]
