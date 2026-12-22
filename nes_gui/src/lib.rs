@@ -50,7 +50,7 @@ use input::{
 };
 use language::{Language, LanguageConfig};
 use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
-use palette::{BuiltinPalette, Palette, PaletteError, PaletteSelection, show_attribution};
+use palette::{BuiltinPalette, PaletteError, PaletteSelection, PaletteState, show_attribution};
 use recent::RecentRoms;
 use routing::HeldKeys;
 
@@ -241,6 +241,12 @@ fn reset_machine_and_monitor(load: &mut LoadState, monitor: &mut ApuMonitor, kin
     if kind == ResetKind::Hard {
         monitor.clear_history();
     }
+}
+
+/// Hand the active Video Palette to a freshly loaded machine. The load path
+/// and its test share this, so the test exercises the real wiring.
+fn apply_active_palette(load: &mut LoadState, palette: &PaletteState) {
+    load.set_color_theme(palette.theme());
 }
 
 /// Apply the monitor's open/freeze state to the running machine's core tap.
@@ -832,7 +838,7 @@ pub struct NesGuiApp {
     /// Runtime-only, like the config window's open flag.
     monitor: ApuMonitor,
     /// Config > Palette choice, persisted in the shared settings file.
-    palette: Palette,
+    palette: PaletteState,
     /// Global UI font size, persisted in the shared settings file.
     font: FontConfig,
     /// Config > Font... is showing; its draft previews live.
@@ -900,7 +906,7 @@ impl NesGuiApp {
             config: ConfigWindowState::default(),
             audio_config: AudioConfig::load(),
             monitor: ApuMonitor::new(),
-            palette: Palette::load(),
+            palette: PaletteState::load(),
             font,
             font_window: FontWindow::default(),
             system_fonts: None,
@@ -1025,7 +1031,7 @@ impl NesGuiApp {
             self.monitor.clear_history();
             // The new machine starts with the active palette, so a choice
             // made before the load carries over.
-            self.load.set_color_theme(self.palette.theme());
+            apply_active_palette(&mut self.load, &self.palette);
             // A load is a fresh start: the machine is replaced, so a Turbo
             // release edge has no one to reach and the whole resolver resets.
             // The pacing gap since the last frame is not replayed either.
@@ -1267,11 +1273,6 @@ impl NesGuiApp {
                             }
                         }
                         ui.separator();
-                        if ui.button(t!("menu.config.palette.about")).clicked() {
-                            // Attribution only: it never loads or changes a palette.
-                            show_attribution();
-                            ui.close();
-                        }
                         // The custom entry is status, not a choice: the file
                         // dialog is the only reload action.
                         if let PaletteSelection::Custom(path) = &active {
@@ -1286,6 +1287,11 @@ impl NesGuiApp {
                             {
                                 self.set_palette(PaletteSelection::Custom(path));
                             }
+                            ui.close();
+                        }
+                        if ui.button(t!("menu.config.palette.about")).clicked() {
+                            // Attribution only: it never loads or changes a palette.
+                            show_attribution();
                             ui.close();
                         }
                     });
@@ -2358,7 +2364,7 @@ mod tests {
         let default_pixel = first_frame_pixel(&mut default_state);
 
         let mut recolored = running_state();
-        let mut palette = Palette::default();
+        let mut palette = PaletteState::default();
         recolored.set_color_theme(
             palette
                 .select(PaletteSelection::Builtin(BuiltinPalette::DigitalPrime))
@@ -2374,16 +2380,16 @@ mod tests {
 
     #[test]
     fn a_palette_chosen_before_a_load_reaches_the_new_machine() {
-        let mut palette = Palette::default();
+        let mut palette = PaletteState::default();
         palette
             .select(PaletteSelection::Builtin(BuiltinPalette::Magnum))
             .expect("a builtin resolves");
 
         let mut loaded =
             LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture);
-        // This is the load wiring: the new machine receives the active palette
-        // after construction.
-        loaded.set_color_theme(palette.theme());
+        // The same helper load_rom calls: the new machine receives the active
+        // palette after construction.
+        apply_active_palette(&mut loaded, &palette);
 
         let mut default_state = running_state();
         assert_ne!(
@@ -2396,7 +2402,7 @@ mod tests {
     fn setting_a_palette_with_nothing_loaded_is_a_no_op() {
         let mut state = LoadState::empty();
 
-        state.set_color_theme(Palette::default().theme());
+        state.set_color_theme(PaletteState::default().theme());
 
         assert!(matches!(state, LoadState::Empty { .. }));
     }

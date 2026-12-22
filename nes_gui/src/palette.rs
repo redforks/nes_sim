@@ -1,5 +1,5 @@
 //! The GUI's video palette choice: the builtin catalog, the persisted
-//! [`PaletteSelection`] and the [`Palette`] runtime state.
+//! [`PaletteSelection`] and the [`PaletteState`] runtime state.
 //!
 //! Only NES video is affected. The APU monitor and the GUI chrome keep their
 //! own colors, and the palette is deliberately not part of a machine snapshot:
@@ -21,6 +21,12 @@ use crate::config::{self, Store};
 
 /// The prefix of a builtin selection.
 const BUILTIN_PREFIX: &str = "builtin:";
+
+/// One Video Palette payload: 64 RGB triples, the raw `.pal` layout.
+const PALETTE_LEN: usize = 192;
+
+/// The bytes of one Video Palette, named so the length is spelled once.
+type PalettePayload = [u8; PALETTE_LEN];
 
 /// The attribution body of the About Builtin Palettes message box.
 ///
@@ -105,7 +111,7 @@ impl BuiltinPalette {
     }
 
     /// The 64 RGB triples, embedded at compile time.
-    pub(crate) fn payload(self) -> &'static [u8; 192] {
+    pub(crate) fn payload(self) -> &'static PalettePayload {
         match self {
             Self::Default => include_bytes!("../assets/palettes/default.pal"),
             Self::DigitalPrime => include_bytes!("../assets/palettes/digital-prime.pal"),
@@ -167,9 +173,9 @@ impl PaletteSelection {
         Err(PaletteError::MalformedSelection(text.to_owned()))
     }
 
-    /// The 192-byte payload this selection renders with. A custom file is
-    /// read here, so callers decide when a file is (re)loaded.
-    fn payload(&self) -> Result<[u8; 192], PaletteError> {
+    /// Read the payload this selection renders with. A custom file is read
+    /// here, so callers decide when a file is (re)loaded.
+    fn load_payload(&self) -> Result<PalettePayload, PaletteError> {
         match self {
             Self::Builtin(builtin) => Ok(*builtin.payload()),
             Self::Custom(path) => read_custom_palette(path),
@@ -178,7 +184,7 @@ impl PaletteSelection {
 }
 
 /// Read and validate one custom `.pal` file: exactly 192 raw bytes.
-fn read_custom_palette(path: &Path) -> Result<[u8; 192], PaletteError> {
+fn read_custom_palette(path: &Path) -> Result<PalettePayload, PaletteError> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -209,7 +215,7 @@ pub(crate) enum PaletteError {
     NotFound(PathBuf),
     /// The custom file exists but cannot be read (a directory, permissions).
     Unreadable { path: PathBuf, cause: String },
-    /// The custom file is not exactly 192 bytes.
+    /// The custom file is not exactly [`PALETTE_LEN`] bytes.
     InvalidLength { path: PathBuf, len: usize },
 }
 
@@ -240,22 +246,13 @@ impl PaletteError {
 }
 
 impl fmt::Display for PaletteError {
+    /// The localized reason, plus the raw cause `reason` leaves out.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MalformedSelection(text) => {
-                write!(f, "malformed palette selection {text:?}")
-            }
-            Self::UnknownBuiltin(id) => write!(f, "unknown builtin palette {id:?}"),
-            Self::NotFound(path) => write!(f, "palette file not found: {}", path.display()),
-            Self::Unreadable { path, cause } => {
-                write!(f, "cannot read palette file {}: {cause}", path.display())
-            }
-            Self::InvalidLength { path, len } => write!(
-                f,
-                "palette file {} is {len} bytes, expected 192",
-                path.display()
-            ),
+        f.write_str(&self.reason())?;
+        if let Self::Unreadable { cause, .. } = self {
+            write!(f, " ({cause})")?;
         }
+        Ok(())
     }
 }
 
@@ -304,15 +301,15 @@ impl PaletteConfig {
 /// custom `.pal` file on disk must not recolor the game until it is picked
 /// again or the app restarts.
 #[derive(Debug)]
-pub(crate) struct Palette {
+pub(crate) struct PaletteState {
     config: PaletteConfig,
     active: PaletteSelection,
-    /// The 192 bytes the active selection resolved to, cached.
-    payload: [u8; 192],
+    /// The bytes the active selection resolved to, cached.
+    payload: PalettePayload,
     error: Option<PaletteError>,
 }
 
-impl Default for Palette {
+impl Default for PaletteState {
     fn default() -> Self {
         Self {
             config: PaletteConfig::default(),
@@ -323,7 +320,7 @@ impl Default for Palette {
     }
 }
 
-impl Palette {
+impl PaletteState {
     /// Load the saved selection. A malformed or unresolvable saved selection
     /// keeps its text on disk, renders the default and records the reason.
     pub(crate) fn load() -> Self {
@@ -341,7 +338,7 @@ impl Palette {
             return palette;
         };
         let resolved = PaletteSelection::parse(text).and_then(|selection| {
-            let payload = selection.payload()?;
+            let payload = selection.load_payload()?;
             Ok((selection, payload))
         });
         match resolved {
@@ -368,6 +365,7 @@ impl Palette {
     }
 
     /// The color theme for the active selection, from the cached payload.
+    /// This is the one place a theme is built.
     pub(crate) fn theme(&self) -> ColorTheme {
         ColorTheme::load_from_pal_buf(&self.payload)
     }
@@ -379,13 +377,13 @@ impl Palette {
         &mut self,
         selection: PaletteSelection,
     ) -> Result<ColorTheme, PaletteError> {
-        match selection.payload() {
+        match selection.load_payload() {
             Ok(payload) => {
                 self.config.set(&selection);
                 self.active = selection;
                 self.payload = payload;
                 self.error = None;
-                Ok(ColorTheme::load_from_pal_buf(&payload))
+                Ok(self.theme())
             }
             Err(error) => {
                 log::warn!("cannot apply palette selection {selection:?}: {error}");
@@ -399,26 +397,9 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::test_support::{cleanup, temp_store, write_store};
     use std::collections::HashSet;
     use std::path::Path;
-
-    /// A unique store path under the temp dir, cleaned by the caller.
-    fn temp_store(tag: &str) -> PathBuf {
-        std::env::temp_dir()
-            .join(format!("nes_gui_palette_{}_{tag}", std::process::id()))
-            .join("settings.toml")
-    }
-
-    fn write_store(tag: &str, body: &str) -> PathBuf {
-        let store = temp_store(tag);
-        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
-        std::fs::write(&store, body).unwrap();
-        store
-    }
-
-    fn cleanup(store: &Path) {
-        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
-    }
 
     /// A unique directory under the temp dir for one test's `.pal` files.
     fn temp_dir(tag: &str) -> PathBuf {
@@ -455,11 +436,23 @@ mod tests {
         for builtin in BuiltinPalette::ALL {
             assert_eq!(
                 builtin.payload().len(),
-                192,
+                PALETTE_LEN,
                 "{} must hold 64 RGB triples",
                 builtin.id()
             );
         }
+    }
+
+    #[test]
+    fn the_nes_default_builtin_matches_the_core_default() {
+        // The GUI embeds its own copy so the builtin catalog stays
+        // self-contained. If nes_core's default palette changes, the copy in
+        // nes_gui/assets/palettes/default.pal must be updated to match.
+        assert_eq!(
+            BuiltinPalette::Default.payload().as_slice(),
+            include_bytes!("../../nes_core/src/nes/ppu/default.pal").as_slice(),
+            "the GUI NES Default payload must be the core default palette"
+        );
     }
 
     #[test]
@@ -470,7 +463,7 @@ mod tests {
             PaletteSelection::Builtin(BuiltinPalette::Default)
         );
         assert_eq!(
-            Palette::load_from(None).active(),
+            PaletteState::load_from(None).active(),
             PaletteSelection::Builtin(BuiltinPalette::Default)
         );
         assert_ne!(
@@ -518,8 +511,8 @@ mod tests {
 
     #[test]
     fn a_missing_section_means_the_default() {
-        let path = temp_store("missing");
-        let palette = Palette::load_from(Some(path));
+        let path = temp_store("palette-missing");
+        let palette = PaletteState::load_from(Some(path));
 
         assert_eq!(palette.active(), PaletteSelection::default());
         assert_eq!(palette.config.saved_selection(), None);
@@ -539,7 +532,7 @@ mod tests {
         let reloaded = PaletteConfig::load_from(Some(path.clone()));
         assert_eq!(reloaded.saved_selection(), Some("builtin:magnum"));
         assert_eq!(
-            Palette::load_from(Some(path.clone())).active(),
+            PaletteState::load_from(Some(path.clone())).active(),
             PaletteSelection::Builtin(BuiltinPalette::Magnum)
         );
         cleanup(&path);
@@ -572,7 +565,7 @@ mod tests {
             "[palette]\nselection = \"builtin:does-not-exist\"\n",
         );
 
-        let palette = Palette::load_from(Some(path.clone()));
+        let palette = PaletteState::load_from(Some(path.clone()));
 
         assert_eq!(palette.active(), PaletteSelection::default());
         assert_eq!(
@@ -597,7 +590,7 @@ mod tests {
     fn a_malformed_saved_text_is_kept_and_reported() {
         let path = write_store("malformed", "[palette]\nselection = \"not a selection\"\n");
 
-        let palette = Palette::load_from(Some(path.clone()));
+        let palette = PaletteState::load_from(Some(path.clone()));
 
         assert_eq!(palette.active(), PaletteSelection::default());
         assert!(
@@ -653,7 +646,7 @@ mod tests {
     #[test]
     fn a_successful_selection_clears_the_error_and_persists() {
         let path = write_store("recover", "[palette]\nselection = \"builtin:nope\"\n");
-        let mut palette = Palette::load_from(Some(path.clone()));
+        let mut palette = PaletteState::load_from(Some(path.clone()));
         assert!(palette.error().is_some());
 
         palette
@@ -676,9 +669,9 @@ mod tests {
     #[test]
     fn a_valid_custom_file_applies_and_persists() {
         let store = temp_store("custom-apply");
-        let bytes: [u8; 192] = std::array::from_fn(|i| (i % 251) as u8);
+        let bytes: PalettePayload = std::array::from_fn(|i| (i % 251) as u8);
         let pal = write_pal("apply", &bytes);
-        let mut palette = Palette::load_from(Some(store.clone()));
+        let mut palette = PaletteState::load_from(Some(store.clone()));
 
         palette
             .select(PaletteSelection::Custom(pal.clone()))
@@ -719,7 +712,7 @@ mod tests {
     #[test]
     fn a_saved_custom_file_is_active_at_startup() {
         let store = temp_store("custom-startup");
-        let bytes = [9u8; 192];
+        let bytes = [9u8; PALETTE_LEN];
         let pal = write_pal("startup", &bytes);
         std::fs::create_dir_all(store.parent().unwrap()).unwrap();
         std::fs::write(
@@ -728,7 +721,7 @@ mod tests {
         )
         .unwrap();
 
-        let palette = Palette::load_from(Some(store.clone()));
+        let palette = PaletteState::load_from(Some(store.clone()));
 
         assert_eq!(palette.active(), PaletteSelection::Custom(pal.clone()));
         assert_eq!(palette.payload, bytes);
@@ -741,7 +734,7 @@ mod tests {
     fn a_missing_custom_file_is_rejected() {
         let path = temp_dir("missing").join("absent.pal");
 
-        let Err(error) = PaletteSelection::Custom(path.clone()).payload() else {
+        let Err(error) = PaletteSelection::Custom(path.clone()).load_payload() else {
             panic!("rejected");
         };
 
@@ -754,7 +747,7 @@ mod tests {
         let dir = temp_dir("unreadable");
         std::fs::create_dir_all(&dir).unwrap();
 
-        let Err(error) = PaletteSelection::Custom(dir.clone()).payload() else {
+        let Err(error) = PaletteSelection::Custom(dir.clone()).load_payload() else {
             panic!("rejected");
         };
 
@@ -769,7 +762,7 @@ mod tests {
     fn short_and_long_custom_files_are_rejected() {
         for (tag, len) in [("short", 191), ("long", 193)] {
             let path = write_pal(tag, &vec![0u8; len]);
-            let Err(error) = PaletteSelection::Custom(path.clone()).payload() else {
+            let Err(error) = PaletteSelection::Custom(path.clone()).load_payload() else {
                 panic!("rejected");
             };
             assert_eq!(
@@ -791,7 +784,7 @@ mod tests {
         std::fs::create_dir_all(store.parent().unwrap()).unwrap();
         std::fs::write(&store, format!("[palette]\nselection = \"{saved}\"\n")).unwrap();
 
-        let palette = Palette::load_from(Some(store.clone()));
+        let palette = PaletteState::load_from(Some(store.clone()));
 
         assert_eq!(palette.active(), PaletteSelection::default());
         assert_eq!(palette.payload, *BuiltinPalette::Default.payload());
@@ -803,22 +796,22 @@ mod tests {
     #[test]
     fn re_picking_the_same_path_reloads_it_from_disk() {
         let store = temp_store("custom-repick");
-        let pal = write_pal("repick", &[1u8; 192]);
-        let mut palette = Palette::load_from(Some(store.clone()));
+        let pal = write_pal("repick", &[1u8; PALETTE_LEN]);
+        let mut palette = PaletteState::load_from(Some(store.clone()));
         palette
             .select(PaletteSelection::Custom(pal.clone()))
             .unwrap();
 
-        std::fs::write(&pal, [2u8; 192]).unwrap();
+        std::fs::write(&pal, [2u8; PALETTE_LEN]).unwrap();
         assert_eq!(
-            palette.payload, [1u8; 192],
+            palette.payload, [1u8; PALETTE_LEN],
             "editing the file does not reload it"
         );
 
         palette
             .select(PaletteSelection::Custom(pal.clone()))
             .expect("picking the same path reads it again");
-        assert_eq!(palette.payload, [2u8; 192]);
+        assert_eq!(palette.payload, [2u8; PALETTE_LEN]);
         cleanup_pal(&pal);
         cleanup(&store);
     }
@@ -826,9 +819,9 @@ mod tests {
     #[test]
     fn a_failed_custom_pick_keeps_the_previous_palette_and_selection() {
         let store = temp_store("custom-keep");
-        let good = write_pal("keep-good", &[3u8; 192]);
+        let good = write_pal("keep-good", &[3u8; PALETTE_LEN]);
         let bad = write_pal("keep-bad", &[0u8; 10]);
-        let mut palette = Palette::load_from(Some(store.clone()));
+        let mut palette = PaletteState::load_from(Some(store.clone()));
         palette
             .select(PaletteSelection::Custom(good.clone()))
             .unwrap();
@@ -839,7 +832,7 @@ mod tests {
 
         assert!(matches!(error, PaletteError::InvalidLength { len: 10, .. }));
         assert_eq!(palette.active(), PaletteSelection::Custom(good.clone()));
-        assert_eq!(palette.payload, [3u8; 192]);
+        assert_eq!(palette.payload, [3u8; PALETTE_LEN]);
         assert!(palette.error().is_some());
         assert!(
             std::fs::read_to_string(&store)
