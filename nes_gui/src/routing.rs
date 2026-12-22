@@ -25,6 +25,10 @@ pub(crate) struct KeyInput {
 #[derive(Debug, Default)]
 pub(crate) struct HeldKeys {
     held: std::collections::BTreeSet<Key>,
+    /// Keys released when a modal Rewind session began. They stay down
+    /// physically until the player lets go, so exit re-presses the ones still
+    /// down instead of waiting for a press that will never arrive.
+    suspended: std::collections::BTreeSet<Key>,
 }
 
 impl HeldKeys {
@@ -86,10 +90,43 @@ impl HeldKeys {
         !self.held.is_empty()
     }
 
+    /// Release every held key for a modal pause (Rewind Mode) and remember
+    /// them: their physical releases may never be routed while the mode owns
+    /// input.
+    pub(crate) fn suspend(&mut self, input: &InputConfig) -> Vec<PadEdge> {
+        self.suspended = std::mem::take(&mut self.held);
+        self.suspended
+            .iter()
+            .flat_map(|key| input.keyboard_edges(*key, false, false))
+            .collect()
+    }
+
+    /// Re-press every suspended key that is still physically down, forgetting
+    /// the rest. Called when the modal pause ends, so a key held across it
+    /// works again without a new press.
+    pub(crate) fn resume(
+        &mut self,
+        input: &InputConfig,
+        is_down: impl Fn(Key) -> bool,
+    ) -> Vec<PadEdge> {
+        let suspended = std::mem::take(&mut self.suspended);
+        suspended
+            .into_iter()
+            .filter(|key| is_down(*key))
+            .flat_map(|key| {
+                self.held.insert(key);
+                input.keyboard_edges(key, true, false)
+            })
+            .collect()
+    }
+
     /// Every release still owed to the controller, clearing the held set.
     /// Used when the config window opens or focus is lost, where the real
     /// release may never arrive.
     pub(crate) fn release_all(&mut self, input: &InputConfig) -> Vec<PadEdge> {
+        // A suspended hold is forgotten too: the pause that calls this (a
+        // config window) swallows the releases that would end it.
+        self.suspended.clear();
         let keys = std::mem::take(&mut self.held);
         keys.into_iter()
             .flat_map(|key| input.keyboard_edges(key, false, false))
@@ -270,6 +307,60 @@ mod tests {
             held.route(&[plain(Key::Z, false)], &input, false).edges,
             vec![PadEdge::Release(PadPort::A, Button::A)],
             "the release was not consumed while suppressed"
+        );
+    }
+
+    #[test]
+    fn a_key_held_across_a_suspend_is_released_and_then_re_pressed() {
+        let input = InputConfig::default();
+        let mut held = HeldKeys::default();
+        held.route(&[plain(Key::Z, true)], &input, false);
+
+        assert_eq!(
+            held.suspend(&input),
+            vec![PadEdge::Release(PadPort::A, Button::A)]
+        );
+        assert!(!held.any_held(), "the modal pause keeps no hold");
+
+        assert_eq!(
+            held.resume(&input, |key| key == Key::Z),
+            vec![PadEdge::Press(PadPort::A, Button::A)],
+            "a still-down key works again without a new press"
+        );
+        assert_eq!(
+            held.route(&[plain(Key::Z, false)], &input, false).edges,
+            vec![PadEdge::Release(PadPort::A, Button::A)],
+            "and its real release still ends the hold"
+        );
+    }
+
+    #[test]
+    fn resume_forgets_a_suspended_key_that_was_let_go() {
+        let input = InputConfig::default();
+        let mut held = HeldKeys::default();
+        held.route(&[plain(Key::Z, true)], &input, false);
+        held.suspend(&input);
+
+        assert!(held.resume(&input, |_| false).is_empty());
+        assert!(
+            held.route(&[plain(Key::Z, false)], &input, false)
+                .edges
+                .is_empty(),
+            "no press was restored, so no release is owed"
+        );
+    }
+
+    #[test]
+    fn release_all_drops_suspended_holds_too() {
+        let input = InputConfig::default();
+        let mut held = HeldKeys::default();
+        held.route(&[plain(Key::Z, true)], &input, false);
+        held.suspend(&input);
+
+        assert!(held.release_all(&input).is_empty(), "already released");
+        assert!(
+            held.resume(&input, |_| true).is_empty(),
+            "a suspended hold does not survive the config pause"
         );
     }
 

@@ -15,11 +15,45 @@ use crate::input::{
 use crate::rewind::RewindCommand;
 use crate::rewind_settings::RewindConfig;
 
-/// A Rewind command pressed on a pad this pass, tagged with its port.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PadRewindPress {
-    pub(crate) port: PadPort,
-    pub(crate) command: RewindCommand,
+/// Controller 1's Rewind commands for one poll.
+///
+/// Only the pad on Controller 1 drives Rewind Mode: another port's buttons
+/// never become commands. One value replaces the old parallel "pressed" and
+/// "held" press lists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PadRewind {
+    /// The first command that went down this poll, in [`RewindCommand::ALL`]
+    /// order.
+    pub(crate) pressed: Option<RewindCommand>,
+    /// Whether the Rewind command is held right now, for hold-scrub.
+    pub(crate) held: bool,
+}
+
+impl PadRewind {
+    /// Fold one pad's per-command down state into this poll's Rewind input.
+    /// `was_down` is that pad's held state from the last poll, updated for
+    /// every port; only Controller 1's edges are reported.
+    fn observe(
+        port: PadPort,
+        was_down: &mut [bool; RewindCommand::COUNT],
+        is_down: impl Fn(RewindCommand) -> bool,
+    ) -> Self {
+        let mut rewind = Self::default();
+        for command in RewindCommand::ALL {
+            let index = command.index();
+            let down = is_down(command);
+            if port == PadPort::A {
+                if down && !was_down[index] {
+                    rewind.pressed.get_or_insert(command);
+                }
+                if command == RewindCommand::Rewind && down {
+                    rewind.held = true;
+                }
+            }
+            was_down[index] = down;
+        }
+        rewind
+    }
 }
 
 /// A connected pad and the NES buttons it held at the last poll.
@@ -34,15 +68,13 @@ struct Slot {
     rewind_held: [bool; RewindCommand::COUNT],
 }
 
-/// One poll's controller edges, Turbo edges, Rewind presses (held and newly
-/// pressed) and capture presses.
+/// One poll's controller edges, Turbo edges, Rewind commands and capture
+/// presses.
 pub(crate) struct PadPoll {
     pub(crate) edges: Vec<PadEdge>,
     pub(crate) turbo: Vec<TurboEdge>,
-    /// Rewind command buttons that went down this poll: the tap edges.
-    pub(crate) rewind: Vec<PadRewindPress>,
-    /// Rewind command buttons that are down right now, for hold-repeat.
-    pub(crate) rewind_held: Vec<PadRewindPress>,
+    /// Controller 1's Rewind command edges and held state.
+    pub(crate) rewind: PadRewind,
     pub(crate) presses: PadPresses,
 }
 
@@ -129,8 +161,7 @@ impl Gamepads {
     ) -> PadPoll {
         let mut edges = Vec::new();
         let mut turbo = Vec::new();
-        let mut rewind = Vec::new();
-        let mut rewind_held = Vec::new();
+        let mut rewind = PadRewind::default();
         let mut presses: PadPresses = [None; PadPort::ALL.len()];
         let mut captured: Vec<(GamepadId, gilrs::Button)> = Vec::new();
         while let Some(event) = self.gilrs.next_event() {
@@ -180,25 +211,19 @@ impl Gamepads {
                 }
                 slot.turbo_held[index] = turbo_pressed;
             }
-            for command in RewindCommand::ALL {
-                let index = command.index();
-                let pressed = rewind_config
+            let observed = PadRewind::observe(port, &mut slot.rewind_held, |command| {
+                rewind_config
                     .pad_binding(command)
-                    .is_some_and(|button| gamepad.is_pressed(button));
-                if pressed {
-                    if !slot.rewind_held[index] {
-                        rewind.push(PadRewindPress { port, command });
-                    }
-                    rewind_held.push(PadRewindPress { port, command });
-                }
-                slot.rewind_held[index] = pressed;
+                    .is_some_and(|button| gamepad.is_pressed(button))
+            });
+            if port == PadPort::A {
+                rewind = observed;
             }
         }
         PadPoll {
             edges,
             turbo,
             rewind,
-            rewind_held,
             presses,
         }
     }
@@ -275,5 +300,75 @@ fn release_held(port: PadPort, slot: Slot, edges: &mut Vec<PadEdge>) {
         if held {
             edges.push(PadEdge::Release(port, BUTTONS[button_index]));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_buttons(command: RewindCommand) -> bool {
+        let _ = command;
+        false
+    }
+
+    #[test]
+    fn only_controller_one_drives_rewind() {
+        let mut was_down = [false; RewindCommand::COUNT];
+
+        let from_controller_two = PadRewind::observe(PadPort::B, &mut was_down, |_| true);
+
+        assert_eq!(from_controller_two, PadRewind::default());
+        assert!(
+            was_down.iter().all(|down| *down),
+            "the other port still tracks its own held state"
+        );
+    }
+
+    #[test]
+    fn controller_one_reports_the_first_command_in_row_order() {
+        let mut was_down = [false; RewindCommand::COUNT];
+
+        let rewind = PadRewind::observe(PadPort::A, &mut was_down, |_| true);
+
+        assert_eq!(rewind.pressed, Some(RewindCommand::Rewind));
+        assert!(rewind.held, "Rewind is the hold-scrub command");
+    }
+
+    #[test]
+    fn a_held_command_is_not_a_new_press() {
+        let mut was_down = [false; RewindCommand::COUNT];
+        PadRewind::observe(PadPort::A, &mut was_down, |command| {
+            command == RewindCommand::Rewind
+        });
+
+        let again = PadRewind::observe(PadPort::A, &mut was_down, |command| {
+            command == RewindCommand::Rewind
+        });
+
+        assert_eq!(again.pressed, None, "no edge while it stays down");
+        assert!(again.held, "but it is still held");
+    }
+
+    #[test]
+    fn commit_is_a_press_but_not_a_hold() {
+        let mut was_down = [false; RewindCommand::COUNT];
+
+        let commit = PadRewind::observe(PadPort::A, &mut was_down, |command| {
+            command == RewindCommand::Commit
+        });
+
+        assert_eq!(commit.pressed, Some(RewindCommand::Commit));
+        assert!(!commit.held, "only Rewind repeats while held");
+    }
+
+    #[test]
+    fn releasing_rewind_ends_the_hold() {
+        let mut was_down = [false; RewindCommand::COUNT];
+        PadRewind::observe(PadPort::A, &mut was_down, |_| true);
+
+        let released = PadRewind::observe(PadPort::A, &mut was_down, no_buttons);
+
+        assert_eq!(released, PadRewind::default());
     }
 }
