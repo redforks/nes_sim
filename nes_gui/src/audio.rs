@@ -74,6 +74,19 @@ impl Default for GainSection {
     }
 }
 
+/// Which live-audio shape the current settings need. The mutual exclusion
+/// between the Stereo Widener and the Stereo APU Mix means at most one of the
+/// two effects is on at a time (ADR 0048).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaybackMode {
+    /// Plain mono into a mono-preferring device config.
+    Mono,
+    /// The Stereo Widener: mono input, two-channel device config.
+    Widener,
+    /// The Stereo APU Mix: interleaved stereo input, widener bypassed.
+    StereoMix,
+}
+
 /// The audio settings in memory. `store` is where mutations write; it is not
 /// part of the file.
 #[derive(Debug, Clone, PartialEq)]
@@ -151,9 +164,14 @@ impl AudioConfig {
         self.stereo_widener.width
     }
 
-    /// Change the in-memory toggle without touching the file.
+    /// Change the in-memory toggle without touching the file. Enabling the
+    /// Stereo Widener turns the Stereo APU Mix off: the two are mutually
+    /// exclusive strategies (ADR 0048).
     pub(crate) fn set_stereo_enabled(&mut self, enabled: bool) {
         self.stereo_widener.enabled = enabled;
+        if enabled {
+            self.stereo_mix.enabled = false;
+        }
     }
 
     /// Change the in-memory width (clamped) without touching the file.
@@ -167,8 +185,32 @@ impl AudioConfig {
     }
 
     /// Change the Stereo Mix toggle in memory without touching the file.
+    /// Enabling the Stereo APU Mix turns the Stereo Widener off.
     pub(crate) fn set_stereo_mix_enabled(&mut self, enabled: bool) {
         self.stereo_mix.enabled = enabled;
+        if enabled {
+            self.stereo_widener.enabled = false;
+        }
+    }
+
+    /// Put both effect flags back exactly, for a failed reopen's revert. The
+    /// restored pair is the one from before the attempted toggle, so it is
+    /// already mutually consistent.
+    pub(crate) fn restore_stereo_flags(&mut self, widener: bool, mix: bool) {
+        self.stereo_widener.enabled = widener;
+        self.stereo_mix.enabled = mix;
+    }
+
+    /// The mode the current settings ask for. The Stereo APU Mix wins if both
+    /// flags are somehow set; [`Self::sanitize`] normally prevents that.
+    pub(crate) fn playback_mode(&self) -> PlaybackMode {
+        if self.stereo_mix.enabled {
+            PlaybackMode::StereoMix
+        } else if self.stereo_widener.enabled {
+            PlaybackMode::Widener
+        } else {
+            PlaybackMode::Mono
+        }
     }
 
     /// The width the sink should apply: the configured width only while the
@@ -210,6 +252,12 @@ impl AudioConfig {
     fn sanitize(&mut self) {
         self.gain = clamp_gain(self.gain);
         self.stereo_widener.width = clamp_stereo_width(self.stereo_widener.width);
+        // A hand-edited file may enable both strategies. Resolve to one
+        // deterministic winner so the checkboxes and the sink mode agree:
+        // the Stereo APU Mix wins (ADR 0048), and the widener turns off.
+        if self.stereo_mix.enabled {
+            self.stereo_widener.enabled = false;
+        }
     }
 }
 
@@ -662,14 +710,59 @@ mod tests {
 
         config.set_gain(1.5);
         config.save_gain();
+        // Enabling the widener turns the mix off in memory, but the mix
+        // section on disk is left alone by the widener write.
         config.set_stereo_enabled(true);
         config.save_stereo_widener();
 
         let reloaded = AudioConfig::load_from(Some(store.clone()));
         assert_eq!(reloaded.gain(), 1.5);
-        assert!(reloaded.stereo_enabled());
-        assert!(reloaded.stereo_mix_enabled());
+        assert!(
+            reloaded.stereo_mix_enabled(),
+            "the stereo mix section survives"
+        );
+        assert!(
+            !reloaded.stereo_enabled(),
+            "loading both enabled resolves to the mix"
+        );
         cleanup(&store);
+    }
+
+    #[test]
+    fn loading_both_enabled_keeps_the_stereo_mix_and_turns_the_widener_off() {
+        let store = write_store(
+            "both_enabled",
+            "[audio.stereo_widener]\nenabled = true\nwidth = 0.7\n\n[audio.stereo_mix]\nenabled = true\n",
+        );
+
+        let config = AudioConfig::load_from(Some(store.clone()));
+        assert!(config.stereo_mix_enabled());
+        assert!(!config.stereo_enabled(), "one deterministic winner");
+        assert_eq!(config.playback_mode(), PlaybackMode::StereoMix);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn enabling_either_stereo_effect_turns_the_other_off() {
+        let mut config = AudioConfig::default();
+
+        config.set_stereo_enabled(true);
+        assert_eq!(config.playback_mode(), PlaybackMode::Widener);
+        config.set_stereo_mix_enabled(true);
+        assert!(config.stereo_mix_enabled());
+        assert!(!config.stereo_enabled(), "the mix displaces the widener");
+        assert_eq!(config.playback_mode(), PlaybackMode::StereoMix);
+
+        config.set_stereo_enabled(true);
+        assert!(config.stereo_enabled());
+        assert!(
+            !config.stereo_mix_enabled(),
+            "the widener displaces the mix"
+        );
+        assert_eq!(config.playback_mode(), PlaybackMode::Widener);
+
+        config.set_stereo_enabled(false);
+        assert_eq!(config.playback_mode(), PlaybackMode::Mono);
     }
 
     #[test]
