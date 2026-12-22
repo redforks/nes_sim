@@ -16,26 +16,22 @@ pub(super) struct PanGains {
 
 impl PanGains {
     /// Unity on both sides: the channel sits at the center of the image.
+    #[cfg(test)]
     pub(super) const CENTER: Self = Self {
         left: 1.0,
         right: 1.0,
     };
 
-    /// Attenuation-only balance law for a pan position `p` in `-1..=1`
-    /// (positions outside the range are clamped):
+    /// Attenuation-only balance law for a pan position `p` in `-1..=1`:
     ///
     /// `gL = 1 - max(0, p)` and `gR = 1 + min(0, p)`.
     ///
     /// Both gains stay in `0..=1`: panning never boosts a channel, so the
-    /// weighted sums can never exceed the mono path's legal ranges.
+    /// weighted sums can never exceed the mono path's legal ranges. `p` is a
+    /// placement constant, always in range; outside it the formula is
+    /// undefined.
     pub(super) const fn from_pan(p: f32) -> Self {
-        let p = if p < -1.0 {
-            -1.0
-        } else if p > 1.0 {
-            1.0
-        } else {
-            p
-        };
+        debug_assert!(p >= -1.0 && p <= 1.0, "pan position is out of range");
         Self {
             left: if p > 0.0 { 1.0 - p } else { 1.0 },
             right: if p < 0.0 { 1.0 + p } else { 1.0 },
@@ -48,32 +44,26 @@ impl PanGains {
 /// DMC and MMC5 PCM stay centered.
 const PULSE_PAN: f32 = 0.25;
 
-/// Per-source pan gains for every level the mixer consumes. MMC5 pulse
-/// channels follow the APU pulse placement; MMC5 PCM stays centered.
+/// Pan gains for the sources that are actually placed. Everything else
+/// (Triangle, Noise, DMC, MMC5 PCM) is centered and contributes at unity, so
+/// it needs no entry. MMC5 pulse channels follow the APU pulse placement.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ChannelPans {
     pub(super) pulse1: PanGains,
     pub(super) pulse2: PanGains,
-    pub(super) triangle: PanGains,
-    pub(super) noise: PanGains,
-    pub(super) dmc: PanGains,
     pub(super) expansion_pulse1: PanGains,
     pub(super) expansion_pulse2: PanGains,
-    pub(super) expansion_pcm: PanGains,
 }
 
 impl ChannelPans {
     /// Every source centered: the stereo pair equals the mono mix on both
     /// sides, which is what the all-unity identity tests compare against.
+    #[cfg(test)]
     pub(super) const CENTERED: Self = Self {
         pulse1: PanGains::CENTER,
         pulse2: PanGains::CENTER,
-        triangle: PanGains::CENTER,
-        noise: PanGains::CENTER,
-        dmc: PanGains::CENTER,
         expansion_pulse1: PanGains::CENTER,
         expansion_pulse2: PanGains::CENTER,
-        expansion_pcm: PanGains::CENTER,
     };
 }
 
@@ -84,7 +74,6 @@ pub(super) const CHANNEL_PANS: ChannelPans = ChannelPans {
     pulse2: PanGains::from_pan(PULSE_PAN),
     expansion_pulse1: PanGains::from_pan(-PULSE_PAN),
     expansion_pulse2: PanGains::from_pan(PULSE_PAN),
-    ..ChannelPans::CENTERED
 };
 
 #[cfg(test)]
@@ -106,12 +95,6 @@ mod tests {
     }
 
     #[test]
-    fn pan_positions_outside_the_range_are_clamped() {
-        assert_eq!(PanGains::from_pan(-2.0), PanGains::from_pan(-1.0));
-        assert_eq!(PanGains::from_pan(3.0), PanGains::from_pan(1.0));
-    }
-
-    #[test]
     fn center_is_unity_and_no_pan_ever_boosts_a_channel() {
         assert_eq!(PanGains::from_pan(0.0), PanGains::CENTER);
         for i in -100..=100 {
@@ -129,14 +112,6 @@ mod tests {
         // MMC5 pulse channels mirror the APU pair.
         assert_eq!(CHANNEL_PANS.expansion_pulse1, CHANNEL_PANS.pulse1);
         assert_eq!(CHANNEL_PANS.expansion_pulse2, CHANNEL_PANS.pulse2);
-        for centered in [
-            CHANNEL_PANS.triangle,
-            CHANNEL_PANS.noise,
-            CHANNEL_PANS.dmc,
-            CHANNEL_PANS.expansion_pcm,
-        ] {
-            assert_eq!(centered, PanGains::CENTER);
-        }
         // Left-leaning pulse 1 attenuates the right side only, and the
         // right-leaning pulse 2 is its mirror image.
         const {

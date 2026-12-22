@@ -2,6 +2,17 @@ use super::pan::ChannelPans;
 
 const CPU_CLOCK_HZ: u32 = 1_789_773;
 
+/// The two nonlinear mixer curves, written once: the lookup tables below and
+/// the fractional-weight stereo path both evaluate these, so the constants
+/// cannot drift apart.
+const fn pulse_curve(level: f32) -> f32 {
+    95.88 / ((8128.0 / level) + 100.0)
+}
+
+const fn tnd_curve(input: f32) -> f32 {
+    159.79 / ((1.0 / input) + 100.0)
+}
+
 /// Sampled nonlinear-mix curves: the per-entry scalar expressions below are
 /// exactly the `mix()` formulas, evaluated once at build time, so each table
 /// load is bit-identical to the division it replaces (pinned by
@@ -15,7 +26,7 @@ const PULSE_MIX_TABLE: [f32; 61] = {
     let mut table = [0.0f32; 61];
     let mut i = 1usize;
     while i < 61 {
-        table[i] = 95.88 / ((8128.0 / (i as f32)) + 100.0);
+        table[i] = pulse_curve(i as f32);
         i += 1;
     }
     table
@@ -136,20 +147,20 @@ impl StereoMixer {
                 + levels.pulse2 as f32 * pans.pulse2.left
                 + levels.expansion_pulse1 as f32 * pans.expansion_pulse1.left
                 + levels.expansion_pulse2 as f32 * pans.expansion_pulse2.left,
-            levels.triangle as f32 * pans.triangle.left / 8227.0
-                + levels.noise as f32 * pans.noise.left / 12241.0
-                + levels.dmc as f32 * pans.dmc.left / 22638.0
-                + levels.expansion_pcm as f32 * pans.expansion_pcm.left / 22638.0,
+            levels.triangle as f32 / 8227.0
+                + levels.noise as f32 / 12241.0
+                + levels.dmc as f32 / 22638.0
+                + levels.expansion_pcm as f32 / 22638.0,
         );
         let right = mix_weighted(
             levels.pulse1 as f32 * pans.pulse1.right
                 + levels.pulse2 as f32 * pans.pulse2.right
                 + levels.expansion_pulse1 as f32 * pans.expansion_pulse1.right
                 + levels.expansion_pulse2 as f32 * pans.expansion_pulse2.right,
-            levels.triangle as f32 * pans.triangle.right / 8227.0
-                + levels.noise_right as f32 * pans.noise.right / 12241.0
-                + levels.dmc as f32 * pans.dmc.right / 22638.0
-                + levels.expansion_pcm as f32 * pans.expansion_pcm.right / 22638.0,
+            levels.triangle as f32 / 8227.0
+                + levels.noise_right as f32 / 12241.0
+                + levels.dmc as f32 / 22638.0
+                + levels.expansion_pcm as f32 / 22638.0,
         );
         (self.left.process(left), self.right.process(right))
     }
@@ -250,12 +261,12 @@ fn mix_weighted(pulse: f32, tnd_input: f32) -> f32 {
     let pulse_mix = if pulse == 0.0 {
         0.0
     } else {
-        95.88 / ((8128.0 / pulse) + 100.0)
+        pulse_curve(pulse)
     };
     let tnd_mix = if tnd_input == 0.0 {
         0.0
     } else {
-        159.79 / ((1.0 / tnd_input) + 100.0)
+        tnd_curve(tnd_input)
     };
     pulse_mix + tnd_mix
 }
@@ -286,7 +297,7 @@ fn mix(pulse: u16, triangle: u8, noise: u8, dmc: u8, expansion_pcm: u8) -> f32 {
     let tnd_mix = if tnd_input == 0.0 {
         0.0
     } else {
-        159.79 / ((1.0 / tnd_input) + 100.0)
+        tnd_curve(tnd_input)
     };
 
     pulse_mix + tnd_mix

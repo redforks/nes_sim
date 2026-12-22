@@ -1358,6 +1358,30 @@ fn clearing_the_frame_buffer_clears_mono_and_stereo() {
 }
 
 #[test]
+fn toggling_stereo_mix_between_ticks_keeps_the_pairing_contract() {
+    let mut apu = Apu::new();
+    drive_all_channels(&mut apu);
+    // Toggle on, off and on again between ticks: the gap while off emits mono
+    // samples with no stereo partner, so a toggle must restart the frame
+    // rather than leave a short stereo buffer behind.
+    for enabled in [true, false, true] {
+        for _ in 0..500 {
+            apu.tick();
+        }
+        apu.set_stereo_mix(enabled);
+    }
+    for _ in 0..500 {
+        apu.tick();
+    }
+    let stereo = apu.audio_stereo_samples().expect("enabled stereo buffer");
+    assert_eq!(
+        stereo.len(),
+        apu.audio_samples().len() * 2,
+        "one L/R pair per mono sample after toggling"
+    );
+}
+
+#[test]
 fn stereo_setting_is_host_state_not_part_of_a_save_state() {
     let mut source = Apu::new();
     source.set_stereo_mix(true);
