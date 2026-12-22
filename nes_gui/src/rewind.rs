@@ -79,6 +79,58 @@ impl RewindCommand {
     }
 }
 
+/// What one pass of Rewind input resolves to, before the GUI acts on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct RewindInput {
+    /// The command to act on. Outside Rewind Mode only Rewind survives.
+    pub(crate) command: Option<RewindCommand>,
+    /// Whether the Rewind command is physically held, for hold-scrub.
+    pub(crate) held: bool,
+    /// Whether this pass belongs to Rewind Mode: NES input is suppressed and
+    /// emulation does not step.
+    pub(crate) handling: bool,
+    /// Whether this pass enters Rewind Mode from normal play. Entry is what
+    /// clears Turbo latches and ends keyboard holds in the GUI.
+    pub(crate) enters: bool,
+}
+
+impl RewindInput {
+    /// Resolve one pass. `active` is Rewind Mode's state at the start of the
+    /// pass; `pad` and `key` are this pass's command edges, `held` whether the
+    /// Rewind command is physically down. Pad input wins over keyboard when
+    /// both arrive.
+    pub(crate) fn route(
+        active: bool,
+        enabled: bool,
+        pad: Option<RewindCommand>,
+        key: Option<RewindCommand>,
+        held: bool,
+    ) -> Self {
+        let command = pad.or(key);
+        if active {
+            // Modal: every command acts, and NES input stays suppressed even
+            // on a pass that carries no command.
+            Self {
+                command,
+                held,
+                handling: true,
+                enters: false,
+            }
+        } else if enabled && command == Some(RewindCommand::Rewind) {
+            // Rewind is the enter path from normal play; Commit and Cancel
+            // mean nothing outside the mode and are dropped.
+            Self {
+                command,
+                held: false,
+                handling: true,
+                enters: true,
+            }
+        } else {
+            Self::default()
+        }
+    }
+}
+
 /// One captured frame: everything needed to preview and restore it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RewindEntry {
@@ -108,7 +160,7 @@ pub(crate) fn estimated_bytes(capacity: usize, snapshot_bytes: usize) -> usize {
 /// `cursor` is `Some` exactly while Rewind Mode is active; index 0 is the
 /// oldest entry and `len - 1` the newest.
 #[derive(Debug)]
-pub(crate) struct Rewind {
+pub(crate) struct RewindBuffer {
     entries: VecDeque<RewindEntry>,
     capacity: usize,
     cursor: Option<usize>,
@@ -116,7 +168,7 @@ pub(crate) struct Rewind {
     hold_next: Option<Instant>,
 }
 
-impl Rewind {
+impl RewindBuffer {
     /// A buffer for `depth_seconds` of history.
     pub(crate) fn new(depth_seconds: u32) -> Self {
         Self {
@@ -148,9 +200,11 @@ impl Rewind {
     }
 
     /// Resize the ring to a new capacity, trimming the oldest entries first.
-    /// A cursor in Rewind Mode follows its entry; if every entry is trimmed
-    /// the mode ends. Returns how many entries were dropped.
+    /// A cursor in Rewind Mode follows its entry and clamps to the oldest
+    /// survivor. Returns how many entries were dropped.
     pub(crate) fn set_capacity(&mut self, capacity: usize) -> usize {
+        // Capacity never reaches zero, so a buffer that had an entry still
+        // has one: a cursor can never be left pointing past the end.
         let capacity = capacity.max(1);
         if capacity == self.capacity {
             return 0;
@@ -161,18 +215,11 @@ impl Rewind {
             self.entries.pop_front();
             removed += 1;
         }
-        if removed > 0 {
-            self.cursor = match self.cursor {
-                Some(cursor) => {
-                    if self.entries.is_empty() {
-                        self.hold_next = None;
-                        None
-                    } else {
-                        Some(cursor.saturating_sub(removed).min(self.entries.len() - 1))
-                    }
-                }
-                None => None,
-            };
+        if removed > 0
+            && let Some(cursor) = self.cursor
+        {
+            debug_assert!(!self.entries.is_empty(), "capacity >= 1 keeps an entry");
+            self.cursor = Some(cursor.saturating_sub(removed).min(self.entries.len() - 1));
         }
         removed
     }
@@ -250,6 +297,22 @@ impl Rewind {
         self.cursor == Some(0)
     }
 
+    /// Whether the cursor still sits on the newest entry: nothing was stepped
+    /// back, so the live machine is already the newest state.
+    pub(crate) fn is_at_newest(&self) -> bool {
+        self.cursor.is_some() && self.cursor == self.entries.len().checked_sub(1)
+    }
+
+    /// Leave Rewind Mode without restoring anything, keeping the buffer. Used
+    /// when the cursor never moved: restoring the newest entry would rewind
+    /// the live machine to the last captured Frame boundary.
+    pub(crate) fn leave(&mut self) -> bool {
+        let was_active = self.is_active();
+        self.cursor = None;
+        self.hold_next = None;
+        was_active
+    }
+
     /// Advance a held Rewind press at `now`. The first call arms the repeat
     /// timer without stepping (the press edge already stepped); each later
     /// call at or past [`HOLD_REPEAT`] consumes one entry, catching up if the
@@ -282,11 +345,23 @@ impl Rewind {
     }
 
     /// Seconds between the newest entry and the cursor, for the overlay.
-    pub(crate) fn offset_seconds(&self) -> Option<u64> {
+    /// Fractional on purpose: entries are captured five per emulated second,
+    /// so whole seconds would under-report the oldest entry's true span.
+    pub(crate) fn offset_seconds(&self) -> Option<f64> {
         let cursor = self.cursor?;
         let newest = self.entries.len().checked_sub(1)?;
-        let entries = newest.saturating_sub(cursor) as u64;
-        Some(entries / STEP_ENTRIES as u64)
+        let entries = newest.saturating_sub(cursor);
+        Some(entries as f64 / STEP_ENTRIES as f64)
+    }
+
+    /// Where the cursor sits on the buffered range, `0.0` at the oldest entry
+    /// and `1.0` at the newest, for the overlay's timeline bar.
+    pub(crate) fn timeline_position(&self) -> Option<f32> {
+        let cursor = self.cursor?;
+        match self.entries.len().checked_sub(1) {
+            None | Some(0) => Some(1.0),
+            Some(newest) => Some(cursor as f32 / newest as f32),
+        }
     }
 
     /// Commit the previewed entry: discard every newer entry, keep the older
@@ -309,6 +384,43 @@ impl Rewind {
     }
 }
 
+/// The two ways Rewind Mode ends by restoring an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RewindExit {
+    /// Resume from the previewed entry and discard the newer future.
+    Commit,
+    /// Resume from the newest entry, leaving the buffer unchanged.
+    Cancel,
+}
+
+impl RewindExit {
+    /// The entry this exit restores, if Rewind Mode is active.
+    pub(crate) fn target(self, rewind: &RewindBuffer) -> Option<RewindEntry> {
+        match self {
+            Self::Commit => rewind.preview().cloned(),
+            Self::Cancel => {
+                if !rewind.is_active() {
+                    return None;
+                }
+                // Entering a non-empty buffer guarantees a newest entry.
+                rewind.newest().cloned()
+            }
+        }
+    }
+
+    /// Apply the exit to the buffer after its entry was restored.
+    pub(crate) fn apply(self, rewind: &mut RewindBuffer) {
+        match self {
+            Self::Commit => {
+                rewind.commit();
+            }
+            Self::Cancel => {
+                rewind.cancel();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,8 +433,8 @@ mod tests {
         }
     }
 
-    fn filled(depth_seconds: u32, count: u64) -> Rewind {
-        let mut rewind = Rewind::new(depth_seconds);
+    fn filled(depth_seconds: u32, count: u64) -> RewindBuffer {
+        let mut rewind = RewindBuffer::new(depth_seconds);
         for frame in 0..count {
             assert!(rewind.capture(entry(frame)));
         }
@@ -336,12 +448,12 @@ mod tests {
         assert_eq!(capacity_for_depth(60), 300);
         assert_eq!(capacity_for_depth(1), 5);
         assert_eq!(capacity_for_depth(0), 1, "capacity never reaches zero");
-        assert_eq!(Rewind::new(10).capacity(), 50);
+        assert_eq!(RewindBuffer::new(10).capacity(), 50);
     }
 
     #[test]
     fn the_oldest_entry_is_evicted_when_full() {
-        let mut rewind = Rewind::new(1); // capacity 5
+        let mut rewind = RewindBuffer::new(1); // capacity 5
         for frame in 0..6 {
             assert!(rewind.capture(entry(frame)));
         }
@@ -358,7 +470,7 @@ mod tests {
 
     #[test]
     fn entering_an_empty_buffer_is_refused() {
-        let mut rewind = Rewind::new(10);
+        let mut rewind = RewindBuffer::new(10);
         assert!(!rewind.enter());
         assert!(!rewind.is_active());
         assert_eq!(rewind.preview(), None);
@@ -374,16 +486,20 @@ mod tests {
         assert_eq!(rewind.preview().map(|e| e.frame_no), Some(11));
 
         assert_eq!(rewind.step_back().map(|e| e.frame_no), Some(6));
-        assert_eq!(rewind.offset_seconds(), Some(1));
+        assert_eq!(rewind.offset_seconds(), Some(1.0));
         assert_eq!(rewind.step_back().map(|e| e.frame_no), Some(1));
         assert_eq!(rewind.step_back().map(|e| e.frame_no), Some(0), "clamped");
-        assert_eq!(rewind.offset_seconds(), Some(2));
+        assert_eq!(
+            rewind.offset_seconds(),
+            Some(2.2),
+            "the oldest entry shows its true fractional span"
+        );
         assert_eq!(
             rewind.step_back().map(|e| e.frame_no),
             Some(0),
             "still clamped"
         );
-        assert_eq!(rewind.offset_seconds(), Some(2));
+        assert_eq!(rewind.offset_seconds(), Some(2.2));
     }
 
     #[test]
@@ -537,7 +653,11 @@ mod tests {
 
         assert_eq!(cursor, Some(0), "clamped, never wrapped");
         assert!(rewind.is_at_oldest());
-        assert_eq!(rewind.offset_seconds(), Some(0), "the maximum offset");
+        assert_eq!(
+            rewind.offset_seconds(),
+            Some(0.4),
+            "two entries of five per second"
+        );
         // Further input stays a no-op.
         assert_eq!(
             rewind
@@ -549,7 +669,7 @@ mod tests {
 
     #[test]
     fn shrinking_the_capacity_trims_the_oldest_entries() {
-        let mut rewind = Rewind::new(10); // capacity 50
+        let mut rewind = RewindBuffer::new(10); // capacity 50
         for frame in 0..12 {
             assert!(rewind.capture(entry(frame)));
         }
@@ -602,22 +722,23 @@ mod tests {
     }
 
     #[test]
-    fn trimming_every_entry_ends_the_mode() {
+    fn trimming_keeps_the_newest_entry_and_the_mode() {
         let mut rewind = filled(10, 3);
         assert!(rewind.enter());
 
         assert_eq!(rewind.set_capacity(1), 2);
 
-        assert!(rewind.is_active(), "one entry remains");
-        rewind.set_capacity(1);
+        // Capacity is clamped to at least one, so a trim never empties the
+        // buffer and the mode survives on the newest entry.
+        assert!(rewind.is_active());
         assert_eq!(rewind.len(), 1);
-        // A capacity of one still holds the newest entry.
         assert_eq!(rewind.preview().map(|e| e.frame_no), Some(2));
+        assert!(rewind.is_at_oldest() && rewind.is_at_newest());
     }
 
     #[test]
     fn the_memory_estimate_counts_snapshots_and_preview_frames() {
-        let mut rewind = Rewind::new(1); // capacity 5
+        let mut rewind = RewindBuffer::new(1); // capacity 5
         assert_eq!(
             rewind.estimated_bytes(),
             estimated_bytes(5, NOMINAL_SNAPSHOT_BYTES),
@@ -654,6 +775,155 @@ mod tests {
         assert_eq!(RewindCommand::Rewind.name(), "Rewind");
         assert_eq!(RewindCommand::Rewind.index(), 0);
         assert_eq!(RewindCommand::Cancel.index(), 2);
+    }
+
+    #[test]
+    fn the_offset_is_fractional_so_the_oldest_shows_the_true_span() {
+        let mut rewind = filled(10, 12); // 12 entries, five per second
+        assert_eq!(rewind.offset_seconds(), None, "no offset outside the mode");
+        assert!(rewind.enter());
+
+        rewind.step_back();
+        assert_eq!(rewind.offset_seconds(), Some(1.0));
+        while !rewind.is_at_oldest() {
+            rewind.step_back();
+        }
+        assert_eq!(
+            rewind.offset_seconds(),
+            Some(2.2),
+            "11 entries back is 2.2 s, not two whole seconds"
+        );
+    }
+
+    #[test]
+    fn the_timeline_puts_the_oldest_at_zero_and_the_newest_at_one() {
+        let mut rewind = filled(10, 12);
+        assert_eq!(rewind.timeline_position(), None, "only in the mode");
+        assert!(rewind.enter());
+        assert_eq!(rewind.timeline_position(), Some(1.0));
+
+        rewind.step_back(); // cursor 6 of 11
+        let middle = rewind.timeline_position().expect("active");
+        assert!((middle - 6.0 / 11.0).abs() < f32::EPSILON);
+
+        while !rewind.is_at_oldest() {
+            rewind.step_back();
+        }
+        assert_eq!(rewind.timeline_position(), Some(0.0));
+    }
+
+    #[test]
+    fn a_single_entry_fills_the_timeline_and_reads_zero_offset() {
+        let mut rewind = filled(10, 1);
+        assert!(rewind.enter());
+
+        assert_eq!(rewind.timeline_position(), Some(1.0));
+        assert_eq!(rewind.offset_seconds(), Some(0.0));
+        assert!(rewind.is_at_newest());
+    }
+
+    #[test]
+    fn leaving_at_the_newest_keeps_the_buffer_and_ends_the_mode() {
+        let mut rewind = filled(10, 3);
+        assert!(rewind.enter());
+        assert!(rewind.is_at_newest());
+
+        assert!(rewind.leave());
+
+        assert!(!rewind.is_active());
+        assert_eq!(rewind.len(), 3, "the buffer is untouched");
+        assert!(!rewind.leave(), "leaving twice is a no-op");
+        assert!(rewind.enter(), "the history can be entered again");
+    }
+
+    #[test]
+    fn stepping_leaves_the_newest_marker() {
+        let mut rewind = filled(10, 12);
+        assert!(rewind.enter());
+        assert!(rewind.is_at_newest());
+
+        rewind.step_back();
+
+        assert!(!rewind.is_at_newest());
+    }
+
+    #[test]
+    fn exit_targets_the_preview_for_commit_and_the_newest_for_cancel() {
+        let mut rewind = filled(10, 12);
+        assert_eq!(RewindExit::Commit.target(&rewind), None, "inactive");
+        assert!(rewind.enter());
+        rewind.step_back(); // frame 6
+
+        assert_eq!(
+            RewindExit::Commit.target(&rewind).map(|e| e.frame_no),
+            Some(6)
+        );
+        assert_eq!(
+            RewindExit::Cancel.target(&rewind).map(|e| e.frame_no),
+            Some(11)
+        );
+
+        RewindExit::Commit.apply(&mut rewind);
+        assert!(!rewind.is_active());
+        assert_eq!(rewind.len(), 7, "the future is discarded");
+    }
+
+    #[test]
+    fn routing_lets_the_rewind_key_enter_from_normal_play() {
+        let entering = RewindInput::route(false, true, None, Some(RewindCommand::Rewind), false);
+
+        assert_eq!(entering.command, Some(RewindCommand::Rewind));
+        assert!(entering.enters);
+        assert!(
+            entering.handling,
+            "the entering pass must not reach the NES"
+        );
+    }
+
+    #[test]
+    fn routing_drops_commit_and_cancel_outside_the_mode() {
+        for key in [RewindCommand::Commit, RewindCommand::Cancel] {
+            let routed = RewindInput::route(false, true, None, Some(key), false);
+            assert_eq!(routed, RewindInput::default(), "{key:?} does nothing");
+        }
+    }
+
+    #[test]
+    fn routing_refuses_to_enter_when_rewind_is_disabled() {
+        assert_eq!(
+            RewindInput::route(false, false, Some(RewindCommand::Rewind), None, true),
+            RewindInput::default()
+        );
+    }
+
+    #[test]
+    fn routing_prefers_the_pad_over_the_keyboard() {
+        let routed = RewindInput::route(
+            true,
+            true,
+            Some(RewindCommand::Commit),
+            Some(RewindCommand::Cancel),
+            false,
+        );
+
+        assert_eq!(routed.command, Some(RewindCommand::Commit));
+    }
+
+    #[test]
+    fn routing_keeps_the_mode_modal_even_without_a_command() {
+        let routed = RewindInput::route(true, true, None, None, false);
+
+        assert_eq!(routed.command, None);
+        assert!(routed.handling, "NES input stays suppressed");
+        assert!(!routed.enters);
+    }
+
+    #[test]
+    fn routing_only_enters_on_the_rewind_command() {
+        assert!(
+            !RewindInput::route(false, true, Some(RewindCommand::Commit), None, false).enters,
+            "pad A outside the mode is not an enter path"
+        );
     }
 
     #[test]

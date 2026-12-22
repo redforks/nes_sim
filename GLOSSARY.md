@@ -569,7 +569,7 @@ _Avoid_: state (config is not saved), settings
 ## Language — GUI Settings
 
 **Settings file** (`settings.toml`):
-The one TOML document where every persisted `nes_gui` preference lives, in the platform app config directory: `[input]`, `[font]`, `[audio]` (with the nested `[audio.stereo_widener]` and `[audio.stereo_mix]` tables), `[hotkeys]`, `[language]` and `[palette]` as top-level tables. Missing sections, tables and keys mean defaults; unknown keys are ignored on load and preserved on save; comments and formatting survive a GUI write. The **Recent ROMs** list is not a setting and keeps its own text file. ADR 0045 owns the one-file decision.
+The one TOML document where every persisted `nes_gui` preference lives, in the platform app config directory: `[input]`, `[font]`, `[audio]` (with the nested `[audio.stereo_widener]` and `[audio.stereo_mix]` tables), `[hotkeys]`, `[language]`, `[palette]` and `[rewind]` (with the nested `[rewind.pad]` and `[rewind.keyboard]` binding tables) as top-level tables. Missing sections, tables and keys mean defaults; unknown keys are ignored on load and preserved on save; comments and formatting survive a GUI write. The **Recent ROMs** list is not a setting and keeps its own text file. ADR 0045 owns the one-file decision.
 _Avoid_: config.json, per-setting JSON files, settings.json
 
 ## Language — GUI Language
