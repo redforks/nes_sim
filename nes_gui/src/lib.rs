@@ -58,7 +58,7 @@ use input::{
 };
 use language::{Language, LanguageConfig};
 use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
-use palette::{BuiltinPalette, PaletteError, PaletteSelection, PaletteState, show_attribution};
+use palette::{AttributionDialog, BuiltinPalette, PaletteError, PaletteSelection, PaletteState};
 use recent::RecentRoms;
 use rewind::{
     CAPTURE_INTERVAL_FRAMES, DEFAULT_DEPTH_SECONDS, RewindBuffer, RewindCommand, RewindEntry,
@@ -1385,6 +1385,8 @@ pub struct NesGuiApp {
     monitor: ApuMonitor,
     /// Config > Palette choice, persisted in the shared settings file.
     palette: PaletteState,
+    /// The About Builtin Palettes modal; runtime-only, never persisted.
+    attribution: AttributionDialog,
     /// Global UI font size, persisted in the shared settings file.
     font: FontConfig,
     /// Config > Font... is showing; its draft previews live.
@@ -1461,6 +1463,7 @@ impl NesGuiApp {
             audio_config: AudioConfig::load(),
             monitor: ApuMonitor::new(),
             palette: PaletteState::load(),
+            attribution: AttributionDialog::default(),
             font,
             font_window: FontWindow::default(),
             system_fonts: None,
@@ -1958,7 +1961,7 @@ impl NesGuiApp {
                         }
                         if ui.button(t!("menu.config.palette.about")).clicked() {
                             // Attribution only: it never loads or changes a palette.
-                            show_attribution();
+                            self.attribution.open();
                             ui.close();
                         }
                     });
@@ -3116,6 +3119,9 @@ impl App for NesGuiApp {
             ui.ctx()
                 .request_repaint_after(self.pacer.time_until_next(Instant::now()));
         }
+
+        // Drawn last so it sits above the menu bar, frame and status bar.
+        self.attribution.show(ui.ctx());
     }
 }
 
