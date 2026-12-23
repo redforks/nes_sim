@@ -2164,6 +2164,9 @@ pub struct NesGuiApp {
     /// Output Gain, persisted in the shared settings file. An output setting,
     /// not monitor state: it scales playback even while the monitor is closed.
     audio_config: AudioConfig,
+    /// Config > Audio... is showing. Runtime-only and independent of the
+    /// modal config windows and the APU Monitor.
+    audio_window_open: bool,
     /// Config > APU Monitor... window state and the GUI-owned mixed ring.
     /// Runtime-only, like the config window's open flag.
     monitor: ApuMonitor,
@@ -2271,6 +2274,7 @@ impl NesGuiApp {
             hotkeys: HotkeysConfig::load(),
             config: ConfigWindowState::default(),
             audio_config: AudioConfig::load(),
+            audio_window_open: false,
             monitor: ApuMonitor::new(),
             palette: PaletteState::load(),
             attribution: AttributionDialog::default(),
@@ -2965,6 +2969,10 @@ impl NesGuiApp {
                     }
                 }
             });
+            if ui.button(t!("menu.config.audio")).clicked() {
+                self.audio_window_open = true;
+                ui.close();
+            }
             let mut monitor_open = self.monitor.is_open();
             if ui
                 .checkbox(&mut monitor_open, t!("menu.config.apu_monitor"))
@@ -3673,47 +3681,43 @@ impl NesGuiApp {
         }
     }
 
-    /// The Config > APU Monitor... window: a non-modal, live scope that
-    /// keeps emulation running (unlike the Input window). Its open state is
-    /// runtime-only; closing it drops the core trace and clears history.
-    fn show_apu_monitor(&mut self, ui: &mut Ui) {
-        if !self.monitor.is_open() {
+    /// The Config > Audio... window: non-modal live playback settings. Unlike
+    /// the Input/Hotkeys/Rewind windows it never pauses emulation or suppresses
+    /// input, and it is independent of the APU Monitor.
+    fn show_audio_window(&mut self, ui: &mut Ui) {
+        if !self.audio_window_open {
             return;
         }
         let mut open = true;
-        egui::Window::new(t!("apu_monitor.title"))
+        egui::Window::new(t!("audio_window.title"))
             .open(&mut open)
             .collapsible(false)
-            .resizable(true)
-            .default_size([480.0, 620.0])
+            .resizable(false)
+            .default_size([360.0, 280.0])
             .show(ui.ctx(), |ui| {
+                // Live while dragging (the in-memory value applies every
+                // frame), persisted only when the interaction ends.
+                let mut gain = self.audio_config.gain();
+                let response = ui.add(
+                    egui::Slider::new(&mut gain, audio::MIN_GAIN..=audio::MAX_GAIN)
+                        .text(t!("audio_window.gain"))
+                        .fixed_decimals(2),
+                );
+                if gain != self.audio_config.gain() {
+                    self.audio_config.set_gain(gain);
+                }
+                if response.drag_stopped() || response.lost_focus() {
+                    self.audio_config.save_gain();
+                }
+                ui.separator();
+                // The APU Sample Rate applies immediately: a running game is
+                // swapped to a machine and stream at the new rate in one
+                // transaction, and a failure leaves the applied rate (and so
+                // this dropdown) unchanged.
                 ui.horizontal(|ui| {
-                    let mut frozen = self.monitor.is_frozen();
-                    if ui.checkbox(&mut frozen, t!("apu_monitor.freeze")).changed() {
-                        self.monitor.set_frozen(frozen);
-                    }
-                    // Live while dragging (the in-memory value applies every
-                    // frame), persisted only when the interaction ends.
-                    let mut gain = self.audio_config.gain();
-                    let response = ui.add(
-                        egui::Slider::new(&mut gain, audio::MIN_GAIN..=audio::MAX_GAIN)
-                            .text(t!("apu_monitor.gain"))
-                            .fixed_decimals(2),
-                    );
-                    if gain != self.audio_config.gain() {
-                        self.audio_config.set_gain(gain);
-                    }
-                    if response.drag_stopped() || response.lost_focus() {
-                        self.audio_config.save_gain();
-                    }
-                    // The APU Sample Rate applies immediately: a running game
-                    // is swapped to a machine and stream at the new rate in one
-                    // transaction, and a failure leaves the applied rate (and
-                    // so this dropdown) unchanged.
-                    ui.separator();
-                    ui.label(t!("apu_monitor.sample_rate"));
+                    ui.label(t!("audio_window.sample_rate"));
                     let mut sample_rate = self.audio_config.sample_rate();
-                    egui::ComboBox::from_id_salt("apu_sample_rate")
+                    egui::ComboBox::from_id_salt("audio_sample_rate")
                         .selected_text(format!("{sample_rate} Hz"))
                         .show_ui(ui, |ui| {
                             for offered in OFFERED_SAMPLE_RATES {
@@ -3729,48 +3733,69 @@ impl NesGuiApp {
                     }
                 });
                 ui.separator();
-                ui.label(t!("apu_monitor.stereo"));
-                ui.horizontal(|ui| {
-                    // The Stereo section holds both mutually exclusive
-                    // strategies: the core's per-channel mix and the
-                    // sink-side widener.
-                    let mut mix = self.audio_config.stereo_mix_enabled();
+                ui.label(t!("audio_window.stereo"));
+                // The Stereo section holds both mutually exclusive strategies:
+                // the core's per-channel mix and the sink-side widener.
+                let mut mix = self.audio_config.stereo_mix_enabled();
+                if ui
+                    .checkbox(&mut mix, t!("audio_window.stereo_mix"))
+                    .changed()
+                {
+                    self.set_stereo_mix_enabled(mix);
+                }
+                let widener_available = !self.audio_config.stereo_mix_enabled();
+                ui.add_enabled_ui(widener_available, |ui| {
+                    // Toggling reopens the stream for the widener's device
+                    // config; the slider applies live and persists when the
+                    // interaction ends, matching Output Gain.
+                    let mut enabled = self.audio_config.stereo_enabled();
                     if ui
-                        .checkbox(&mut mix, t!("apu_monitor.stereo_mix"))
+                        .checkbox(&mut enabled, t!("audio_window.stereo_widener"))
                         .changed()
                     {
-                        self.set_stereo_mix_enabled(mix);
+                        self.set_stereo_enabled(enabled);
                     }
-                    let widener_available = !self.audio_config.stereo_mix_enabled();
-                    ui.add_enabled_ui(widener_available, |ui| {
-                        // Toggling reopens the stream for the widener's
-                        // device config; the slider applies live and
-                        // persists when the interaction ends, matching
-                        // Output Gain.
-                        let mut enabled = self.audio_config.stereo_enabled();
-                        if ui
-                            .checkbox(&mut enabled, t!("apu_monitor.stereo_widener"))
-                            .changed()
-                        {
-                            self.set_stereo_enabled(enabled);
-                        }
-                        let mut width = self.audio_config.stereo_width();
-                        let response = ui.add_enabled(
-                            self.audio_config.stereo_enabled(),
-                            egui::Slider::new(&mut width, MIN_STEREO_WIDTH..=MAX_STEREO_WIDTH)
-                                .text(t!("apu_monitor.stereo_width"))
-                                .fixed_decimals(2),
-                        );
-                        if width != self.audio_config.stereo_width() {
-                            self.audio_config.set_stereo_width(width);
-                            let effective = self.audio_config.effective_width();
-                            self.audio.set_stereo_width(effective);
-                        }
-                        if response.drag_stopped() || response.lost_focus() {
-                            self.audio_config.save_stereo_widener();
-                        }
-                    });
+                    let mut width = self.audio_config.stereo_width();
+                    let response = ui.add_enabled(
+                        self.audio_config.stereo_enabled(),
+                        egui::Slider::new(&mut width, MIN_STEREO_WIDTH..=MAX_STEREO_WIDTH)
+                            .text(t!("audio_window.stereo_width"))
+                            .fixed_decimals(2),
+                    );
+                    if width != self.audio_config.stereo_width() {
+                        self.audio_config.set_stereo_width(width);
+                        let effective = self.audio_config.effective_width();
+                        self.audio.set_stereo_width(effective);
+                    }
+                    if response.drag_stopped() || response.lost_focus() {
+                        self.audio_config.save_stereo_widener();
+                    }
                 });
+            });
+        if !open {
+            self.audio_window_open = false;
+        }
+    }
+
+    /// The Config > APU Monitor... window: a non-modal, live scope that
+    /// keeps emulation running (unlike the Input window). Its open state is
+    /// runtime-only; closing it drops the core trace and clears history.
+    fn show_apu_monitor(&mut self, ui: &mut Ui) {
+        if !self.monitor.is_open() {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new(t!("apu_monitor.title"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([480.0, 620.0])
+            .show(ui.ctx(), |ui| {
+                let mut frozen = self.monitor.is_frozen();
+                if ui.checkbox(&mut frozen, t!("apu_monitor.freeze")).changed() {
+                    self.monitor.set_frozen(frozen);
+                }
+                ui.separator();
                 self.draw_apu_monitor(ui);
             });
         if !open {
@@ -4112,6 +4137,7 @@ impl App for NesGuiApp {
             self.show_rewind_window(ui);
         }
         self.show_font_window(ui);
+        self.show_audio_window(ui);
         self.show_apu_monitor(ui);
         // Enable the tap only while the monitor is open; enabling is
         // idempotent, closing drops the trace and its history.

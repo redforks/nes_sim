@@ -54,8 +54,8 @@ built two wgpu versions and two sets of wgpu types.
   before: frame area; Rewind preview and overlay; status/failure overlays;
   fullscreen enter/exit; Fit and fixed Window Zoom; menu bar and the floating
   fullscreen menu; every settings window (Input, Hotkeys, Rewind, Font,
-  Language, Palette, Zoom, APU Monitor); CJK font fallback; live APU monitor;
-  idle inhibition. Audio and pacing are smoke-tested as well.
+  Audio, Language, Palette, Zoom, APU Monitor); CJK font fallback; live APU
+  monitor; idle inhibition. Audio and pacing are smoke-tested as well.
 
 - **Performance bar.** At 4K fullscreen with the filter on, hold 60 fps with
   no dropped frames; the filter pass costs at most 2 ms of GPU time on the
