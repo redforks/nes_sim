@@ -12,6 +12,7 @@ menu.config.palette.about: "关于内置调色板..."
 menu.config.zoom: "缩放"
 menu.config.zoom.fit: "适应窗口"
 menu.config.apu_monitor: "APU 监视器..."
+menu.config.fullscreen: "全屏"
 
 # File and Control menus (ticket #285).
 menu.file: "文件"
@@ -64,6 +65,7 @@ hotkeys.command.soft_reset: "软复位"
 hotkeys.command.open_input: "输入"
 hotkeys.command.open_hotkeys: "快捷键"
 hotkeys.command.exit: "退出"
+hotkeys.command.fullscreen: "全屏"
 hotkeys.conflict_controller: "%{hotkey} 已绑定到手柄 %{port} 的 %{button}。"
 hotkeys.conflict_command: "%{hotkey} 已绑定到 %{command}。"
 # 字体窗口（ticket #288）。
