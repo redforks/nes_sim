@@ -2,7 +2,8 @@
 //!
 //! See ADR 0042 for the trace contract and `Apu` for the enable/disable API.
 
-/// Samples each channel ring holds: 4096 at the fixed APU rate is ~93 ms.
+/// Samples each channel ring holds: 4096 at the default APU rate is ~93 ms
+/// (longer at lower rates, shorter at higher ones).
 pub const TRACE_CAPACITY: usize = 4096;
 
 /// A raw APU channel level the trace tap can record, before the mixer.

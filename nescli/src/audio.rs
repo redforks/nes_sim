@@ -103,9 +103,9 @@ pub fn create_audio_driver(
         AudioOut::Cpal => {
             #[cfg(feature = "cpal")]
             {
-                Some(AudioOutput::new(
-                    Box::new(nes_audio::CpalAudioSink::open()?),
-                ))
+                Some(AudioOutput::new(Box::new(nes_audio::CpalAudioSink::open(
+                    nes_audio::AUDIO_SAMPLE_RATE,
+                )?)))
             }
             #[cfg(not(feature = "cpal"))]
             {
