@@ -20,3 +20,6 @@ serde_json = { workspace = true }
 toml_edit = { version = "0.25", features = ["serde"] }
 rust-i18n = { workspace = true }
 sys-locale = { workspace = true }
+
+[dev-dependencies]
+pollster = "1"

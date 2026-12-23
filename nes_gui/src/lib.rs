@@ -6243,4 +6243,270 @@ mod tests {
             "the reveal decision needs the popup state from the previous pass"
         );
     }
+
+    /// PROTOTYPE (#336): render the three CRT-lite looks offscreen at Fit and
+    /// fixed zoom sizes and write PPM images for the user to judge. Throwaway:
+    /// the chosen recipe moves into the real filter shader.
+    #[test]
+    fn prototype_crt_lite_look() {
+        use std::path::PathBuf;
+
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        // A colourful test ROM frame: palette and colour bars.
+        let rom =
+            std::fs::read(manifest.join("../test-roms/ppu/ntsc_torture.nes")).expect("test ROM");
+        let ines = INesFile::new(rom).expect("valid iNES");
+        let mut machine = NesMachine::new(&ines, EmptyPlugin::new());
+        for _ in 0..120 {
+            machine.process_frame();
+        }
+        let rgba: Vec<u8> = machine
+            .mcu()
+            .ppu()
+            .frame_pixels()
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+
+        let instance = wgpu::Instance::default();
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .expect("an adapter");
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("a device");
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("prototype crt-lite shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("frame_prototype.wgsl").into()),
+        });
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("prototype layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let source_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("prototype source"),
+            size: wgpu::Extent3d {
+                width: FRAME_WIDTH as u32,
+                height: FRAME_HEIGHT as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &source_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some((FRAME_WIDTH * 4) as u32),
+                rows_per_image: Some(FRAME_HEIGHT as u32),
+            },
+            wgpu::Extent3d {
+                width: FRAME_WIDTH as u32,
+                height: FRAME_HEIGHT as u32,
+                depth_or_array_layers: 1,
+            },
+        );
+        let source_view = source_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("prototype nearest sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("prototype bind group"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("prototype pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let make_pipeline = |entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let variants = [
+            ("a-scanline", make_pipeline("fs_a")),
+            ("b-aperture", make_pipeline("fs_b")),
+            ("c-phosphor", make_pipeline("fs_c")),
+        ];
+        let sizes = [
+            ("fit-1x", 256u32, 240u32, Zoom::Fit),
+            ("fixed-1x", 1024, 768, Zoom::Fixed(1)),
+            ("fixed-3x", 768, 720, Zoom::Fixed(3)),
+            ("fit-1080p", 1920, 1080, Zoom::Fit),
+            ("fit-4k", 3840, 2160, Zoom::Fit),
+        ];
+
+        let out_dir = manifest.join("../target/filter-prototype");
+        std::fs::create_dir_all(&out_dir).expect("output directory");
+        for (variant, pipeline) in &variants {
+            for (size_name, width, height, zoom) in sizes {
+                let target = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("prototype target"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+                let full = egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width as f32, height as f32),
+                );
+                let frame = frame_rect(full, zoom, 1.0);
+                let mut encoder =
+                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("prototype pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_viewport(
+                        frame.min.x,
+                        frame.min.y,
+                        frame.width(),
+                        frame.height(),
+                        0.0,
+                        1.0,
+                    );
+                    pass.set_scissor_rect(
+                        frame.min.x as u32,
+                        frame.min.y as u32,
+                        frame.width() as u32,
+                        frame.height() as u32,
+                    );
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                let bytes_per_row = width * 4;
+                let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("prototype readback"),
+                    size: (bytes_per_row * height) as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &target,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(bytes_per_row),
+                            rows_per_image: Some(height),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.submit([encoder.finish()]);
+                readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+                device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .expect("the readback maps");
+                let data = readback.slice(..).get_mapped_range().expect("mapped range");
+                let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+                for pixel in data.as_chunks::<4>().0 {
+                    ppm.extend_from_slice(&pixel[..3]);
+                }
+                drop(data);
+                readback.unmap();
+                std::fs::write(out_dir.join(format!("{variant}-{size_name}.ppm")), ppm)
+                    .expect("write image");
+            }
+        }
+        println!("prototype images in {}", out_dir.display());
+    }
 }
