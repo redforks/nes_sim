@@ -230,6 +230,14 @@ impl StatusMessage {
             Self::Halted(halt) => halt.status_text(),
         }
     }
+
+    /// The failure text this message reports, if it reports one. Both
+    /// variants are failures: a load error and a halt.
+    fn failure_text(&self) -> Option<String> {
+        match self {
+            Self::LoadFailed(_) | Self::Halted(_) => Some(self.text()),
+        }
+    }
 }
 
 /// Append the palette-unavailable reason to a status line, in the same shape
@@ -244,6 +252,21 @@ fn palette_status(base: String, error: Option<&PaletteError>) -> String {
         .to_string(),
         None => base,
     }
+}
+
+/// The status text to draw over the bottom of a fullscreen picture, if any.
+/// Fullscreen hides the status bar, but a failure must still explain a frozen
+/// game: keep the failure text alone. A normal readout, the audio-unavailable
+/// reason and the Turbo suffix never overlay, and nothing does outside
+/// fullscreen.
+fn fullscreen_overlay(fullscreen: bool, line: &str, failure: Option<&str>) -> Option<String> {
+    if !fullscreen {
+        return None;
+    }
+    let failure = failure?;
+    // Only the failure survives: the bar's line may append an audio reason or
+    // a Turbo suffix, and neither belongs on the clean picture.
+    line.starts_with(failure).then(|| failure.to_owned())
 }
 
 /// One kind of reset offered by the Control menu.
@@ -441,6 +464,37 @@ fn draw_rewind_overlay(ui: &Ui, frame: egui::Rect, text: &str, timeline: f32) {
     );
 }
 
+/// Paint the failure status over the bottom of a fullscreen picture: the
+/// status bar is hidden, but a halt, stop or load failure must not be silent.
+/// The box matches the Rewind overlay's so it stays legible on any palette.
+fn draw_status_overlay(ui: &Ui, frame: egui::Rect, text: &str) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let padding = egui::vec2(12.0, 6.0);
+    // A fixed Window Zoom can make the frame smaller than the UI text; wrap
+    // to the frame and hide rather than draw something clipped.
+    let wrap_width = (frame.width() - padding.x * 2.0).max(0.0);
+    if wrap_width <= 0.0 {
+        return;
+    }
+    let galley = ui
+        .painter()
+        .layout(text.to_owned(), font, Color32::WHITE, wrap_width);
+    let text_size = galley.size();
+    let width = text_size.x.max(160.0).min(wrap_width);
+    let size = egui::vec2(width, text_size.y) + padding * 2.0;
+    if size.x > frame.width() || size.y > frame.height() {
+        return;
+    }
+    let center = egui::pos2(frame.center().x, frame.bottom() - size.y * 0.5 - 12.0);
+    let background = egui::Rect::from_center_size(center, size);
+    if background.top() < frame.top() {
+        return;
+    }
+    let painter = ui.painter();
+    painter.rect_filled(background, 6.0, Color32::from_black_alpha(180));
+    painter.galley(background.min + padding, galley, Color32::WHITE);
+}
+
 impl LoadState {
     /// Install a Video Palette on the running machine. A no-op with nothing
     /// loaded: a machine built later receives the active palette after
@@ -530,6 +584,19 @@ impl LoadState {
                 file_name,
                 ..
             } => t!("status.loaded", file = file_name).to_string(),
+        }
+    }
+
+    /// The failure text worth keeping in fullscreen: a halt, a stop or a
+    /// load failure. A normal readout is `None`, so the fullscreen overlay
+    /// never shows a loaded-ROM line.
+    fn failure_text(&self) -> Option<String> {
+        match self {
+            Self::Empty { message } => message.as_ref().and_then(StatusMessage::failure_text),
+            Self::Running { message, halt, .. } => match message {
+                Some(message) => message.failure_text(),
+                None => halt.map(Halt::status_text),
+            },
         }
     }
 
@@ -2237,7 +2304,7 @@ impl NesGuiApp {
         });
     }
 
-    fn show_frame(&mut self, ui: &mut Ui) {
+    fn show_frame(&mut self, ui: &mut Ui, fullscreen: bool) {
         let zoom = self.zoom.zoom();
         let pixels_per_point = ui.ctx().pixels_per_point();
         // Fullscreen is edge to edge: the default panel margin would leave an
@@ -2248,6 +2315,14 @@ impl NesGuiApp {
         } else {
             CentralPanel::default()
         };
+        // The status bar is hidden in fullscreen, but a halt, stop or load
+        // failure still has to explain a frozen picture.
+        let line = palette_status(
+            self.audio.status_text(self.load.status_text()),
+            self.palette.error(),
+        );
+        let failure = self.load.failure_text();
+        let overlay = fullscreen_overlay(fullscreen, &line, failure.as_deref());
         let mut frame_area = egui::Rect::ZERO;
         panel.show(ui, |ui| {
             frame_area = ui.available_rect_before_wrap();
@@ -2266,9 +2341,15 @@ impl NesGuiApp {
                     {
                         draw_rewind_overlay(ui, response.rect, &text, timeline);
                     }
+                    if let Some(text) = &overlay {
+                        draw_status_overlay(ui, response.rect, text);
+                    }
                 }
                 LoadState::Empty { .. } => {
                     ui.label(t!("status.no_rom_loaded"));
+                    if let Some(text) = &overlay {
+                        draw_status_overlay(ui, frame_area, text);
+                    }
                 }
             }
         });
@@ -3448,7 +3529,7 @@ impl App for NesGuiApp {
             });
         }
 
-        self.show_frame(ui);
+        self.show_frame(ui, fullscreen);
 
         if self.load.wants_repaint() && !self.config.is_open() && !self.load.rewind_active() {
             ui.ctx()
@@ -3958,6 +4039,116 @@ mod tests {
         assert_eq!(
             palette_status("Loaded: game.nes".to_owned(), None),
             "Loaded: game.nes"
+        );
+    }
+
+    #[test]
+    fn a_halt_status_overlays_in_fullscreen() {
+        let mut state = running_state();
+        state.record_frame_result(ExecuteResult::Halt);
+        let line = state.status_text();
+
+        assert_eq!(
+            fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+            Some("Halted: invalid instruction".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_stop_status_overlays_in_fullscreen() {
+        let mut state = running_state();
+        state.record_frame_result(ExecuteResult::Stop(7));
+        let line = state.status_text();
+
+        assert_eq!(
+            fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+            Some("Stopped with code 7".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_load_failure_overlays_in_fullscreen() {
+        let state = LoadState::empty().with_load_input(
+            chosen("broken.nes", Err("invalid iNES header".to_owned())),
+            test_texture,
+        );
+        let line = state.status_text();
+
+        assert_eq!(
+            fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+            Some("Failed to load: invalid iNES header".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_normal_status_does_not_overlay_in_fullscreen() {
+        let state = running_state();
+        let line = state.status_text();
+
+        assert_eq!(
+            fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+            None
+        );
+    }
+
+    #[test]
+    fn an_audio_reason_does_not_overlay_in_fullscreen() {
+        let mut audio = GuiAudio::new();
+        audio.ensure_open(|| Err("no default cpal output device".to_owned()));
+        let state = running_state();
+        let line = audio.status_text(state.status_text());
+
+        assert!(
+            line.contains("audio unavailable"),
+            "the reason must be on the line for this test to bite"
+        );
+        assert_eq!(
+            fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_turbo_suffix_does_not_overlay_in_fullscreen() {
+        let mut turbo = TurboState::default();
+        turbo.toggle(PadPort::A, Button::A);
+        let state = running_state();
+        let suffix = turbo.status_suffix().expect("the latch is active");
+        let line = format!("{}{}", state.status_text(), suffix);
+
+        assert!(
+            line.contains("Turbo"),
+            "the suffix must be on the line for this test to bite"
+        );
+        assert_eq!(
+            fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_failure_does_not_overlay_outside_fullscreen() {
+        let mut state = running_state();
+        state.record_frame_result(ExecuteResult::Halt);
+        let line = state.status_text();
+
+        assert_eq!(
+            fullscreen_overlay(false, &line, state.failure_text().as_deref()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_failure_overlay_drops_the_audio_reason() {
+        let mut audio = GuiAudio::new();
+        audio.ensure_open(|| Err("no default cpal output device".to_owned()));
+        let mut state = running_state();
+        state.record_frame_result(ExecuteResult::Halt);
+        let line = audio.status_text(state.status_text());
+
+        assert_eq!(
+            fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+            Some("Halted: invalid instruction".to_owned())
         );
     }
 
