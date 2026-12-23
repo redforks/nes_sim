@@ -357,6 +357,7 @@ struct FrameGpu {
     scale2x: wgpu::RenderPipeline,
     hq2x: wgpu::RenderPipeline,
     xbr: wgpu::RenderPipeline,
+    two_x_sai: wgpu::RenderPipeline,
 }
 
 impl FrameGpu {
@@ -538,6 +539,18 @@ impl FrameGpu {
                 "fs_xbr"
             },
         );
+        let two_x_sai = Self::pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            "nes frame 2xSaI pipeline",
+            if is_srgb(target_format) {
+                "fs_2xsai_srgb"
+            } else {
+                "fs_2xsai"
+            },
+        );
         if let Some(error) = pollster::block_on(error_scope.pop()) {
             log::warn!("Video Filter pipeline unavailable ({error}); using the plain frame");
             return None;
@@ -553,6 +566,7 @@ impl FrameGpu {
             scale2x,
             hq2x,
             xbr,
+            two_x_sai,
         })
     }
 
@@ -567,6 +581,7 @@ impl FrameGpu {
             VideoFilter::Scale2x => &self.scale2x,
             VideoFilter::Hq2x => &self.hq2x,
             VideoFilter::Xbr => &self.xbr,
+            VideoFilter::TwoXSai => &self.two_x_sai,
         }
     }
 
@@ -6461,6 +6476,8 @@ mod tests {
             "fs_hq2x_srgb",
             "fs_xbr",
             "fs_xbr_srgb",
+            "fs_2xsai",
+            "fs_2xsai_srgb",
         ] {
             assert!(
                 entries.contains(&required),
@@ -6512,6 +6529,7 @@ mod tests {
             VideoFilter::Scale2x,
             VideoFilter::Hq2x,
             VideoFilter::Xbr,
+            VideoFilter::TwoXSai,
         ] {
             let target = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("video filter golden target"),
@@ -6667,6 +6685,7 @@ mod tests {
             VideoFilter::Scale2x,
             VideoFilter::Hq2x,
             VideoFilter::Xbr,
+            VideoFilter::TwoXSai,
         ] {
             let mut warmup =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
