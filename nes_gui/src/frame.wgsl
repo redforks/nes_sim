@@ -1,5 +1,6 @@
 // Frame presentation into the callback's viewport: a passthrough blit, plus
-// the Video Filter catalog (scanlines, CRT-lite, CRT-arcade, LCD grid).
+// the Video Filter catalog (scanlines, CRT-lite, CRT-arcade, LCD grid and the
+// pixel-art upscalers, starting with Scale2x).
 //
 // The frame texture holds gamma-encoded bytes (egui textures and the NES RGBA
 // frame are both `Rgba8Unorm`), so the non-sRGB path copies them verbatim and
@@ -57,6 +58,38 @@ const FRAME_PX: vec2<f32> = vec2<f32>(256.0, 240.0);
 /// final-resolution UV.
 fn nes_px_size(uv: vec2<f32>) -> vec2<f32> {
     return max(vec2<f32>(1.0) / fwidth(uv * FRAME_PX), vec2<f32>(0.0001));
+}
+
+/// The canonical 2x virtual grid for one fragment, shared by every upscaler.
+///
+/// An upscaler is evaluated as if the NES frame had been doubled to 512x480:
+/// each source pixel becomes a 2x2 block whose four outputs may differ. At
+/// display scales above 2x the chosen 2x output is simply magnified by the
+/// same nearest lookup, so one grid serves every scale.
+struct VirtualGrid {
+    /// The NES source pixel under this fragment.
+    cell: vec2<f32>,
+    /// Which 2x2 output pixel inside `cell`: each axis is 0 or 1.
+    sub: vec2<f32>,
+    /// Upscaler weight: 0 at one device pixel per NES pixel, 1 at two or
+    /// more. It fades the algorithm in as NES pixels grow, so a fixed 1x
+    /// window shows exactly the nearest frame and a fractional Fit scale
+    /// blends between the two instead of shimmering.
+    fade: f32,
+};
+
+fn virtual_grid(uv: vec2<f32>) -> VirtualGrid {
+    let pos = uv * FRAME_PX;
+    let size = nes_px_size(uv);
+    let cell = floor(pos);
+    let sub = floor(pos * 2.0) - cell * 2.0;
+    return VirtualGrid(cell, sub, clamp(min(size.x, size.y) - 1.0, 0.0, 1.0));
+}
+
+/// Nearest NES texel, addressed by integer NES-pixel coordinates. The sampler
+/// is clamp-to-edge, so out-of-frame neighbours behave like the C references.
+fn nes_texel(cell: vec2<f32>) -> vec3<f32> {
+    return textureSample(frame_texture, frame_sampler, (cell + vec2<f32>(0.5)) / FRAME_PX).rgb;
 }
 
 /// The parabolic beam scanline for one NES row.
@@ -182,4 +215,49 @@ fn fs_lcd_grid(in: VertexOutput) -> @location(0) vec4<f32> {
 fn fs_lcd_grid_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     let c = textureSample(frame_texture, frame_sampler, in.uv);
     return vec4<f32>(srgb_to_linear(lcd_grid(in.uv, c.rgb)), c.a);
+}
+
+/// Scale2x/EPX on the 2x virtual grid: smooth diagonal edges while keeping
+/// the pixel-art shape. For each source pixel E with 4-neighbours
+/// B (up), D (left), F (right), H (down), when B != H and D != F, the four
+/// 2x2 outputs are
+///   E0 (top-left)     = D if D == B else E
+///   E1 (top-right)    = F if B == F else E
+///   E2 (bottom-left)  = D if D == H else E
+///   E3 (bottom-right) = F if H == F else E
+/// and all four are E otherwise. `grid.sub` picks one of them; it never
+/// interpolates fractional positions.
+///
+/// Adapted from libretro/RetroArch `gfx/video_filters/scale2x.c` and
+/// `epx.c` at commit 6a1cd6a33ed1a1a3707e7231d3cc7bf10b1e29d6
+/// (https://github.com/libretro/RetroArch), GPL-3.0. Algorithm by Andrea
+/// Mazzoleni, http://scale2x.sourceforge.net/.
+fn scale2x(grid: VirtualGrid) -> vec3<f32> {
+    let e = nes_texel(grid.cell);
+    let b = nes_texel(grid.cell + vec2<f32>(0.0, -1.0));
+    let d = nes_texel(grid.cell + vec2<f32>(-1.0, 0.0));
+    let f = nes_texel(grid.cell + vec2<f32>(1.0, 0.0));
+    let h = nes_texel(grid.cell + vec2<f32>(0.0, 1.0));
+    let diagonal = any(b != h) && any(d != f);
+    let top_left = select(e, d, diagonal && all(d == b));
+    let top_right = select(e, f, diagonal && all(b == f));
+    let bottom_left = select(e, d, diagonal && all(d == h));
+    let bottom_right = select(e, f, diagonal && all(h == f));
+    let top = select(top_right, top_left, grid.sub.x == 0.0);
+    let bottom = select(bottom_right, bottom_left, grid.sub.x == 0.0);
+    return select(bottom, top, grid.sub.y == 0.0);
+}
+
+@fragment
+fn fs_scale2x(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(mix(nearest.rgb, scale2x(grid), grid.fade), nearest.a);
+}
+
+@fragment
+fn fs_scale2x_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(srgb_to_linear(mix(nearest.rgb, scale2x(grid), grid.fade)), nearest.a);
 }
