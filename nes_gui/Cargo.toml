@@ -6,6 +6,8 @@ edition = "2024"
 [dependencies]
 directories = { workspace = true }
 eframe = { workspace = true }
+# Block on the wgpu error scope around Video Filter pipeline creation.
+pollster = "1"
 rfd = { workspace = true }
 fontdb = { workspace = true }
 env_logger = { workspace = true }

@@ -2886,6 +2886,7 @@ dependencies = [
  "log",
  "nes_audio",
  "nes_core",
+ "pollster",
  "rfd",
  "rust-i18n",
  "serde",
