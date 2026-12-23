@@ -1,5 +1,6 @@
 // Frame presentation into the callback's viewport: a passthrough blit, plus
-// the Video Filter catalog (scanlines, CRT-lite, CRT-arcade, LCD grid).
+// the Video Filter catalog (scanlines, CRT-lite, CRT-arcade, LCD grid and the
+// five pixel-art upscalers: Scale2x, HQ2x, xBR, 2xSaI and Super Eagle).
 //
 // The frame texture holds gamma-encoded bytes (egui textures and the NES RGBA
 // frame are both `Rgba8Unorm`), so the non-sRGB path copies them verbatim and
@@ -58,6 +59,42 @@ const FRAME_PX: vec2<f32> = vec2<f32>(256.0, 240.0);
 fn nes_px_size(uv: vec2<f32>) -> vec2<f32> {
     return max(vec2<f32>(1.0) / fwidth(uv * FRAME_PX), vec2<f32>(0.0001));
 }
+
+// ---- Shared 2x virtual grid for the pixel-art upscalers ----
+
+/// The canonical 2x virtual grid for one fragment, shared by every upscaler.
+///
+/// An upscaler is evaluated as if the NES frame had been doubled to 512x480:
+/// each source pixel becomes a 2x2 block whose four outputs may differ. At
+/// display scales above 2x the chosen 2x output is simply magnified by the
+/// same nearest lookup, so one grid serves every scale.
+struct VirtualGrid {
+    /// The NES source pixel under this fragment.
+    cell: vec2<f32>,
+    /// Which 2x2 output pixel inside `cell`: each axis is 0 or 1.
+    sub: vec2<f32>,
+    /// Upscaler weight: 0 at one device pixel per NES pixel, 1 at two or
+    /// more. It fades the algorithm in as NES pixels grow, so a fixed 1x
+    /// window shows exactly the nearest frame and a fractional Fit scale
+    /// blends between the two instead of shimmering.
+    fade: f32,
+};
+
+fn virtual_grid(uv: vec2<f32>) -> VirtualGrid {
+    let pos = uv * FRAME_PX;
+    let size = nes_px_size(uv);
+    let cell = floor(pos);
+    let sub = floor(pos * 2.0) - cell * 2.0;
+    return VirtualGrid(cell, sub, clamp(min(size.x, size.y) - 1.0, 0.0, 1.0));
+}
+
+/// Nearest NES texel, addressed by integer NES-pixel coordinates. The sampler
+/// is clamp-to-edge, so out-of-frame neighbours behave like the C references.
+fn nes_texel(cell: vec2<f32>) -> vec3<f32> {
+    return textureSample(frame_texture, frame_sampler, (cell + vec2<f32>(0.5)) / FRAME_PX).rgb;
+}
+
+// ---- Screen effects: scanlines, CRT and LCD ----
 
 /// The parabolic beam scanline for one NES row.
 fn scanline(pos: vec2<f32>) -> f32 {
@@ -182,4 +219,975 @@ fn fs_lcd_grid(in: VertexOutput) -> @location(0) vec4<f32> {
 fn fs_lcd_grid_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     let c = textureSample(frame_texture, frame_sampler, in.uv);
     return vec4<f32>(srgb_to_linear(lcd_grid(in.uv, c.rgb)), c.a);
+}
+
+// ---- Pixel-art upscalers ----
+
+/// Scale2x/EPX on the 2x virtual grid: smooth diagonal edges while keeping
+/// the pixel-art shape. For each source pixel E with 4-neighbours
+/// B (up), D (left), F (right), H (down), when B != H and D != F, the four
+/// 2x2 outputs are
+///   E0 (top-left)     = D if D == B else E
+///   E1 (top-right)    = F if B == F else E
+///   E2 (bottom-left)  = D if D == H else E
+///   E3 (bottom-right) = F if H == F else E
+/// and all four are E otherwise. `grid.sub` picks one of them; it never
+/// interpolates fractional positions.
+///
+/// Adapted from libretro/RetroArch `gfx/video_filters/scale2x.c` and
+/// `epx.c` at commit 6a1cd6a33ed1a1a3707e7231d3cc7bf10b1e29d6
+/// (https://github.com/libretro/RetroArch), GPL-3.0. Algorithm by Andrea
+/// Mazzoleni, http://scale2x.sourceforge.net/.
+fn scale2x(grid: VirtualGrid) -> vec3<f32> {
+    let e = nes_texel(grid.cell);
+    let b = nes_texel(grid.cell + vec2<f32>(0.0, -1.0));
+    let d = nes_texel(grid.cell + vec2<f32>(-1.0, 0.0));
+    let f = nes_texel(grid.cell + vec2<f32>(1.0, 0.0));
+    let h = nes_texel(grid.cell + vec2<f32>(0.0, 1.0));
+    let diagonal = any(b != h) && any(d != f);
+    let top_left = select(e, d, diagonal && all(d == b));
+    let top_right = select(e, f, diagonal && all(b == f));
+    let bottom_left = select(e, d, diagonal && all(d == h));
+    let bottom_right = select(e, f, diagonal && all(h == f));
+    let top = select(top_right, top_left, grid.sub.x == 0.0);
+    let bottom = select(bottom_right, bottom_left, grid.sub.x == 0.0);
+    return select(bottom, top, grid.sub.y == 0.0);
+}
+
+@fragment
+fn fs_scale2x(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(mix(nearest.rgb, scale2x(grid), grid.fade), nearest.a);
+}
+
+@fragment
+fn fs_scale2x_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(srgb_to_linear(mix(nearest.rgb, scale2x(grid), grid.fade)), nearest.a);
+}
+
+// ---- Super Eagle ----
+
+/// The RGB565 key of a colour: Super Eagle's decision tree compares pixels
+/// for equality the way the 16-bit C reference does, while the output keeps
+/// the full float colour.
+fn super_eagle_key(c: vec3<f32>) -> u32 {
+    let r = u32(clamp(c.r, 0.0, 1.0) * 255.0 + 0.5) >> 3u;
+    let g = u32(clamp(c.g, 0.0, 1.0) * 255.0 + 0.5) >> 2u;
+    let b = u32(clamp(c.b, 0.0, 1.0) * 255.0 + 0.5) >> 3u;
+    return (r << 11u) | (g << 5u) | b;
+}
+
+/// The reference's two-pixel average, in float: `(A + B) / 2`.
+fn super_eagle_interp(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    return (a + b) * 0.5;
+}
+
+/// The reference's four-pixel average, in float: `(A + B + C + D) / 4`.
+fn super_eagle_interp2(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+    return (a + b + c + d) * 0.25;
+}
+
+/// The reference's tie-break term:
+/// `(A != C || A != D) - (B != C || B != D)` as -1, 0 or 1.
+fn super_eagle_result(a: u32, b: u32, c: u32, d: u32) -> i32 {
+    let positive = select(0, 1, a != c || a != d);
+    let negative = select(0, 1, b != c || b != d);
+    return positive - negative;
+}
+
+/// Super Eagle on the 2x virtual grid: an edge-directed 2x2 upscaler that
+/// interpolates across diagonals. For each source pixel the C reference
+/// examines a 3x3 neighbourhood plus the two pixels to the right and the two
+/// rows below, deciding each of the four 2x2 outputs from equality tests.
+///
+/// Adapted from libretro/RetroArch `gfx/video_filters/supereagle.c` at
+/// commit 6a1cd6a33ed1a1a3707e7231d3cc7bf10b1e29d6
+/// (https://github.com/libretro/RetroArch), GPL-3.0. Original algorithm by
+/// Dirk Stevens.
+fn super_eagle(grid: VirtualGrid) -> vec3<f32> {
+    // The neighbourhood the reference reads, in its own names: the centre
+    // (color5), the row above (B1, B2), the row itself (4, 6, S2), the row
+    // below (1, 2, 3, S1) and the row below that (A1, A2).
+    let c5 = nes_texel(grid.cell);
+    let cB1 = nes_texel(grid.cell + vec2<f32>(0.0, -1.0));
+    let cB2 = nes_texel(grid.cell + vec2<f32>(1.0, -1.0));
+    let c4 = nes_texel(grid.cell + vec2<f32>(-1.0, 0.0));
+    let c6 = nes_texel(grid.cell + vec2<f32>(1.0, 0.0));
+    let cS2 = nes_texel(grid.cell + vec2<f32>(2.0, 0.0));
+    let c1 = nes_texel(grid.cell + vec2<f32>(-1.0, 1.0));
+    let c2 = nes_texel(grid.cell + vec2<f32>(0.0, 1.0));
+    let c3 = nes_texel(grid.cell + vec2<f32>(1.0, 1.0));
+    let cS1 = nes_texel(grid.cell + vec2<f32>(2.0, 1.0));
+    let cA1 = nes_texel(grid.cell + vec2<f32>(0.0, 2.0));
+    let cA2 = nes_texel(grid.cell + vec2<f32>(1.0, 2.0));
+
+    let k5 = super_eagle_key(c5);
+    let kB1 = super_eagle_key(cB1);
+    let kB2 = super_eagle_key(cB2);
+    let k4 = super_eagle_key(c4);
+    let k6 = super_eagle_key(c6);
+    let kS2 = super_eagle_key(cS2);
+    let k1 = super_eagle_key(c1);
+    let k2 = super_eagle_key(c2);
+    let k3 = super_eagle_key(c3);
+    let kS1 = super_eagle_key(cS1);
+    let kA1 = super_eagle_key(cA1);
+    let kA2 = super_eagle_key(cA2);
+
+    var p1a: vec3<f32>;
+    var p1b: vec3<f32>;
+    var p2a: vec3<f32>;
+    var p2b: vec3<f32>;
+
+    if k2 == k6 && k5 != k3 {
+        p1b = c2;
+        p2a = c2;
+        if k1 == k2 || k6 == kB2 {
+            p1a = super_eagle_interp(c2, super_eagle_interp(c2, c5));
+        } else {
+            p1a = super_eagle_interp(c5, c6);
+        }
+        if k6 == kS2 || k2 == kA1 {
+            p2b = super_eagle_interp(c2, super_eagle_interp(c2, c3));
+        } else {
+            p2b = super_eagle_interp(c2, c3);
+        }
+    } else if k5 == k3 && k2 != k6 {
+        p2b = c5;
+        p1a = c5;
+        if kB1 == k5 || k3 == kS1 {
+            p1b = super_eagle_interp(c5, super_eagle_interp(c5, c6));
+        } else {
+            p1b = super_eagle_interp(c5, c6);
+        }
+        if k3 == kA2 || k4 == k5 {
+            p2a = super_eagle_interp(c5, super_eagle_interp(c5, c2));
+        } else {
+            p2a = super_eagle_interp(c2, c3);
+        }
+    } else if k5 == k3 && k2 == k6 {
+        if k5 == k6 {
+            p1a = c5;
+            p1b = c5;
+            p2a = c5;
+            p2b = c5;
+        } else {
+            var r = 0;
+            r += super_eagle_result(k6, k5, k1, kA1);
+            r += super_eagle_result(k6, k5, k4, kB1);
+            r += super_eagle_result(k6, k5, kA2, kS1);
+            r += super_eagle_result(k6, k5, kB2, kS2);
+            if r > 0 {
+                p1b = c2;
+                p2a = c2;
+                p1a = super_eagle_interp(c5, c6);
+                p2b = super_eagle_interp(c5, c6);
+            } else if r < 0 {
+                p2b = c5;
+                p1a = c5;
+                p1b = super_eagle_interp(c5, c6);
+                p2a = super_eagle_interp(c5, c6);
+            } else {
+                p2b = c5;
+                p1a = c5;
+                p1b = c2;
+                p2a = c2;
+            }
+        }
+    } else {
+        p2b = super_eagle_interp(c2, c6);
+        p1a = super_eagle_interp(c2, c6);
+        p2b = super_eagle_interp2(c3, c3, c3, p2b);
+        p1a = super_eagle_interp2(c5, c5, c5, p1a);
+        p2a = super_eagle_interp(c5, c3);
+        p1b = super_eagle_interp(c5, c3);
+        p2a = super_eagle_interp2(c2, c2, c2, p2a);
+        p1b = super_eagle_interp2(c6, c6, c6, p1b);
+    }
+
+    let top = select(p1b, p1a, grid.sub.x == 0.0);
+    let bottom = select(p2b, p2a, grid.sub.x == 0.0);
+    return select(bottom, top, grid.sub.y == 0.0);
+}
+
+// ---- 2xSaI ----
+
+// 2xSaI on the 2x virtual grid. The classic decision tree compares whole
+// packed pixels: the reference runs on RGB565, so two colours are "equal"
+// here when they agree after truncation to 5-6-5 bits, which keeps every
+// branch on the same side as the 16-bit original. Blends run in float with
+// the reference weights.
+//
+// Adapted from libretro/RetroArch `gfx/video_filters/2xsai.c` at commit
+// 6a1cd6a33ed1a1a3707e7231d3cc7bf10b1e29d6
+// (https://github.com/libretro/RetroArch), GPL-3.0. Original algorithm by
+// Derek Liauw Kie Fa (Kreed), who released 2xSaI under GPL-2.0-or-later.
+//
+// Neighbourhood map (A is the source pixel under the fragment):
+//   I E F J
+//   G A B K
+//   H C D L
+//   M N O P
+// The four outputs are A (top-left), product (top-right), product1
+// (bottom-left) and product2 (bottom-right); `grid.sub` picks one.
+
+/// The RGB565 comparison key of a colour: 5 red bits, 6 green, 5 blue.
+fn sai_key(c: vec3<f32>) -> vec3<u32> {
+    let u = vec3<u32>(round(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0));
+    return vec3<u32>(u.r >> 3u, u.g >> 2u, u.b >> 3u);
+}
+
+/// Pixel equality at the reference's 16-bit precision.
+fn sai_eq(a: vec3<f32>, b: vec3<f32>) -> bool {
+    return all(sai_key(a) == sai_key(b));
+}
+
+fn sai_ne(a: vec3<f32>, b: vec3<f32>) -> bool {
+    return !sai_eq(a, b);
+}
+
+/// Blend_1 / `twoxsai_interpolate_rgb565`: the two-pixel average.
+fn sai_blend1(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    return (a + b) * 0.5;
+}
+
+/// Blend_2 / `twoxsai_interpolate2_rgb565`: the four-pixel average.
+fn sai_blend2(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+    return (a + b + c + d) * 0.25;
+}
+
+/// `twoxsai_result`: one per pair that disagrees, minus one per pair that
+/// agrees, so the caller can pick a side from the sign.
+fn sai_result(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> i32 {
+    let first = select(0, 1, sai_ne(a, c) || sai_ne(a, d));
+    let second = select(0, 1, sai_ne(b, c) || sai_ne(b, d));
+    return first - second;
+}
+
+fn twoxsai(grid: VirtualGrid) -> vec3<f32> {
+    let cell = grid.cell;
+    let a = nes_texel(cell);
+    let b = nes_texel(cell + vec2<f32>(1.0, 0.0));
+    let c = nes_texel(cell + vec2<f32>(0.0, 1.0));
+    let d = nes_texel(cell + vec2<f32>(1.0, 1.0));
+    let e = nes_texel(cell + vec2<f32>(0.0, -1.0));
+    let f = nes_texel(cell + vec2<f32>(1.0, -1.0));
+    let g = nes_texel(cell + vec2<f32>(-1.0, 0.0));
+    let h = nes_texel(cell + vec2<f32>(-1.0, 1.0));
+    let i = nes_texel(cell + vec2<f32>(-1.0, -1.0));
+    let j = nes_texel(cell + vec2<f32>(2.0, -1.0));
+    let k = nes_texel(cell + vec2<f32>(2.0, 0.0));
+    let l = nes_texel(cell + vec2<f32>(2.0, 1.0));
+    let m = nes_texel(cell + vec2<f32>(-1.0, 2.0));
+    let n = nes_texel(cell + vec2<f32>(0.0, 2.0));
+    let o = nes_texel(cell + vec2<f32>(1.0, 2.0));
+
+    var product = a;
+    var product1 = a;
+    var product2 = a;
+
+    if (sai_eq(a, d) && sai_ne(b, c)) {
+        if ((sai_eq(a, e) && sai_eq(b, l))
+            || (sai_eq(a, c) && sai_eq(a, f) && sai_ne(b, e) && sai_eq(b, j))) {
+            product = a;
+        } else {
+            product = sai_blend1(a, b);
+        }
+        if ((sai_eq(a, g) && sai_eq(c, o))
+            || (sai_eq(a, b) && sai_eq(a, h) && sai_ne(g, c) && sai_eq(c, m))) {
+            product1 = a;
+        } else {
+            product1 = sai_blend1(a, c);
+        }
+        product2 = a;
+    } else if (sai_eq(b, c) && sai_ne(a, d)) {
+        if ((sai_eq(b, f) && sai_eq(a, h))
+            || (sai_eq(b, e) && sai_eq(b, d) && sai_ne(a, f) && sai_eq(a, i))) {
+            product = b;
+        } else {
+            product = sai_blend1(a, b);
+        }
+        if ((sai_eq(c, h) && sai_eq(a, f))
+            || (sai_eq(c, g) && sai_eq(c, d) && sai_ne(a, h) && sai_eq(a, i))) {
+            product1 = c;
+        } else {
+            product1 = sai_blend1(a, c);
+        }
+        product2 = b;
+    } else if (sai_eq(a, d) && sai_eq(b, c)) {
+        if (sai_eq(a, b)) {
+            product = a;
+            product1 = a;
+            product2 = a;
+        } else {
+            var r = 0;
+            product1 = sai_blend1(a, c);
+            product = sai_blend1(a, b);
+            r += sai_result(a, b, g, e);
+            r += sai_result(b, a, k, f);
+            r += sai_result(b, a, h, n);
+            r += sai_result(a, b, l, o);
+            if (r > 0) {
+                product2 = a;
+            } else if (r < 0) {
+                product2 = b;
+            } else {
+                product2 = sai_blend2(a, b, c, d);
+            }
+        }
+    } else {
+        product2 = sai_blend2(a, b, c, d);
+        if (sai_eq(a, c) && sai_eq(a, f) && sai_ne(b, e) && sai_eq(b, j)) {
+            product = a;
+        } else if (sai_eq(b, e) && sai_eq(b, d) && sai_ne(a, f) && sai_eq(a, i)) {
+            product = b;
+        } else {
+            product = sai_blend1(a, b);
+        }
+        if (sai_eq(a, b) && sai_eq(a, h) && sai_ne(g, c) && sai_eq(c, m)) {
+            product1 = a;
+        } else if (sai_eq(c, g) && sai_eq(c, d) && sai_ne(a, h) && sai_eq(a, i)) {
+            product1 = c;
+        } else {
+            product1 = sai_blend1(a, c);
+        }
+    }
+
+    let top = select(product, a, grid.sub.x == 0.0);
+    let bottom = select(product2, product1, grid.sub.x == 0.0);
+    return select(bottom, top, grid.sub.y == 0.0);
+}
+
+@fragment
+fn fs_super_eagle(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(mix(nearest.rgb, super_eagle(grid), grid.fade), nearest.a);
+}
+
+@fragment
+fn fs_super_eagle_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(srgb_to_linear(mix(nearest.rgb, super_eagle(grid), grid.fade)), nearest.a);
+}
+
+@fragment
+fn fs_2xsai(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(mix(nearest.rgb, twoxsai(grid), grid.fade), nearest.a);
+}
+
+@fragment
+fn fs_2xsai_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(srgb_to_linear(mix(nearest.rgb, twoxsai(grid), grid.fade)), nearest.a);
+}
+
+// ---- HQ2x ----
+
+/// HQ2x on the 2x virtual grid: classify the 3x3 neighbourhood, then pick one
+/// of twelve hqx interpolation codes per output quadrant. For each source
+/// pixel E (w[5]) the eight neighbours are
+///   w[1] NW  w[2] N  w[3] NE
+///   w[4] W            w[6] E
+///   w[7] SW  w[8] S  w[9] SE
+/// A neighbour sets its pattern bit when it differs from E in YUV, and the
+/// pattern indexes a per-quadrant table of interpolation codes (the C switch
+/// encoded as data).
+///
+/// Adapted from grom358/hqx `src/hq2x.c` and `src/common.h` at commit
+/// a1c7d415f4bb7b947c4c2e47faf220b0148f4bac
+/// (https://github.com/grom358/hqx), LGPL-2.1-or-later, which is compatible
+/// with this crate's GPL-3.0-or-later. Algorithm by Maxim Stepin.
+/// HQ2X_WEIGHTS is generated from the C switch by
+/// `nes_gui/tools/hq2x_table.py`; that script documents the entry layout.
+// BEGIN HQ2X_WEIGHTS (generated by nes_gui/tools/hq2x_table.py)
+const HQ2X_WEIGHTS: array<u32, 1024> = array<u32, 1024>(
+    0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u,
+    0x1616u, 0x1515u, 0x1414u, 0x1414u, 0x0B0Bu, 0x1515u, 0x1414u, 0x1414u,
+    0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u,
+    0x1616u, 0x0C0Cu, 0x1414u, 0x1414u, 0x0B0Bu, 0x0C0Cu, 0x1414u, 0x1414u,
+    0x1515u, 0x1414u, 0x1616u, 0x1414u, 0x0C0Cu, 0x1414u, 0x1616u, 0x1414u,
+    0x40A14u, 0x1515u, 0x1616u, 0x1414u, 0x40014u, 0x1515u, 0x1616u, 0x1414u,
+    0x1515u, 0x1414u, 0x1616u, 0x1414u, 0x0C0Cu, 0x1414u, 0x1616u, 0x1414u,
+    0x40A5Au, 0x40C3Du, 0x1616u, 0x1414u, 0x4005Au, 0x40C3Du, 0x1616u, 0x1414u,
+    0x1414u, 0x1616u, 0x1414u, 0x1515u, 0x1414u, 0x1616u, 0x1414u, 0x1515u,
+    0x1616u, 0x10A14u, 0x1414u, 0x1515u, 0x10B3Cu, 0x10A5Au, 0x1414u, 0x1515u,
+    0x1414u, 0x0B0Bu, 0x1414u, 0x1515u, 0x1414u, 0x0B0Bu, 0x1414u, 0x1515u,
+    0x1616u, 0x10014u, 0x1414u, 0x1515u, 0x10B3Cu, 0x1005Au, 0x1414u, 0x1515u,
+    0x1515u, 0x1616u, 0x1616u, 0x1515u, 0x0C0Cu, 0x1616u, 0x1616u, 0x1515u,
+    0x40014u, 0x10014u, 0x1616u, 0x1515u, 0x40014u, 0x0A0Au, 0x1616u, 0x1515u,
+    0x1515u, 0x0B0Bu, 0x1616u, 0x1515u, 0x0C0Cu, 0x0B0Bu, 0x1616u, 0x1515u,
+    0x0A0Au, 0x10014u, 0x1616u, 0x1515u, 0x40014u, 0x10014u, 0x1616u, 0x1515u,
+    0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u,
+    0x1616u, 0x1515u, 0x1414u, 0x1414u, 0x0B0Bu, 0x1515u, 0x1414u, 0x1414u,
+    0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u,
+    0x1616u, 0x0C0Cu, 0x1414u, 0x1414u, 0x0B0Bu, 0x0C0Cu, 0x1414u, 0x1414u,
+    0x1515u, 0x1414u, 0x0B0Bu, 0x1414u, 0x0C0Cu, 0x1414u, 0x0B0Bu, 0x1414u,
+    0x40A5Au, 0x1515u, 0x40B3Cu, 0x1414u, 0x4005Au, 0x1515u, 0x40B3Cu, 0x1414u,
+    0x1515u, 0x1414u, 0x0B0Bu, 0x1414u, 0x0C0Cu, 0x1414u, 0x0B0Bu, 0x1414u,
+    0x40A46u, 0x0C0Cu, 0x0B0Bu, 0x1414u, 0x40064u, 0x0C0Cu, 0x0B0Bu, 0x1414u,
+    0x1414u, 0x1616u, 0x1414u, 0x1515u, 0x1414u, 0x1616u, 0x1414u, 0x1515u,
+    0x1616u, 0x10A14u, 0x1414u, 0x1515u, 0x10B3Cu, 0x10A5Au, 0x1414u, 0x1515u,
+    0x1414u, 0x0B0Bu, 0x1414u, 0x1515u, 0x1414u, 0x0B0Bu, 0x1414u, 0x1515u,
+    0x1616u, 0x10014u, 0x1414u, 0x1515u, 0x10B3Cu, 0x1005Au, 0x1414u, 0x1515u,
+    0x1515u, 0x1616u, 0x0B0Bu, 0x1515u, 0x0C0Cu, 0x1616u, 0x0B0Bu, 0x1515u,
+    0x40A46u, 0x10A46u, 0x0B0Bu, 0x1515u, 0x40014u, 0x10A46u, 0x0B0Bu, 0x1515u,
+    0x1515u, 0x0B0Bu, 0x0B0Bu, 0x1515u, 0x0C0Cu, 0x0B0Bu, 0x0B0Bu, 0x1515u,
+    0x0A0Au, 0x10014u, 0x0B0Bu, 0x1515u, 0x40064u, 0x10014u, 0x0B0Bu, 0x1515u,
+    0x1414u, 0x1414u, 0x1515u, 0x1616u, 0x1414u, 0x1414u, 0x1515u, 0x1616u,
+    0x1616u, 0x1515u, 0x1515u, 0x1616u, 0x0B0Bu, 0x1515u, 0x1515u, 0x1616u,
+    0x1414u, 0x1414u, 0x1515u, 0x1616u, 0x1414u, 0x1414u, 0x1515u, 0x1616u,
+    0x1616u, 0x0C0Cu, 0x1515u, 0x1616u, 0x0B0Bu, 0x0C0Cu, 0x1515u, 0x1616u,
+    0x1515u, 0x1414u, 0x30A14u, 0x1616u, 0x30C3Du, 0x1414u, 0x30A5Au, 0x1616u,
+    0x40014u, 0x1515u, 0x30014u, 0x1616u, 0x40014u, 0x1515u, 0x0A0Au, 0x1616u,
+    0x1515u, 0x1414u, 0x30A14u, 0x1616u, 0x30C3Du, 0x1414u, 0x30A5Au, 0x1616u,
+    0x40A46u, 0x0C0Cu, 0x30A46u, 0x1616u, 0x40014u, 0x0C0Cu, 0x30A46u, 0x1616u,
+    0x1414u, 0x1616u, 0x1515u, 0x20A14u, 0x1414u, 0x1616u, 0x1515u, 0x20A14u,
+    0x1616u, 0x10014u, 0x1515u, 0x20014u, 0x0B0Bu, 0x10A46u, 0x1515u, 0x20A46u,
+    0x1414u, 0x20B3Cu, 0x1515u, 0x20A5Au, 0x1414u, 0x20B3Cu, 0x1515u, 0x20A5Au,
+    0x1616u, 0x10014u, 0x1515u, 0x0A0Au, 0x0B0Bu, 0x10014u, 0x1515u, 0x20A46u,
+    0x1515u, 0x1616u, 0x30014u, 0x20014u, 0x0C0Cu, 0x1616u, 0x30A46u, 0x20A46u,
+    0x40A46u, 0x10A46u, 0x30A46u, 0x20A46u, 0x40014u, 0x10A46u, 0x30A46u, 0x20A46u,
+    0x1515u, 0x0B0Bu, 0x30A46u, 0x20A46u, 0x0C0Cu, 0x0B0Bu, 0x30A46u, 0x20A46u,
+    0x40A46u, 0x10014u, 0x30A46u, 0x20A46u, 0x40014u, 0x10014u, 0x0A0Au, 0x0A0Au,
+    0x1414u, 0x1414u, 0x0C0Cu, 0x1616u, 0x1414u, 0x1414u, 0x0C0Cu, 0x1616u,
+    0x1616u, 0x1515u, 0x0C0Cu, 0x1616u, 0x0B0Bu, 0x1515u, 0x0C0Cu, 0x1616u,
+    0x1414u, 0x1414u, 0x0C0Cu, 0x1616u, 0x1414u, 0x1414u, 0x0C0Cu, 0x1616u,
+    0x1616u, 0x0C0Cu, 0x0C0Cu, 0x1616u, 0x0B0Bu, 0x0C0Cu, 0x0C0Cu, 0x1616u,
+    0x1515u, 0x1414u, 0x30014u, 0x1616u, 0x30C3Du, 0x1414u, 0x3005Au, 0x1616u,
+    0x0A0Au, 0x1515u, 0x30014u, 0x1616u, 0x40014u, 0x1515u, 0x30014u, 0x1616u,
+    0x1515u, 0x1414u, 0x30014u, 0x1616u, 0x30C3Du, 0x1414u, 0x3005Au, 0x1616u,
+    0x0A0Au, 0x0C0Cu, 0x30014u, 0x1616u, 0x40064u, 0x0C0Cu, 0x30014u, 0x1616u,
+    0x1414u, 0x1616u, 0x20C3Du, 0x20A5Au, 0x1414u, 0x1616u, 0x20C3Du, 0x20A5Au,
+    0x1616u, 0x10A46u, 0x0C0Cu, 0x20A46u, 0x0B0Bu, 0x10A46u, 0x0C0Cu, 0x20A46u,
+    0x1414u, 0x0B0Bu, 0x0C0Cu, 0x20A46u, 0x1414u, 0x0B0Bu, 0x0C0Cu, 0x20A46u,
+    0x1616u, 0x10014u, 0x0C0Cu, 0x0A0Au, 0x10B3Cu, 0x1005Au, 0x0C0Cu, 0x0A0Au,
+    0x1515u, 0x1616u, 0x30014u, 0x0A0Au, 0x0C0Cu, 0x1616u, 0x30014u, 0x20A46u,
+    0x40A46u, 0x10A46u, 0x30014u, 0x20A46u, 0x40014u, 0x0A0Au, 0x30014u, 0x0A0Au,
+    0x1515u, 0x0B0Bu, 0x30014u, 0x0A0Au, 0x30C3Du, 0x0B0Bu, 0x3005Au, 0x0A0Au,
+    0x0A0Au, 0x10014u, 0x30014u, 0x0A0Au, 0x40064u, 0x10014u, 0x30014u, 0x0A0Au,
+    0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u,
+    0x1616u, 0x1515u, 0x1414u, 0x1414u, 0x0B0Bu, 0x1515u, 0x1414u, 0x1414u,
+    0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u,
+    0x1616u, 0x0C0Cu, 0x1414u, 0x1414u, 0x0B0Bu, 0x0C0Cu, 0x1414u, 0x1414u,
+    0x1515u, 0x1414u, 0x1616u, 0x1414u, 0x0C0Cu, 0x1414u, 0x1616u, 0x1414u,
+    0x40A14u, 0x1515u, 0x1616u, 0x1414u, 0x40014u, 0x1515u, 0x1616u, 0x1414u,
+    0x1515u, 0x1414u, 0x1616u, 0x1414u, 0x0C0Cu, 0x1414u, 0x1616u, 0x1414u,
+    0x40A5Au, 0x40C3Du, 0x1616u, 0x1414u, 0x4005Au, 0x40C3Du, 0x1616u, 0x1414u,
+    0x1414u, 0x1616u, 0x1414u, 0x0C0Cu, 0x1414u, 0x1616u, 0x1414u, 0x0C0Cu,
+    0x1616u, 0x10A5Au, 0x1414u, 0x10C3Du, 0x0B0Bu, 0x10A46u, 0x1414u, 0x0C0Cu,
+    0x1414u, 0x0B0Bu, 0x1414u, 0x0C0Cu, 0x1414u, 0x0B0Bu, 0x1414u, 0x0C0Cu,
+    0x1616u, 0x1005Au, 0x1414u, 0x10C3Du, 0x0B0Bu, 0x10064u, 0x1414u, 0x0C0Cu,
+    0x1515u, 0x1616u, 0x1616u, 0x0C0Cu, 0x0C0Cu, 0x1616u, 0x1616u, 0x0C0Cu,
+    0x40A46u, 0x10A46u, 0x1616u, 0x0C0Cu, 0x40014u, 0x0A0Au, 0x1616u, 0x0C0Cu,
+    0x1515u, 0x0B0Bu, 0x1616u, 0x0C0Cu, 0x0C0Cu, 0x0B0Bu, 0x1616u, 0x0C0Cu,
+    0x40A46u, 0x10014u, 0x1616u, 0x0C0Cu, 0x40014u, 0x10064u, 0x1616u, 0x0C0Cu,
+    0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u,
+    0x1616u, 0x1515u, 0x1414u, 0x1414u, 0x0B0Bu, 0x1515u, 0x1414u, 0x1414u,
+    0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u, 0x1414u,
+    0x1616u, 0x0C0Cu, 0x1414u, 0x1414u, 0x0B0Bu, 0x0C0Cu, 0x1414u, 0x1414u,
+    0x1515u, 0x1414u, 0x0B0Bu, 0x1414u, 0x0C0Cu, 0x1414u, 0x0B0Bu, 0x1414u,
+    0x40A5Au, 0x1515u, 0x40B3Cu, 0x1414u, 0x4005Au, 0x1515u, 0x40B3Cu, 0x1414u,
+    0x1515u, 0x1414u, 0x0B0Bu, 0x1414u, 0x0C0Cu, 0x1414u, 0x0B0Bu, 0x1414u,
+    0x40A46u, 0x0C0Cu, 0x0B0Bu, 0x1414u, 0x40064u, 0x0C0Cu, 0x0B0Bu, 0x1414u,
+    0x1414u, 0x1616u, 0x1414u, 0x0C0Cu, 0x1414u, 0x1616u, 0x1414u, 0x0C0Cu,
+    0x1616u, 0x10A5Au, 0x1414u, 0x10C3Du, 0x0B0Bu, 0x10A46u, 0x1414u, 0x0C0Cu,
+    0x1414u, 0x0B0Bu, 0x1414u, 0x0C0Cu, 0x1414u, 0x0B0Bu, 0x1414u, 0x0C0Cu,
+    0x1616u, 0x1005Au, 0x1414u, 0x10C3Du, 0x0B0Bu, 0x10064u, 0x1414u, 0x0C0Cu,
+    0x1515u, 0x1616u, 0x0B0Bu, 0x0C0Cu, 0x0C0Cu, 0x1616u, 0x0B0Bu, 0x0C0Cu,
+    0x40A46u, 0x10A46u, 0x0B0Bu, 0x0C0Cu, 0x4005Au, 0x0A0Au, 0x40B3Cu, 0x0C0Cu,
+    0x1515u, 0x0B0Bu, 0x0B0Bu, 0x0C0Cu, 0x0C0Cu, 0x0B0Bu, 0x0B0Bu, 0x0C0Cu,
+    0x0A0Au, 0x1005Au, 0x0B0Bu, 0x10C3Du, 0x40064u, 0x10064u, 0x0B0Bu, 0x0C0Cu,
+    0x1414u, 0x1414u, 0x1515u, 0x0B0Bu, 0x1414u, 0x1414u, 0x1515u, 0x0B0Bu,
+    0x1616u, 0x1515u, 0x1515u, 0x0B0Bu, 0x0B0Bu, 0x1515u, 0x1515u, 0x0B0Bu,
+    0x1414u, 0x1414u, 0x1515u, 0x0B0Bu, 0x1414u, 0x1414u, 0x1515u, 0x0B0Bu,
+    0x1616u, 0x0C0Cu, 0x1515u, 0x0B0Bu, 0x0B0Bu, 0x0C0Cu, 0x1515u, 0x0B0Bu,
+    0x1515u, 0x1414u, 0x30A5Au, 0x30B3Cu, 0x0C0Cu, 0x1414u, 0x30A46u, 0x0B0Bu,
+    0x40A46u, 0x1515u, 0x30A46u, 0x0B0Bu, 0x40014u, 0x1515u, 0x0A0Au, 0x0B0Bu,
+    0x1515u, 0x1414u, 0x30A5Au, 0x30B3Cu, 0x0C0Cu, 0x1414u, 0x30A46u, 0x0B0Bu,
+    0x40A46u, 0x0C0Cu, 0x30A46u, 0x0B0Bu, 0x4005Au, 0x40C3Du, 0x0A0Au, 0x0B0Bu,
+    0x1414u, 0x1616u, 0x1515u, 0x20014u, 0x1414u, 0x1616u, 0x1515u, 0x20014u,
+    0x1616u, 0x0A0Au, 0x1515u, 0x20014u, 0x0B0Bu, 0x0A0Au, 0x1515u, 0x20014u,
+    0x1414u, 0x20B3Cu, 0x1515u, 0x2005Au, 0x1414u, 0x20B3Cu, 0x1515u, 0x2005Au,
+    0x1616u, 0x10014u, 0x1515u, 0x20014u, 0x0B0Bu, 0x10064u, 0x1515u, 0x20014u,
+    0x1515u, 0x1616u, 0x0A0Au, 0x20014u, 0x0C0Cu, 0x1616u, 0x0A0Au, 0x20014u,
+    0x40A46u, 0x10A46u, 0x30A46u, 0x20014u, 0x40014u, 0x0A0Au, 0x0A0Au, 0x20014u,
+    0x1515u, 0x0B0Bu, 0x30A46u, 0x20014u, 0x0C0Cu, 0x20B3Cu, 0x0A0Au, 0x2005Au,
+    0x0A0Au, 0x10014u, 0x0A0Au, 0x20014u, 0x40014u, 0x10064u, 0x0A0Au, 0x20014u,
+    0x1414u, 0x1414u, 0x0C0Cu, 0x0B0Bu, 0x1414u, 0x1414u, 0x0C0Cu, 0x0B0Bu,
+    0x1616u, 0x1515u, 0x0C0Cu, 0x0B0Bu, 0x0B0Bu, 0x1515u, 0x0C0Cu, 0x0B0Bu,
+    0x1414u, 0x1414u, 0x0C0Cu, 0x0B0Bu, 0x1414u, 0x1414u, 0x0C0Cu, 0x0B0Bu,
+    0x1616u, 0x0C0Cu, 0x0C0Cu, 0x0B0Bu, 0x0B0Bu, 0x0C0Cu, 0x0C0Cu, 0x0B0Bu,
+    0x1515u, 0x1414u, 0x3005Au, 0x30B3Cu, 0x0C0Cu, 0x1414u, 0x30064u, 0x0B0Bu,
+    0x40A46u, 0x1515u, 0x30014u, 0x0B0Bu, 0x40014u, 0x1515u, 0x30064u, 0x0B0Bu,
+    0x1515u, 0x1414u, 0x3005Au, 0x30B3Cu, 0x0C0Cu, 0x1414u, 0x30064u, 0x0B0Bu,
+    0x0A0Au, 0x0C0Cu, 0x3005Au, 0x30B3Cu, 0x40064u, 0x0C0Cu, 0x30064u, 0x0B0Bu,
+    0x1414u, 0x1616u, 0x20C3Du, 0x2005Au, 0x1414u, 0x1616u, 0x20C3Du, 0x2005Au,
+    0x1616u, 0x10A46u, 0x0C0Cu, 0x20014u, 0x0B0Bu, 0x0A0Au, 0x20C3Du, 0x2005Au,
+    0x1414u, 0x0B0Bu, 0x0C0Cu, 0x20064u, 0x1414u, 0x0B0Bu, 0x0C0Cu, 0x20064u,
+    0x1616u, 0x10014u, 0x0C0Cu, 0x20064u, 0x0B0Bu, 0x10064u, 0x0C0Cu, 0x20064u,
+    0x1515u, 0x1616u, 0x30014u, 0x20014u, 0x0C0Cu, 0x1616u, 0x30064u, 0x20014u,
+    0x0A0Au, 0x0A0Au, 0x30014u, 0x20014u, 0x40014u, 0x0A0Au, 0x30064u, 0x20014u,
+    0x1515u, 0x0B0Bu, 0x30014u, 0x20064u, 0x0C0Cu, 0x0B0Bu, 0x30064u, 0x20064u,
+    0x0A0Au, 0x10014u, 0x30014u, 0x20064u, 0x40064u, 0x10064u, 0x30064u, 0x20064u,
+);
+// END HQ2X_WEIGHTS
+
+
+/// The YUV triple HQ2x compares neighbours in.
+fn hq2x_yuv(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        0.299 * c.r + 0.587 * c.g + 0.114 * c.b,
+        -0.169 * c.r - 0.331 * c.g + 0.5 * c.b,
+        0.5 * c.r - 0.419 * c.g - 0.081 * c.b,
+    );
+}
+
+/// The C `yuv_diff`: a neighbour differs when any YUV component passes its
+/// threshold (48, 7 and 6 in 8-bit units).
+fn hq2x_diff(a: vec3<f32>, b: vec3<f32>) -> bool {
+    let d = abs(hq2x_yuv(a) - hq2x_yuv(b));
+    return d.x > 48.0 / 255.0 || d.y > 7.0 / 255.0 || d.z > 6.0 / 255.0;
+}
+
+/// The three neighbour roles n1, n2, n3 of one quadrant. They are the
+/// arguments of that quadrant's PIXELxy macros in the C:
+///   00: n1=NW n2=W  n3=N      01: n1=NE n2=N  n3=E
+///   10: n1=SW n2=S  n3=W      11: n1=SE n2=E  n3=S
+fn hq2x_roles(w: array<vec3<f32>, 10>, quadrant: u32) -> array<vec3<f32>, 3> {
+    switch quadrant {
+        case 0u: {
+            return array<vec3<f32>, 3>(w[1], w[4], w[2]);
+        }
+        case 1u: {
+            return array<vec3<f32>, 3>(w[3], w[2], w[6]);
+        }
+        case 2u: {
+            return array<vec3<f32>, 3>(w[7], w[8], w[4]);
+        }
+        default: {
+            return array<vec3<f32>, 3>(w[9], w[6], w[8]);
+        }
+    }
+}
+
+/// One of the four conditions the C switch branches on.
+fn hq2x_condition(condition: u32, w: array<vec3<f32>, 10>) -> bool {
+    switch condition {
+        case 1u: {
+            return hq2x_diff(w[2], w[6]);
+        }
+        case 2u: {
+            return hq2x_diff(w[6], w[8]);
+        }
+        case 3u: {
+            return hq2x_diff(w[8], w[4]);
+        }
+        case 4u: {
+            return hq2x_diff(w[4], w[2]);
+        }
+        default: {
+            return false;
+        }
+    }
+}
+
+/// The twelve hqx interpolation codes, with E the centre and n the quadrant's
+/// three neighbour roles (3E+n)/4, (2E+a+b)/4, (5E+2a+b)/8, (6E+a+b)/8,
+/// (2E+3a+3b)/8 and (14E+a+b)/16.
+fn hq2x_interp(code: u32, e: vec3<f32>, n: array<vec3<f32>, 3>) -> vec3<f32> {
+    switch code {
+        case 10u: {
+            return (3.0 * e + n[0]) / 4.0;
+        }
+        case 11u: {
+            return (3.0 * e + n[1]) / 4.0;
+        }
+        case 12u: {
+            return (3.0 * e + n[2]) / 4.0;
+        }
+        case 20u: {
+            return (2.0 * e + n[1] + n[2]) / 4.0;
+        }
+        case 21u: {
+            return (2.0 * e + n[0] + n[2]) / 4.0;
+        }
+        case 22u: {
+            return (2.0 * e + n[0] + n[1]) / 4.0;
+        }
+        case 60u: {
+            return (5.0 * e + 2.0 * n[2] + n[1]) / 8.0;
+        }
+        case 61u: {
+            return (5.0 * e + 2.0 * n[1] + n[2]) / 8.0;
+        }
+        case 70u: {
+            return (6.0 * e + n[1] + n[2]) / 8.0;
+        }
+        case 90u: {
+            return (2.0 * e + 3.0 * n[1] + 3.0 * n[2]) / 8.0;
+        }
+        case 100u: {
+            return (14.0 * e + n[1] + n[2]) / 16.0;
+        }
+        default: {
+            return e;
+        }
+    }
+}
+
+/// One 2x2 output pixel: decode its table entry, then interpolate.
+fn hq2x_quadrant(pattern: u32, quadrant: u32, w: array<vec3<f32>, 10>) -> vec3<f32> {
+    let entry = HQ2X_WEIGHTS[pattern * 4u + quadrant];
+    let code_false = entry & 0xFFu;
+    let code_true = (entry >> 8u) & 0xFFu;
+    let condition = (entry >> 16u) & 0x3u;
+    let n = hq2x_roles(w, quadrant);
+    let code = select(code_false, code_true, hq2x_condition(condition, w));
+    return hq2x_interp(code, w[5], n);
+}
+
+fn hq2x(grid: VirtualGrid) -> vec3<f32> {
+    var w: array<vec3<f32>, 10>;
+    w[1] = nes_texel(grid.cell + vec2<f32>(-1.0, -1.0));
+    w[2] = nes_texel(grid.cell + vec2<f32>(0.0, -1.0));
+    w[3] = nes_texel(grid.cell + vec2<f32>(1.0, -1.0));
+    w[4] = nes_texel(grid.cell + vec2<f32>(-1.0, 0.0));
+    w[5] = nes_texel(grid.cell);
+    w[6] = nes_texel(grid.cell + vec2<f32>(1.0, 0.0));
+    w[7] = nes_texel(grid.cell + vec2<f32>(-1.0, 1.0));
+    w[8] = nes_texel(grid.cell + vec2<f32>(0.0, 1.0));
+    w[9] = nes_texel(grid.cell + vec2<f32>(1.0, 1.0));
+    let e = w[5];
+    var pattern = 0u;
+    if (hq2x_diff(w[1], e)) {
+        pattern = pattern | 1u;
+    }
+    if (hq2x_diff(w[2], e)) {
+        pattern = pattern | 2u;
+    }
+    if (hq2x_diff(w[3], e)) {
+        pattern = pattern | 4u;
+    }
+    if (hq2x_diff(w[4], e)) {
+        pattern = pattern | 8u;
+    }
+    if (hq2x_diff(w[6], e)) {
+        pattern = pattern | 16u;
+    }
+    if (hq2x_diff(w[7], e)) {
+        pattern = pattern | 32u;
+    }
+    if (hq2x_diff(w[8], e)) {
+        pattern = pattern | 64u;
+    }
+    if (hq2x_diff(w[9], e)) {
+        pattern = pattern | 128u;
+    }
+    let quadrant = u32(grid.sub.y) * 2u + u32(grid.sub.x);
+    return hq2x_quadrant(pattern, quadrant, w);
+}
+
+@fragment
+fn fs_hq2x(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(mix(nearest.rgb, hq2x(grid), grid.fade), nearest.a);
+}
+
+@fragment
+fn fs_hq2x_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(srgb_to_linear(mix(nearest.rgb, hq2x(grid), grid.fade)), nearest.a);
+}
+
+// ---- xBR ----
+
+// xBR-lv3 on the 2x virtual grid.
+//
+// Adapted from libretro/glsl-shaders `xbr/shaders/xbr-lv3.glsl` at commit
+// 69d34290a8bb300764b7fcf4171c820874c6e09a
+// (https://github.com/libretro/glsl-shaders), "Hyllian's xBR-lv3 Shader",
+// Copyright (C) 2011-2015 Hyllian - sergiogdb@gmail.com, MIT-style license
+// (permission notice in the original file header), GPL-compatible.
+//
+// Ported onto the virtual grid: the continuous `fp` is snapped to the centre
+// of the selected 2x quadrant, neighbours are addressed as integer NES texels
+// (clamp-to-edge replaces the original edge handling), the `mat4x3`/transpose
+// luma vectors become componentwise dot products against the Y row, and the
+// GLSL `bvec4`/`and`/`or`/`not` helpers become explicit WGSL functions. The
+// final pix1/pix2 selection and blend are the original's. `corner_type`
+// defaults to 3 in the original, so only that rule is ported.
+//
+// 5x5 neighbourhood, same names as the original:
+//      A1 B1 C1
+//  A0  A  B  C  C4
+//  D0  D  E  F  F4
+//  G0  G  H  I  I4
+//      G5 H5 I5
+
+const XBR_Y_WEIGHT: f32 = 48.0;
+const XBR_EQ_THRESHOLD: f32 = 10.0;
+const XBR_EQ_THRESHOLD2: f32 = 2.0;
+const XBR_LV2_COEFFICIENT: f32 = 2.0;
+const XBR_DELTA: vec4<f32> = vec4<f32>(0.4);
+
+/// The Y row of the original YUV matrix.
+fn xbr_luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+/// The original's `transpose(mat4x3(a, b, c, d)) * (XBR_Y_WEIGHT * yuv[0])`:
+/// one weighted luminance per component.
+fn xbr_yvec(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
+    return XBR_Y_WEIGHT * vec4<f32>(xbr_luma(a), xbr_luma(b), xbr_luma(c), xbr_luma(d));
+}
+
+fn xbr_df(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+    return abs(a - b);
+}
+
+fn xbr_c_df(c1: vec3<f32>, c2: vec3<f32>) -> f32 {
+    let d = abs(c1 - c2);
+    return d.r + d.g + d.b;
+}
+
+fn xbr_eq(a: vec4<f32>, b: vec4<f32>) -> vec4<bool> {
+    return xbr_df(a, b) < vec4<f32>(XBR_EQ_THRESHOLD);
+}
+
+fn xbr_eq2(a: vec4<f32>, b: vec4<f32>) -> vec4<bool> {
+    return xbr_df(a, b) < vec4<f32>(XBR_EQ_THRESHOLD2);
+}
+
+fn xbr_and(a: vec4<bool>, b: vec4<bool>) -> vec4<bool> {
+    return vec4<bool>(a.x && b.x, a.y && b.y, a.z && b.z, a.w && b.w);
+}
+
+fn xbr_or(a: vec4<bool>, b: vec4<bool>) -> vec4<bool> {
+    return vec4<bool>(a.x || b.x, a.y || b.y, a.z || b.z, a.w || b.w);
+}
+
+fn xbr_not(a: vec4<bool>) -> vec4<bool> {
+    return vec4<bool>(!a.x, !a.y, !a.z, !a.w);
+}
+
+fn xbr_weighted_distance(
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+    d: vec4<f32>,
+    e: vec4<f32>,
+    f: vec4<f32>,
+    g: vec4<f32>,
+    h: vec4<f32>,
+) -> vec4<f32> {
+    return xbr_df(a, b) + xbr_df(a, c) + xbr_df(d, e) + xbr_df(d, f) + 4.0 * xbr_df(g, h);
+}
+
+fn xbr(grid: VirtualGrid) -> vec3<f32> {
+    // Snapped to the 2x quadrant centre: the virtual grid is the contract, so
+    // there is no continuous sub-pixel position.
+    let fp = (grid.sub + vec2<f32>(0.5)) * 0.5;
+
+    let a1 = nes_texel(grid.cell + vec2<f32>(-1.0, -2.0));
+    let b1 = nes_texel(grid.cell + vec2<f32>(0.0, -2.0));
+    let c1 = nes_texel(grid.cell + vec2<f32>(1.0, -2.0));
+
+    let a = nes_texel(grid.cell + vec2<f32>(-1.0, -1.0));
+    let b = nes_texel(grid.cell + vec2<f32>(0.0, -1.0));
+    let c = nes_texel(grid.cell + vec2<f32>(1.0, -1.0));
+
+    let d = nes_texel(grid.cell + vec2<f32>(-1.0, 0.0));
+    let e = nes_texel(grid.cell);
+    let f = nes_texel(grid.cell + vec2<f32>(1.0, 0.0));
+
+    let g = nes_texel(grid.cell + vec2<f32>(-1.0, 1.0));
+    let h = nes_texel(grid.cell + vec2<f32>(0.0, 1.0));
+    let i = nes_texel(grid.cell + vec2<f32>(1.0, 1.0));
+
+    let g5 = nes_texel(grid.cell + vec2<f32>(-1.0, 2.0));
+    let h5 = nes_texel(grid.cell + vec2<f32>(0.0, 2.0));
+    let i5 = nes_texel(grid.cell + vec2<f32>(1.0, 2.0));
+
+    let a0 = nes_texel(grid.cell + vec2<f32>(-2.0, -1.0));
+    let d0 = nes_texel(grid.cell + vec2<f32>(-2.0, 0.0));
+    let g0 = nes_texel(grid.cell + vec2<f32>(-2.0, 1.0));
+
+    let c4 = nes_texel(grid.cell + vec2<f32>(2.0, -1.0));
+    let f4 = nes_texel(grid.cell + vec2<f32>(2.0, 0.0));
+    let i4 = nes_texel(grid.cell + vec2<f32>(2.0, 1.0));
+
+    let bv = xbr_yvec(b, d, h, f);
+    let cv = xbr_yvec(c, a, g, i);
+    let ev = xbr_yvec(e, e, e, e);
+    let dv = bv.yzwx;
+    let fv = bv.wxyz;
+    let gv = cv.zwxy;
+    let hv = bv.zwxy;
+    let iv = cv.wxyz;
+
+    let i4v = xbr_yvec(i4, c1, a0, g5);
+    let i5v = xbr_yvec(i5, c4, a1, g0);
+    let h5v = xbr_yvec(h5, f4, b1, d0);
+    let f4v = h5v.yzwx;
+
+    let c1v = i4v.yzwx;
+    let g0v = i5v.wxyz;
+    let b1v = h5v.zwxy;
+    let d0v = h5v.wxyz;
+
+    let ao = vec4<f32>(1.0, -1.0, -1.0, 1.0);
+    let bo = vec4<f32>(1.0, 1.0, -1.0, -1.0);
+    let co = vec4<f32>(1.5, 0.5, -0.5, 0.5);
+    let ax = vec4<f32>(1.0, -1.0, -1.0, 1.0);
+    let bx = vec4<f32>(0.5, 2.0, -0.5, -2.0);
+    let cx = vec4<f32>(1.0, 1.0, -0.5, 0.0);
+    let ay = vec4<f32>(1.0, -1.0, -1.0, 1.0);
+    let by = vec4<f32>(2.0, 0.5, -2.0, -0.5);
+    let cy = vec4<f32>(2.0, 0.0, -1.0, 0.5);
+
+    let az = vec4<f32>(6.0, -2.0, -6.0, 2.0);
+    let bz = vec4<f32>(2.0, 6.0, -2.0, -6.0);
+    let cz = vec4<f32>(5.0, 3.0, -3.0, -1.0);
+    let aw = vec4<f32>(2.0, -6.0, -2.0, 6.0);
+    let bw = vec4<f32>(6.0, 2.0, -6.0, -2.0);
+    let cw = vec4<f32>(5.0, -1.0, -3.0, 3.0);
+
+    let fx = ao * fp.y + bo * fp.x;
+    let fx_left = ax * fp.y + bx * fp.x;
+    let fx_up = ay * fp.y + by * fp.x;
+    let fx3_left = az * fp.y + bz * fp.x;
+    let fx3_up = aw * fp.y + bw * fp.x;
+
+    // corner_type 3 (the original's default/else branch).
+    let interp_restriction_lv1 = xbr_and(
+        xbr_and(ev != fv, ev != hv),
+        xbr_or(
+            xbr_or(
+                xbr_and(xbr_not(xbr_eq(fv, bv)), xbr_not(xbr_eq(fv, cv))),
+                xbr_and(xbr_not(xbr_eq(hv, dv)), xbr_not(xbr_eq(hv, gv))),
+            ),
+            xbr_or(
+                xbr_and(
+                    xbr_eq(ev, iv),
+                    xbr_or(
+                        xbr_and(xbr_not(xbr_eq(fv, f4v)), xbr_not(xbr_eq(fv, i4v))),
+                        xbr_and(xbr_not(xbr_eq(hv, h5v)), xbr_not(xbr_eq(hv, i5v))),
+                    ),
+                ),
+                xbr_or(xbr_eq(ev, gv), xbr_eq(ev, cv)),
+            ),
+        ),
+    );
+
+    let interp_restriction_lv2_left = xbr_and(ev != gv, dv != gv);
+    let interp_restriction_lv2_up = xbr_and(ev != cv, bv != cv);
+    let interp_restriction_lv3_left = xbr_and(xbr_eq2(gv, g0v), xbr_not(xbr_eq2(d0v, g0v)));
+    let interp_restriction_lv3_up = xbr_and(xbr_eq2(cv, c1v), xbr_not(xbr_eq2(b1v, c1v)));
+
+    let fx45 = smoothstep(co - XBR_DELTA, co + XBR_DELTA, fx);
+    let fx30 = smoothstep(cx - XBR_DELTA, cx + XBR_DELTA, fx_left);
+    let fx60 = smoothstep(cy - XBR_DELTA, cy + XBR_DELTA, fx_up);
+    let fx15 = smoothstep(cz - XBR_DELTA, cz + XBR_DELTA, fx3_left);
+    let fx75 = smoothstep(cw - XBR_DELTA, cw + XBR_DELTA, fx3_up);
+
+    let edr = xbr_and(
+        xbr_weighted_distance(ev, cv, gv, iv, h5v, f4v, hv, fv)
+            < xbr_weighted_distance(hv, dv, i5v, fv, i4v, bv, ev, iv),
+        interp_restriction_lv1,
+    );
+    let edr_left = xbr_and(
+        XBR_LV2_COEFFICIENT * xbr_df(fv, gv) <= xbr_df(hv, cv),
+        interp_restriction_lv2_left,
+    );
+    let edr_up = xbr_and(
+        xbr_df(fv, gv) >= XBR_LV2_COEFFICIENT * xbr_df(hv, cv),
+        interp_restriction_lv2_up,
+    );
+    let edr3_left = interp_restriction_lv3_left;
+    let edr3_up = interp_restriction_lv3_up;
+
+    let zero = vec4<f32>(0.0);
+    let nc45 = xbr_and(edr, fx45 != zero);
+    let nc30 = xbr_and(edr, xbr_and(edr_left, fx30 != zero));
+    let nc60 = xbr_and(edr, xbr_and(edr_up, fx60 != zero));
+    let nc15 = xbr_and(xbr_and(edr, edr_left), xbr_and(edr3_left, fx15 != zero));
+    let nc75 = xbr_and(xbr_and(edr, edr_up), xbr_and(edr3_up, fx75 != zero));
+
+    let px = xbr_df(ev, fv) <= xbr_df(ev, hv);
+
+    let nc = vec4<bool>(
+        nc75.x || nc15.x || nc30.x || nc60.x || nc45.x,
+        nc75.y || nc15.y || nc30.y || nc60.y || nc45.y,
+        nc75.z || nc15.z || nc30.z || nc60.z || nc45.z,
+        nc75.w || nc15.w || nc30.w || nc60.w || nc45.w,
+    );
+
+    let final45 = select(zero, fx45, nc45);
+    let final30 = select(zero, fx30, nc30);
+    let final60 = select(zero, fx60, nc60);
+    let final15 = select(zero, fx15, nc15);
+    let final75 = select(zero, fx75, nc75);
+
+    let maximo = max(max(max(final15, final75), max(final30, final60)), final45);
+
+    // If no quadrant fires, both blends stay 0 and the result is E.
+    var pix1 = e;
+    var blend1 = 0.0;
+    if nc.x {
+        pix1 = select(h, f, px.x);
+        blend1 = maximo.x;
+    } else if nc.y {
+        pix1 = select(f, b, px.y);
+        blend1 = maximo.y;
+    } else if nc.z {
+        pix1 = select(b, d, px.z);
+        blend1 = maximo.z;
+    } else if nc.w {
+        pix1 = select(d, h, px.w);
+        blend1 = maximo.w;
+    }
+
+    var pix2 = e;
+    var blend2 = 0.0;
+    if nc.w {
+        pix2 = select(d, h, px.w);
+        blend2 = maximo.w;
+    } else if nc.z {
+        pix2 = select(b, d, px.z);
+        blend2 = maximo.z;
+    } else if nc.y {
+        pix2 = select(f, b, px.y);
+        blend2 = maximo.y;
+    } else if nc.x {
+        pix2 = select(h, f, px.x);
+        blend2 = maximo.x;
+    }
+
+    let res1 = mix(e, pix1, blend1);
+    let res2 = mix(e, pix2, blend2);
+    return mix(res1, res2, step(xbr_c_df(e, res1), xbr_c_df(e, res2)));
+}
+
+@fragment
+fn fs_xbr(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(mix(nearest.rgb, xbr(grid), grid.fade), nearest.a);
+}
+
+@fragment
+fn fs_xbr_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(srgb_to_linear(mix(nearest.rgb, xbr(grid), grid.fade)), nearest.a);
 }
