@@ -349,16 +349,30 @@ fn is_srgb(format: wgpu::TextureFormat) -> bool {
 struct FrameGpu {
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
-    pipeline: wgpu::RenderPipeline,
+    passthrough: wgpu::RenderPipeline,
+    crt_lite: wgpu::RenderPipeline,
 }
 
 impl FrameGpu {
-    /// Build the passthrough pipeline for the window's target format. The
+    /// Build both pipelines for the window's target format, or `None` when
+    /// wgpu rejects them: the caller then keeps the plain egui image. The
     /// single sample matches eframe's default `NativeOptions` (no MSAA).
-    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Option<Self> {
+        Self::from_shader(device, target_format, include_str!("frame.wgsl"))
+    }
+
+    /// [`Self::new`] with the shader injected, so a test can force a failure.
+    fn from_shader(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        source: &str,
+    ) -> Option<Self> {
+        // A validation error is reported to the error scope instead of
+        // panicking, so a broken shader degrades to the plain frame.
+        let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nes frame shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("frame.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nes frame bind group layout"),
@@ -422,11 +436,56 @@ impl FrameGpu {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("nes frame passthrough pipeline"),
-            layout: Some(&pipeline_layout),
+        let passthrough = Self::pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            "nes frame passthrough pipeline",
+            if is_srgb(target_format) {
+                "fs_main_srgb"
+            } else {
+                "fs_main"
+            },
+        );
+        let crt_lite = Self::pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            "nes frame CRT-lite pipeline",
+            if is_srgb(target_format) {
+                "fs_crt_lite_srgb"
+            } else {
+                "fs_crt_lite"
+            },
+        );
+        if let Some(error) = pollster::block_on(error_scope.pop()) {
+            log::warn!("Video Filter pipeline unavailable ({error}); using the plain frame");
+            return None;
+        }
+        Some(Self {
+            texture,
+            bind_group,
+            passthrough,
+            crt_lite,
+        })
+    }
+
+    /// One fullscreen-triangle pipeline over the shared frame bind group.
+    fn pipeline(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        pipeline_layout: &wgpu::PipelineLayout,
+        target_format: wgpu::TextureFormat,
+        label: &str,
+        entry_point: &str,
+    ) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[],
@@ -438,12 +497,8 @@ impl FrameGpu {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some(if is_srgb(target_format) {
-                    "fs_main_srgb"
-                } else {
-                    "fs_main"
-                }),
+                module: shader,
+                entry_point: Some(entry_point),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
@@ -453,12 +508,7 @@ impl FrameGpu {
             }),
             multiview_mask: None,
             cache: None,
-        });
-        Self {
-            texture,
-            bind_group,
-            pipeline,
-        }
+        })
     }
 
     /// Copy the latest RGBA frame into the owned texture. Called in the UI pass
@@ -486,9 +536,12 @@ impl FrameGpu {
     }
 }
 
-/// The passthrough paint callback: draw the owned frame texture over its rect.
-/// It carries no data: egui sets the viewport to the callback rect.
-struct FrameCallback;
+/// The frame paint callback: draw the owned frame texture over its rect with
+/// the selected Video Filter. It carries no geometry: egui sets the viewport
+/// to the callback rect.
+struct FrameCallback {
+    filter: VideoFilter,
+}
 
 impl egui_wgpu::CallbackTrait for FrameCallback {
     fn paint(
@@ -500,7 +553,11 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
         let Some(gpu) = callback_resources.get::<FrameGpu>() else {
             return;
         };
-        render_pass.set_pipeline(&gpu.pipeline);
+        let pipeline = match self.filter {
+            VideoFilter::Off => &gpu.passthrough,
+            VideoFilter::CrtLite => &gpu.crt_lite,
+        };
+        render_pass.set_pipeline(pipeline);
         render_pass.set_bind_group(0, &gpu.bind_group, &[]);
         render_pass.draw(0..3, 0..1);
     }
@@ -1879,17 +1936,13 @@ impl NesGuiApp {
         let zoom = ZoomConfig::load();
         let pending_zoom_resize = zoom.zoom().fixed().is_some();
         let video_filter = VideoFilterConfig::load();
-        // The passthrough pipeline lives in the renderer's callback
-        // resources: `paint` cannot reach the renderer itself.
-        if let Some(render_state) = &cc.wgpu_render_state {
-            render_state
-                .renderer
-                .write()
-                .callback_resources
-                .insert(FrameGpu::new(
-                    &render_state.device,
-                    render_state.target_format,
-                ));
+        // The pipelines live in the renderer's callback resources: `paint`
+        // cannot reach the renderer itself. A rejected pipeline leaves the
+        // map without them, so every frame falls back to the plain image.
+        if let Some(render_state) = &cc.wgpu_render_state
+            && let Some(gpu) = FrameGpu::new(&render_state.device, render_state.target_format)
+        {
+            render_state.renderer.write().callback_resources.insert(gpu);
         }
         let mut app = Self {
             load: LoadState::empty(),
@@ -2592,6 +2645,7 @@ impl NesGuiApp {
         render_state: Option<&egui_wgpu::RenderState>,
     ) {
         let zoom = self.zoom.zoom();
+        let filter = self.video_filter.filter();
         let pixels_per_point = ui.ctx().pixels_per_point();
         // Fullscreen is edge to edge: the default panel margin would leave an
         // 8-point border around the picture, so Fit could never fill the
@@ -2631,8 +2685,10 @@ impl NesGuiApp {
                             .get::<FrameGpu>()
                     {
                         gpu.upload(&render_state.queue, frame_rgba);
-                        ui.painter()
-                            .add(egui_wgpu::Callback::new_paint_callback(rect, FrameCallback));
+                        ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+                            rect,
+                            FrameCallback { filter },
+                        ));
                         ui.allocate_rect(rect, egui::Sense::hover())
                     } else {
                         ui.put(
