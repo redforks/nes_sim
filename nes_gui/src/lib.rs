@@ -355,6 +355,7 @@ struct FrameGpu {
     crt_arcade: wgpu::RenderPipeline,
     lcd_grid: wgpu::RenderPipeline,
     scale2x: wgpu::RenderPipeline,
+    hq2x: wgpu::RenderPipeline,
 }
 
 impl FrameGpu {
@@ -512,6 +513,18 @@ impl FrameGpu {
                 "fs_scale2x"
             },
         );
+        let hq2x = Self::pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            "nes frame HQ2x pipeline",
+            if is_srgb(target_format) {
+                "fs_hq2x_srgb"
+            } else {
+                "fs_hq2x"
+            },
+        );
         if let Some(error) = pollster::block_on(error_scope.pop()) {
             log::warn!("Video Filter pipeline unavailable ({error}); using the plain frame");
             return None;
@@ -525,6 +538,7 @@ impl FrameGpu {
             crt_arcade,
             lcd_grid,
             scale2x,
+            hq2x,
         })
     }
 
@@ -537,6 +551,7 @@ impl FrameGpu {
             VideoFilter::CrtArcade => &self.crt_arcade,
             VideoFilter::LcdGrid => &self.lcd_grid,
             VideoFilter::Scale2x => &self.scale2x,
+            VideoFilter::Hq2x => &self.hq2x,
         }
     }
 
@@ -6427,6 +6442,8 @@ mod tests {
             "fs_lcd_grid_srgb",
             "fs_scale2x",
             "fs_scale2x_srgb",
+            "fs_hq2x",
+            "fs_hq2x_srgb",
         ] {
             assert!(
                 entries.contains(&required),
@@ -6476,6 +6493,7 @@ mod tests {
             VideoFilter::CrtArcade,
             VideoFilter::LcdGrid,
             VideoFilter::Scale2x,
+            VideoFilter::Hq2x,
         ] {
             let target = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("video filter golden target"),
@@ -6629,6 +6647,7 @@ mod tests {
             VideoFilter::CrtArcade,
             VideoFilter::LcdGrid,
             VideoFilter::Scale2x,
+            VideoFilter::Hq2x,
         ] {
             let mut warmup =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
