@@ -357,8 +357,8 @@ struct FrameGpu {
 }
 
 impl FrameGpu {
-    /// Build both pipelines for the window's target format, or `None` when
-    /// wgpu rejects them: the caller then keeps the plain egui image. The
+    /// Build every filter pipeline for the window's target format, or `None`
+    /// when wgpu rejects them: the caller then keeps the plain egui image. The
     /// single sample matches eframe's default `NativeOptions` (no MSAA).
     fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Option<Self> {
         Self::from_shader(device, target_format, include_str!("frame.wgsl"))

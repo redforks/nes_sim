@@ -60,13 +60,14 @@ emulation or a save state.
     output `c.rgb * mix(1, scan, fade_y) * mix(vec3(1), mask, fade_x)`.
   - Gamma-space in and out, nearest sampling, `REPLACE` blend.
 
-- **The later filter recipes** reuse that geometry and those fades:
+- **The other filter recipes** reuse that geometry and those fades:
   - `scanlines`: the CRT-lite scanline term alone, no aperture mask.
   - `crt-arcade`: the CRT-lite scanline and mask, plus barrel warp
-    `warped = (centred * (1 + 0.08 * dot(centred, centred))) * 0.5 + 0.5` and
-    vignette `1 - 0.35 * dot(centred, centred)`; outside the warped frame is
-    black. The warp and vignette fade with NES-pixel size, so 1x stays a
-    no-op.
+    `warped = (centred * (1 + 0.08 * geometry_fade * dot(centred, centred))) * 0.5 + 0.5`
+    and vignette `1 - 0.35 * geometry_fade * dot(centred, centred)`, where
+    `geometry_fade = clamp(min(size.x, size.y) - 1, 0, 1)`; outside the warped
+    frame is black. The warp and vignette fade with NES-pixel size, so 1x
+    stays a no-op.
   - `lcd-grid`: a grid per NES pixel from
     `edge = min(min(fract(pos.x), 1 - fract(pos.x)), min(fract(pos.y), 1 - fract(pos.y)))`
     with `grid = smoothstep(0, 0.22, edge)`, plus a three-column RGB tint
