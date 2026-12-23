@@ -5,12 +5,11 @@
 //! 1024 mono samples or 1024 interleaved left/right frames depending on the
 //! opened mode; the callback drains them, converts to the device channel
 //! count, converts to the device sample format, and linearly resamples when
-//! the device rate differs from [`AUDIO_SAMPLE_RATE`]. The Stereo Widener runs
-//! only in the mono-input mode; the Stereo APU Mix's stereo path bypasses it.
+//! the device rate differs from the rate the caller feeds. The Stereo Widener
+//! runs only in the mono-input mode; the Stereo APU Mix's stereo path bypasses
+//! it.
 
-use crate::{
-    AUDIO_CHUNK_SAMPLES, AUDIO_SAMPLE_RATE, LiveAudio, MIN_STEREO_WIDTH, clamp_stereo_width,
-};
+use crate::{AUDIO_CHUNK_SAMPLES, LiveAudio, MIN_STEREO_WIDTH, clamp_stereo_width};
 use anyhow::{Context as _, Result};
 use cpal::{
     Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
@@ -26,8 +25,11 @@ use std::{
     },
 };
 
-/// Half a second of audio in chunks: the queue-pressure budget.
-const QUEUE_CHUNKS: usize = (AUDIO_SAMPLE_RATE as usize) / 2 / AUDIO_CHUNK_SAMPLES;
+/// Half a second of audio in chunks at `device_rate`: the queue-pressure
+/// budget, sized from the rate the stream actually opened at.
+fn queue_chunks(device_rate: u32) -> usize {
+    ((device_rate as usize) / 2 / AUDIO_CHUNK_SAMPLES).max(1)
+}
 
 /// One interleaved left/right frame as the feeder carries it.
 type StereoFrame = [f32; 2];
@@ -113,35 +115,57 @@ pub struct CpalAudioSink {
 }
 
 impl CpalAudioSink {
-    pub fn open() -> Result<Self> {
-        Self::open_request(ChannelRequest::MonoPreferred, InputMode::Mono)
+    /// Open the mono-preferring stream for a caller producing samples at
+    /// `preferred_rate`.
+    ///
+    /// `preferred_rate` is the rate the caller feeds the sink at, and the
+    /// **Device Sample Rate** the device-config choice tries first. When the
+    /// device does not offer it the existing fallback applies: the device's
+    /// default config, with linear resampling from `preferred_rate`.
+    pub fn open(preferred_rate: u32) -> Result<Self> {
+        Self::open_request(
+            preferred_rate,
+            ChannelRequest::MonoPreferred,
+            InputMode::Mono,
+        )
     }
 
     /// Open a stream that can carry the Stereo Widener's left/right pair: a
-    /// two-channel config at 44.1 kHz when the device offers one, else its
-    /// two-channel default. A device with no two-channel config fails instead
-    /// of silently playing mono.
-    pub fn open_stereo() -> Result<Self> {
-        Self::open_request(ChannelRequest::Stereo, InputMode::Mono)
+    /// two-channel config at `preferred_rate` when the device offers one,
+    /// else its two-channel default. A device with no two-channel config
+    /// fails instead of silently playing mono.
+    pub fn open_stereo(preferred_rate: u32) -> Result<Self> {
+        Self::open_request(preferred_rate, ChannelRequest::Stereo, InputMode::Mono)
     }
 
     /// Open the Stereo APU Mix path: the queue carries interleaved
     /// left/right frames and the widener is bypassed. One- and two-channel
     /// devices are both usable (two preferred); a one-channel device receives
     /// the `(L+R)/2` fold-down.
-    pub fn open_stereo_mix() -> Result<Self> {
-        Self::open_request(ChannelRequest::StereoMix, InputMode::Stereo)
+    pub fn open_stereo_mix(preferred_rate: u32) -> Result<Self> {
+        Self::open_request(preferred_rate, ChannelRequest::StereoMix, InputMode::Stereo)
     }
 
-    fn open_request(request: ChannelRequest, input: InputMode) -> Result<Self> {
+    fn open_request(
+        preferred_rate: u32,
+        request: ChannelRequest,
+        input: InputMode,
+    ) -> Result<Self> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
             .context("no default cpal output device")?;
-        let config = choose_output_config(&device, request)?;
-        let (tx, rx) = mpsc::sync_channel::<QueuedChunk>(QUEUE_CHUNKS);
+        let config = choose_output_config(&device, request, preferred_rate)?;
+        let (tx, rx) = mpsc::sync_channel::<QueuedChunk>(queue_chunks(config.sample_rate()));
         let controls = PlaybackControls::new();
-        let stream = build_stream(&device, &config, rx, input, controls.clone())?;
+        let stream = build_stream(
+            &device,
+            &config,
+            rx,
+            preferred_rate,
+            input,
+            controls.clone(),
+        )?;
         stream
             .play()
             .context("failed to start cpal output stream")?;
@@ -279,15 +303,21 @@ impl ChannelRequest {
     }
 }
 
-/// The device's default config, or a 44100 Hz variant when one is offered.
+/// The device's default config, or a variant at `preferred_rate` when one is
+/// offered.
 ///
-/// 44.1 kHz avoids resampling (the NES rate); among 44100-capable ranges we
-/// prefer f32, then i16/u16, then the request's channel preference (fewest
-/// for mono, the two-channel pair for the Stereo APU Mix). The widener
-/// request never falls back to a mono default: it fails, so the caller can
-/// report the device and revert the toggle. The mix accepts a one- or
-/// two-channel default because one channel can still fold down.
-fn choose_output_config(device: &Device, request: ChannelRequest) -> Result<SupportedStreamConfig> {
+/// `preferred_rate` is the rate the caller feeds the sink at, so opening the
+/// device there avoids resampling; among ranges covering it we prefer f32,
+/// then i16/u16, then the request's channel preference (fewest for mono, the
+/// two-channel pair for the Stereo APU Mix). The widener request never falls
+/// back to a mono default: it fails, so the caller can report the device and
+/// revert the toggle. The mix accepts a one- or two-channel default because
+/// one channel can still fold down.
+fn choose_output_config(
+    device: &Device,
+    request: ChannelRequest,
+    preferred_rate: u32,
+) -> Result<SupportedStreamConfig> {
     let default = device
         .default_output_config()
         .context("failed to query cpal default output config")?;
@@ -295,7 +325,7 @@ fn choose_output_config(device: &Device, request: ChannelRequest) -> Result<Supp
         .supported_output_configs()
         .context("failed to query cpal output configs")?
         .collect();
-    if let Some(config) = preferred_44100(&ranges, request) {
+    if let Some(config) = preferred_config(&ranges, request, preferred_rate) {
         return Ok(config);
     }
     match request {
@@ -314,17 +344,18 @@ fn choose_output_config(device: &Device, request: ChannelRequest) -> Result<Supp
     }
 }
 
-/// The best 44100 Hz config across `ranges` for `request`, if any range
+/// The best config at `rate` across `ranges` for `request`, if any range
 /// covers it.
-fn preferred_44100(
+fn preferred_config(
     ranges: &[SupportedStreamConfigRange],
     request: ChannelRequest,
+    rate: u32,
 ) -> Option<SupportedStreamConfig> {
     ranges
         .iter()
         .filter(|range| is_supported_sample_format(range.sample_format()))
         .filter(|range| request.accepts(range.channels()))
-        .filter_map(|range| range.try_with_sample_rate(AUDIO_SAMPLE_RATE as u32))
+        .filter_map(|range| range.try_with_sample_rate(rate))
         .min_by_key(|config| request.preference_key(config))
 }
 
@@ -356,6 +387,7 @@ fn build_stream(
     device: &Device,
     config: &SupportedStreamConfig,
     rx: Receiver<QueuedChunk>,
+    preferred_rate: u32,
     input: InputMode,
     controls: PlaybackControls,
 ) -> Result<Stream> {
@@ -369,6 +401,7 @@ fn build_stream(
                 device,
                 stream_config,
                 rx,
+                preferred_rate,
                 input,
                 error_callback,
                 controls,
@@ -402,6 +435,7 @@ fn build_typed_stream<T>(
     device: &Device,
     config: StreamConfig,
     rx: Receiver<QueuedChunk>,
+    preferred_rate: u32,
     input: InputMode,
     error_callback: impl FnMut(cpal::Error) + Send + 'static,
     controls: PlaybackControls,
@@ -410,8 +444,13 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
-    let mut feeder =
-        SampleFeeder::with_generation(rx, config.sample_rate, input, controls.generation_handle());
+    let mut feeder = SampleFeeder::with_generation(
+        rx,
+        preferred_rate,
+        config.sample_rate,
+        input,
+        controls.generation_handle(),
+    );
     // The delay length and high-pass coefficient depend on the device rate,
     // after resampling; allocate the delay line here, never in the callback.
     let mut state = PlaybackState {
@@ -543,7 +582,8 @@ struct SampleFeeder {
     offset: usize,
     /// What the queue carries: the one source of truth for the frame length.
     input: InputMode,
-    /// Input samples per output sample; `None` when the device runs at 44.1 kHz.
+    /// Input samples per output sample; `None` when the input and the device
+    /// run at the same rate.
     step: Option<f64>,
     /// Fractional position between `pending[0]` and `pending[1]`.
     pos: f64,
@@ -557,28 +597,43 @@ struct SampleFeeder {
 
 impl SampleFeeder {
     #[cfg(test)]
-    fn new(rx: Receiver<QueuedChunk>, device_rate: u32) -> Self {
-        Self::with_input(rx, device_rate, InputMode::Mono)
+    fn new(rx: Receiver<QueuedChunk>, input_rate: u32, device_rate: u32) -> Self {
+        Self::with_input(rx, input_rate, device_rate, InputMode::Mono)
     }
 
     #[cfg(test)]
-    fn stereo(rx: Receiver<QueuedChunk>, device_rate: u32) -> Self {
-        Self::with_input(rx, device_rate, InputMode::Stereo)
+    fn stereo(rx: Receiver<QueuedChunk>, input_rate: u32, device_rate: u32) -> Self {
+        Self::with_input(rx, input_rate, device_rate, InputMode::Stereo)
     }
 
     #[cfg(test)]
-    fn with_input(rx: Receiver<QueuedChunk>, device_rate: u32, input: InputMode) -> Self {
-        Self::with_generation(rx, device_rate, input, Arc::new(AtomicU32::new(0)))
+    fn with_input(
+        rx: Receiver<QueuedChunk>,
+        input_rate: u32,
+        device_rate: u32,
+        input: InputMode,
+    ) -> Self {
+        Self::with_generation(
+            rx,
+            input_rate,
+            device_rate,
+            input,
+            Arc::new(AtomicU32::new(0)),
+        )
     }
 
+    /// `input_rate` is the rate the queued samples were produced at (the APU
+    /// Sample Rate); `device_rate` is the rate the opened stream runs at.
     fn with_generation(
         rx: Receiver<QueuedChunk>,
+        input_rate: u32,
         device_rate: u32,
         input: InputMode,
         generation: Arc<AtomicU32>,
     ) -> Self {
-        let step = (device_rate != AUDIO_SAMPLE_RATE as u32)
-            .then(|| AUDIO_SAMPLE_RATE as f64 / device_rate as f64);
+        let input_rate = input_rate.max(1);
+        let device_rate = device_rate.max(1);
+        let step = (device_rate != input_rate).then(|| input_rate as f64 / device_rate as f64);
         let seen_generation = generation.load(Ordering::Relaxed);
         Self {
             rx,
@@ -707,6 +762,9 @@ mod tests {
     use super::*;
     use cpal::SupportedBufferSize;
 
+    /// The rates a caller may ask for: the APU Sample Rate choices.
+    const RATES: [u32; 6] = [11_025, 22_050, 32_000, 44_100, 48_000, 96_000];
+
     fn queued(generation: u32, samples: &[f32]) -> QueuedChunk {
         QueuedChunk {
             generation,
@@ -714,16 +772,27 @@ mod tests {
         }
     }
 
+    /// The default input rate: what the core APU produces.
+    const RATE: u32 = crate::AUDIO_SAMPLE_RATE as u32;
+
     fn feeder_with(samples: &[f32], device_rate: u32) -> SampleFeeder {
+        feeder_at(samples, RATE, device_rate)
+    }
+
+    fn feeder_at(samples: &[f32], input_rate: u32, device_rate: u32) -> SampleFeeder {
         let (tx, rx) = mpsc::sync_channel(4);
         tx.send(queued(0, samples)).unwrap();
-        SampleFeeder::new(rx, device_rate)
+        SampleFeeder::new(rx, input_rate, device_rate)
     }
 
     fn stereo_feeder_with(samples: &[f32], device_rate: u32) -> SampleFeeder {
+        stereo_feeder_at(samples, RATE, device_rate)
+    }
+
+    fn stereo_feeder_at(samples: &[f32], input_rate: u32, device_rate: u32) -> SampleFeeder {
         let (tx, rx) = mpsc::sync_channel(4);
         tx.send(queued(0, samples)).unwrap();
-        SampleFeeder::stereo(rx, device_rate)
+        SampleFeeder::stereo(rx, input_rate, device_rate)
     }
 
     fn range(channels: u16, format: SampleFormat) -> SupportedStreamConfigRange {
@@ -738,9 +807,11 @@ mod tests {
 
     #[test]
     fn identity_rate_passes_samples_through() {
-        let mut feeder = feeder_with(&[0.25, -0.5], AUDIO_SAMPLE_RATE as u32);
-        assert_eq!(feeder.next_sample(), 0.25);
-        assert_eq!(feeder.next_sample(), -0.5);
+        for rate in RATES {
+            let mut feeder = feeder_at(&[0.25, -0.5], rate, rate);
+            assert_eq!(feeder.next_sample(), 0.25, "rate {rate}");
+            assert_eq!(feeder.next_sample(), -0.5, "rate {rate}");
+        }
     }
 
     #[test]
@@ -749,12 +820,8 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(4);
         tx.send(queued(0, &[1.0, 2.0])).unwrap();
         tx.send(queued(0, &[3.0, 4.0])).unwrap();
-        let mut feeder = SampleFeeder::with_generation(
-            rx,
-            AUDIO_SAMPLE_RATE as u32,
-            InputMode::Mono,
-            generation.clone(),
-        );
+        let mut feeder =
+            SampleFeeder::with_generation(rx, RATE, RATE, InputMode::Mono, generation.clone());
         assert_eq!(feeder.next_sample(), 1.0);
 
         generation.fetch_add(1, Ordering::Relaxed);
@@ -771,58 +838,77 @@ mod tests {
 
     #[test]
     fn discard_clears_the_resampler_lookahead() {
-        let generation = Arc::new(AtomicU32::new(0));
-        let (tx, rx) = mpsc::sync_channel(4);
-        tx.send(queued(0, &[0.0, 1.0, 2.0])).unwrap();
-        let mut feeder =
-            SampleFeeder::with_generation(rx, 88_200, InputMode::Mono, generation.clone());
-        assert_eq!(feeder.next_sample(), 0.0, "interpolated with the lookahead");
+        for rate in RATES {
+            let generation = Arc::new(AtomicU32::new(0));
+            let (tx, rx) = mpsc::sync_channel(4);
+            tx.send(queued(0, &[0.0, 1.0, 2.0])).unwrap();
+            let mut feeder = SampleFeeder::with_generation(
+                rx,
+                rate,
+                rate * 2,
+                InputMode::Mono,
+                generation.clone(),
+            );
+            assert_eq!(
+                feeder.next_sample(),
+                0.0,
+                "interpolated with the lookahead at {rate}"
+            );
 
-        generation.fetch_add(1, Ordering::Relaxed);
+            generation.fetch_add(1, Ordering::Relaxed);
 
-        assert_eq!(
-            feeder.next_sample(),
-            0.0,
-            "the stale lookahead frame must not interpolate into the next output"
-        );
+            assert_eq!(
+                feeder.next_sample(),
+                0.0,
+                "the stale lookahead frame must not interpolate into the next output at {rate}"
+            );
+        }
     }
 
     #[test]
     fn underrun_is_silence() {
-        let (_tx, rx) = mpsc::sync_channel(1);
-        let mut feeder = SampleFeeder::new(rx, AUDIO_SAMPLE_RATE as u32);
-        assert_eq!(feeder.next_sample(), 0.0);
+        for rate in RATES {
+            let (_tx, rx) = mpsc::sync_channel(1);
+            let mut feeder = SampleFeeder::new(rx, rate, rate);
+            assert_eq!(feeder.next_sample(), 0.0, "rate {rate}");
+        }
     }
 
     #[test]
     fn resamples_linearly_when_the_device_rate_differs() {
-        // 88.2 kHz output means half an input sample per output sample.
-        let mut feeder = feeder_with(&[0.0, 1.0, 2.0], 88_200);
-        let out: Vec<f32> = (0..5).map(|_| feeder.next_sample()).collect();
-        assert_eq!(out, vec![0.0, 0.5, 1.0, 1.5, 2.0]);
+        // Twice the input rate means half an input sample per output sample.
+        for rate in RATES {
+            let mut feeder = feeder_at(&[0.0, 1.0, 2.0], rate, rate * 2);
+            let out: Vec<f32> = (0..5).map(|_| feeder.next_sample()).collect();
+            assert_eq!(out, vec![0.0, 0.5, 1.0, 1.5, 2.0], "rate {rate}");
+        }
     }
 
     #[test]
     fn downsamples_by_skipping_consumed_lookahead() {
-        // 22.05 kHz output means two input samples per output sample.
-        let mut feeder = feeder_with(&[0.0, 1.0, 2.0, 3.0], 22_050);
-        let out: Vec<f32> = (0..2).map(|_| feeder.next_sample()).collect();
-        assert_eq!(out, vec![0.0, 2.0]);
+        // Half the input rate means two input samples per output sample.
+        for rate in RATES.into_iter().filter(|rate| rate % 2 == 0) {
+            let mut feeder = feeder_at(&[0.0, 1.0, 2.0, 3.0], rate, rate / 2);
+            let out: Vec<f32> = (0..2).map(|_| feeder.next_sample()).collect();
+            assert_eq!(out, vec![0.0, 2.0], "rate {rate}");
+        }
     }
 
     #[test]
     fn stereo_frames_keep_their_pair_aligned_through_resampling() {
-        // 88.2 kHz output: half an input frame per output frame. Both sides
-        // interpolate at the same position, so the difference inside each
-        // pair stays constant (here 1.0) at every step.
-        let mut feeder = stereo_feeder_with(&[0.0, 1.0, 2.0, 3.0], 88_200);
-        let out: Vec<[f32; 2]> = (0..3).map(|_| feeder.next_frame()).collect();
-        assert_eq!(out, [[0.0, 1.0], [1.0, 2.0], [2.0, 3.0]]);
+        // Twice the input rate: half an input frame per output frame. Both
+        // sides interpolate at the same position, so the difference inside
+        // each pair stays constant (here 1.0) at every step.
+        for rate in RATES {
+            let mut feeder = stereo_feeder_at(&[0.0, 1.0, 2.0, 3.0], rate, rate * 2);
+            let out: Vec<[f32; 2]> = (0..3).map(|_| feeder.next_frame()).collect();
+            assert_eq!(out, [[0.0, 1.0], [1.0, 2.0], [2.0, 3.0]], "rate {rate}");
+        }
     }
 
     #[test]
     fn a_one_channel_device_folds_a_stereo_pair_to_its_average() {
-        let mut feeder = stereo_feeder_with(&[0.5, -0.25], AUDIO_SAMPLE_RATE as u32);
+        let mut feeder = stereo_feeder_with(&[0.5, -0.25], RATE);
         let mut state = playback_state(1.0);
         let mut out = [0.0f32; 1];
         fill_output(&mut out, 1, &mut feeder, &mut state);
@@ -831,7 +917,7 @@ mod tests {
 
     #[test]
     fn a_stereo_device_gets_the_pair_on_its_first_two_channels() {
-        let mut feeder = stereo_feeder_with(&[0.25, -0.5, 0.75, -0.25], AUDIO_SAMPLE_RATE as u32);
+        let mut feeder = stereo_feeder_with(&[0.25, -0.5, 0.75, -0.25], RATE);
         let mut state = playback_state(1.0);
         let mut out = [0.0f32; 12];
         fill_output(&mut out, 6, &mut feeder, &mut state);
@@ -848,7 +934,7 @@ mod tests {
         // With full width a mono feeder would spread these samples; the
         // already-placed pair must pass through untouched (both in range).
         let input = [0.5, 0.25, -0.5, -0.25, 0.5, 0.25];
-        let mut feeder = stereo_feeder_with(&input, AUDIO_SAMPLE_RATE as u32);
+        let mut feeder = stereo_feeder_with(&input, RATE);
         let mut state = playback_state(1.0);
         let mut out = vec![0.0f32; input.len()];
         fill_output(&mut out, 2, &mut feeder, &mut state);
@@ -857,7 +943,7 @@ mod tests {
 
     #[test]
     fn muted_stereo_output_is_silence_but_still_drains_the_queue() {
-        let mut feeder = stereo_feeder_with(&[1.0, 2.0], AUDIO_SAMPLE_RATE as u32);
+        let mut feeder = stereo_feeder_with(&[1.0, 2.0], RATE);
         let mut state = playback_state(0.0);
         state.muted = true;
         let mut out = [0.0f32; 2];
@@ -871,7 +957,7 @@ mod tests {
     }
 
     fn widener() -> StereoWidener {
-        StereoWidener::new(AUDIO_SAMPLE_RATE as u32)
+        StereoWidener::new(RATE)
     }
 
     fn playback_state(width: f32) -> PlaybackState {
@@ -883,7 +969,7 @@ mod tests {
     }
 
     fn render(samples: &[f32], channels: usize, width: f32) -> Vec<f32> {
-        let mut feeder = feeder_with(samples, AUDIO_SAMPLE_RATE as u32);
+        let mut feeder = feeder_with(samples, RATE);
         let mut state = playback_state(width);
         let mut out = vec![0.0f32; samples.len() * channels];
         fill_output(&mut out, channels, &mut feeder, &mut state);
@@ -895,7 +981,7 @@ mod tests {
         // The acceptance criterion is narrowed to in-range input on a
         // two-channel device: the clamp and the explicit channel mapping own
         // the out-of-range and multi-channel cases (see the tests below).
-        let mut feeder = feeder_with(&[0.25, -0.5], AUDIO_SAMPLE_RATE as u32);
+        let mut feeder = feeder_with(&[0.25, -0.5], RATE);
         let mut state = playback_state(0.0);
         let mut out = [0.0f32; 4];
         fill_output(&mut out, 2, &mut feeder, &mut state);
@@ -945,7 +1031,7 @@ mod tests {
 
     #[test]
     fn each_channel_is_clamped_to_the_unit_range() {
-        let mut feeder = feeder_with(&[2.0, -2.0], AUDIO_SAMPLE_RATE as u32);
+        let mut feeder = feeder_with(&[2.0, -2.0], RATE);
         let mut state = playback_state(0.0);
         let mut out = [0.0f32; 4];
         fill_output(&mut out, 2, &mut feeder, &mut state);
@@ -954,7 +1040,7 @@ mod tests {
 
     #[test]
     fn a_mono_device_bypasses_the_widener() {
-        let mut feeder = feeder_with(&[0.5, -0.25], AUDIO_SAMPLE_RATE as u32);
+        let mut feeder = feeder_with(&[0.5, -0.25], RATE);
         let mut state = playback_state(1.0);
         let mut out = [0.0f32; 2];
         fill_output(&mut out, 1, &mut feeder, &mut state);
@@ -966,7 +1052,7 @@ mod tests {
         // At width 0 the old sink copied the mono sample into every channel;
         // the explicit channel-mapping rule wins: only the first pair carries
         // audio and the remaining channels stay silent.
-        let mut feeder = feeder_with(&[0.5, -0.5], AUDIO_SAMPLE_RATE as u32);
+        let mut feeder = feeder_with(&[0.5, -0.5], RATE);
         let mut state = playback_state(0.0);
         let mut out = [0.0f32; 8];
         fill_output(&mut out, 4, &mut feeder, &mut state);
@@ -975,7 +1061,7 @@ mod tests {
 
     #[test]
     fn muted_output_is_silence_but_still_drains_the_queue() {
-        let mut feeder = feeder_with(&[1.0, 2.0], AUDIO_SAMPLE_RATE as u32);
+        let mut feeder = feeder_with(&[1.0, 2.0], RATE);
         let mut state = playback_state(0.0);
         state.muted = true;
         let mut out = [0.0f32; 2];
@@ -997,7 +1083,7 @@ mod tests {
         // One impulse followed by silence.
         let mut samples = vec![0.0; 3 * delay];
         samples[0] = 1.0;
-        let mut feeder = feeder_with(&samples, AUDIO_SAMPLE_RATE as u32);
+        let mut feeder = feeder_with(&samples, RATE);
         let mut state = playback_state(1.0);
 
         // Just short of the echo: it is still at the head of the delay line.
@@ -1040,41 +1126,86 @@ mod tests {
     #[test]
     fn the_delay_follows_the_device_sample_rate() {
         // The comb delay is 4 ms measured at the device rate, after
-        // resampling: 176 samples at 44.1 kHz and 192 at 48 kHz.
+        // resampling: 176 samples at 44.1 kHz, 192 at 48 kHz, and so on.
         let echo_at = |rate: u32| {
             let mut widener = StereoWidener::new(rate);
-            (0..400)
+            (0..1000)
                 .find(|&n| widener.next_side(if n == 0 { 1.0 } else { 0.0 }) != 0.0)
                 .expect("the delayed impulse returns")
         };
         assert_eq!(echo_at(44_100), 176);
         assert_eq!(echo_at(48_000), 192);
+        for rate in RATES {
+            let expected = ((WIDENER_DELAY_MS / 1000.0) * rate as f32).round().max(1.0) as usize;
+            assert_eq!(echo_at(rate), expected, "rate {rate}");
+        }
     }
 
     #[test]
-    fn prefers_f32_over_channel_count_at_44100() {
+    fn a_constant_signal_survives_every_rate_pair() {
+        // Linear interpolation of a constant is exact at any ratio, so this
+        // pins the resampling position math across every input/device pair.
+        for input_rate in RATES {
+            for device_rate in RATES {
+                let mut feeder = feeder_at(&[1.0; 1024], input_rate, device_rate);
+                for n in 0..64 {
+                    assert!(
+                        (feeder.next_sample() - 1.0).abs() < 1e-6,
+                        "{input_rate} -> {device_rate} at output {n}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_queue_holds_about_half_a_second_at_the_opened_device_rate() {
+        // Worked values: half a second in 1024-sample chunks, rounded down.
+        assert_eq!(queue_chunks(11_025), 5);
+        assert_eq!(queue_chunks(44_100), 21);
+        assert_eq!(queue_chunks(48_000), 23);
+        assert_eq!(queue_chunks(96_000), 46);
+        for rate in RATES {
+            let held = queue_chunks(rate) * AUDIO_CHUNK_SAMPLES;
+            assert!(
+                held <= rate as usize / 2,
+                "rate {rate} must not hold more than half a second"
+            );
+            assert!(
+                rate as usize / 2 - held < AUDIO_CHUNK_SAMPLES,
+                "rate {rate} holds about half a second"
+            );
+        }
+    }
+
+    #[test]
+    fn prefers_f32_over_channel_count_at_every_rate() {
         let ranges = [
             range(2, SampleFormat::I16),
             range(2, SampleFormat::F32),
             range(1, SampleFormat::I16),
         ];
-        let chosen =
-            preferred_44100(&ranges, ChannelRequest::MonoPreferred).expect("44100 is supported");
-        assert_eq!(chosen.sample_format(), SampleFormat::F32);
-        assert_eq!(chosen.channels(), 2);
-        assert_eq!(chosen.sample_rate(), AUDIO_SAMPLE_RATE as u32);
+        for rate in RATES {
+            let chosen = preferred_config(&ranges, ChannelRequest::MonoPreferred, rate)
+                .unwrap_or_else(|| panic!("{rate} is supported"));
+            assert_eq!(chosen.sample_format(), SampleFormat::F32, "rate {rate}");
+            assert_eq!(chosen.channels(), 2, "rate {rate}");
+            assert_eq!(chosen.sample_rate(), rate);
+        }
     }
 
     #[test]
     fn prefers_mono_among_equal_formats() {
         let ranges = [range(2, SampleFormat::F32), range(1, SampleFormat::F32)];
-        let chosen =
-            preferred_44100(&ranges, ChannelRequest::MonoPreferred).expect("44100 is supported");
-        assert_eq!(chosen.channels(), 1);
+        for rate in RATES {
+            let chosen = preferred_config(&ranges, ChannelRequest::MonoPreferred, rate)
+                .unwrap_or_else(|| panic!("{rate} is supported"));
+            assert_eq!(chosen.channels(), 1, "rate {rate}");
+        }
     }
 
     #[test]
-    fn falls_back_when_no_range_covers_44100() {
+    fn falls_back_when_no_range_covers_the_preferred_rate() {
         let range = SupportedStreamConfigRange::new(
             2,
             48_000,
@@ -1083,8 +1214,12 @@ mod tests {
             SampleFormat::F32,
         );
         assert_eq!(
-            preferred_44100(&[range], ChannelRequest::MonoPreferred),
+            preferred_config(&[range], ChannelRequest::MonoPreferred, 44_100),
             None
+        );
+        assert!(
+            preferred_config(&[range], ChannelRequest::MonoPreferred, 48_000).is_some(),
+            "the same range still covers the rate it declares"
         );
     }
 
@@ -1095,58 +1230,78 @@ mod tests {
             range(6, SampleFormat::F32),
             range(2, SampleFormat::F32),
         ];
-        let chosen =
-            preferred_44100(&ranges, ChannelRequest::Stereo).expect("44100 stereo is supported");
-        assert_eq!(chosen.channels(), 2);
-        assert_eq!(chosen.sample_rate(), AUDIO_SAMPLE_RATE as u32);
+        for rate in RATES {
+            let chosen = preferred_config(&ranges, ChannelRequest::Stereo, rate)
+                .unwrap_or_else(|| panic!("{rate} stereo is supported"));
+            assert_eq!(chosen.channels(), 2, "rate {rate}");
+            assert_eq!(chosen.sample_rate(), rate);
+        }
     }
 
     #[test]
     fn a_stereo_request_finds_no_config_among_mono_ranges() {
         let ranges = [range(1, SampleFormat::F32), range(1, SampleFormat::I16)];
-        assert_eq!(preferred_44100(&ranges, ChannelRequest::Stereo), None);
+        for rate in RATES {
+            assert_eq!(
+                preferred_config(&ranges, ChannelRequest::Stereo, rate),
+                None
+            );
+        }
     }
 
     #[test]
     fn a_stereo_mix_request_prefers_two_channels_over_a_one_channel_fold_down() {
         let ranges = [range(1, SampleFormat::F32), range(2, SampleFormat::I16)];
-        let chosen =
-            preferred_44100(&ranges, ChannelRequest::StereoMix).expect("44100 is supported");
-        assert_eq!(
-            chosen.channels(),
-            2,
-            "the real stereo pair wins over the mono fold-down, even at a worse format"
-        );
+        for rate in RATES {
+            let chosen = preferred_config(&ranges, ChannelRequest::StereoMix, rate)
+                .unwrap_or_else(|| panic!("{rate} is supported"));
+            assert_eq!(
+                chosen.channels(),
+                2,
+                "the real stereo pair wins over the mono fold-down at {rate}, even at a worse format"
+            );
+        }
     }
 
     #[test]
     fn a_stereo_mix_request_accepts_a_one_channel_device() {
         let ranges = [range(1, SampleFormat::F32)];
-        let chosen =
-            preferred_44100(&ranges, ChannelRequest::StereoMix).expect("one channel can fold down");
-        assert_eq!(chosen.channels(), 1);
+        for rate in RATES {
+            let chosen = preferred_config(&ranges, ChannelRequest::StereoMix, rate)
+                .unwrap_or_else(|| panic!("one channel can fold down at {rate}"));
+            assert_eq!(chosen.channels(), 1);
+        }
     }
 
     #[test]
     fn a_stereo_mix_request_rejects_more_than_two_channels() {
         let ranges = [range(6, SampleFormat::F32)];
-        assert_eq!(preferred_44100(&ranges, ChannelRequest::StereoMix), None);
+        for rate in RATES {
+            assert_eq!(
+                preferred_config(&ranges, ChannelRequest::StereoMix, rate),
+                None
+            );
+        }
     }
 
     #[test]
     fn a_stereo_request_still_prefers_f32_among_two_channel_ranges() {
         let ranges = [range(2, SampleFormat::I16), range(2, SampleFormat::F32)];
-        let chosen =
-            preferred_44100(&ranges, ChannelRequest::Stereo).expect("44100 stereo is supported");
-        assert_eq!(chosen.sample_format(), SampleFormat::F32);
+        for rate in RATES {
+            let chosen = preferred_config(&ranges, ChannelRequest::Stereo, rate)
+                .unwrap_or_else(|| panic!("{rate} stereo is supported"));
+            assert_eq!(chosen.sample_format(), SampleFormat::F32);
+        }
     }
 
     #[test]
     fn skips_sample_formats_the_stream_cannot_build() {
         let range = range(1, SampleFormat::I24);
-        assert_eq!(
-            preferred_44100(&[range], ChannelRequest::MonoPreferred),
-            None
-        );
+        for rate in RATES {
+            assert_eq!(
+                preferred_config(&[range], ChannelRequest::MonoPreferred, rate),
+                None
+            );
+        }
     }
 }
