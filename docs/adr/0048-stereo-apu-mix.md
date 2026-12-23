@@ -1,5 +1,8 @@
 # Stereo APU Mix
 
+> Amended: the stereo controls moved from the APU Monitor window to the
+> Config > Audio... window. The mix contract itself is unchanged.
+
 ## Context
 
 The NES APU mixes every channel into one mono stream, and every front end,
@@ -69,8 +72,8 @@ ends that have no stereo UI.
 
 - **GUI ownership.** `[audio.stereo_mix] enabled` defaults to `false` and is
   read independently from `[audio]` and `[audio.stereo_widener]`, so a
-  malformed section falls back alone. The APU Monitor's Stereo section holds
-  the checkbox. While the mix is on, the Stereo Widener checkbox and slider are
+  malformed section falls back alone. The Config > Audio... window holds the
+  checkbox. While the mix is on, the Stereo Widener checkbox and slider are
   disabled, and enabling the mix turns the widener off first. The mixed graph
   stays the mono mix and the per-channel trace is unchanged.
 

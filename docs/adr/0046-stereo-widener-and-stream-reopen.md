@@ -4,6 +4,9 @@
 > with the widener (enabling either turns the other off), and its live sink
 > path reuses the reopen lifecycle below while bypassing the widener. The
 > widener contract itself is unchanged.
+>
+> Amended: the playback controls moved from the APU Monitor window to the
+> Config > Audio... window.
 
 ## Context
 
@@ -43,10 +46,10 @@ stream without losing audio on a failed attempt.
   `[audio]` for gain and `[audio.stereo_widener]` for the widener. A malformed
   widener therefore falls back alone instead of resetting gain. Writes merge
   leaf by leaf, so comments, other sections and unknown keys survive.
-- The checkbox and width slider sit beside Output Gain in the APU Monitor
-  window; the slider is disabled while the checkbox is off. Both apply live,
-  and persist when the interaction ends, matching Output Gain. There is no
-  hotkey.
+- The checkbox and width slider sit beside Output Gain in the Config >
+  Audio... window; the slider is disabled while the checkbox is off. Both
+  apply live, and persist when the interaction ends, matching Output Gain.
+  There is no hotkey.
 - The device request is explicit: `ChannelRequest::MonoPreferred` keeps the
   existing fewest-channels choice, while `ChannelRequest::Stereo` accepts only
   two-channel ranges. A stereo open prefers two channels at 44.1 kHz, falls
