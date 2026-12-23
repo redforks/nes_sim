@@ -29,17 +29,26 @@ pub(crate) enum VideoFilter {
     /// Super Eagle: edge-directed 2x pixel-art smoothing with diagonal
     /// interpolation.
     SuperEagle,
+    /// HQ2x: pattern-classified 2x pixel-art smoothing.
+    Hq2x,
+    /// xBR: edge-directed 2x pixel-art smoothing with corner detection.
+    Xbr,
+    /// 2xSaI: edge-directed 2x pixel-art smoothing with blended edges.
+    TwoXSai,
 }
 
 impl VideoFilter {
     /// Every filter, in menu order: Off first.
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Off,
         Self::Scanlines,
         Self::CrtLite,
         Self::CrtArcade,
         Self::LcdGrid,
         Self::Scale2x,
+        Self::Hq2x,
+        Self::Xbr,
+        Self::TwoXSai,
         Self::SuperEagle,
     ];
 
@@ -53,6 +62,9 @@ impl VideoFilter {
             Self::LcdGrid => "lcd-grid",
             Self::Scale2x => "scale2x",
             Self::SuperEagle => "super-eagle",
+            Self::Hq2x => "hq2x",
+            Self::Xbr => "xbr",
+            Self::TwoXSai => "2xsai",
         }
     }
 
@@ -66,6 +78,9 @@ impl VideoFilter {
             Self::LcdGrid => "menu.config.video_filter.lcd-grid",
             Self::Scale2x => "menu.config.video_filter.scale2x",
             Self::SuperEagle => "menu.config.video_filter.super-eagle",
+            Self::Hq2x => "menu.config.video_filter.hq2x",
+            Self::Xbr => "menu.config.video_filter.xbr",
+            Self::TwoXSai => "menu.config.video_filter.2xsai",
         }
     }
 
@@ -80,6 +95,9 @@ impl VideoFilter {
             "lcd-grid" => Self::LcdGrid,
             "scale2x" => Self::Scale2x,
             "super-eagle" => Self::SuperEagle,
+            "hq2x" => Self::Hq2x,
+            "xbr" => Self::Xbr,
+            "2xsai" => Self::TwoXSai,
             other => {
                 log::debug!("unknown [video] filter {other:?}; using off");
                 Self::Off
