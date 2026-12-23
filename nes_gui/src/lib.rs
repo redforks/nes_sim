@@ -1768,6 +1768,18 @@ impl NesGuiApp {
         self.audio.set_rewind_muted(true);
     }
 
+    /// Clear the Turbo latches of pads that left while Rewind Mode was
+    /// active: their releases may never arrive, so a preserved latch would
+    /// strand on.
+    fn clear_lost_pad_turbo(&mut self, edges: Vec<TurboEdge>) {
+        for edge in edges {
+            if let TurboEdge::Cancel(port) = edge {
+                let releases = self.turbo.clear_port(port);
+                self.load.forward_pad_edges(releases);
+            }
+        }
+    }
+
     /// Leave Rewind Mode after a commit or cancel: unmute, drop the abandoned
     /// future's queued audio, re-arm pacing so the pause is not replayed as a
     /// catch-up burst, and make the physical pad and keyboard authoritative
@@ -3090,12 +3102,7 @@ impl App for NesGuiApp {
                 // Paused: keep polling the pad for the next command and
                 // forward nothing to the machine this pass. A pad that leaves
                 // still clears its Turbo latches: its releases may never come.
-                for edge in turbo_edges {
-                    if let TurboEdge::Cancel(port) = edge {
-                        let releases = self.turbo.clear_port(port);
-                        self.load.forward_pad_edges(releases);
-                    }
-                }
+                self.clear_lost_pad_turbo(turbo_edges);
                 ui.ctx().request_repaint();
             } else {
                 let key_input =

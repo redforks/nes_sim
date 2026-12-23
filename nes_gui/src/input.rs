@@ -1289,8 +1289,8 @@ impl TurboState {
     /// exit, and the resolved state restarts so the resumed machine receives
     /// its press edges again. Latches keep their phase.
     pub(crate) fn pause_for_rewind(&mut self) {
-        self.normal = [[0; 2]; PadPort::ALL.len()];
-        self.resolved = [[false; 2]; PadPort::ALL.len()];
+        self.normal = [[0; TURBO_BUTTONS.len()]; PadPort::ALL.len()];
+        self.resolved = [[false; TURBO_BUTTONS.len()]; PadPort::ALL.len()];
     }
 
     /// Whether any latch is active.
@@ -2798,6 +2798,21 @@ name = "Pad A"
             turbo.step_frame(),
             vec![PadEdge::Release(PadPort::A, Button::A)],
             "one physical hold counts once after the rewind"
+        );
+    }
+
+    #[test]
+    fn clearing_after_a_rewind_pause_still_drops_the_latches() {
+        let mut turbo = TurboState::default();
+        turbo.toggle(PadPort::A, Button::A);
+        turbo.step_frame();
+        turbo.pause_for_rewind();
+
+        turbo.clear_all();
+
+        assert!(
+            !turbo.any_active(),
+            "a config pause still clears a preserved Turbo latch"
         );
     }
 

@@ -493,7 +493,7 @@ The one global `nes_gui` UI text size and optional system font family, persisted
 _Avoid_: font scale, zoom (that would imply scaling the image too)
 
 **Turbo**:
-A latched autofire toggle for NES A or B on one **Pad Port**: a fresh press of that port's Turbo A/B binding latches it, and the latch alternates the button on and off; pressing it again, or the corresponding normal A/B input, clears it. The **Input Mapping** persists the bindings (gamepad defaults are the left and right triggers, keyboard unbound) and resolves the combined state per emulated frame. See ADR 0037 for the rate, phase and lifecycle. A **Rewind Mode** session preserves the latches; a config window, pad loss, focus loss, halt or ROM load still clears them.
+A latched autofire toggle for NES A or B on one **Pad Port**: a fresh press of that port's Turbo A/B binding latches it, and the latch alternates the button on and off; pressing it again, or the corresponding normal A/B input, clears it. The **Input Mapping** persists the bindings (gamepad defaults are the left and right triggers, keyboard unbound) and resolves the combined state per emulated frame. See ADR 0037 for the rate, phase and lifecycle. A **Rewind Mode** session preserves the latches; a config window, pad loss, focus loss, halt or ROM load still clear them.
 _Avoid_: autofire (acceptable in prose, not in code), rapid fire, hold-to-repeat (a turbo latch toggles, it does not require holding)
 
 **Pacing**:
