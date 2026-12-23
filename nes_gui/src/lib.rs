@@ -356,6 +356,9 @@ struct FrameGpu {
     lcd_grid: wgpu::RenderPipeline,
     scale2x: wgpu::RenderPipeline,
     super_eagle: wgpu::RenderPipeline,
+    hq2x: wgpu::RenderPipeline,
+    xbr: wgpu::RenderPipeline,
+    two_x_sai: wgpu::RenderPipeline,
 }
 
 impl FrameGpu {
@@ -525,6 +528,42 @@ impl FrameGpu {
                 "fs_super_eagle"
             },
         );
+        let hq2x = Self::pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            "nes frame HQ2x pipeline",
+            if is_srgb(target_format) {
+                "fs_hq2x_srgb"
+            } else {
+                "fs_hq2x"
+            },
+        );
+        let xbr = Self::pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            "nes frame xBR pipeline",
+            if is_srgb(target_format) {
+                "fs_xbr_srgb"
+            } else {
+                "fs_xbr"
+            },
+        );
+        let two_x_sai = Self::pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            "nes frame 2xSaI pipeline",
+            if is_srgb(target_format) {
+                "fs_2xsai_srgb"
+            } else {
+                "fs_2xsai"
+            },
+        );
         if let Some(error) = pollster::block_on(error_scope.pop()) {
             log::warn!("Video Filter pipeline unavailable ({error}); using the plain frame");
             return None;
@@ -539,6 +578,9 @@ impl FrameGpu {
             lcd_grid,
             scale2x,
             super_eagle,
+            hq2x,
+            xbr,
+            two_x_sai,
         })
     }
 
@@ -552,6 +594,9 @@ impl FrameGpu {
             VideoFilter::LcdGrid => &self.lcd_grid,
             VideoFilter::Scale2x => &self.scale2x,
             VideoFilter::SuperEagle => &self.super_eagle,
+            VideoFilter::Hq2x => &self.hq2x,
+            VideoFilter::Xbr => &self.xbr,
+            VideoFilter::TwoXSai => &self.two_x_sai,
         }
     }
 
@@ -6444,6 +6489,12 @@ mod tests {
             "fs_scale2x_srgb",
             "fs_super_eagle",
             "fs_super_eagle_srgb",
+            "fs_hq2x",
+            "fs_hq2x_srgb",
+            "fs_xbr",
+            "fs_xbr_srgb",
+            "fs_2xsai",
+            "fs_2xsai_srgb",
         ] {
             assert!(
                 entries.contains(&required),
@@ -6494,6 +6545,9 @@ mod tests {
             VideoFilter::LcdGrid,
             VideoFilter::Scale2x,
             VideoFilter::SuperEagle,
+            VideoFilter::Hq2x,
+            VideoFilter::Xbr,
+            VideoFilter::TwoXSai,
         ] {
             let target = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("video filter golden target"),
@@ -6648,6 +6702,9 @@ mod tests {
             VideoFilter::LcdGrid,
             VideoFilter::Scale2x,
             VideoFilter::SuperEagle,
+            VideoFilter::Hq2x,
+            VideoFilter::Xbr,
+            VideoFilter::TwoXSai,
         ] {
             let mut warmup =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
