@@ -259,6 +259,26 @@ mod tests {
     }
 
     #[test]
+    fn catalog_order_is_the_menu_order() {
+        let ids: Vec<&str> = VideoFilter::ALL.iter().map(|filter| filter.id()).collect();
+        assert_eq!(
+            ids,
+            [
+                "off",
+                "scanlines",
+                "crt-lite",
+                "crt-arcade",
+                "lcd-grid",
+                "scale2x",
+                "hq2x",
+                "xbr",
+                "2xsai",
+                "super-eagle",
+            ]
+        );
+    }
+
+    #[test]
     fn every_filter_id_is_unique_and_parses_back() {
         for (index, filter) in VideoFilter::ALL.iter().enumerate() {
             assert_eq!(VideoFilter::from_id(filter.id()), *filter);

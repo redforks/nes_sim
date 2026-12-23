@@ -1,6 +1,6 @@
 // Frame presentation into the callback's viewport: a passthrough blit, plus
 // the Video Filter catalog (scanlines, CRT-lite, CRT-arcade, LCD grid and the
-// pixel-art upscalers, starting with Scale2x).
+// five pixel-art upscalers: Scale2x, HQ2x, xBR, 2xSaI and Super Eagle).
 //
 // The frame texture holds gamma-encoded bytes (egui textures and the NES RGBA
 // frame are both `Rgba8Unorm`), so the non-sRGB path copies them verbatim and
@@ -60,6 +60,8 @@ fn nes_px_size(uv: vec2<f32>) -> vec2<f32> {
     return max(vec2<f32>(1.0) / fwidth(uv * FRAME_PX), vec2<f32>(0.0001));
 }
 
+// ---- Shared 2x virtual grid for the pixel-art upscalers ----
+
 /// The canonical 2x virtual grid for one fragment, shared by every upscaler.
 ///
 /// An upscaler is evaluated as if the NES frame had been doubled to 512x480:
@@ -91,6 +93,8 @@ fn virtual_grid(uv: vec2<f32>) -> VirtualGrid {
 fn nes_texel(cell: vec2<f32>) -> vec3<f32> {
     return textureSample(frame_texture, frame_sampler, (cell + vec2<f32>(0.5)) / FRAME_PX).rgb;
 }
+
+// ---- Screen effects: scanlines, CRT and LCD ----
 
 /// The parabolic beam scanline for one NES row.
 fn scanline(pos: vec2<f32>) -> f32 {
@@ -217,6 +221,8 @@ fn fs_lcd_grid_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(srgb_to_linear(lcd_grid(in.uv, c.rgb)), c.a);
 }
 
+// ---- Pixel-art upscalers ----
+
 /// Scale2x/EPX on the 2x virtual grid: smooth diagonal edges while keeping
 /// the pixel-art shape. For each source pixel E with 4-neighbours
 /// B (up), D (left), F (right), H (down), when B != H and D != F, the four
@@ -261,6 +267,8 @@ fn fs_scale2x_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     let grid = virtual_grid(in.uv);
     return vec4<f32>(srgb_to_linear(mix(nearest.rgb, scale2x(grid), grid.fade)), nearest.a);
 }
+
+// ---- Super Eagle ----
 
 /// The RGB565 key of a colour: Super Eagle's decision tree compares pixels
 /// for equality the way the 16-bit C reference does, while the output keeps
@@ -404,6 +412,8 @@ fn super_eagle(grid: VirtualGrid) -> vec3<f32> {
     let bottom = select(p2b, p2a, grid.sub.x == 0.0);
     return select(bottom, top, grid.sub.y == 0.0);
 }
+
+// ---- 2xSaI ----
 
 // 2xSaI on the 2x virtual grid. The classic decision tree compares whole
 // packed pixels: the reference runs on RGB565, so two colours are "equal"
@@ -578,6 +588,8 @@ fn fs_2xsai_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     let grid = virtual_grid(in.uv);
     return vec4<f32>(srgb_to_linear(mix(nearest.rgb, twoxsai(grid), grid.fade)), nearest.a);
 }
+
+// ---- HQ2x ----
 
 /// HQ2x on the 2x virtual grid: classify the 3x3 neighbourhood, then pick one
 /// of twelve hqx interpolation codes per output quadrant. For each source
@@ -896,6 +908,8 @@ fn fs_hq2x_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     let grid = virtual_grid(in.uv);
     return vec4<f32>(srgb_to_linear(mix(nearest.rgb, hq2x(grid), grid.fade)), nearest.a);
 }
+
+// ---- xBR ----
 
 // xBR-lv3 on the 2x virtual grid.
 //
