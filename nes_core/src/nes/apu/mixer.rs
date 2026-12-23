@@ -168,7 +168,7 @@ impl StereoMixer {
 
 /// Full [`Mixer`] state for save-states (ticket #184): the resample
 /// accumulator plus the DC-blocking filter memory as raw `f32` bits.
-/// `sample_rate` is a fixed construction constant, never saved.
+/// `sample_rate` is construction configuration, never saved.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MixerState {
     pub(crate) sample_accumulator: u32,

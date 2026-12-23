@@ -59,7 +59,11 @@ pub struct Apu {
     noise: Noise,
     dmc: Dmc,
     mixer: Mixer,
-    /// Mixed output samples for the current frame (`f32` mono, 44.1 kHz).
+    /// The mixer's output rate, fixed for this machine's lifetime (a
+    /// construction parameter, kept so a hard reset rebuilds the mixer at
+    /// the same rate). Host configuration: never part of save states.
+    sample_rate: u32,
+    /// Mixed output samples for the current frame (`f32` mono).
     /// Filled by `tick`, cleared at each `process_frame` start, served
     /// zero-copy via `audio_samples` / `audio_bytes`.
     ///
@@ -126,7 +130,7 @@ impl Default for Apu {
 
 /// Full [`Apu`] execution state for save-states (ticket #184) in core
 /// types. The audio buffer is excluded (rewritten each frame); the mixer
-/// sample rate is a fixed construction constant, never saved.
+/// sample rate is host construction configuration, never saved.
 #[derive(Debug, Clone)]
 pub(crate) struct ApuState {
     pub(crate) pulse1: PulseState,
@@ -202,19 +206,30 @@ impl Apu {
 }
 
 impl Apu {
-    /// Fixed output sample rate (Hz). The core owns the audio buffer;
-    /// hosts resample if needed. A plain const: there is no setter and
-    /// the value never changes.
+    /// Default output sample rate (Hz), used by [`Self::new`]. The core
+    /// owns the audio buffer; hosts resample if needed. A machine may be
+    /// constructed at another rate with [`Self::with_sample_rate`]; this
+    /// const remains the default for every existing front end.
     pub const SAMPLE_RATE: u32 = 44_100;
 
     pub(crate) fn new() -> Self {
+        Self::with_sample_rate(Self::SAMPLE_RATE)
+    }
+
+    /// Build an APU whose mixer emits `sample_rate` samples per emulated
+    /// second. The rate is host configuration: it changes samples per
+    /// second only (never pitch, frame timing or CPU work) and is excluded
+    /// from save states, so a snapshot restores into a machine at any rate.
+    pub(crate) fn with_sample_rate(sample_rate: u32) -> Self {
+        assert!(sample_rate > 0, "APU sample rate must be nonzero");
         let mut apu = Self {
             pulse1: Pulse::new(false),
             pulse2: Pulse::new(true),
             triangle: Triangle::default(),
             noise: Noise::default(),
             dmc: Dmc::default(),
-            mixer: Mixer::new(Self::SAMPLE_RATE),
+            mixer: Mixer::new(sample_rate),
+            sample_rate,
             audio_buffer: Vec::new(),
             stereo_enabled: false,
             stereo_mixer: StereoMixer::default(),
@@ -230,6 +245,11 @@ impl Apu {
         apu.refresh_timer_min();
         apu.refresh_next_event();
         apu
+    }
+
+    /// The mixer output rate this APU was constructed with (Hz).
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
     }
 
     /// Soft reset (front-panel RESET button): channels fall silent while
@@ -271,7 +291,7 @@ impl Apu {
         self.triangle = Triangle::default();
         self.noise = Noise::default();
         self.dmc = Dmc::default();
-        self.mixer = Mixer::new(Self::SAMPLE_RATE);
+        self.mixer = Mixer::new(self.sample_rate);
         self.audio_buffer.clear();
         self.stereo_mixer.reset();
         self.audio_stereo_buffer.clear();

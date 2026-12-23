@@ -92,6 +92,20 @@ impl NesMcu {
         file: &INesFile,
         irq_override: Mmc3IrqOverride,
     ) -> Self {
+        Self::new_with_mmc3_irq_override_and_sample_rate(
+            file,
+            irq_override,
+            crate::nes::apu::Apu::SAMPLE_RATE,
+        )
+    }
+
+    /// [`Self::new_with_mmc3_irq_override`] with an explicit APU mixer
+    /// output rate (Hz). Host configuration: the rate is not saved.
+    pub(crate) fn new_with_mmc3_irq_override_and_sample_rate(
+        file: &INesFile,
+        irq_override: Mmc3IrqOverride,
+        sample_rate: u32,
+    ) -> Self {
         let cartridge = mapper::create_cartridge_with_mmc3_irq_override(file, irq_override);
         let tick_audio = cartridge.want_tick_audio();
         let mut ppu = Ppu::new();
@@ -102,7 +116,7 @@ impl NesMcu {
             ppu,
             cartridge,
             controller: Controller::new(),
-            apu: Apu::new(),
+            apu: Apu::with_sample_rate(sample_rate),
             oam_dma_pending: None,
             open_bus: 0,
             deferred_apu_writes: ArrayDeque::new(),

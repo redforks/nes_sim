@@ -1309,7 +1309,8 @@ fn decode_dma(dto: &DmaSection) -> Result<DmaBusState, SaveError> {
 // APU section (ticket #193): all five channels, the frame counter, the
 // mixer (DC filter as f32 bits), the latched MMC5 expansion mix, and the
 // length-race clobber flags. The audio buffer is excluded (rewritten each
-// frame) and the mixer sample rate is a construction constant.
+// frame) and the mixer sample rate is construction configuration, so a
+// snapshot carries no rate and restores into a machine at any rate.
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PulseDto {
@@ -3024,6 +3025,46 @@ mod tests {
 
         let second = save_state_json(&loaded).unwrap();
         assert_eq!(first, second, "re-save must be byte-identical");
+    }
+
+    fn machine_for_rate(file: &INesFile, rate: u32) -> NesMachine<EmptyPlugin<NesMcu>> {
+        NesMachine::new_with_sample_rate(file, EmptyPlugin::new(), rate)
+    }
+
+    #[test]
+    fn snapshot_from_one_rate_loads_into_another_and_carries_no_rate() {
+        let file = nrom_file();
+        let mut source = machine_for_rate(&file, 96_000);
+        for _ in 0..2 {
+            source.process_frame();
+        }
+        let save = save_state_json(&source).unwrap();
+
+        let mut target = machine_for_rate(&file, 11_025);
+        load_state_json(&mut target, &save).unwrap();
+        assert_eq!(target.frame_no(), source.frame_no());
+        assert_eq!(target.clock_cycles(), source.clock_cycles());
+        assert_eq!(
+            save_state_json(&target).unwrap(),
+            save,
+            "the snapshot format must not record the APU sample rate"
+        );
+
+        // The restored machine runs at its own rate: one emulated second of
+        // tick-stepped capture is ~11025 samples (the restored mixer phase
+        // may add at most one extra crossing).
+        // One emulated second: three PPU dots per CPU cycle at 1_789_773 Hz.
+        const MASTER_CLOCK_HZ: u64 = 3 * 1_789_773;
+        let start_clock = target.clock_cycles();
+        let start_samples = target.audio_samples().len();
+        while target.clock_cycles() < start_clock + MASTER_CLOCK_HZ {
+            target.tick();
+        }
+        let samples = target.audio_samples().len() - start_samples;
+        assert!(
+            samples.abs_diff(11_025) <= 2,
+            "restored machine must emit at its own rate, got {samples}"
+        );
     }
 
     #[test]
