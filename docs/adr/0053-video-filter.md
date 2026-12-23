@@ -16,8 +16,9 @@ emulation or a save state.
   "post-process" alone, and "filter setting" for the saved text.
 
 - **One named filter at a time, never a chain.** The catalog is `off`,
-  `scanlines`, `crt-lite`, `crt-arcade` and `lcd-grid`, with stable kebab-case
-  IDs. New filters are new IDs.
+  `scanlines`, `crt-lite`, `crt-arcade`, `lcd-grid`, `scale2x`, `hq2x`,
+  `xbr`, `2xsai` and `super-eagle`, with stable kebab-case IDs. New filters
+  are new IDs.
 
 - **Schema: one flat string.** `[video] filter` in the shared
   `settings.toml`, beside `[video] zoom`, default `"off"`. No parameters:
@@ -73,6 +74,32 @@ emulation or a save state.
     with `grid = smoothstep(0, 0.22, edge)`, plus a three-column RGB tint
     `1 - 0.20 * vec3(k == 0, k == 1, k == 2)`; both fade with NES-pixel size.
 
+- **The pixel-art upscalers.** Five algorithms join the same catalog:
+  `scale2x` (Scale2x/EPX), `hq2x` (HQ2x), `xbr` (xBR), `2xsai` (2xSaI) and
+  `super-eagle` (Super Eagle). They are Video Filters like the CRT/LCD
+  effects, not a separate persisted concept. Each is **single-pass**: one
+  fragment shader at final display resolution over the existing 1x frame
+  texture, and the frame texture, nearest sampler, bind group and callback
+  stay unchanged - no intermediate 2x/4x render target and no second pass.
+  A selection is still one named filter, never a chain, so an upscaler
+  cannot be combined with a CRT mask in this effort.
+  - **Canonical 2x virtual grid.** With `pos = uv * vec2(256, 240)` and
+    `size = 1 / fwidth(pos)`, a fragment maps to `cell = floor(pos)`,
+    `sub = floor(pos * 2) - cell * 2` (each axis 0 or 1) and
+    `fade = clamp(min(size.x, size.y) - 1, 0, 1)`. The algorithm reads the
+    3x3 (or larger) source neighbourhood with nearest sampling; `sub` only
+    selects among the four 2x2 outputs, never a fractional position. Above
+    2x display scale the 2x result is magnified by the same nearest lookup.
+  - **Scale fade.** The upscaled colour is mixed with the plain nearest
+    sample by `fade`: at fixed 1x (`fade == 0`) the output is exactly the
+    nearest frame, and at two or more device pixels per NES pixel
+    (`fade == 1`) the full algorithm runs. Between them it fades, so the
+    transition is stable and there is no sudden shimmer.
+  - **sRGB twin entry points.** Every upscaler has a linear-target and an
+    sRGB-target entry point (`fs_scale2x` / `fs_scale2x_srgb`, and likewise
+    for the others), following the existing pattern: the algorithm runs in
+    gamma space and the sRGB path decodes only at the final write.
+
 - **Failure is visible, not fatal.** If the filter pipeline cannot be created,
   the app logs once and draws the plain frame; the Filter Selection is kept.
 
@@ -92,9 +119,18 @@ emulation or a save state.
   test pins the accepted look.
 - The frame is uploaded twice (egui texture for the fallback, owned texture
   for the callback): 245 KB per pass, negligible next to emulation.
-- The opt-in GPU test pins one 64x64 golden per filter and prints a 4K pass
-  timing; timings vary with adapter and clocks, so they are recorded, not
-  asserted.
+- The opt-in GPU test pins one 64x64 golden per filter (including `off`) and
+  prints a 4K pass timing; timings vary with adapter and clocks, so they are
+  recorded, not asserted.
+- **Measured 4K pass timings** (2026-12-23, `video_filter_4k_timing`: a
+  3840x2160 `Rgba8Unorm` target, one warm-up pass then five passes, debug
+  test profile, milliseconds per pass):
+  `off` 0.69, `scanlines` 0.75, `crt-lite` 1.45, `crt-arcade` 2.71,
+  `lcd-grid` 2.14, `scale2x` 2.94, `super-eagle` 8.92, `hq2x` 7.52,
+  `xbr` 17.65, `2xsai` 7.83. Environment: AMD Ryzen 7 9700X with its
+  integrated Radeon GPU (RADV, Mesa 26.3.2) on Vulkan. Adapter, driver,
+  clocks and build profile all move these numbers, so they record the scale
+  of each filter rather than a budget.
 
 ## Alternatives
 
