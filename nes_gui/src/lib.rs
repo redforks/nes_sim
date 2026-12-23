@@ -356,6 +356,39 @@ fn menu_revealed(
     pointer.y <= MENU_REVEAL_STRIP || bar_rect.is_some_and(|bar| bar.contains(pointer))
 }
 
+/// Whether choosing `zoom` should grow the window to hold it. Fullscreen owns
+/// the viewport size, so a fixed level there only changes the picture.
+fn queues_zoom_resize(zoom: Zoom, fullscreen: bool) -> bool {
+    !fullscreen && zoom.fixed().is_some()
+}
+
+/// Remembers the windowed size across a fullscreen excursion so leaving
+/// restores it exactly, whether Escape, a hotkey, the menu or the window
+/// manager ends it. Fullscreen itself is derived from the viewport; this only
+/// carries the size that cannot be.
+#[derive(Default)]
+struct WindowedSize {
+    /// The size captured when fullscreen was entered.
+    saved: Option<egui::Vec2>,
+    /// The fullscreen flag seen on the previous pass.
+    was_fullscreen: bool,
+}
+
+impl WindowedSize {
+    /// Remember `size` before entering fullscreen.
+    fn remember(&mut self, size: egui::Vec2) {
+        self.saved = Some(size);
+    }
+
+    /// Feed the current fullscreen flag; returns the size to restore when a
+    /// fullscreen excursion just ended, exactly once.
+    fn observe(&mut self, fullscreen: bool) -> Option<egui::Vec2> {
+        let left = self.was_fullscreen && !fullscreen;
+        self.was_fullscreen = fullscreen;
+        if left { self.saved.take() } else { None }
+    }
+}
+
 fn draw_rewind_overlay(ui: &Ui, frame: egui::Rect, text: &str, timeline: f32) {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let padding = egui::vec2(12.0, 6.0);
@@ -1496,6 +1529,8 @@ pub struct NesGuiApp {
     /// A fixed Window Zoom was chosen or restored: resize the window to it
     /// at the end of this pass.
     pending_zoom_resize: bool,
+    /// The windowed size to put back when a fullscreen excursion ends.
+    windowed_size: WindowedSize,
     /// Latched Turbo A/B state and the combined A/B resolver.
     turbo: TurboState,
     /// Keys whose press reached the controller; a release only reaches it
@@ -1561,6 +1596,7 @@ impl NesGuiApp {
             rewind_notice: None,
             zoom,
             pending_zoom_resize,
+            windowed_size: WindowedSize::default(),
             turbo: TurboState::default(),
             held_keys: HeldKeys::default(),
             pending_key_resume: false,
@@ -1880,10 +1916,11 @@ impl NesGuiApp {
     }
 
     /// Choose a Window Zoom level. A fixed level queues the window resize
-    /// that makes its N× frame fit; Fit leaves the window alone.
-    fn set_zoom(&mut self, zoom: Zoom) {
+    /// that makes its N× frame fit, except in fullscreen, where the viewport
+    /// already owns the size; Fit leaves the window alone.
+    fn set_zoom(&mut self, ctx: &egui::Context, zoom: Zoom) {
         self.zoom.set(zoom);
-        if zoom.fixed().is_some() {
+        if queues_zoom_resize(zoom, Self::is_fullscreen(ctx)) {
             self.pending_zoom_resize = true;
         }
     }
@@ -1935,9 +1972,7 @@ impl NesGuiApp {
             Some(HotkeyCommand::OpenInput) => self.open_config(ConfigWindow::Input),
             Some(HotkeyCommand::OpenHotkeys) => self.open_config(ConfigWindow::Hotkeys),
             Some(HotkeyCommand::Exit) => self.request_exit(ui.ctx()),
-            Some(HotkeyCommand::Fullscreen) => {
-                Self::set_fullscreen(ui.ctx(), !Self::is_fullscreen(ui.ctx()));
-            }
+            Some(HotkeyCommand::Fullscreen) => self.toggle_fullscreen(ui.ctx()),
             None => {}
         }
     }
@@ -1952,6 +1987,19 @@ impl NesGuiApp {
     /// Ask the viewport to enter or leave OS fullscreen.
     fn set_fullscreen(ctx: &egui::Context, fullscreen: bool) {
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(fullscreen));
+    }
+
+    /// Toggle fullscreen, remembering the windowed size on the way in and
+    /// dropping any queued zoom resize: fullscreen owns the viewport size, so
+    /// a fixed Window Zoom chosen there must not fight it.
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        if Self::is_fullscreen(ctx) {
+            Self::set_fullscreen(ctx, false);
+        } else {
+            self.windowed_size.remember(ctx.viewport_rect().size());
+            self.pending_zoom_resize = false;
+            Self::set_fullscreen(ctx, true);
+        }
     }
 
     /// Leave fullscreen on `Escape`, which never enters it. Only called when
@@ -2165,7 +2213,7 @@ impl NesGuiApp {
                         Zoom::Fixed(n) => format!("{n}×"),
                     };
                     if ui.radio(current == zoom, label).clicked() {
-                        self.set_zoom(zoom);
+                        self.set_zoom(ui.ctx(), zoom);
                         ui.close();
                     }
                 }
@@ -2192,8 +2240,16 @@ impl NesGuiApp {
     fn show_frame(&mut self, ui: &mut Ui) {
         let zoom = self.zoom.zoom();
         let pixels_per_point = ui.ctx().pixels_per_point();
+        // Fullscreen is edge to edge: the default panel margin would leave an
+        // 8-point border around the picture, so Fit could never fill the
+        // monitor.
+        let panel = if Self::is_fullscreen(ui.ctx()) {
+            CentralPanel::no_frame()
+        } else {
+            CentralPanel::default()
+        };
         let mut frame_area = egui::Rect::ZERO;
-        CentralPanel::default().show(ui, |ui| {
+        panel.show(ui, |ui| {
             frame_area = ui.available_rect_before_wrap();
             match &self.load {
                 LoadState::Running { texture, .. } => {
@@ -2224,6 +2280,11 @@ impl NesGuiApp {
     /// that is still too small is capped by [`frame_rect`], not clipped.
     fn apply_pending_zoom_resize(&mut self, ctx: &egui::Context, frame_area: egui::Rect) {
         if !std::mem::take(&mut self.pending_zoom_resize) {
+            return;
+        }
+        // Fullscreen owns the viewport size; the fixed level is drawn capped
+        // at the monitor instead of resizing the window under it.
+        if Self::is_fullscreen(ctx) {
             return;
         }
         let Some(n) = self.zoom.zoom().fixed() else {
@@ -3146,6 +3207,12 @@ impl App for NesGuiApp {
         // Fullscreen hides the chrome; an OS- or window-manager-initiated
         // exit flips the viewport flag and the next pass draws it again.
         let fullscreen = Self::is_fullscreen(ui.ctx());
+        // Leaving fullscreen puts back the windowed size captured on entry,
+        // however it was left. One pass later, so the viewport has already
+        // left fullscreen when the size command lands.
+        if let Some(size) = self.windowed_size.observe(fullscreen) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(size));
+        }
         // A popup open at the start of this pass consumes `Escape` when egui
         // closes it, so the same press must not also leave fullscreen.
         let popup_was_open = ui.ctx().any_popup_open();
@@ -3690,6 +3757,70 @@ mod tests {
     #[test]
     fn a_gone_pointer_hides_the_menu_bar() {
         assert!(!menu_revealed(true, None, false, false, None));
+    }
+
+    #[test]
+    fn fit_fills_a_fullscreen_monitor_with_the_largest_aspect_preserving_picture() {
+        let monitor = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+        let rect = frame_rect(monitor, Zoom::Fit, 1.0);
+
+        assert_eq!(rect.center(), monitor.center());
+        // A 16:9 monitor is wider than the 4:3 frame, so height is limiting.
+        assert!((rect.height() - monitor.height()).abs() < 0.01);
+        assert!((rect.width() - 1080.0 * FRAME_WIDTH as f32 / FRAME_HEIGHT as f32).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_fixed_zoom_in_fullscreen_stays_exact_and_centered() {
+        let monitor =
+            egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1920.0, 1080.0));
+        let rect = frame_rect(monitor, Zoom::Fixed(3), 1.0);
+
+        assert_eq!(rect.center(), monitor.center());
+        assert!((rect.width() - 768.0).abs() < 0.01);
+        assert!((rect.height() - 720.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_fixed_zoom_in_fullscreen_never_queues_a_window_resize() {
+        assert!(!queues_zoom_resize(Zoom::Fixed(3), true));
+        assert!(queues_zoom_resize(Zoom::Fixed(3), false));
+        assert!(!queues_zoom_resize(Zoom::Fit, true));
+        assert!(!queues_zoom_resize(Zoom::Fit, false));
+    }
+
+    #[test]
+    fn leaving_fullscreen_restores_the_size_from_before_it() {
+        let mut size = WindowedSize::default();
+        assert_eq!(size.observe(false), None);
+
+        size.remember(egui::vec2(800.0, 600.0));
+        assert_eq!(size.observe(true), None);
+        assert_eq!(size.observe(true), None);
+        assert_eq!(size.observe(false), Some(egui::vec2(800.0, 600.0)));
+        // Restored once: later windowed passes change nothing.
+        assert_eq!(size.observe(false), None);
+    }
+
+    #[test]
+    fn an_os_initiated_fullscreen_exit_restores_the_same_size() {
+        // Nothing calls a toggle on the way out: the viewport flag flips.
+        let mut size = WindowedSize::default();
+        size.remember(egui::vec2(640.0, 480.0));
+        assert_eq!(size.observe(true), None);
+        assert_eq!(size.observe(false), Some(egui::vec2(640.0, 480.0)));
+    }
+
+    #[test]
+    fn a_new_fullscreen_excursion_remembers_the_new_size() {
+        let mut size = WindowedSize::default();
+        size.remember(egui::vec2(800.0, 600.0));
+        size.observe(true);
+        size.observe(false);
+
+        size.remember(egui::vec2(1024.0, 768.0));
+        size.observe(true);
+        assert_eq!(size.observe(false), Some(egui::vec2(1024.0, 768.0)));
     }
 
     fn test_texture() -> TextureHandle {
