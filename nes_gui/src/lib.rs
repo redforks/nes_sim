@@ -6539,6 +6539,7 @@ mod tests {
         let width = FRAME_WIDTH as u32 * SCALE;
         let height = FRAME_HEIGHT as u32 * SCALE;
         for filter in [
+            VideoFilter::Off,
             VideoFilter::Scanlines,
             VideoFilter::CrtLite,
             VideoFilter::CrtArcade,
@@ -6696,6 +6697,7 @@ mod tests {
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
         for filter in [
+            VideoFilter::Off,
             VideoFilter::Scanlines,
             VideoFilter::CrtLite,
             VideoFilter::CrtArcade,
