@@ -2945,6 +2945,7 @@ where
 mod tests {
     use super::*;
     use crate::EmptyPlugin;
+    use crate::test_utils::{COMMON_SAMPLE_RATES, MASTER_CLOCK_HZ};
 
     /// Minimal valid iNES file: `prg_pages` x 16 KiB PRG, `chr_pages` x
     /// 8 KiB CHR, mapper `mapper_no`. PRG starts with a `JMP $8000`
@@ -3034,13 +3035,15 @@ mod tests {
     #[test]
     fn snapshot_from_one_rate_loads_into_another_and_carries_no_rate() {
         let file = nrom_file();
-        let mut source = machine_for_rate(&file, 96_000);
+        let source_rate = COMMON_SAMPLE_RATES[5];
+        let target_rate = COMMON_SAMPLE_RATES[0];
+        let mut source = machine_for_rate(&file, source_rate);
         for _ in 0..2 {
             source.process_frame();
         }
         let save = save_state_json(&source).unwrap();
 
-        let mut target = machine_for_rate(&file, 11_025);
+        let mut target = machine_for_rate(&file, target_rate);
         load_state_json(&mut target, &save).unwrap();
         assert_eq!(target.frame_no(), source.frame_no());
         assert_eq!(target.clock_cycles(), source.clock_cycles());
@@ -3051,10 +3054,8 @@ mod tests {
         );
 
         // The restored machine runs at its own rate: one emulated second of
-        // tick-stepped capture is ~11025 samples (the restored mixer phase
-        // may add at most one extra crossing).
-        // One emulated second: three PPU dots per CPU cycle at 1_789_773 Hz.
-        const MASTER_CLOCK_HZ: u64 = 3 * 1_789_773;
+        // tick-stepped capture is ~target_rate samples (the restored mixer
+        // phase may add at most one extra crossing).
         let start_clock = target.clock_cycles();
         let start_samples = target.audio_samples().len();
         while target.clock_cycles() < start_clock + MASTER_CLOCK_HZ {
@@ -3062,7 +3063,7 @@ mod tests {
         }
         let samples = target.audio_samples().len() - start_samples;
         assert!(
-            samples.abs_diff(11_025) <= 2,
+            samples.abs_diff(target_rate as usize) <= 2,
             "restored machine must emit at its own rate, got {samples}"
         );
     }
