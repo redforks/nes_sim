@@ -1,0 +1,50 @@
+// Passthrough blit of the 256x240 NES frame into the callback's viewport.
+//
+// The frame texture holds gamma-encoded bytes (egui textures and the NES RGBA
+// frame are both `Rgba8Unorm`), so the non-sRGB path copies them verbatim and
+// the sRGB path decodes to linear, letting the target's hardware encoding
+// restore the original bytes. Nearest sampling keeps NES pixels crisp.
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+// One oversized triangle covering the viewport, so no vertex buffer is needed.
+const TRIANGLE: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>(3.0, -1.0),
+    vec2<f32>(-1.0, 3.0),
+);
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
+    let corner = TRIANGLE[index];
+    var out: VertexOutput;
+    out.position = vec4<f32>(corner, 0.0, 1.0);
+    // Clip space y points up, texture v points down.
+    out.uv = vec2<f32>((corner.x + 1.0) * 0.5, (1.0 - corner.y) * 0.5);
+    return out;
+}
+
+@group(0) @binding(0) var frame_texture: texture_2d<f32>;
+@group(0) @binding(1) var frame_sampler: sampler;
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return textureSample(frame_texture, frame_sampler, in.uv);
+}
+
+// The exact sRGB electro-optical transfer function, for an sRGB target whose
+// hardware re-encodes what the fragment writes.
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let low = c / 12.92;
+    let high = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(high, low, c <= vec3<f32>(0.04045));
+}
+
+@fragment
+fn fs_main_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let c = textureSample(frame_texture, frame_sampler, in.uv);
+    return vec4<f32>(srgb_to_linear(c.rgb), c.a);
+}

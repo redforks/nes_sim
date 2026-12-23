@@ -81,8 +81,8 @@ web-sys = { version = "0.3", features = [
 ] }
 
 # eframe GUI front end. default-features = false + the explicit list keeps
-# eframe's default wgpu backend out (the workspace pins wgpu 30 for
-# nescli); glow is the renderer. wayland/x11 are required to compile on Linux.
+# eframe's default feature set out; the renderer is wgpu (the workspace pins
+# the matching wgpu for nescli). wayland/x11 are required to compile on Linux.
 eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
     "clipboard",
@@ -91,7 +91,7 @@ eframe = { version = "0.38.1", default-features = false, features = [
     "system_fonts",
     "wayland",
     "x11",
-    "glow",
+    "wgpu",
 ] }
 rfd = "0.18.0"
 # System font discovery for the GUI family picker; pure Rust, no native deps.

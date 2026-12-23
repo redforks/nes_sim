@@ -35,6 +35,7 @@ use eframe::egui::{
     self, CentralPanel, Color32, ColorImage, Image, MenuBar, Panel, TextureHandle, TextureOptions,
     Ui, ViewportCommand,
 };
+use eframe::{egui_wgpu, wgpu};
 use nes_audio::{AudioOutput, CpalAudioSink, MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
 use nes_core::{
     EmptyPlugin, ExecuteResult,
@@ -199,6 +200,9 @@ enum LoadState {
     Running {
         machine: Box<NesGuiMachine>,
         texture: TextureHandle,
+        /// The latest RGBA frame, kept for the wgpu passthrough's own texture:
+        /// the egui texture above stays the fallback path.
+        frame_rgba: Vec<u8>,
         file_name: String,
         /// Overrides the derived status line (load errors).
         message: Option<StatusMessage>,
@@ -313,10 +317,191 @@ fn sync_apu_trace(load: &mut LoadState, monitor: &ApuMonitor) {
     }
 }
 
-/// Upload one RGBA frame into the GUI's frame texture.
-fn set_frame_texture(texture: &mut TextureHandle, rgba: &[u8]) {
+/// Upload one RGBA frame into the GUI's frame texture and keep the bytes for
+/// the wgpu passthrough, which owns its own texture.
+fn set_frame_texture(texture: &mut TextureHandle, frame_rgba: &mut Vec<u8>, rgba: &[u8]) {
     let image = ColorImage::from_rgba_unmultiplied([FRAME_WIDTH, FRAME_HEIGHT], rgba);
     texture.set(image, TextureOptions::NEAREST);
+    frame_rgba.clear();
+    frame_rgba.extend_from_slice(rgba);
+}
+
+/// A black frame matching the initial egui texture, so the passthrough
+/// samples opaque black before the first emulated frame arrives.
+fn black_frame_rgba() -> Vec<u8> {
+    Color32::BLACK.to_array().repeat(FRAME_WIDTH * FRAME_HEIGHT)
+}
+
+/// True for target formats whose writes are sRGB-encoded: the fragment shader
+/// then decodes the gamma frame to linear and the hardware re-encodes it.
+fn is_srgb(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+    )
+}
+
+/// The GPU resources for the NES frame, owned by egui-wgpu's callback
+/// resources because [`egui_wgpu::CallbackTrait::paint`] never sees the
+/// `Renderer`.
+struct FrameGpu {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    pipeline: wgpu::RenderPipeline,
+}
+
+impl FrameGpu {
+    /// Build the passthrough pipeline for the window's target format. The
+    /// single sample matches eframe's default `NativeOptions` (no MSAA).
+    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nes frame shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("frame.wgsl").into()),
+        });
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nes frame bind group layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nes frame texture"),
+            size: wgpu::Extent3d {
+                width: FRAME_WIDTH as u32,
+                height: FRAME_HEIGHT as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nes frame nearest sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nes frame bind group"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nes frame pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("nes frame passthrough pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(if is_srgb(target_format) {
+                    "fs_main_srgb"
+                } else {
+                    "fs_main"
+                }),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            texture,
+            bind_group,
+            pipeline,
+        }
+    }
+
+    /// Copy the latest RGBA frame into the owned texture. Called in the UI pass
+    /// before the callback is painted, so this same pass samples it.
+    fn upload(&self, queue: &wgpu::Queue, rgba: &[u8]) {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some((FRAME_WIDTH * 4) as u32),
+                rows_per_image: Some(FRAME_HEIGHT as u32),
+            },
+            wgpu::Extent3d {
+                width: FRAME_WIDTH as u32,
+                height: FRAME_HEIGHT as u32,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+}
+
+/// The passthrough paint callback: draw the owned frame texture over its rect.
+/// It carries no data: egui sets the viewport to the callback rect.
+struct FrameCallback;
+
+impl egui_wgpu::CallbackTrait for FrameCallback {
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        let Some(gpu) = callback_resources.get::<FrameGpu>() else {
+            return;
+        };
+        render_pass.set_pipeline(&gpu.pipeline);
+        render_pass.set_bind_group(0, &gpu.bind_group, &[]);
+        render_pass.draw(0..3, 0..1);
+    }
 }
 
 /// A release edge for every NES button on both ports: used when Rewind Mode
@@ -650,13 +835,18 @@ impl LoadState {
         file_name: String,
         make_texture: impl FnOnce() -> TextureHandle,
     ) -> Self {
-        let texture = match self {
-            Self::Running { texture, .. } => texture,
-            Self::Empty { .. } => make_texture(),
+        let (texture, frame_rgba) = match self {
+            Self::Running {
+                texture,
+                frame_rgba,
+                ..
+            } => (texture, frame_rgba),
+            Self::Empty { .. } => (make_texture(), black_frame_rgba()),
         };
         Self::Running {
             machine,
             texture,
+            frame_rgba,
             file_name,
             message: None,
             halt: None,
@@ -721,7 +911,10 @@ impl LoadState {
 
         let result = match self {
             Self::Running {
-                machine, texture, ..
+                machine,
+                texture,
+                frame_rgba,
+                ..
             } => {
                 let output = machine.process_frame();
                 let result = output.status;
@@ -749,7 +942,7 @@ impl LoadState {
                         ),
                     }
                 }
-                set_frame_texture(texture, output.frame);
+                set_frame_texture(texture, frame_rgba, output.frame);
                 Some(result)
             }
             Self::Empty { .. } => None,
@@ -876,13 +1069,16 @@ impl LoadState {
     /// Show the cursor entry's stored frame in the frame texture.
     fn show_rewind_preview(&mut self) {
         let Self::Running {
-            rewind, texture, ..
+            rewind,
+            texture,
+            frame_rgba,
+            ..
         } = self
         else {
             return;
         };
         if let Some(entry) = rewind.preview() {
-            set_frame_texture(texture, &entry.preview);
+            set_frame_texture(texture, frame_rgba, &entry.preview);
         }
     }
 
@@ -974,6 +1170,7 @@ impl LoadState {
             machine,
             halt,
             texture,
+            frame_rgba,
             ..
         } = self
         else {
@@ -982,7 +1179,7 @@ impl LoadState {
         match load_state_json(machine, &entry.snapshot) {
             Ok(()) => {
                 *halt = None;
-                set_frame_texture(texture, &entry.preview);
+                set_frame_texture(texture, frame_rgba, &entry.preview);
                 true
             }
             Err(error) => {
@@ -1677,6 +1874,18 @@ impl NesGuiApp {
         rust_i18n::set_locale(language.tag());
         let zoom = ZoomConfig::load();
         let pending_zoom_resize = zoom.zoom().fixed().is_some();
+        // The passthrough pipeline lives in the renderer's callback
+        // resources: `paint` cannot reach the renderer itself.
+        if let Some(render_state) = &cc.wgpu_render_state {
+            render_state
+                .renderer
+                .write()
+                .callback_resources
+                .insert(FrameGpu::new(
+                    &render_state.device,
+                    render_state.target_format,
+                ));
+        }
         let mut app = Self {
             load: LoadState::empty(),
             recent: RecentRoms::load(),
@@ -2358,7 +2567,12 @@ impl NesGuiApp {
         });
     }
 
-    fn show_frame(&mut self, ui: &mut Ui, fullscreen: bool) {
+    fn show_frame(
+        &mut self,
+        ui: &mut Ui,
+        fullscreen: bool,
+        render_state: Option<&egui_wgpu::RenderState>,
+    ) {
         let zoom = self.zoom.zoom();
         let pixels_per_point = ui.ctx().pixels_per_point();
         // Fullscreen is edge to edge: the default panel margin would leave an
@@ -2381,12 +2595,33 @@ impl NesGuiApp {
         panel.show(ui, |ui| {
             frame_area = ui.available_rect_before_wrap();
             match &self.load {
-                LoadState::Running { texture, .. } => {
+                LoadState::Running {
+                    texture,
+                    frame_rgba,
+                    ..
+                } => {
                     let rect = frame_rect(frame_area, zoom, pixels_per_point);
-                    let response = ui.put(
-                        rect,
-                        Image::from_texture(texture).fit_to_exact_size(rect.size()),
-                    );
+                    // The wgpu passthrough owns its texture and samples it in
+                    // this same pass (the upload precedes the callback); the
+                    // egui texture is only the fallback when no callback is
+                    // available.
+                    let response = if let Some(render_state) = render_state
+                        && let Some(gpu) = render_state
+                            .renderer
+                            .read()
+                            .callback_resources
+                            .get::<FrameGpu>()
+                    {
+                        gpu.upload(&render_state.queue, frame_rgba);
+                        ui.painter()
+                            .add(egui_wgpu::Callback::new_paint_callback(rect, FrameCallback));
+                        ui.allocate_rect(rect, egui::Sense::hover())
+                    } else {
+                        ui.put(
+                            rect,
+                            Image::from_texture(texture).fit_to_exact_size(rect.size()),
+                        )
+                    };
                     if self.rewind_config.overlay()
                         && let (Some(text), Some(timeline)) = (
                             self.load.rewind_overlay_text(),
@@ -3590,7 +3825,7 @@ impl App for NesGuiApp {
             });
         }
 
-        self.show_frame(ui, fullscreen);
+        self.show_frame(ui, fullscreen, frame.wgpu_render_state());
 
         if self.load.wants_repaint() && !self.config.is_open() && !self.load.rewind_active() {
             ui.ctx()
