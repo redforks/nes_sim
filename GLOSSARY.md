@@ -581,3 +581,9 @@ _Avoid_: locale (the OS tag that is mapped, not the stored choice), translation 
 **CJK fallback**:
 A CJK-capable system font appended behind the user's chosen font family while Chinese is active, so Han glyphs render without bundling a font. Discovered once from the system font database and cached; when none exists a warning is logged and Chinese may render as tofu.
 _Avoid_: bundled font, default font
+
+## Language — GUI Idle Inhibition
+
+**Idle Inhibition**:
+The OS assertion `nes_gui` holds while gameplay runs, keeping the display awake (no screensaver or blanking) and the system from idle-sleeping. Held only while a machine is stepping frames with no config window open, no Rewind Mode and no minimized window; released on any of those pauses. Best effort: a refused OS call is logged once and retried only after the next off-to-on transition.
+_Avoid_: screensaver disable, caffeine, keep-awake
