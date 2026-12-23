@@ -91,3 +91,103 @@ fn fs_crt_lite_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     let c = textureSample(frame_texture, frame_sampler, in.uv);
     return vec4<f32>(srgb_to_linear(crt_lite(in.uv, c.rgb)), c.a);
 }
+
+/// Scanlines only: the CRT-lite beam shape without the aperture mask.
+fn scanlines(uv: vec2<f32>, c: vec3<f32>) -> vec3<f32> {
+    let pos = uv * FRAME_PX;
+    let size = nes_px_size(uv);
+    let row = fract(pos.y) - 0.5;
+    let scan = 1.0 - 0.5 * (2.0 * row) * (2.0 * row);
+    let fade_y = clamp(size.y - 1.0, 0.0, 1.0);
+    return c * mix(1.0, scan, fade_y);
+}
+
+@fragment
+fn fs_scanlines(in: VertexOutput) -> @location(0) vec4<f32> {
+    let c = textureSample(frame_texture, frame_sampler, in.uv);
+    return vec4<f32>(scanlines(in.uv, c.rgb), c.a);
+}
+
+@fragment
+fn fs_scanlines_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let c = textureSample(frame_texture, frame_sampler, in.uv);
+    return vec4<f32>(srgb_to_linear(scanlines(in.uv, c.rgb)), c.a);
+}
+
+/// CRT-arcade: barrel curvature, scanlines, aperture triad and a vignette.
+fn crt_arcade(uv: vec2<f32>) -> vec3<f32> {
+    let base_size = nes_px_size(uv);
+    let geometry_fade = clamp(min(base_size.x, base_size.y) - 1.0, 0.0, 1.0);
+    let centered = uv * 2.0 - 1.0;
+    let warped = (centered * (1.0 + 0.08 * geometry_fade * dot(centered, centered))) * 0.5 + 0.5;
+    let inside = select(
+        0.0,
+        1.0,
+        all(warped >= vec2<f32>(0.0)) && all(warped <= vec2<f32>(1.0)),
+    );
+    let suv = clamp(warped, vec2<f32>(0.0), vec2<f32>(1.0));
+    let c = textureSample(frame_texture, frame_sampler, suv);
+    let pos = suv * FRAME_PX;
+    let size = nes_px_size(suv);
+    let row = fract(pos.y) - 0.5;
+    let scan = 1.0 - 0.5 * (2.0 * row) * (2.0 * row);
+    let k = floor(fract(pos.x) * 3.0);
+    let mask = vec3<f32>(1.0)
+        - 0.35
+            * vec3<f32>(
+                select(0.0, 1.0, k == 0.0),
+                select(0.0, 1.0, k == 1.0),
+                select(0.0, 1.0, k == 2.0),
+            );
+    let fade_y = clamp(size.y - 1.0, 0.0, 1.0);
+    let fade_x = clamp((size.x - 1.0) / 2.0, 0.0, 1.0);
+    let vignette = 1.0 - 0.35 * geometry_fade * dot(centered, centered);
+    return c.rgb
+        * mix(1.0, scan, fade_y)
+        * mix(vec3<f32>(1.0), mask, fade_x)
+        * vignette
+        * inside;
+}
+
+@fragment
+fn fs_crt_arcade(in: VertexOutput) -> @location(0) vec4<f32> {
+    let c = textureSample(frame_texture, frame_sampler, in.uv);
+    return vec4<f32>(crt_arcade(in.uv), c.a);
+}
+
+@fragment
+fn fs_crt_arcade_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let c = textureSample(frame_texture, frame_sampler, in.uv);
+    return vec4<f32>(srgb_to_linear(crt_arcade(in.uv)), c.a);
+}
+
+/// LCD grid: a dark gap between NES pixels and a soft RGB subpixel tint.
+fn lcd_grid(uv: vec2<f32>, c: vec3<f32>) -> vec3<f32> {
+    let pos = uv * FRAME_PX;
+    let size = nes_px_size(uv);
+    let cell = fract(pos);
+    let edge = min(min(cell.x, 1.0 - cell.x), min(cell.y, 1.0 - cell.y));
+    let grid = smoothstep(0.0, 0.22, edge);
+    let fade = clamp(min(size.x, size.y) - 1.0, 0.0, 1.0);
+    let k = floor(cell.x * 3.0);
+    let sub = vec3<f32>(1.0)
+        - 0.20
+            * vec3<f32>(
+                select(0.0, 1.0, k == 0.0),
+                select(0.0, 1.0, k == 1.0),
+                select(0.0, 1.0, k == 2.0),
+            );
+    return c * mix(1.0, grid, fade) * mix(vec3<f32>(1.0), sub, fade);
+}
+
+@fragment
+fn fs_lcd_grid(in: VertexOutput) -> @location(0) vec4<f32> {
+    let c = textureSample(frame_texture, frame_sampler, in.uv);
+    return vec4<f32>(lcd_grid(in.uv, c.rgb), c.a);
+}
+
+@fragment
+fn fs_lcd_grid_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let c = textureSample(frame_texture, frame_sampler, in.uv);
+    return vec4<f32>(srgb_to_linear(lcd_grid(in.uv, c.rgb)), c.a);
+}

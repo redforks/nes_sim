@@ -351,6 +351,9 @@ struct FrameGpu {
     bind_group: wgpu::BindGroup,
     passthrough: wgpu::RenderPipeline,
     crt_lite: wgpu::RenderPipeline,
+    scanlines: wgpu::RenderPipeline,
+    crt_arcade: wgpu::RenderPipeline,
+    lcd_grid: wgpu::RenderPipeline,
 }
 
 impl FrameGpu {
@@ -460,6 +463,42 @@ impl FrameGpu {
                 "fs_crt_lite"
             },
         );
+        let scanlines = Self::pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            "nes frame scanlines pipeline",
+            if is_srgb(target_format) {
+                "fs_scanlines_srgb"
+            } else {
+                "fs_scanlines"
+            },
+        );
+        let crt_arcade = Self::pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            "nes frame CRT-arcade pipeline",
+            if is_srgb(target_format) {
+                "fs_crt_arcade_srgb"
+            } else {
+                "fs_crt_arcade"
+            },
+        );
+        let lcd_grid = Self::pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            "nes frame LCD-grid pipeline",
+            if is_srgb(target_format) {
+                "fs_lcd_grid_srgb"
+            } else {
+                "fs_lcd_grid"
+            },
+        );
         if let Some(error) = pollster::block_on(error_scope.pop()) {
             log::warn!("Video Filter pipeline unavailable ({error}); using the plain frame");
             return None;
@@ -469,7 +508,21 @@ impl FrameGpu {
             bind_group,
             passthrough,
             crt_lite,
+            scanlines,
+            crt_arcade,
+            lcd_grid,
         })
+    }
+
+    /// The pipeline for one Filter Selection.
+    fn pipeline_for(&self, filter: VideoFilter) -> &wgpu::RenderPipeline {
+        match filter {
+            VideoFilter::Off => &self.passthrough,
+            VideoFilter::CrtLite => &self.crt_lite,
+            VideoFilter::Scanlines => &self.scanlines,
+            VideoFilter::CrtArcade => &self.crt_arcade,
+            VideoFilter::LcdGrid => &self.lcd_grid,
+        }
     }
 
     /// One fullscreen-triangle pipeline over the shared frame bind group.
@@ -553,11 +606,7 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
         let Some(gpu) = callback_resources.get::<FrameGpu>() else {
             return;
         };
-        let pipeline = match self.filter {
-            VideoFilter::Off => &gpu.passthrough,
-            VideoFilter::CrtLite => &gpu.crt_lite,
-        };
-        render_pass.set_pipeline(pipeline);
+        render_pass.set_pipeline(gpu.pipeline_for(self.filter));
         render_pass.set_bind_group(0, &gpu.bind_group, &[]);
         render_pass.draw(0..3, 0..1);
     }
@@ -6351,6 +6400,12 @@ mod tests {
             "fs_main_srgb",
             "fs_crt_lite",
             "fs_crt_lite_srgb",
+            "fs_scanlines",
+            "fs_scanlines_srgb",
+            "fs_crt_arcade",
+            "fs_crt_arcade_srgb",
+            "fs_lcd_grid",
+            "fs_lcd_grid_srgb",
         ] {
             assert!(
                 entries.contains(&required),
@@ -6359,11 +6414,11 @@ mod tests {
         }
     }
 
-    /// Opt-in GPU golden (#333): render the accepted CRT-lite look over a
-    /// fixed synthetic frame at 3x and compare a 64x64 crop. It needs a wgpu
-    /// adapter, so it is ignored by default and run by
-    /// `just video-filter-gpu-test`. Set `NES_GUI_UPDATE_GOLDEN=1` to rewrite
-    /// the golden after an accepted look change.
+    /// Opt-in GPU golden (#333): render each accepted filter look over a fixed
+    /// synthetic frame at 3x and compare a 64x64 crop. It needs a wgpu adapter,
+    /// so it is ignored by default and run by `just video-filter-gpu-test`.
+    /// Set `NES_GUI_UPDATE_GOLDEN=1` to rewrite the goldens after an accepted
+    /// look change.
     #[test]
     #[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
     fn video_filter_golden() {
@@ -6394,109 +6449,228 @@ mod tests {
         const CROP: u32 = 64;
         let width = FRAME_WIDTH as u32 * SCALE;
         let height = FRAME_HEIGHT as u32 * SCALE;
+        for filter in [
+            VideoFilter::Scanlines,
+            VideoFilter::CrtLite,
+            VideoFilter::CrtArcade,
+            VideoFilter::LcdGrid,
+        ] {
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("video filter golden target"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("video filter golden pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(gpu.pipeline_for(filter));
+                pass.set_bind_group(0, &gpu.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let bytes_per_row = width * 4;
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("video filter golden readback"),
+                size: (bytes_per_row * height) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: Some(height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([encoder.finish()]);
+            readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("the readback maps");
+            let data = readback.slice(..).get_mapped_range().expect("mapped range");
+            let mut got = Vec::with_capacity((CROP * CROP * 4) as usize);
+            for y in 0..CROP {
+                for x in 0..CROP {
+                    let start = (y * bytes_per_row + x * 4) as usize;
+                    got.extend_from_slice(&data[start..start + 4]);
+                }
+            }
+            drop(data);
+            readback.unmap();
+
+            let golden_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "goldens/video-filter-{}-3x-64x64.rgba",
+                filter.id()
+            ));
+            if std::env::var_os("NES_GUI_UPDATE_GOLDEN").is_some() {
+                std::fs::create_dir_all(golden_path.parent().unwrap()).unwrap();
+                std::fs::write(&golden_path, &got).unwrap();
+                continue;
+            }
+            let golden = std::fs::read(&golden_path).unwrap_or_else(|error| {
+                panic!(
+                    "cannot read {} ({error}); regenerate with NES_GUI_UPDATE_GOLDEN=1",
+                    golden_path.display()
+                )
+            });
+            assert_eq!(got.len(), golden.len(), "{} golden size", filter.id());
+            let max_diff = got
+                .iter()
+                .zip(&golden)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 3,
+                "Video Filter {} golden drifted (max channel diff {max_diff}); if the look \
+                 change is intended, regenerate with NES_GUI_UPDATE_GOLDEN=1",
+                filter.id()
+            );
+        }
+    }
+
+    /// Opt-in 4K timing companion to the golden: one full-frame pass per
+    /// filter, printed for the record. No assertion: GPU clocks and adapters
+    /// vary. Run with `just video-filter-gpu-test`.
+    #[test]
+    #[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
+    fn video_filter_4k_timing() {
+        let instance = wgpu::Instance::default();
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .expect("an adapter");
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("a device");
+        let gpu = FrameGpu::new(&device, wgpu::TextureFormat::Rgba8Unorm).expect("pipelines");
+
+        const WIDTH: u32 = 3840;
+        const HEIGHT: u32 = 2160;
         let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("video filter golden target"),
+            label: Some("video filter 4K timing target"),
             size: wgpu::Extent3d {
-                width,
-                height,
+                width: WIDTH,
+                height: HEIGHT,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("video filter golden pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&gpu.crt_lite);
-            pass.set_bind_group(0, &gpu.bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        let bytes_per_row = width * 4;
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("video filter golden readback"),
-            size: (bytes_per_row * height) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &target,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit([encoder.finish()]);
-        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("the readback maps");
-        let data = readback.slice(..).get_mapped_range().expect("mapped range");
-        let mut got = Vec::with_capacity((CROP * CROP * 4) as usize);
-        for y in 0..CROP {
-            for x in 0..CROP {
-                let start = (y * bytes_per_row + x * 4) as usize;
-                got.extend_from_slice(&data[start..start + 4]);
-            }
-        }
 
-        let golden_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("goldens/video-filter-3x-64x64.rgba");
-        if std::env::var_os("NES_GUI_UPDATE_GOLDEN").is_some() {
-            std::fs::create_dir_all(golden_path.parent().unwrap()).unwrap();
-            std::fs::write(&golden_path, &got).unwrap();
-            return;
+        for filter in [
+            VideoFilter::Scanlines,
+            VideoFilter::CrtLite,
+            VideoFilter::CrtArcade,
+            VideoFilter::LcdGrid,
+        ] {
+            let mut warmup =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let mut pass = warmup.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("video filter 4K warmup"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(gpu.pipeline_for(filter));
+                pass.set_bind_group(0, &gpu.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            queue.submit([warmup.finish()]);
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("warmup done");
+
+            const RUNS: u32 = 5;
+            let start = std::time::Instant::now();
+            for _ in 0..RUNS {
+                let mut encoder =
+                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("video filter 4K timing"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(gpu.pipeline_for(filter));
+                    pass.set_bind_group(0, &gpu.bind_group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                queue.submit([encoder.finish()]);
+                device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .expect("pass done");
+            }
+            println!(
+                "4K {}: {:.3} ms",
+                filter.id(),
+                start.elapsed().as_secs_f64() * 1000.0 / f64::from(RUNS)
+            );
         }
-        let golden = std::fs::read(&golden_path).unwrap_or_else(|error| {
-            panic!(
-                "cannot read {} ({error}); regenerate with NES_GUI_UPDATE_GOLDEN=1",
-                golden_path.display()
-            )
-        });
-        assert_eq!(got.len(), golden.len(), "golden size");
-        let max_diff = got
-            .iter()
-            .zip(&golden)
-            .map(|(a, b)| a.abs_diff(*b))
-            .max()
-            .unwrap_or(0);
-        assert!(
-            max_diff <= 3,
-            "Video Filter golden drifted (max channel diff {max_diff}); if the look change is \
-             intended, regenerate with NES_GUI_UPDATE_GOLDEN=1"
-        );
     }
 }

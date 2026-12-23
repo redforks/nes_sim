@@ -15,8 +15,9 @@ emulation or a save state.
   persisted choice, mirroring Palette Selection. Avoid "shader",
   "post-process" alone, and "filter setting" for the saved text.
 
-- **One named filter at a time, never a chain.** The catalog is `off` and
-  `crt-lite`, with stable kebab-case IDs. New filters are new IDs.
+- **One named filter at a time, never a chain.** The catalog is `off`,
+  `scanlines`, `crt-lite`, `crt-arcade` and `lcd-grid`, with stable kebab-case
+  IDs. New filters are new IDs.
 
 - **Schema: one flat string.** `[video] filter` in the shared
   `settings.toml`, beside `[video] zoom`, default `"off"`. No parameters:
@@ -59,6 +60,18 @@ emulation or a save state.
     output `c.rgb * mix(1, scan, fade_y) * mix(vec3(1), mask, fade_x)`.
   - Gamma-space in and out, nearest sampling, `REPLACE` blend.
 
+- **The later filter recipes** reuse that geometry and those fades:
+  - `scanlines`: the CRT-lite scanline term alone, no aperture mask.
+  - `crt-arcade`: the CRT-lite scanline and mask, plus barrel warp
+    `warped = (centred * (1 + 0.08 * dot(centred, centred))) * 0.5 + 0.5` and
+    vignette `1 - 0.35 * dot(centred, centred)`; outside the warped frame is
+    black. The warp and vignette fade with NES-pixel size, so 1x stays a
+    no-op.
+  - `lcd-grid`: a grid per NES pixel from
+    `edge = min(min(fract(pos.x), 1 - fract(pos.x)), min(fract(pos.y), 1 - fract(pos.y)))`
+    with `grid = smoothstep(0, 0.22, edge)`, plus a three-column RGB tint
+    `1 - 0.20 * vec3(k == 0, k == 1, k == 2)`; both fade with NES-pixel size.
+
 - **Failure is visible, not fatal.** If the filter pipeline cannot be created,
   the app logs once and draws the plain frame; the Filter Selection is kept.
 
@@ -71,6 +84,9 @@ emulation or a save state.
   test pins the accepted look.
 - The frame is uploaded twice (egui texture for the fallback, owned texture
   for the callback): 245 KB per pass, negligible next to emulation.
+- The opt-in GPU test pins one 64x64 golden per filter and prints a 4K pass
+  timing; timings vary with adapter and clocks, so they are recorded, not
+  asserted.
 
 ## Alternatives
 
