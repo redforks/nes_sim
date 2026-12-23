@@ -26,17 +26,21 @@ pub(crate) enum VideoFilter {
     LcdGrid,
     /// Scale2x/EPX: edge-directed 2x pixel-art smoothing.
     Scale2x,
+    /// Super Eagle: edge-directed 2x pixel-art smoothing with diagonal
+    /// interpolation.
+    SuperEagle,
 }
 
 impl VideoFilter {
     /// Every filter, in menu order: Off first.
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Off,
         Self::Scanlines,
         Self::CrtLite,
         Self::CrtArcade,
         Self::LcdGrid,
         Self::Scale2x,
+        Self::SuperEagle,
     ];
 
     /// The stable kebab-case id persisted in `[video] filter`.
@@ -48,6 +52,7 @@ impl VideoFilter {
             Self::CrtArcade => "crt-arcade",
             Self::LcdGrid => "lcd-grid",
             Self::Scale2x => "scale2x",
+            Self::SuperEagle => "super-eagle",
         }
     }
 
@@ -60,6 +65,7 @@ impl VideoFilter {
             Self::CrtArcade => "menu.config.video_filter.crt-arcade",
             Self::LcdGrid => "menu.config.video_filter.lcd-grid",
             Self::Scale2x => "menu.config.video_filter.scale2x",
+            Self::SuperEagle => "menu.config.video_filter.super-eagle",
         }
     }
 
@@ -73,6 +79,7 @@ impl VideoFilter {
             "crt-arcade" => Self::CrtArcade,
             "lcd-grid" => Self::LcdGrid,
             "scale2x" => Self::Scale2x,
+            "super-eagle" => Self::SuperEagle,
             other => {
                 log::debug!("unknown [video] filter {other:?}; using off");
                 Self::Off
