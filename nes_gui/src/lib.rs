@@ -19,6 +19,7 @@ mod recent;
 mod rewind;
 mod rewind_settings;
 mod routing;
+mod zoom;
 
 // Catalogs live under the crate root and are embedded at compile time; English
 // is the fallback for any key a translation is missing.
@@ -68,6 +69,7 @@ use rewind::{
 };
 use rewind_settings::{MAX_DEPTH_SECONDS, MIN_DEPTH_SECONDS, RewindCaptureResult, RewindConfig};
 use routing::HeldKeys;
+use zoom::{Zoom, ZoomConfig};
 
 /// Width of the NES visible frame in pixels.
 const FRAME_WIDTH: usize = 256;
@@ -79,6 +81,10 @@ const FRAME_HEIGHT: usize = 240;
 const FRAME_DURATION: Duration = Duration::from_nanos(16_639_357);
 /// Height of one APU Monitor graph, in pixels.
 const MONITOR_GRAPH_HEIGHT: f32 = 70.0;
+/// A fixed Window Zoom may miss the fit by one window-system rounding step.
+/// Drawing a hair past the edge is invisible; capping would make every fixed
+/// level permanently short.
+const ZOOM_ROUNDING_SLACK: f32 = 1.0;
 
 /// Converts egui's irregular repaint cadence into the NES frame cadence.
 ///
@@ -224,6 +230,14 @@ impl StatusMessage {
             Self::Halted(halt) => halt.status_text(),
         }
     }
+
+    /// The failure text this message reports, if it reports one. Both
+    /// variants are failures: a load error and a halt.
+    fn failure_text(&self) -> Option<String> {
+        match self {
+            Self::LoadFailed(_) | Self::Halted(_) => Some(self.text()),
+        }
+    }
 }
 
 /// Append the palette-unavailable reason to a status line, in the same shape
@@ -238,6 +252,21 @@ fn palette_status(base: String, error: Option<&PaletteError>) -> String {
         .to_string(),
         None => base,
     }
+}
+
+/// The status text to draw over the bottom of a fullscreen picture, if any.
+/// Fullscreen hides the status bar, but a failure must still explain a frozen
+/// game: keep the failure text alone. A normal readout, the audio-unavailable
+/// reason and the Turbo suffix never overlay, and nothing does outside
+/// fullscreen.
+fn fullscreen_overlay(fullscreen: bool, line: &str, failure: Option<&str>) -> Option<String> {
+    if !fullscreen {
+        return None;
+    }
+    let failure = failure?;
+    // Only the failure survives: the bar's line may append an audio reason or
+    // a Turbo suffix, and neither belongs on the clean picture.
+    line.starts_with(failure).then(|| failure.to_owned())
 }
 
 /// One kind of reset offered by the Control menu.
@@ -304,46 +333,186 @@ fn all_pad_releases() -> impl Iterator<Item = PadEdge> {
 /// plus the `A Resume` / `B Cancel` hints, and a timeline bar of the buffered
 /// range with the cursor marked. The text uses the installed text style, so
 /// the Font setting reaches it like every other surface (ADR 0039).
-/// Fit the NES frame into `available` at the largest scale that keeps its
-/// aspect ratio, centered on both axes so the leftover space becomes even
-/// letterbox bars.
-fn frame_rect(available: egui::Rect) -> egui::Rect {
-    let scale =
+/// Fit the NES frame into `available`, centered on both axes so the leftover
+/// space becomes even letterbox bars. Fit uses the largest aspect-preserving
+/// fractional scale; a fixed Window Zoom uses `N` physical pixels per NES
+/// pixel (converted to egui points), capped at the fit scale so a smaller
+/// window shrinks the picture instead of clipping it.
+fn frame_rect(available: egui::Rect, zoom: Zoom, pixels_per_point: f32) -> egui::Rect {
+    let fit =
         (available.width() / FRAME_WIDTH as f32).min(available.height() / FRAME_HEIGHT as f32);
+    let scale = match zoom {
+        Zoom::Fit => fit,
+        Zoom::Fixed(n) => {
+            let fixed = n as f32 / pixels_per_point;
+            let fits = fixed * FRAME_WIDTH as f32 <= available.width() + ZOOM_ROUNDING_SLACK
+                && fixed * FRAME_HEIGHT as f32 <= available.height() + ZOOM_ROUNDING_SLACK;
+            if fits { fixed } else { fit }
+        }
+    };
     let size = egui::vec2(FRAME_WIDTH as f32 * scale, FRAME_HEIGHT as f32 * scale);
     egui::Rect::from_center_size(available.center(), size)
 }
 
-fn draw_rewind_overlay(ui: &Ui, frame: egui::Rect, text: &str, timeline: f32) {
+/// Height of the top-edge strip that reveals the floating menu bar.
+const MENU_REVEAL_STRIP: f32 = 4.0;
+
+/// Whether the floating menu bar is revealed in fullscreen. A pointer in the
+/// top strip or a held Alt/Option reveals it; an open popup or a pointer over
+/// the bar keeps it visible until both are gone and the pointer leaves.
+fn menu_revealed(
+    fullscreen: bool,
+    pointer: Option<egui::Pos2>,
+    alt_held: bool,
+    popup_open: bool,
+    bar_rect: Option<egui::Rect>,
+) -> bool {
+    if !fullscreen {
+        return false;
+    }
+    if popup_open || alt_held {
+        return true;
+    }
+    let Some(pointer) = pointer else {
+        return false;
+    };
+    pointer.y <= MENU_REVEAL_STRIP || bar_rect.is_some_and(|bar| bar.contains(pointer))
+}
+
+/// Whether a menu or other memory-tracked popup is open. [`Context::any_popup_open`]
+/// only sees popups drawn earlier in the *current* pass, so it reads false at the
+/// start of a pass; the reveal and `Escape` decisions need the state carried over
+/// from the previous pass, which egui keeps in memory.
+fn menu_popup_open(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx)
+}
+
+/// Whether choosing `zoom` should grow the window to hold it. Fullscreen owns
+/// the viewport size, so a fixed level there only changes the picture.
+fn queues_zoom_resize(zoom: Zoom, fullscreen: bool) -> bool {
+    !fullscreen && zoom.fixed().is_some()
+}
+
+/// Whether an `Escape` press this pass should leave fullscreen. It never
+/// enters it, and it only leaves when nothing else consumed the press first:
+/// the attribution modal closes on `Escape`, a menu popup closes on it, and an
+/// open config surface may consume it (see
+/// [`ConfigWindowState::consumes_escape`]). An Input or Rewind window that is
+/// not capturing does not consume it, so `Escape` still leaves fullscreen.
+fn escape_leaves_fullscreen(
+    fullscreen: bool,
+    attribution_open: bool,
+    popup_was_open: bool,
+    escape_consumed_by_config: bool,
+) -> bool {
+    fullscreen && !attribution_open && !popup_was_open && !escape_consumed_by_config
+}
+
+/// Remembers the windowed size across a fullscreen excursion so leaving
+/// restores it exactly, whether Escape, a hotkey, the menu or the window
+/// manager ends it. Fullscreen itself is derived from the viewport; this only
+/// carries the size that cannot be.
+#[derive(Default)]
+struct WindowedSize {
+    /// The size captured when fullscreen was entered.
+    saved: Option<egui::Vec2>,
+    /// The fullscreen flag seen on the previous pass.
+    was_fullscreen: bool,
+}
+
+impl WindowedSize {
+    /// Feed the current fullscreen flag and window size. On a windowed pass it
+    /// saves the latest size (so an OS- or window-manager-initiated entry is
+    /// covered too) and returns the size to restore exactly once when a
+    /// fullscreen excursion just ended. A fullscreen pass changes nothing.
+    fn observe(&mut self, fullscreen: bool, current: egui::Vec2) -> Option<egui::Vec2> {
+        let left = self.was_fullscreen && !fullscreen;
+        self.was_fullscreen = fullscreen;
+        if left {
+            return self.saved.take();
+        }
+        if !fullscreen {
+            self.saved = Some(current);
+        }
+        None
+    }
+}
+
+/// The floating box shared by the Rewind and failure overlays near the
+/// bottom of `frame`: it wraps `text` to the frame, draws the translucent
+/// background and the text, and hides instead of drawing something clipped
+/// when the box cannot fit. `extra_height` reserves room below the text for
+/// caller-drawn content.
+struct OverlayBox {
+    painter: egui::Painter,
+    background: egui::Rect,
+    padding: egui::Vec2,
+    text_size: egui::Vec2,
+    width: f32,
+}
+
+fn overlay_box(ui: &Ui, frame: egui::Rect, text: &str, extra_height: f32) -> Option<OverlayBox> {
     let font = egui::TextStyle::Body.resolve(ui.style());
+    let padding = egui::vec2(12.0, 6.0);
+    // A fixed Window Zoom can make the frame smaller than the UI text (1x on
+    // a 2x display is 128x120 points). Wrap to the frame and hide rather than
+    // draw something clipped or illegible.
+    let wrap_width = (frame.width() - padding.x * 2.0).max(0.0);
+    if wrap_width <= 0.0 {
+        return None;
+    }
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+        .layout(text.to_owned(), font, Color32::WHITE, wrap_width);
     let text_size = galley.size();
-    let padding = egui::vec2(12.0, 6.0);
-    let bar_height = 4.0;
-    let gap = 6.0;
-    let width = text_size.x.max(160.0);
-    let size = egui::vec2(width, text_size.y + gap + bar_height) + padding * 2.0;
+    let width = text_size.x.max(160.0).min(wrap_width);
+    let size = egui::vec2(width, text_size.y + extra_height) + padding * 2.0;
+    if size.x > frame.width() || size.y > frame.height() {
+        return None;
+    }
     let center = egui::pos2(frame.center().x, frame.bottom() - size.y * 0.5 - 12.0);
     let background = egui::Rect::from_center_size(center, size);
-    let painter = ui.painter();
+    if background.top() < frame.top() {
+        return None;
+    }
+    let painter = ui.painter().clone();
     painter.rect_filled(background, 6.0, Color32::from_black_alpha(180));
     painter.galley(background.min + padding, galley, Color32::WHITE);
+    Some(OverlayBox {
+        painter,
+        background,
+        padding,
+        text_size,
+        width,
+    })
+}
+
+/// Paint the Rewind Mode overlay near the bottom of the frame: the offset
+/// plus the `A Resume` / `B Cancel` hints, and a timeline bar of the buffered
+/// range with the cursor marked. The text uses the installed text style, so
+/// the Font setting reaches it like every other surface (ADR 0039).
+fn draw_rewind_overlay(ui: &Ui, frame: egui::Rect, text: &str, timeline: f32) {
+    let bar_height = 4.0;
+    let gap = 6.0;
+    let Some(overlay) = overlay_box(ui, frame, text, gap + bar_height) else {
+        return;
+    };
 
     // The track spans the buffered range (oldest left, newest right); the
     // filled part is how far back the cursor sits.
     let bar = egui::Rect::from_min_size(
         egui::pos2(
-            background.min.x + padding.x,
-            background.min.y + padding.y + text_size.y + gap,
+            overlay.background.min.x + overlay.padding.x,
+            overlay.background.min.y + overlay.padding.y + overlay.text_size.y + gap,
         ),
-        egui::vec2(width, bar_height),
+        egui::vec2(overlay.width, bar_height),
     );
     let radius = bar_height * 0.5;
-    painter.rect_filled(bar, radius, Color32::from_white_alpha(60));
+    overlay
+        .painter
+        .rect_filled(bar, radius, Color32::from_white_alpha(60));
     let position = timeline.clamp(0.0, 1.0);
-    painter.rect_filled(
+    overlay.painter.rect_filled(
         egui::Rect::from_min_max(
             bar.min,
             egui::pos2(bar.min.x + bar.width() * position, bar.max.y),
@@ -351,6 +520,13 @@ fn draw_rewind_overlay(ui: &Ui, frame: egui::Rect, text: &str, timeline: f32) {
         radius,
         Color32::WHITE,
     );
+}
+
+/// Paint the failure status over the bottom of a fullscreen picture: the
+/// status bar is hidden, but a halt, stop or load failure must not be silent.
+/// The box matches the Rewind overlay's so it stays legible on any palette.
+fn draw_status_overlay(ui: &Ui, frame: egui::Rect, text: &str) {
+    let _ = overlay_box(ui, frame, text, 0.0);
 }
 
 impl LoadState {
@@ -442,6 +618,19 @@ impl LoadState {
                 file_name,
                 ..
             } => t!("status.loaded", file = file_name).to_string(),
+        }
+    }
+
+    /// The failure text worth keeping in fullscreen: a halt, a stop or a
+    /// load failure. A normal readout is `None`, so the fullscreen overlay
+    /// never shows a loaded-ROM line.
+    fn failure_text(&self) -> Option<String> {
+        match self {
+            Self::Empty { message } => message.as_ref().and_then(StatusMessage::failure_text),
+            Self::Running { message, halt, .. } => match message {
+                Some(message) => message.failure_text(),
+                None => halt.map(Halt::status_text),
+            },
         }
     }
 
@@ -1266,6 +1455,13 @@ impl ConfigWindowState {
         self.capture = None;
     }
 
+    /// Whether this surface consumes an `Escape` press this pass: an armed
+    /// capture cancels, and the Hotkeys window closes when nothing is armed.
+    /// The Input and Rewind windows leave `Escape` alone otherwise.
+    fn consumes_escape(&self) -> bool {
+        self.capture.is_some() || self.is_showing(ConfigWindow::Hotkeys)
+    }
+
     /// Keep suppressed release edges so closing cannot strand a button.
     fn suppress(&mut self, edges: impl IntoIterator<Item = PadEdge>) {
         self.pending_pad_releases.extend(
@@ -1436,6 +1632,15 @@ pub struct NesGuiApp {
     rewind_config: RewindConfig,
     /// Why the last Rewind binding capture was refused, shown beside its row.
     rewind_notice: Option<(RewindCommand, BindingKind, Notice)>,
+    /// Window Zoom choice, persisted in the shared settings file.
+    zoom: ZoomConfig,
+    /// A fixed Window Zoom was chosen or restored: resize the window to it
+    /// at the end of this pass.
+    pending_zoom_resize: bool,
+    /// The windowed size to put back when a fullscreen excursion ends; it
+    /// tracks the latest windowed size every pass so an OS-initiated entry is
+    /// restored too.
+    windowed_size: WindowedSize,
     /// Latched Turbo A/B state and the combined A/B resolver.
     turbo: TurboState,
     /// Keys whose press reached the controller; a release only reaches it
@@ -1450,6 +1655,9 @@ pub struct NesGuiApp {
     /// Why the gamepad subsystem failed to open, shown in the input window so
     /// it is distinct from a working system with no pad connected.
     gamepad_error: Option<String>,
+    /// The floating fullscreen menu bar's rect from the last pass, so a
+    /// pointer resting on the revealed bar keeps it visible.
+    menu_bar_rect: Option<egui::Rect>,
 }
 
 impl NesGuiApp {
@@ -1467,6 +1675,8 @@ impl NesGuiApp {
         let mut language_config = LanguageConfig::load();
         let language = language_config.resolve(sys_locale::get_locale().as_deref());
         rust_i18n::set_locale(language.tag());
+        let zoom = ZoomConfig::load();
+        let pending_zoom_resize = zoom.zoom().fixed().is_some();
         let mut app = Self {
             load: LoadState::empty(),
             recent: RecentRoms::load(),
@@ -1494,11 +1704,15 @@ impl NesGuiApp {
             pin_notice: None,
             rewind_config: RewindConfig::load(),
             rewind_notice: None,
+            zoom,
+            pending_zoom_resize,
+            windowed_size: WindowedSize::default(),
             turbo: TurboState::default(),
             held_keys: HeldKeys::default(),
             pending_key_resume: false,
             gamepads,
             gamepad_error,
+            menu_bar_rect: None,
         };
         // Restore the saved family (the only way to know whether it is still
         // installed) and install the CJK fallback when Chinese is active.
@@ -1811,6 +2025,16 @@ impl NesGuiApp {
         self.rewind_notice = None;
     }
 
+    /// Choose a Window Zoom level. A fixed level queues the window resize
+    /// that makes its N× frame fit, except in fullscreen, where the viewport
+    /// already owns the size; Fit leaves the window alone.
+    fn set_zoom(&mut self, ctx: &egui::Context, zoom: Zoom) {
+        self.zoom.set(zoom);
+        if queues_zoom_resize(zoom, Self::is_fullscreen(ctx)) {
+            self.pending_zoom_resize = true;
+        }
+    }
+
     /// Apply a new Rewind depth live: the running buffer resizes (trimming the
     /// oldest entries) and the setting is persisted by the caller when the
     /// slider interaction ends.
@@ -1858,194 +2082,363 @@ impl NesGuiApp {
             Some(HotkeyCommand::OpenInput) => self.open_config(ConfigWindow::Input),
             Some(HotkeyCommand::OpenHotkeys) => self.open_config(ConfigWindow::Hotkeys),
             Some(HotkeyCommand::Exit) => self.request_exit(ui.ctx()),
+            Some(HotkeyCommand::Fullscreen) => self.toggle_fullscreen(ui.ctx()),
             None => {}
+        }
+    }
+
+    /// Whether the viewport is in OS fullscreen. Derived from the viewport,
+    /// never stored: an OS- or window-manager-initiated exit is reflected on
+    /// the next pass without extra bookkeeping.
+    fn is_fullscreen(ctx: &egui::Context) -> bool {
+        ctx.input(|input| input.viewport().fullscreen.unwrap_or(false))
+    }
+
+    /// The one fullscreen entry/exit path: the Config checkbox, the Fullscreen
+    /// hotkey and `Escape` all come through here so none can diverge. Entering
+    /// drops any queued zoom resize because fullscreen owns the viewport size;
+    /// the windowed size to restore is tracked by [`WindowedSize::observe`] on
+    /// every windowed pass, so nothing is remembered here.
+    fn set_fullscreen(&mut self, ctx: &egui::Context, fullscreen: bool) {
+        if fullscreen == Self::is_fullscreen(ctx) {
+            return;
+        }
+        if fullscreen {
+            self.pending_zoom_resize = false;
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(fullscreen));
+    }
+
+    /// Flip fullscreen through the one entry/exit path.
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        let fullscreen = !Self::is_fullscreen(ctx);
+        self.set_fullscreen(ctx, fullscreen);
+    }
+
+    /// Leave fullscreen on `Escape`, which never enters it. The press is only
+    /// acted on when nothing else consumed it first; see
+    /// [`escape_leaves_fullscreen`].
+    fn handle_escape_fullscreen(
+        &mut self,
+        ui: &Ui,
+        popup_was_open: bool,
+        escape_consumed_by_config: bool,
+    ) {
+        if !escape_leaves_fullscreen(
+            Self::is_fullscreen(ui.ctx()),
+            self.attribution.is_open(),
+            popup_was_open,
+            escape_consumed_by_config,
+        ) {
+            return;
+        }
+        let pressed = ui.input(|state| {
+            state.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        });
+        if pressed {
+            self.set_fullscreen(ui.ctx(), false);
         }
     }
 
     fn show_menu(&mut self, ui: &mut Ui) {
         let is_mac = ui.ctx().os().is_mac();
         Panel::top("menu_bar").show(ui, |ui| {
-            MenuBar::new().ui(ui, |ui| {
-                ui.menu_button(t!("menu.file"), |ui| {
-                    if ui.button(t!("menu.file.load")).clicked() {
-                        let picked = rfd::FileDialog::new()
-                            .add_filter("NES ROM", &["nes"])
-                            .pick_file();
-                        match picked {
-                            Some(path) => self.load_path(ui.ctx(), &path),
-                            // A cancelled dialog is a no-op in the load seam.
-                            None => self.load_rom(ui.ctx(), LoadInput::Cancelled),
-                        }
-                        ui.close();
-                    }
-
-                    if !self.recent.is_empty() {
-                        let mut chosen = None;
-                        ui.menu_button(t!("menu.file.recent_roms"), |ui| {
-                            for path in self.recent.paths() {
-                                if ui.button(rom_display_name(path)).clicked() {
-                                    chosen = Some(path.clone());
-                                    ui.close();
-                                }
-                            }
-                            ui.separator();
-                            if ui.button(t!("menu.file.clear_recent")).clicked() {
-                                self.recent.clear();
-                                ui.close();
-                            }
-                        });
-                        if let Some(path) = chosen {
-                            self.load_path(ui.ctx(), &path);
-                        }
-                    }
-
-                    let hint = self.shortcut_hint(HotkeyCommand::Exit, is_mac);
-                    if command_button(ui, &t!("menu.file.exit"), hint, true).clicked() {
-                        self.request_exit(ui.ctx());
-                    }
-                });
-
-                ui.menu_button(t!("menu.control"), |ui| {
-                    let muted = self.audio.is_muted();
-                    let hint = self.shortcut_hint(HotkeyCommand::Mute, is_mac);
-                    // `Button::selected` only tints the row; a check mark is
-                    // what makes the toggle state readable in a menu.
-                    let mute = t!("menu.control.mute");
-                    let label = if muted {
-                        format!("✔ {mute}")
-                    } else {
-                        mute.to_string()
-                    };
-                    let mut button = egui::Button::new(label);
-                    if let Some(hint) = hint {
-                        button = button.shortcut_text(hint);
-                    }
-                    if ui.add(button).clicked() {
-                        self.toggle_mute();
-                        ui.close();
-                    }
-                    ui.separator();
-                    let enabled = matches!(&self.load, LoadState::Running { .. });
-                    let hint = self.shortcut_hint(HotkeyCommand::HardReset, is_mac);
-                    if command_button(ui, &t!("menu.control.hard_reset"), hint, enabled).clicked() {
-                        reset_machine_and_monitor(
-                            &mut self.load,
-                            &mut self.monitor,
-                            ResetKind::Hard,
-                        );
-                        ui.close();
-                    }
-                    let hint = self.shortcut_hint(HotkeyCommand::SoftReset, is_mac);
-                    if command_button(ui, &t!("menu.control.soft_reset"), hint, enabled).clicked() {
-                        reset_machine_and_monitor(
-                            &mut self.load,
-                            &mut self.monitor,
-                            ResetKind::Soft,
-                        );
-                        ui.close();
-                    }
-                });
-
-                ui.menu_button(t!("menu.config"), |ui| {
-                    let hint = self.shortcut_hint(HotkeyCommand::OpenInput, is_mac);
-                    if command_button(ui, &t!("menu.config.input"), hint, true).clicked() {
-                        self.open_config(ConfigWindow::Input);
-                        ui.close();
-                    }
-                    let hint = self.shortcut_hint(HotkeyCommand::OpenHotkeys, is_mac);
-                    if command_button(ui, &t!("menu.config.hotkeys"), hint, true).clicked() {
-                        self.open_config(ConfigWindow::Hotkeys);
-                        ui.close();
-                    }
-                    if ui.button(t!("menu.config.rewind")).clicked() {
-                        self.open_config(ConfigWindow::Rewind);
-                        ui.close();
-                    }
-                    if ui.button(t!("menu.config.font")).clicked() {
-                        self.font_filter.clear();
-                        let current = self.font.choice();
-                        self.font_window.begin(current);
-                        ui.close();
-                    }
-                    ui.menu_button(t!("menu.config.language"), |ui| {
-                        for language in Language::ALL {
-                            // Native labels are never translated: each entry
-                            // is written in the language it selects.
-                            if ui
-                                .radio(self.language == language, language.native_label())
-                                .clicked()
-                            {
-                                self.set_language(ui.ctx(), language);
-                                ui.close();
-                            }
-                        }
-                    });
-                    ui.menu_button(t!("menu.config.palette"), |ui| {
-                        let active = self.palette.active();
-                        for builtin in BuiltinPalette::ALL {
-                            let selection = PaletteSelection::Builtin(builtin);
-                            if ui.radio(active == selection, builtin.label()).clicked() {
-                                self.set_palette(selection);
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        // The custom entry is status, not a choice: the file
-                        // dialog is the only reload action.
-                        if let PaletteSelection::Custom(path) = &active {
-                            ui.label(rom_display_name(path))
-                                .on_hover_text(path.display().to_string());
-                        }
-                        if ui.button(t!("menu.config.palette.load")).clicked() {
-                            let filter = t!("palette.dialog.filter").to_string();
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter(&filter, &["pal"])
-                                .pick_file()
-                            {
-                                self.set_palette(PaletteSelection::Custom(path));
-                            }
-                            ui.close();
-                        }
-                        if ui.button(t!("menu.config.palette.about")).clicked() {
-                            // Attribution only: it never loads or changes a palette.
-                            self.attribution.open();
-                            ui.close();
-                        }
-                    });
-                    let mut monitor_open = self.monitor.is_open();
-                    if ui
-                        .checkbox(&mut monitor_open, t!("menu.config.apu_monitor"))
-                        .changed()
-                    {
-                        self.monitor.set_open(monitor_open);
-                        ui.close();
-                    }
-                });
-            });
+            MenuBar::new().ui(ui, |ui| self.menu_bar_contents(ui, is_mac));
         });
     }
 
-    fn show_frame(&self, ui: &mut Ui) {
-        CentralPanel::default().show(ui, |ui| match &self.load {
-            LoadState::Running { texture, .. } => {
-                let rect = frame_rect(ui.available_rect_before_wrap());
-                let response = ui.put(
-                    rect,
-                    Image::from_texture(texture).fit_to_exact_size(rect.size()),
-                );
-                if self.rewind_config.overlay()
-                    && let (Some(text), Some(timeline)) = (
-                        self.load.rewind_overlay_text(),
-                        self.load.rewind_timeline_position(),
-                    )
-                {
-                    draw_rewind_overlay(ui, response.rect, &text, timeline);
+    /// The floating menu bar drawn over the picture in fullscreen. It never
+    /// takes layout space: an [`egui::Area`] is its own layer, so revealing or
+    /// hiding it cannot move or resize the frame.
+    fn show_floating_menu(&mut self, ctx: &egui::Context, popup_open: bool) {
+        let revealed = menu_revealed(
+            true,
+            ctx.pointer_hover_pos(),
+            ctx.input(|input| input.modifiers.alt),
+            popup_open,
+            self.menu_bar_rect,
+        );
+        if !revealed {
+            self.menu_bar_rect = None;
+            return;
+        }
+        let is_mac = ctx.os().is_mac();
+        let area = egui::Area::new(egui::Id::unique("floating_menu_bar"))
+            .fixed_pos(egui::Pos2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    MenuBar::new().ui(ui, |ui| self.menu_bar_contents(ui, is_mac));
+                });
+            });
+        self.menu_bar_rect = Some(area.response.rect);
+    }
+
+    /// The File, Control and Config menus, shared by the docked bar and the
+    /// floating fullscreen bar.
+    fn menu_bar_contents(&mut self, ui: &mut Ui, is_mac: bool) {
+        ui.menu_button(t!("menu.file"), |ui| {
+            if ui.button(t!("menu.file.load")).clicked() {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("NES ROM", &["nes"])
+                    .pick_file();
+                match picked {
+                    Some(path) => self.load_path(ui.ctx(), &path),
+                    // A cancelled dialog is a no-op in the load seam.
+                    None => self.load_rom(ui.ctx(), LoadInput::Cancelled),
+                }
+                ui.close();
+            }
+
+            if !self.recent.is_empty() {
+                let mut chosen = None;
+                ui.menu_button(t!("menu.file.recent_roms"), |ui| {
+                    for path in self.recent.paths() {
+                        if ui.button(rom_display_name(path)).clicked() {
+                            chosen = Some(path.clone());
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(t!("menu.file.clear_recent")).clicked() {
+                        self.recent.clear();
+                        ui.close();
+                    }
+                });
+                if let Some(path) = chosen {
+                    self.load_path(ui.ctx(), &path);
                 }
             }
-            LoadState::Empty { .. } => {
-                ui.label(t!("status.no_rom_loaded"));
+
+            let hint = self.shortcut_hint(HotkeyCommand::Exit, is_mac);
+            if command_button(ui, &t!("menu.file.exit"), hint, true).clicked() {
+                self.request_exit(ui.ctx());
             }
         });
+
+        ui.menu_button(t!("menu.control"), |ui| {
+            let muted = self.audio.is_muted();
+            let hint = self.shortcut_hint(HotkeyCommand::Mute, is_mac);
+            // `Button::selected` only tints the row; a check mark is
+            // what makes the toggle state readable in a menu.
+            let mute = t!("menu.control.mute");
+            let label = if muted {
+                format!("✔ {mute}")
+            } else {
+                mute.to_string()
+            };
+            let mut button = egui::Button::new(label);
+            if let Some(hint) = hint {
+                button = button.shortcut_text(hint);
+            }
+            if ui.add(button).clicked() {
+                self.toggle_mute();
+                ui.close();
+            }
+            ui.separator();
+            let enabled = matches!(&self.load, LoadState::Running { .. });
+            let hint = self.shortcut_hint(HotkeyCommand::HardReset, is_mac);
+            if command_button(ui, &t!("menu.control.hard_reset"), hint, enabled).clicked() {
+                reset_machine_and_monitor(&mut self.load, &mut self.monitor, ResetKind::Hard);
+                ui.close();
+            }
+            let hint = self.shortcut_hint(HotkeyCommand::SoftReset, is_mac);
+            if command_button(ui, &t!("menu.control.soft_reset"), hint, enabled).clicked() {
+                reset_machine_and_monitor(&mut self.load, &mut self.monitor, ResetKind::Soft);
+                ui.close();
+            }
+        });
+
+        ui.menu_button(t!("menu.config"), |ui| {
+            let hint = self.shortcut_hint(HotkeyCommand::OpenInput, is_mac);
+            if command_button(ui, &t!("menu.config.input"), hint, true).clicked() {
+                self.open_config(ConfigWindow::Input);
+                ui.close();
+            }
+            let hint = self.shortcut_hint(HotkeyCommand::OpenHotkeys, is_mac);
+            if command_button(ui, &t!("menu.config.hotkeys"), hint, true).clicked() {
+                self.open_config(ConfigWindow::Hotkeys);
+                ui.close();
+            }
+            if ui.button(t!("menu.config.rewind")).clicked() {
+                self.open_config(ConfigWindow::Rewind);
+                ui.close();
+            }
+            if ui.button(t!("menu.config.font")).clicked() {
+                self.font_filter.clear();
+                let current = self.font.choice();
+                self.font_window.begin(current);
+                ui.close();
+            }
+            ui.menu_button(t!("menu.config.language"), |ui| {
+                for language in Language::ALL {
+                    // Native labels are never translated: each entry
+                    // is written in the language it selects.
+                    if ui
+                        .radio(self.language == language, language.native_label())
+                        .clicked()
+                    {
+                        self.set_language(ui.ctx(), language);
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button(t!("menu.config.palette"), |ui| {
+                let active = self.palette.active();
+                for builtin in BuiltinPalette::ALL {
+                    let selection = PaletteSelection::Builtin(builtin);
+                    if ui.radio(active == selection, builtin.label()).clicked() {
+                        self.set_palette(selection);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                // The custom entry is status, not a choice: the file
+                // dialog is the only reload action.
+                if let PaletteSelection::Custom(path) = &active {
+                    ui.label(rom_display_name(path))
+                        .on_hover_text(path.display().to_string());
+                }
+                if ui.button(t!("menu.config.palette.load")).clicked() {
+                    let filter = t!("palette.dialog.filter").to_string();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter(&filter, &["pal"])
+                        .pick_file()
+                    {
+                        self.set_palette(PaletteSelection::Custom(path));
+                    }
+                    ui.close();
+                }
+                if ui.button(t!("menu.config.palette.about")).clicked() {
+                    // Attribution only: it never loads or changes a palette.
+                    self.attribution.open();
+                    ui.close();
+                }
+            });
+            ui.menu_button(t!("menu.config.zoom"), |ui| {
+                let current = self.zoom.zoom();
+                for zoom in Zoom::all() {
+                    let label = match zoom {
+                        Zoom::Fit => t!("menu.config.zoom.fit").into_owned(),
+                        Zoom::Fixed(n) => format!("{n}×"),
+                    };
+                    if ui.radio(current == zoom, label).clicked() {
+                        self.set_zoom(ui.ctx(), zoom);
+                        ui.close();
+                    }
+                }
+            });
+            let mut monitor_open = self.monitor.is_open();
+            if ui
+                .checkbox(&mut monitor_open, t!("menu.config.apu_monitor"))
+                .changed()
+            {
+                self.monitor.set_open(monitor_open);
+                ui.close();
+            }
+            let mut fullscreen = Self::is_fullscreen(ui.ctx());
+            if ui
+                .checkbox(&mut fullscreen, t!("menu.config.fullscreen"))
+                .changed()
+            {
+                self.set_fullscreen(ui.ctx(), fullscreen);
+                ui.close();
+            }
+        });
+    }
+
+    fn show_frame(&mut self, ui: &mut Ui, fullscreen: bool) {
+        let zoom = self.zoom.zoom();
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        // Fullscreen is edge to edge: the default panel margin would leave an
+        // 8-point border around the picture, so Fit could never fill the
+        // monitor.
+        let panel = if fullscreen {
+            CentralPanel::no_frame()
+        } else {
+            CentralPanel::default()
+        };
+        // The status bar is hidden in fullscreen, but a halt, stop or load
+        // failure still has to explain a frozen picture.
+        let line = palette_status(
+            self.audio.status_text(self.load.status_text()),
+            self.palette.error(),
+        );
+        let failure = self.load.failure_text();
+        let overlay = fullscreen_overlay(fullscreen, &line, failure.as_deref());
+        let mut frame_area = egui::Rect::ZERO;
+        panel.show(ui, |ui| {
+            frame_area = ui.available_rect_before_wrap();
+            match &self.load {
+                LoadState::Running { texture, .. } => {
+                    let rect = frame_rect(frame_area, zoom, pixels_per_point);
+                    let response = ui.put(
+                        rect,
+                        Image::from_texture(texture).fit_to_exact_size(rect.size()),
+                    );
+                    if self.rewind_config.overlay()
+                        && let (Some(text), Some(timeline)) = (
+                            self.load.rewind_overlay_text(),
+                            self.load.rewind_timeline_position(),
+                        )
+                    {
+                        draw_rewind_overlay(ui, response.rect, &text, timeline);
+                    }
+                    if let Some(text) = &overlay {
+                        draw_status_overlay(ui, response.rect, text);
+                    }
+                }
+                LoadState::Empty { .. } => {
+                    ui.label(t!("status.no_rom_loaded"));
+                    if let Some(text) = &overlay {
+                        draw_status_overlay(ui, frame_area, text);
+                    }
+                }
+            }
+        });
+        self.apply_pending_zoom_resize(ui.ctx(), frame_area);
+    }
+
+    /// Grow the window to hold the selected fixed Window Zoom plus the menu
+    /// and status chrome, clamped to the monitor. Fit never resizes. A window
+    /// that is still too small is capped by [`frame_rect`], not clipped.
+    fn apply_pending_zoom_resize(&mut self, ctx: &egui::Context, frame_area: egui::Rect) {
+        if !std::mem::take(&mut self.pending_zoom_resize) {
+            return;
+        }
+        // Fullscreen owns the viewport size; the fixed level is drawn capped
+        // at the monitor instead of resizing the window under it.
+        if Self::is_fullscreen(ctx) {
+            return;
+        }
+        let Some(n) = self.zoom.zoom().fixed() else {
+            return;
+        };
+        let points_per_pixel = n as f32 / ctx.pixels_per_point();
+        let frame = egui::vec2(
+            FRAME_WIDTH as f32 * points_per_pixel,
+            FRAME_HEIGHT as f32 * points_per_pixel,
+        );
+        // Everything outside the frame: menu bar, status bar and margins.
+        let viewport = ctx.input(|input| input.viewport_rect().size());
+        let chrome = (viewport - frame_area.size()).max(egui::Vec2::ZERO);
+        let mut desired = frame + chrome;
+        if let Some(monitor) = ctx.input(|input| input.viewport().monitor_size) {
+            desired.x = desired.x.min(monitor.x);
+            desired.y = desired.y.min(monitor.y);
+        }
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(desired));
     }
 
     /// Feed one key event to the armed capture, or close the Hotkeys window
@@ -2946,13 +3339,37 @@ impl App for NesGuiApp {
         // Capture only feeds from a pass that started with a config window
         // open: the click/key that opened it must not also arm or bind a cell.
         let config_was_open = self.config.is_open();
-        self.show_menu(ui);
+        // Fullscreen hides the chrome; an OS- or window-manager-initiated
+        // exit flips the viewport flag and the next pass draws it again.
+        let fullscreen = Self::is_fullscreen(ui.ctx());
+        // Leaving fullscreen puts back the windowed size tracked on earlier
+        // windowed passes, however it was left. One pass later, so the
+        // viewport has already left fullscreen when the size command lands.
+        if let Some(size) = self
+            .windowed_size
+            .observe(fullscreen, ui.ctx().viewport_rect().size())
+        {
+            ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(size));
+        }
+        // A popup open at the start of this pass consumes `Escape` when egui
+        // closes it, so the same press must not also leave fullscreen.
+        let popup_was_open = menu_popup_open(ui.ctx());
+        // The config surface that consumed `Escape` this pass, if any: the
+        // decision is taken before `handle_key_capture` closes a window.
+        let escape_consumed_by_config = self.config.consumes_escape();
+        if fullscreen {
+            self.show_floating_menu(ui.ctx(), popup_was_open);
+        } else {
+            self.menu_bar_rect = None;
+            self.show_menu(ui);
+        }
 
         if config_was_open {
             self.handle_key_capture(ui);
         } else {
             self.handle_hotkeys(ui);
         }
+        self.handle_escape_fullscreen(ui, popup_was_open, escape_consumed_by_config);
 
         // A menu or hotkey reset clears the buffer and with it the mode; leave
         // Rewind Mode's temporary mute and pacing behind too, so audio cannot
@@ -3158,18 +3575,22 @@ impl App for NesGuiApp {
         // The status bar is drawn after stepping: a `Stop`/`Halt` result sets
         // its status during the step, and the halted pass requests no further
         // repaint, so drawing it earlier would leave the old text on screen.
-        Panel::bottom("status_bar").show(ui, |ui| {
-            let mut status = palette_status(
-                self.audio.status_text(self.load.status_text()),
-                self.palette.error(),
-            );
-            if let Some(suffix) = self.turbo.status_suffix() {
-                status.push_str(&suffix);
-            }
-            ui.label(status);
-        });
+        // Fullscreen hides it; a halt, stop or load failure still overlays the
+        // picture through `fullscreen_overlay`.
+        if !fullscreen {
+            Panel::bottom("status_bar").show(ui, |ui| {
+                let mut status = palette_status(
+                    self.audio.status_text(self.load.status_text()),
+                    self.palette.error(),
+                );
+                if let Some(suffix) = self.turbo.status_suffix() {
+                    status.push_str(&suffix);
+                }
+                ui.label(status);
+            });
+        }
 
-        self.show_frame(ui);
+        self.show_frame(ui, fullscreen);
 
         if self.load.wants_repaint() && !self.config.is_open() && !self.load.rewind_active() {
             ui.ctx()
@@ -3341,7 +3762,7 @@ mod tests {
     fn the_frame_is_centered_with_even_letterbox_bars() {
         let available =
             egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(1000.0, 500.0));
-        let rect = frame_rect(available);
+        let rect = frame_rect(available, Zoom::Fit, 1.0);
 
         assert_eq!(rect.center(), available.center());
         // Height is the limiting axis here, so the frame fills it and the
@@ -3357,11 +3778,258 @@ mod tests {
     #[test]
     fn a_width_limited_frame_keeps_its_aspect_and_centers_vertically() {
         let available = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(512.0, 1000.0));
-        let rect = frame_rect(available);
+        let rect = frame_rect(available, Zoom::Fit, 1.0);
 
         assert_eq!(rect.center(), available.center());
         assert!((rect.width() - available.width()).abs() < 0.01);
         assert!((rect.height() - 512.0 * FRAME_HEIGHT as f32 / FRAME_WIDTH as f32).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_fixed_zoom_is_exact_when_it_fits() {
+        let available = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0));
+        let rect = frame_rect(available, Zoom::Fixed(2), 1.0);
+
+        assert_eq!(rect.center(), available.center());
+        assert!((rect.width() - 512.0).abs() < 0.01);
+        assert!((rect.height() - 480.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_fixed_zoom_is_physical_pixels_on_a_hidpi_display() {
+        let available = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0));
+        // 4 device pixels per NES pixel is 2 points at a 2x pixels-per-point.
+        let rect = frame_rect(available, Zoom::Fixed(4), 2.0);
+
+        assert!((rect.width() - 512.0).abs() < 0.01);
+        assert!((rect.height() - 480.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_fixed_zoom_larger_than_the_window_is_capped_at_fit() {
+        let available = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 200.0));
+        let rect = frame_rect(available, Zoom::Fixed(9), 1.0);
+
+        assert_eq!(rect.center(), available.center());
+        // Height is the limiting axis, so the picture fills it instead of
+        // being clipped at 9x.
+        assert!((rect.height() - available.height()).abs() < 0.01);
+    }
+
+    fn menu_bar_rect() -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 20.0))
+    }
+
+    #[test]
+    fn the_menu_bar_is_never_revealed_outside_fullscreen() {
+        assert!(!menu_revealed(
+            false,
+            Some(egui::pos2(50.0, 1.0)),
+            true,
+            true,
+            Some(menu_bar_rect())
+        ));
+    }
+
+    #[test]
+    fn the_pointer_in_the_top_strip_reveals_the_menu_bar() {
+        assert!(menu_revealed(
+            true,
+            Some(egui::pos2(50.0, 1.0)),
+            false,
+            false,
+            None
+        ));
+        assert!(!menu_revealed(
+            true,
+            Some(egui::pos2(50.0, 50.0)),
+            false,
+            false,
+            None
+        ));
+    }
+
+    #[test]
+    fn holding_alt_reveals_the_menu_bar() {
+        assert!(menu_revealed(
+            true,
+            Some(egui::pos2(50.0, 500.0)),
+            true,
+            false,
+            None
+        ));
+        assert!(!menu_revealed(
+            true,
+            Some(egui::pos2(50.0, 500.0)),
+            false,
+            false,
+            None
+        ));
+    }
+
+    #[test]
+    fn an_open_popup_keeps_the_menu_bar_revealed() {
+        assert!(menu_revealed(
+            true,
+            Some(egui::pos2(50.0, 500.0)),
+            false,
+            true,
+            None
+        ));
+    }
+
+    #[test]
+    fn the_pointer_over_the_bar_keeps_it_revealed() {
+        assert!(menu_revealed(
+            true,
+            Some(egui::pos2(50.0, 10.0)),
+            false,
+            false,
+            Some(menu_bar_rect())
+        ));
+        assert!(!menu_revealed(
+            true,
+            Some(egui::pos2(50.0, 30.0)),
+            false,
+            false,
+            Some(menu_bar_rect())
+        ));
+    }
+
+    #[test]
+    fn a_gone_pointer_hides_the_menu_bar() {
+        assert!(!menu_revealed(true, None, false, false, None));
+    }
+
+    #[test]
+    fn escape_leaves_fullscreen_when_nothing_consumed_it() {
+        assert!(escape_leaves_fullscreen(true, false, false, false));
+    }
+
+    #[test]
+    fn escape_never_enters_fullscreen() {
+        assert!(!escape_leaves_fullscreen(false, false, false, false));
+    }
+
+    #[test]
+    fn escape_that_closed_the_attribution_modal_does_not_leave_fullscreen() {
+        assert!(!escape_leaves_fullscreen(true, true, false, false));
+    }
+
+    #[test]
+    fn escape_that_closed_a_menu_popup_does_not_leave_fullscreen() {
+        assert!(!escape_leaves_fullscreen(true, false, true, false));
+    }
+
+    #[test]
+    fn escape_consumed_by_a_config_surface_does_not_leave_fullscreen() {
+        assert!(!escape_leaves_fullscreen(true, false, false, true));
+    }
+
+    #[test]
+    fn the_hotkeys_window_consumes_escape_but_the_input_and_rewind_windows_do_not() {
+        let mut config = ConfigWindowState::default();
+        config.open(ConfigWindow::Input);
+        assert!(!config.consumes_escape());
+        config.open(ConfigWindow::Hotkeys);
+        assert!(config.consumes_escape());
+        config.open(ConfigWindow::Rewind);
+        assert!(!config.consumes_escape());
+    }
+
+    #[test]
+    fn an_armed_capture_consumes_escape_in_any_window() {
+        let mut config = ConfigWindowState::default();
+        config.open(ConfigWindow::Input);
+        config.capture = Some(CaptureRequest::Hotkey(HotkeyCommand::Mute));
+        assert!(config.consumes_escape());
+    }
+
+    #[test]
+    fn fit_fills_a_fullscreen_monitor_with_the_largest_aspect_preserving_picture() {
+        let monitor = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+        let rect = frame_rect(monitor, Zoom::Fit, 1.0);
+
+        assert_eq!(rect.center(), monitor.center());
+        // A 16:9 monitor is wider than the 4:3 frame, so height is limiting.
+        assert!((rect.height() - monitor.height()).abs() < 0.01);
+        assert!((rect.width() - 1080.0 * FRAME_WIDTH as f32 / FRAME_HEIGHT as f32).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_fixed_zoom_in_fullscreen_stays_exact_and_centered() {
+        let monitor =
+            egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1920.0, 1080.0));
+        let rect = frame_rect(monitor, Zoom::Fixed(3), 1.0);
+
+        assert_eq!(rect.center(), monitor.center());
+        assert!((rect.width() - 768.0).abs() < 0.01);
+        assert!((rect.height() - 720.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_fixed_zoom_in_fullscreen_never_queues_a_window_resize() {
+        assert!(!queues_zoom_resize(Zoom::Fixed(3), true));
+        assert!(queues_zoom_resize(Zoom::Fixed(3), false));
+        assert!(!queues_zoom_resize(Zoom::Fit, true));
+        assert!(!queues_zoom_resize(Zoom::Fit, false));
+    }
+
+    #[test]
+    fn leaving_fullscreen_restores_the_size_from_before_it() {
+        let mut size = WindowedSize::default();
+        // Every windowed pass saves the latest size; the last one before the
+        // excursion is what comes back.
+        assert_eq!(size.observe(false, egui::vec2(1024.0, 768.0)), None);
+        assert_eq!(size.observe(false, egui::vec2(800.0, 600.0)), None);
+        assert_eq!(size.observe(true, egui::vec2(1920.0, 1080.0)), None);
+        assert_eq!(size.observe(true, egui::vec2(1920.0, 1080.0)), None);
+        assert_eq!(
+            size.observe(false, egui::vec2(1920.0, 1080.0)),
+            Some(egui::vec2(800.0, 600.0))
+        );
+        // Restored once: later windowed passes change nothing.
+        assert_eq!(size.observe(false, egui::vec2(800.0, 600.0)), None);
+    }
+
+    #[test]
+    fn an_os_initiated_fullscreen_exit_restores_the_same_size() {
+        // Nothing calls a toggle on the way out: the viewport flag flips.
+        let mut size = WindowedSize::default();
+        size.observe(false, egui::vec2(640.0, 480.0));
+        assert_eq!(size.observe(true, egui::vec2(1920.0, 1080.0)), None);
+        assert_eq!(
+            size.observe(false, egui::vec2(1920.0, 1080.0)),
+            Some(egui::vec2(640.0, 480.0))
+        );
+    }
+
+    #[test]
+    fn entering_without_an_explicit_remember_still_restores() {
+        // No toggle path ran before the viewport reported fullscreen, yet the
+        // windowed pass already saved the size.
+        let mut size = WindowedSize::default();
+        size.observe(false, egui::vec2(900.0, 700.0));
+        size.observe(true, egui::vec2(1600.0, 900.0));
+        assert_eq!(
+            size.observe(false, egui::vec2(1600.0, 900.0)),
+            Some(egui::vec2(900.0, 700.0))
+        );
+    }
+
+    #[test]
+    fn a_new_fullscreen_excursion_remembers_the_new_size() {
+        let mut size = WindowedSize::default();
+        size.observe(false, egui::vec2(800.0, 600.0));
+        size.observe(true, egui::vec2(1920.0, 1080.0));
+        size.observe(false, egui::vec2(1920.0, 1080.0));
+
+        size.observe(false, egui::vec2(1024.0, 768.0));
+        size.observe(true, egui::vec2(1920.0, 1080.0));
+        assert_eq!(
+            size.observe(false, egui::vec2(1920.0, 1080.0)),
+            Some(egui::vec2(1024.0, 768.0))
+        );
     }
 
     fn test_texture() -> TextureHandle {
@@ -3499,6 +4167,116 @@ mod tests {
         assert_eq!(
             palette_status("Loaded: game.nes".to_owned(), None),
             "Loaded: game.nes"
+        );
+    }
+
+    #[test]
+    fn a_halt_status_overlays_in_fullscreen() {
+        let mut state = running_state();
+        state.record_frame_result(ExecuteResult::Halt);
+        let line = state.status_text();
+
+        assert_eq!(
+            fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+            Some("Halted: invalid instruction".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_stop_status_overlays_in_fullscreen() {
+        let mut state = running_state();
+        state.record_frame_result(ExecuteResult::Stop(7));
+        let line = state.status_text();
+
+        assert_eq!(
+            fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+            Some("Stopped with code 7".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_load_failure_overlays_in_fullscreen() {
+        let state = LoadState::empty().with_load_input(
+            chosen("broken.nes", Err("invalid iNES header".to_owned())),
+            test_texture,
+        );
+        let line = state.status_text();
+
+        assert_eq!(
+            fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+            Some("Failed to load: invalid iNES header".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_normal_status_does_not_overlay_in_fullscreen() {
+        let state = running_state();
+        let line = state.status_text();
+
+        assert_eq!(
+            fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+            None
+        );
+    }
+
+    #[test]
+    fn an_audio_reason_does_not_overlay_in_fullscreen() {
+        let mut audio = GuiAudio::new();
+        audio.ensure_open(|| Err("no default cpal output device".to_owned()));
+        let state = running_state();
+        let line = audio.status_text(state.status_text());
+
+        assert!(
+            line.contains("audio unavailable"),
+            "the reason must be on the line for this test to bite"
+        );
+        assert_eq!(
+            fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_turbo_suffix_does_not_overlay_in_fullscreen() {
+        let mut turbo = TurboState::default();
+        turbo.toggle(PadPort::A, Button::A);
+        let state = running_state();
+        let suffix = turbo.status_suffix().expect("the latch is active");
+        let line = format!("{}{}", state.status_text(), suffix);
+
+        assert!(
+            line.contains("Turbo"),
+            "the suffix must be on the line for this test to bite"
+        );
+        assert_eq!(
+            fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_failure_does_not_overlay_outside_fullscreen() {
+        let mut state = running_state();
+        state.record_frame_result(ExecuteResult::Halt);
+        let line = state.status_text();
+
+        assert_eq!(
+            fullscreen_overlay(false, &line, state.failure_text().as_deref()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_failure_overlay_drops_the_audio_reason() {
+        let mut audio = GuiAudio::new();
+        audio.ensure_open(|| Err("no default cpal output device".to_owned()));
+        let mut state = running_state();
+        state.record_frame_result(ExecuteResult::Halt);
+        let line = audio.status_text(state.status_text());
+
+        assert_eq!(
+            fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+            Some("Halted: invalid instruction".to_owned())
         );
     }
 
@@ -5204,5 +5982,30 @@ mod tests {
         run_frames(&mut state, 24);
 
         assert_eq!(buffered_entries(&state), before);
+    }
+
+    #[test]
+    fn an_open_menu_popup_is_seen_at_the_start_of_the_next_pass() {
+        let ctx = Context::default();
+        let popup = egui::Id::unique("menu_popup_regression");
+        // A menu opens during one pass...
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::Popup::open_id(ctx, popup);
+        });
+        output.textures_delta.clear();
+        // ...and the next pass decides whether to reveal the floating bar
+        // before drawing any menu. ctx.any_popup_open() only sees popups drawn
+        // in the current pass, so it reads false here; menu_popup_open must
+        // see the state carried over from the previous pass.
+        let mut seen = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            seen = Some((menu_popup_open(ctx), ctx.any_popup_open()));
+        });
+        output.textures_delta.clear();
+        assert_eq!(
+            seen,
+            Some((true, false)),
+            "the reveal decision needs the popup state from the previous pass"
+        );
     }
 }

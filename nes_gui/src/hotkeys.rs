@@ -25,19 +25,21 @@ pub(crate) enum HotkeyCommand {
     OpenInput,
     OpenHotkeys,
     Exit,
+    Fullscreen,
 }
 
 impl HotkeyCommand {
     /// Every command in Hotkeys window row order (the order the spec lists
     /// them), not the top-level menu-bar layout. Order is load-bearing:
     /// sanitizing keeps the first command's duplicate shortcut.
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Mute,
         Self::HardReset,
         Self::SoftReset,
         Self::OpenInput,
         Self::OpenHotkeys,
         Self::Exit,
+        Self::Fullscreen,
     ];
 
     /// Number of commands, i.e. the binding slot count.
@@ -62,6 +64,7 @@ impl HotkeyCommand {
             Self::OpenInput => ("hotkeys.command.open_input", "OpenInput"),
             Self::OpenHotkeys => ("hotkeys.command.open_hotkeys", "OpenHotkeys"),
             Self::Exit => ("hotkeys.command.exit", "Exit"),
+            Self::Fullscreen => ("hotkeys.command.fullscreen", "Fullscreen"),
         }
     }
 
@@ -283,6 +286,8 @@ impl Default for HotkeysConfig {
         bindings[HotkeyCommand::OpenHotkeys.index()] =
             Some(Hotkey::new(Key::K, HotkeyModifiers::CTRL));
         bindings[HotkeyCommand::Exit.index()] = Some(Hotkey::new(Key::Q, HotkeyModifiers::CTRL));
+        bindings[HotkeyCommand::Fullscreen.index()] =
+            Some(Hotkey::new(Key::F11, HotkeyModifiers::NONE));
         Self {
             bindings,
             store: Store::default(),
@@ -1130,6 +1135,54 @@ gain = 0.5
             config.binding(HotkeyCommand::Exit),
             Some(Hotkey::new(Key::Q, HotkeyModifiers::CTRL))
         );
+        assert_eq!(
+            config.binding(HotkeyCommand::Fullscreen),
+            Some(Hotkey::new(Key::F11, HotkeyModifiers::NONE)),
+            "F11 is the documented Fullscreen default"
+        );
+    }
+
+    #[test]
+    fn fullscreen_binding_round_trips_through_the_store() {
+        let store = temp_store("fullscreen_roundtrip");
+        let mut config = HotkeysConfig::load_from(Some(store.clone()));
+        config.set(
+            HotkeyCommand::Fullscreen,
+            Some(Hotkey::new(
+                Key::F10,
+                HotkeyModifiers {
+                    alt: true,
+                    ..HotkeyModifiers::NONE
+                },
+            )),
+        );
+
+        let reloaded = HotkeysConfig::load_from(Some(store.clone()));
+
+        assert_eq!(
+            reloaded.binding(HotkeyCommand::Fullscreen),
+            Some(Hotkey::new(
+                Key::F10,
+                HotkeyModifiers {
+                    alt: true,
+                    ..HotkeyModifiers::NONE
+                }
+            ))
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn sanitize_strips_escape_from_fullscreen() {
+        let store = write_store(
+            "fullscreen_escape",
+            "[hotkeys.Fullscreen]\nkey = \"Escape\"\n",
+        );
+
+        let config = HotkeysConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.binding(HotkeyCommand::Fullscreen), None);
+        cleanup(&store);
     }
 
     #[test]
@@ -1146,7 +1199,8 @@ gain = 0.5
                 "SoftReset",
                 "OpenInput",
                 "OpenHotkeys",
-                "Exit"
+                "Exit",
+                "Fullscreen"
             ],
             "the [hotkeys.<Name>] names are a file format"
         );

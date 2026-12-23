@@ -10,10 +10,13 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         // 768x720 is the 256x240 frame at 3x; the extra height leaves room
-        // for the menu bar and the status line.
+        // for the menu bar and the status line. The minimum keeps the menu
+        // and status bar usable when fixed Window Zoom 1x is tiny on a hidpi
+        // display.
         viewport: egui::ViewportBuilder::default()
             .with_title("nes_gui")
-            .with_inner_size([768.0, 800.0]),
+            .with_inner_size([768.0, 800.0])
+            .with_min_inner_size([320.0, 240.0]),
         ..Default::default()
     };
 

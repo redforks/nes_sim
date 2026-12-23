@@ -21,7 +21,7 @@ pub struct WindowSpec {
     pub height: u32,
 }
 
-/// Build a window for `--zoom N` (1-8): `256*N x 240*N`.
+/// Build a window for `--zoom N` (1-9): `256*N x 240*N`.
 pub fn window_for_zoom(title: &'static str, zoom: u8) -> WindowSpec {
     let z = zoom as u32;
     WindowSpec {
