@@ -1283,6 +1283,16 @@ impl TurboState {
         edges
     }
 
+    /// Enter Rewind Mode without dropping the latches: the mode is a pause,
+    /// not an input reset. Normal hold counts are forgotten because every
+    /// source is released for the pause and re-derived from the devices on
+    /// exit, and the resolved state restarts so the resumed machine receives
+    /// its press edges again. Latches keep their phase.
+    pub(crate) fn pause_for_rewind(&mut self) {
+        self.normal = [[0; 2]; PadPort::ALL.len()];
+        self.resolved = [[false; 2]; PadPort::ALL.len()];
+    }
+
     /// Whether any latch is active.
     pub(crate) fn any_active(&self) -> bool {
         self.latches.iter().flatten().any(|latch| latch.active)
@@ -2723,6 +2733,72 @@ name = "Pad A"
         );
         assert!(!turbo.any_active());
         assert!(turbo.step_frame().is_empty());
+    }
+
+    #[test]
+    fn rewind_pause_keeps_a_latched_turbo_active() {
+        let mut turbo = TurboState::default();
+        turbo.toggle(PadPort::A, Button::A);
+        turbo.step_frame();
+
+        turbo.pause_for_rewind();
+
+        assert!(turbo.any_active(), "the latch survives the rewind pause");
+        assert_eq!(turbo.status_suffix().as_deref(), Some(" | Turbo: P1 A"));
+    }
+
+    #[test]
+    fn rewind_pause_reemits_the_press_on_the_next_frame() {
+        let mut turbo = TurboState::default();
+        turbo.toggle(PadPort::A, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)]
+        );
+
+        turbo.pause_for_rewind();
+
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)],
+            "the resumed machine needs the press edge again"
+        );
+    }
+
+    #[test]
+    fn rewind_pause_keeps_the_latch_phase() {
+        let mut turbo = TurboState::default();
+        turbo.toggle(PadPort::A, Button::A);
+        turbo.step_frame(); // phase 0 -> 1
+        turbo.pause_for_rewind();
+
+        turbo.step_frame(); // re-press at phase 1, phase -> 2
+        assert!(turbo.step_frame().is_empty(), "phase 2 is still ON");
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)],
+            "phase 3 ends the ON window; a reset phase would stay ON longer"
+        );
+    }
+
+    #[test]
+    fn rewind_pause_forgets_normal_holds_so_resume_does_not_double_count() {
+        let mut turbo = TurboState::default();
+        turbo.press(PadPort::A, Button::A);
+        turbo.pause_for_rewind();
+
+        turbo.press(PadPort::A, Button::A); // the still-held pad re-presses
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)]
+        );
+
+        turbo.release(PadPort::A, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)],
+            "one physical hold counts once after the rewind"
+        );
     }
 
     #[test]
