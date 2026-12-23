@@ -1906,7 +1906,48 @@ impl NesGuiApp {
             Some(HotkeyCommand::OpenInput) => self.open_config(ConfigWindow::Input),
             Some(HotkeyCommand::OpenHotkeys) => self.open_config(ConfigWindow::Hotkeys),
             Some(HotkeyCommand::Exit) => self.request_exit(ui.ctx()),
+            Some(HotkeyCommand::Fullscreen) => {
+                Self::set_fullscreen(ui.ctx(), !Self::is_fullscreen(ui.ctx()));
+            }
             None => {}
+        }
+    }
+
+    /// Whether the viewport is in OS fullscreen. Derived from the viewport,
+    /// never stored: an OS- or window-manager-initiated exit is reflected on
+    /// the next pass without extra bookkeeping.
+    fn is_fullscreen(ctx: &egui::Context) -> bool {
+        ctx.input(|input| input.viewport().fullscreen.unwrap_or(false))
+    }
+
+    /// Ask the viewport to enter or leave OS fullscreen.
+    fn set_fullscreen(ctx: &egui::Context, fullscreen: bool) {
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(fullscreen));
+    }
+
+    /// Leave fullscreen on `Escape`, which never enters it. Only called when
+    /// no config window is open, so a window that consumed `Escape` first
+    /// keeps it; the attribution modal is also skipped because it closes on
+    /// `Escape` itself.
+    fn handle_escape_fullscreen(&self, ui: &Ui) {
+        if !Self::is_fullscreen(ui.ctx()) || self.attribution.is_open() {
+            return;
+        }
+        let pressed = ui.input(|state| {
+            state.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        });
+        if pressed {
+            Self::set_fullscreen(ui.ctx(), false);
         }
     }
 
@@ -2079,6 +2120,14 @@ impl NesGuiApp {
                         .changed()
                     {
                         self.monitor.set_open(monitor_open);
+                        ui.close();
+                    }
+                    let mut fullscreen = Self::is_fullscreen(ui.ctx());
+                    if ui
+                        .checkbox(&mut fullscreen, t!("menu.config.fullscreen"))
+                        .changed()
+                    {
+                        Self::set_fullscreen(ui.ctx(), fullscreen);
                         ui.close();
                     }
                 });
@@ -3040,12 +3089,18 @@ impl App for NesGuiApp {
         // Capture only feeds from a pass that started with a config window
         // open: the click/key that opened it must not also arm or bind a cell.
         let config_was_open = self.config.is_open();
-        self.show_menu(ui);
+        // Fullscreen hides the chrome; an OS- or window-manager-initiated
+        // exit flips the viewport flag and the next pass draws it again.
+        let fullscreen = Self::is_fullscreen(ui.ctx());
+        if !fullscreen {
+            self.show_menu(ui);
+        }
 
         if config_was_open {
             self.handle_key_capture(ui);
         } else {
             self.handle_hotkeys(ui);
+            self.handle_escape_fullscreen(ui);
         }
 
         // A menu or hotkey reset clears the buffer and with it the mode; leave
@@ -3252,16 +3307,19 @@ impl App for NesGuiApp {
         // The status bar is drawn after stepping: a `Stop`/`Halt` result sets
         // its status during the step, and the halted pass requests no further
         // repaint, so drawing it earlier would leave the old text on screen.
-        Panel::bottom("status_bar").show(ui, |ui| {
-            let mut status = palette_status(
-                self.audio.status_text(self.load.status_text()),
-                self.palette.error(),
-            );
-            if let Some(suffix) = self.turbo.status_suffix() {
-                status.push_str(&suffix);
-            }
-            ui.label(status);
-        });
+        // Fullscreen hides it; a failure overlay is a later ticket.
+        if !fullscreen {
+            Panel::bottom("status_bar").show(ui, |ui| {
+                let mut status = palette_status(
+                    self.audio.status_text(self.load.status_text()),
+                    self.palette.error(),
+                );
+                if let Some(suffix) = self.turbo.status_suffix() {
+                    status.push_str(&suffix);
+                }
+                ui.label(status);
+            });
+        }
 
         self.show_frame(ui);
 

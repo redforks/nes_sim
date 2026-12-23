@@ -363,8 +363,12 @@ Soft reset (front-panel RESET) preserves the visible screen: the PPU keeps runni
 _Avoid_: blank-vs-preserved as accident, theme reset on power cycle
 
 **Window Zoom**:
-Host-side scale of the 1x NES frame, never a change to emulation. In `nescli` it is the integer `--zoom` N (1-9, default 2): the wgpu and Wayland windows, the `--output` recording, and the sixel/kitty terminal frames all display `256*N x 240*N`. In `nes_gui` it is either Fit to window (the default: the largest fractional, aspect-preserving fill) or a fixed N (1-9) where one NES pixel is N physical device pixels. The PPU stays 1x; the wgpu window presents the logical 1x frame as one nearest-sampled quad, the Wayland sink attaches the 1x frame and lets the compositor scale it to the window, recording/sixel upscale host-side into Nx scratch, kitty sends wire 1x `256x240` with `c,r` display rect (terminal linear upscale, blur accepted) and falls back to host-baked Nx when cell size is unknown. Overlay icons stay 16px logical (baked paths use `16*N`px).
+Host-side scale of the 1x NES frame, never a change to emulation. In `nescli` it is the integer `--zoom` N (1-9, default 2): the wgpu and Wayland windows, the `--output` recording, and the sixel/kitty terminal frames all display `256*N x 240*N`. In `nes_gui` it is either Fit to window (the default: the largest fractional, aspect-preserving fill) or a fixed N (1-9) where one NES pixel is N physical device pixels. While `nes_gui` is fullscreen the viewport is the monitor: Fit fills it, and a fixed N still means N physical device pixels, centered and capped by the available area. The PPU stays 1x; the wgpu window presents the logical 1x frame as one nearest-sampled quad, the Wayland sink attaches the 1x frame and lets the compositor scale it to the window, recording/sixel upscale host-side into Nx scratch, kitty sends wire 1x `256x240` with `c,r` display rect (terminal linear upscale, blur accepted) and falls back to host-baked Nx when cell size is unknown. Overlay icons stay 16px logical (baked paths use `16*N`px).
 _Avoid_: PPU Zoom, zoom-factor generic
+
+**Fullscreen**:
+The `nes_gui` transient presentation mode that puts the window into OS fullscreen on the monitor that already holds it. The menu bar and status bar are hidden and the NES frame fills the viewport. Toggled from Config > Fullscreen or the `Fullscreen` hotkey (F11 by default), and left by Escape, which never enters it. It is never persisted: the app always starts windowed. The state mirrors the egui viewport, so an OS- or window-manager-initiated exit restores the chrome without extra bookkeeping. Window Zoom still applies (see above).
+_Avoid_: maximized (a window state, not OS fullscreen), borderless window
 
 ## Language — APU Monitoring
 
