@@ -37,9 +37,7 @@ use eframe::egui::{
     Ui, ViewportCommand,
 };
 use eframe::{egui_wgpu, wgpu};
-use nes_audio::{
-    AUDIO_SAMPLE_RATE, AudioOutput, CpalAudioSink, MAX_STEREO_WIDTH, MIN_STEREO_WIDTH,
-};
+use nes_audio::{AudioOutput, CpalAudioSink, MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
 use nes_core::{
     EmptyPlugin, ExecuteResult,
     ines::INesFile,
@@ -51,7 +49,7 @@ use nes_core::{
     snapshot::{load_state_json, save_state_json},
 };
 
-use audio::{AudioConfig, PlaybackMode};
+use audio::{AudioConfig, OFFERED_SAMPLE_RATES, PlaybackMode};
 use font::{FontConfig, FontWindow};
 use gamepad::{ConnectedPad, Gamepads};
 use hotkeys::{
@@ -1337,13 +1335,18 @@ impl LoadState {
     fn with_load_input(
         self,
         input: LoadInput,
+        sample_rate: u32,
         make_texture: impl FnOnce() -> TextureHandle,
     ) -> Self {
         match input {
             LoadInput::Cancelled => self,
             LoadInput::Chosen { file_name, rom } => match rom {
                 Ok(ines) => {
-                    let machine = Box::new(NesGuiMachine::new(&ines, EmptyPlugin::new()));
+                    let machine = Box::new(NesGuiMachine::new_with_sample_rate(
+                        &ines,
+                        EmptyPlugin::new(),
+                        sample_rate,
+                    ));
                     self.with_machine(machine, file_name, make_texture)
                 }
                 Err(error) => self.with_message(Some(StatusMessage::LoadFailed(error))),
@@ -1376,6 +1379,10 @@ struct GuiAudio {
     /// applied value separate so a failed reopen never changes what the live
     /// stream is doing.
     width: f32,
+    /// The APU Sample Rate the live stream was opened for; `None` while no
+    /// stream is open. The machine feeds samples at this rate, so a stream
+    /// opened for a different rate can never play the new machine correctly.
+    sample_rate: Option<u32>,
 }
 
 impl GuiAudio {
@@ -1386,14 +1393,23 @@ impl GuiAudio {
             muted: false,
             rewind_muted: false,
             width: 0.0,
+            sample_rate: None,
         }
     }
 
-    /// Open the device when no stream is live yet; once open it is kept, so a
-    /// stream survives reloads. A failed open is retried on the next call.
-    /// A successful open inherits the current mute state and width.
-    fn ensure_open(&mut self, open: impl FnOnce() -> Result<AudioOutput, String>) {
-        if self.output.is_some() {
+    /// Open the device at `sample_rate` when no stream is live, or when the
+    /// live one was opened for another rate; a stream at the same rate is
+    /// kept, so it survives reloads. A successful open inherits the current
+    /// mute state and width. A failed open leaves the slot empty: a stream
+    /// opened for another rate cannot play the new machine's samples, so it
+    /// is dropped rather than kept at the wrong pitch, and the reason goes to
+    /// the status line.
+    fn ensure_open(
+        &mut self,
+        sample_rate: u32,
+        open: impl FnOnce() -> Result<AudioOutput, String>,
+    ) {
+        if self.output.is_some() && self.sample_rate == Some(sample_rate) {
             return;
         }
         match open() {
@@ -1401,24 +1417,37 @@ impl GuiAudio {
                 output.set_muted(self.muted || self.rewind_muted);
                 output.set_stereo_width(self.width);
                 self.output = Some(output);
+                self.sample_rate = Some(sample_rate);
                 self.error = None;
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                if self.sample_rate != Some(sample_rate) {
+                    self.output = None;
+                    self.sample_rate = None;
+                }
+                self.error = Some(error);
+            }
         }
     }
 
-    /// Replace the live stream with a freshly opened one, keeping the old
-    /// stream until the new one is ready. On success the new stream inherits
-    /// mute and `width`; on failure the old stream stays, the width is not
-    /// changed, and the device reason goes to the status line. Returns whether
-    /// the swap happened.
-    fn reopen(&mut self, open: impl FnOnce() -> Result<AudioOutput, String>, width: f32) -> bool {
+    /// Replace the live stream with a freshly opened one at `sample_rate`,
+    /// keeping the old stream until the new one is ready. On success the new
+    /// stream inherits mute and `width`; on failure the old stream stays, the
+    /// width and rate are not changed, and the device reason goes to the
+    /// status line. Returns whether the swap happened.
+    fn reopen(
+        &mut self,
+        open: impl FnOnce() -> Result<AudioOutput, String>,
+        width: f32,
+        sample_rate: u32,
+    ) -> bool {
         match open() {
             Ok(mut output) => {
                 output.set_muted(self.muted || self.rewind_muted);
                 output.set_stereo_width(width);
                 self.output = Some(output);
                 self.width = width;
+                self.sample_rate = Some(sample_rate);
                 self.error = None;
                 true
             }
@@ -1445,6 +1474,12 @@ impl GuiAudio {
     #[cfg(test)]
     fn width(&self) -> f32 {
         self.width
+    }
+
+    /// The rate the live stream was opened for; observed by the rate tests.
+    #[cfg(test)]
+    fn sample_rate(&self) -> Option<u32> {
+        self.sample_rate
     }
 
     /// Mute the live sink too, so queued audio goes silent immediately.
@@ -1595,6 +1630,20 @@ impl StereoChoice {
     }
 }
 
+/// Record the APU Sample Rate choice for the next load, returning whether it
+/// was recorded. With a machine loaded the rate belongs to its machine and
+/// stream, and a live change is a separate transaction (#347), so the choice
+/// is refused then. With nothing loaded it updates the setting only; the next
+/// load builds the machine and opens the sink at it.
+fn record_sample_rate(load: &LoadState, config: &mut AudioConfig, sample_rate: u32) -> bool {
+    if matches!(load, LoadState::Running { .. }) {
+        return false;
+    }
+    config.set_sample_rate(sample_rate);
+    config.save_sample_rate();
+    true
+}
+
 /// Apply a stereo-effect toggle to the live stream: the seam behind both
 /// [`NesGuiApp::set_stereo_enabled`] and [`NesGuiApp::set_stereo_mix_enabled`],
 /// with `open` injected so the reopen lifecycle is testable.
@@ -1619,8 +1668,9 @@ fn apply_stereo_setting(
     choice.set(config, enabled);
     let mode = config.playback_mode();
     let width = config.effective_width();
+    let sample_rate = config.sample_rate();
     if audio.is_open() {
-        if !audio.reopen(|| open(mode), width) {
+        if !audio.reopen(|| open(mode), width, sample_rate) {
             config.restore_stereo_flags(previous.0, previous.1);
             return false;
         }
@@ -1631,15 +1681,16 @@ fn apply_stereo_setting(
     true
 }
 
-/// Open the GUI's cpal output for `mode`: a stereo-capable config when a
-/// stereo effect is on, the mono-preferring choice otherwise. A failure is
-/// returned raw; the status line renders it in the current language.
-fn open_cpal_audio(mode: PlaybackMode) -> Result<AudioOutput, String> {
-    let rate = AUDIO_SAMPLE_RATE as u32;
+/// Open the GUI's cpal output at `sample_rate` for `mode`: a stereo-capable
+/// config when a stereo effect is on, the mono-preferring choice otherwise.
+/// The sink tries `sample_rate` as the Device Sample Rate first and resamples
+/// when the device does not offer it. A failure is returned raw; the status
+/// line renders it in the current language.
+fn open_cpal_audio(mode: PlaybackMode, sample_rate: u32) -> Result<AudioOutput, String> {
     let sink = match mode {
-        PlaybackMode::Mono => CpalAudioSink::open(rate),
-        PlaybackMode::Widener => CpalAudioSink::open_stereo(rate),
-        PlaybackMode::StereoMix => CpalAudioSink::open_stereo_mix(rate),
+        PlaybackMode::Mono => CpalAudioSink::open(sample_rate),
+        PlaybackMode::Widener => CpalAudioSink::open_stereo(sample_rate),
+        PlaybackMode::StereoMix => CpalAudioSink::open_stereo_mix(sample_rate),
     };
     sink.map(|sink| AudioOutput::new(Box::new(sink)))
         .map_err(|error| format!("{error:#}"))
@@ -2139,8 +2190,9 @@ impl NesGuiApp {
 
     fn load_rom(&mut self, ctx: &egui::Context, input: LoadInput) {
         let loaded = matches!(&input, LoadInput::Chosen { rom: Ok(_), .. });
+        let sample_rate = self.audio_config.sample_rate();
         let previous = std::mem::replace(&mut self.load, LoadState::empty());
-        self.load = previous.with_load_input(input, || {
+        self.load = previous.with_load_input(input, sample_rate, || {
             ctx.load_texture(
                 "nes_frame",
                 ColorImage::filled([FRAME_WIDTH, FRAME_HEIGHT], Color32::BLACK),
@@ -2160,7 +2212,8 @@ impl NesGuiApp {
             let mode = self.audio_config.playback_mode();
             self.audio
                 .set_stereo_width(self.audio_config.effective_width());
-            self.audio.ensure_open(|| open_cpal_audio(mode));
+            self.audio
+                .ensure_open(sample_rate, || open_cpal_audio(mode, sample_rate));
             self.load
                 .set_stereo_mix(self.audio_config.stereo_mix_enabled());
             // A ROM load builds a new machine with a fresh tap.
@@ -2221,17 +2274,27 @@ impl NesGuiApp {
             .map(|hotkey| hotkey.format(is_mac))
     }
 
+    /// Record the APU Sample Rate choice, persisted for the next ROM load.
+    /// With a machine loaded the rate is baked into the running machine and
+    /// its stream, and changing it live is a separate transaction (#347), so
+    /// the choice is refused then. With nothing loaded it only updates the
+    /// setting; the next load builds the machine and opens the sink at it.
+    fn set_sample_rate(&mut self, sample_rate: u32) {
+        record_sample_rate(&self.load, &mut self.audio_config, sample_rate);
+    }
+
     /// Toggle the Stereo Widener. Enabling turns the Stereo APU Mix off (the
     /// two are mutually exclusive), so the stream reopens in the widener's
     /// mode; only a successful swap is persisted. A failed reopen reverts both
     /// toggles and leaves the device reason in the status line.
     fn set_stereo_enabled(&mut self, enabled: bool) {
+        let sample_rate = self.audio_config.sample_rate();
         if apply_stereo_setting(
             &mut self.audio,
             &mut self.audio_config,
             StereoChoice::Widener,
             enabled,
-            open_cpal_audio,
+            |mode| open_cpal_audio(mode, sample_rate),
         ) {
             self.audio_config.save_stereo_widener();
             self.audio_config.save_stereo_mix();
@@ -2245,12 +2308,13 @@ impl NesGuiApp {
     /// persisted and forwarded to the machine. A failed reopen reverts both
     /// toggles and leaves the device reason in the status line.
     fn set_stereo_mix_enabled(&mut self, enabled: bool) {
+        let sample_rate = self.audio_config.sample_rate();
         if apply_stereo_setting(
             &mut self.audio,
             &mut self.audio_config,
             StereoChoice::Mix,
             enabled,
-            open_cpal_audio,
+            |mode| open_cpal_audio(mode, sample_rate),
         ) {
             self.audio_config.save_stereo_mix();
             self.audio_config.save_stereo_widener();
@@ -3412,6 +3476,29 @@ impl NesGuiApp {
                     if response.drag_stopped() || response.lost_focus() {
                         self.audio_config.save_gain();
                     }
+                    // The APU Sample Rate is applied when a ROM loads; a
+                    // live change while a machine runs is a separate
+                    // transaction (#347), so the choice is locked then.
+                    ui.separator();
+                    ui.label(t!("apu_monitor.sample_rate"));
+                    let mut sample_rate = self.audio_config.sample_rate();
+                    let rate_editable = !matches!(self.load, LoadState::Running { .. });
+                    ui.add_enabled_ui(rate_editable, |ui| {
+                        egui::ComboBox::from_id_salt("apu_sample_rate")
+                            .selected_text(format!("{sample_rate} Hz"))
+                            .show_ui(ui, |ui| {
+                                for offered in OFFERED_SAMPLE_RATES {
+                                    ui.selectable_value(
+                                        &mut sample_rate,
+                                        offered,
+                                        format!("{offered} Hz"),
+                                    );
+                                }
+                            });
+                    });
+                    if sample_rate != self.audio_config.sample_rate() {
+                        self.set_sample_rate(sample_rate);
+                    }
                 });
                 ui.separator();
                 ui.label(t!("apu_monitor.stereo"));
@@ -4454,7 +4541,60 @@ mod tests {
     }
 
     fn running_state() -> LoadState {
-        LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture)
+        LoadState::empty().with_load_input(
+            chosen("game.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        )
+    }
+
+    #[test]
+    fn a_rom_load_builds_the_machine_at_the_chosen_apu_sample_rate() {
+        let state = LoadState::empty().with_load_input(
+            chosen("game.nes", Ok(test_ines())),
+            22_050,
+            test_texture,
+        );
+
+        let LoadState::Running { machine, .. } = &state else {
+            panic!("expected a running machine");
+        };
+        assert_eq!(machine.mcu().apu().sample_rate(), 22_050);
+    }
+
+    #[test]
+    fn the_default_config_loads_a_game_at_48k() {
+        let config = AudioConfig::default();
+        assert_eq!(config.sample_rate(), 48_000);
+
+        let state = LoadState::empty().with_load_input(
+            chosen("game.nes", Ok(test_ines())),
+            config.sample_rate(),
+            test_texture,
+        );
+
+        let LoadState::Running { machine, .. } = &state else {
+            panic!("expected a running machine");
+        };
+        assert_eq!(machine.mcu().apu().sample_rate(), 48_000);
+    }
+
+    #[test]
+    fn a_rate_choice_with_no_game_records_for_the_next_load() {
+        let mut config = AudioConfig::default();
+
+        assert!(record_sample_rate(&LoadState::empty(), &mut config, 96_000));
+
+        assert_eq!(config.sample_rate(), 96_000);
+    }
+
+    #[test]
+    fn a_rate_choice_while_a_game_runs_is_refused() {
+        let mut config = AudioConfig::default();
+
+        assert!(!record_sample_rate(&running_state(), &mut config, 96_000));
+
+        assert_eq!(config.sample_rate(), 48_000);
     }
 
     /// The top-left RGBA pixel of the next rendered frame.
@@ -4495,8 +4635,11 @@ mod tests {
             .select(PaletteSelection::Builtin(BuiltinPalette::Magnum))
             .expect("a builtin resolves");
 
-        let mut loaded =
-            LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture);
+        let mut loaded = LoadState::empty().with_load_input(
+            chosen("game.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
         // The same helper load_rom calls: the new machine receives the active
         // palette after construction.
         apply_active_palette(&mut loaded, &palette);
@@ -4559,6 +4702,7 @@ mod tests {
     fn a_load_failure_overlays_in_fullscreen() {
         let state = LoadState::empty().with_load_input(
             chosen("broken.nes", Err("invalid iNES header".to_owned())),
+            audio::DEFAULT_SAMPLE_RATE,
             test_texture,
         );
         let line = state.status_text();
@@ -4583,7 +4727,9 @@ mod tests {
     #[test]
     fn an_audio_reason_does_not_overlay_in_fullscreen() {
         let mut audio = GuiAudio::new();
-        audio.ensure_open(|| Err("no default cpal output device".to_owned()));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || {
+            Err("no default cpal output device".to_owned())
+        });
         let state = running_state();
         let line = audio.status_text(state.status_text());
 
@@ -4630,7 +4776,9 @@ mod tests {
     #[test]
     fn a_failure_overlay_drops_the_audio_reason() {
         let mut audio = GuiAudio::new();
-        audio.ensure_open(|| Err("no default cpal output device".to_owned()));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || {
+            Err("no default cpal output device".to_owned())
+        });
         let mut state = running_state();
         state.record_frame_result(ExecuteResult::Halt);
         let line = audio.status_text(state.status_text());
@@ -4985,7 +5133,7 @@ mod tests {
 
         for _ in 0..2 {
             let opens = opens.clone();
-            audio.ensure_open(move || {
+            audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, move || {
                 *opens.borrow_mut() += 1;
                 let (output, _sink) = audio_output();
                 Ok(output)
@@ -4997,12 +5145,71 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_opened_for_another_rate_is_reopened_and_reapplies_mute_and_width() {
+        let mut audio = GuiAudio::new();
+        let (old_output, old_sink) = audio_output();
+        audio.ensure_open(44_100, || Ok(old_output));
+        audio.set_muted(true);
+        audio.set_stereo_width(0.5);
+
+        let (new_output, new_sink) = audio_output();
+        audio.ensure_open(96_000, || Ok(new_output));
+
+        assert_eq!(audio.sample_rate(), Some(96_000));
+        assert!(new_sink.muted.get(), "mute is reapplied");
+        assert_eq!(new_sink.width.get(), 0.5, "the width is reapplied");
+        audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
+        assert!(
+            old_sink.chunks.borrow().is_empty(),
+            "the old stream is dropped"
+        );
+        assert!(!new_sink.chunks.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_failed_open_at_another_rate_drops_the_old_stream() {
+        let mut audio = GuiAudio::new();
+        let (old_output, _) = audio_output();
+        audio.ensure_open(44_100, || Ok(old_output));
+
+        audio.ensure_open(96_000, || Err("no default cpal output device".to_owned()));
+
+        assert!(
+            audio.output_mut().is_none(),
+            "a stream at another rate cannot play the new machine"
+        );
+        assert_eq!(audio.sample_rate(), None);
+        assert_eq!(
+            audio.status_text("Loaded: game.nes".to_owned()),
+            "Loaded: game.nes | audio unavailable: no default cpal output device"
+        );
+    }
+
+    #[test]
+    fn a_widener_toggle_reopens_at_the_configured_rate() {
+        let mut audio = GuiAudio::new();
+        let (old_output, _) = audio_output();
+        audio.ensure_open(44_100, || Ok(old_output));
+        let mut config = AudioConfig::default();
+        config.set_sample_rate(96_000);
+
+        let applied =
+            apply_stereo_setting(&mut audio, &mut config, StereoChoice::Widener, true, |_| {
+                let (output, _sink) = audio_output();
+                Ok(output)
+            });
+
+        assert!(applied);
+        assert_eq!(audio.sample_rate(), Some(96_000));
+    }
+
+    #[test]
     fn mute_reaches_the_open_sink_and_survives_reopening() {
         let mut audio = GuiAudio::new();
         audio.set_muted(true);
 
         let (output, sink) = audio_output();
-        audio.ensure_open(|| Ok(output));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
 
         assert!(sink.muted.get(), "opening applies the current mute state");
         assert!(audio.output_mut().is_some(), "the stream stays available");
@@ -5017,7 +5224,7 @@ mod tests {
         let opens = Rc::new(RefCell::new(0));
 
         let first = opens.clone();
-        audio.ensure_open(move || {
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, move || {
             *first.borrow_mut() += 1;
             Err("no default cpal output device".to_owned())
         });
@@ -5028,7 +5235,7 @@ mod tests {
         );
 
         let second = opens.clone();
-        audio.ensure_open(move || {
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, move || {
             *second.borrow_mut() += 1;
             let (output, _sink) = audio_output();
             Ok(output)
@@ -5048,7 +5255,7 @@ mod tests {
         audio.set_stereo_width(0.25);
         let (output, sink) = audio_output();
 
-        audio.ensure_open(|| Ok(output));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
 
         assert_eq!(sink.width.get(), 0.25, "opening applies the current width");
     }
@@ -5057,7 +5264,7 @@ mod tests {
     fn width_reaches_the_open_sink() {
         let mut audio = GuiAudio::new();
         let (output, sink) = audio_output();
-        audio.ensure_open(|| Ok(output));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
 
         audio.set_stereo_width(0.5);
 
@@ -5068,7 +5275,7 @@ mod tests {
     fn rewind_mute_is_temporary_and_independent_of_the_user_mute() {
         let mut audio = GuiAudio::new();
         let (output, sink) = audio_output();
-        audio.ensure_open(|| Ok(output));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
 
         audio.set_rewind_muted(true);
         assert!(sink.muted.get(), "entering Rewind Mode mutes the sink");
@@ -5088,7 +5295,7 @@ mod tests {
     fn discard_reaches_the_open_sink() {
         let mut audio = GuiAudio::new();
         let (output, sink) = audio_output();
-        audio.ensure_open(|| Ok(output));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
 
         audio.discard();
 
@@ -5099,11 +5306,11 @@ mod tests {
     fn a_successful_reopen_swaps_the_sink_and_reapplies_mute_and_width() {
         let mut audio = GuiAudio::new();
         let (old_output, old_sink) = audio_output();
-        audio.ensure_open(|| Ok(old_output));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
         audio.set_muted(true);
 
         let (new_output, new_sink) = audio_output();
-        assert!(audio.reopen(|| Ok(new_output), 0.75));
+        assert!(audio.reopen(|| Ok(new_output), 0.75, audio::DEFAULT_SAMPLE_RATE));
 
         assert!(new_sink.muted.get(), "mute is reapplied to the new stream");
         assert_eq!(new_sink.width.get(), 0.75, "the new width is applied");
@@ -5119,9 +5326,13 @@ mod tests {
     fn a_failed_reopen_keeps_the_old_stream_and_reports_the_error() {
         let mut audio = GuiAudio::new();
         let (old_output, old_sink) = audio_output();
-        audio.ensure_open(|| Ok(old_output));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
 
-        assert!(!audio.reopen(|| Err("no two-channel cpal output config".to_owned()), 0.75));
+        assert!(!audio.reopen(
+            || Err("no two-channel cpal output config".to_owned()),
+            0.75,
+            audio::DEFAULT_SAMPLE_RATE
+        ));
 
         assert_eq!(audio.width(), 0.0, "a failed reopen keeps the old width");
         assert!(audio.output_mut().is_some(), "the old stream stays open");
@@ -5141,7 +5352,7 @@ mod tests {
     fn enabling_the_widener_reopens_and_reapplies_mute_and_width() {
         let mut audio = GuiAudio::new();
         let (old_output, old_sink) = audio_output();
-        audio.ensure_open(|| Ok(old_output));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
         audio.set_muted(true);
         let mut config = AudioConfig::default();
 
@@ -5171,7 +5382,7 @@ mod tests {
     fn a_failed_reopen_reverts_the_widener_toggle() {
         let mut audio = GuiAudio::new();
         let (old_output, old_sink) = audio_output();
-        audio.ensure_open(|| Ok(old_output));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
         let mut config = AudioConfig::default();
 
         let applied =
@@ -5199,7 +5410,7 @@ mod tests {
     fn enabling_the_stereo_mix_turns_the_widener_off_and_reopens() {
         let mut audio = GuiAudio::new();
         let (old_output, old_sink) = audio_output();
-        audio.ensure_open(|| Ok(old_output));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
         audio.set_muted(true);
         let mut config = AudioConfig::default();
         config.set_stereo_enabled(true);
@@ -5228,7 +5439,7 @@ mod tests {
     fn a_failed_stereo_mix_reopen_reverts_both_toggles() {
         let mut audio = GuiAudio::new();
         let (old_output, old_sink) = audio_output();
-        audio.ensure_open(|| Ok(old_output));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
         let mut config = AudioConfig::default();
         config.set_stereo_enabled(true);
 
@@ -5271,7 +5482,7 @@ mod tests {
     fn a_widener_toggle_reopens_in_widener_mode_and_stops_the_mix() {
         let mut audio = GuiAudio::new();
         let (old_output, _old_sink) = audio_output();
-        audio.ensure_open(|| Ok(old_output));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
         let mut config = AudioConfig::default();
         config.set_stereo_mix_enabled(true);
 
@@ -5395,8 +5606,11 @@ mod tests {
 
     #[test]
     fn success_from_empty_runs_with_loaded_status() {
-        let state =
-            LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture);
+        let state = LoadState::empty().with_load_input(
+            chosen("game.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
 
         match &state {
             LoadState::Running { file_name, .. } => assert_eq!(file_name, "game.nes"),
@@ -5408,13 +5622,20 @@ mod tests {
     #[test]
     fn success_while_running_replaces_the_machine() {
         // Advance the running machine so replacement is observable.
-        let mut state =
-            LoadState::empty().with_load_input(chosen("first.nes", Ok(test_ines())), test_texture);
+        let mut state = LoadState::empty().with_load_input(
+            chosen("first.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
         if let LoadState::Running { machine, .. } = &mut state {
             let _ = machine.tick();
         }
 
-        let state = state.with_load_input(chosen("second.nes", Ok(test_ines())), test_texture);
+        let state = state.with_load_input(
+            chosen("second.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
 
         match &state {
             LoadState::Running {
@@ -5430,8 +5651,11 @@ mod tests {
 
     #[test]
     fn failure_while_running_keeps_the_machine_and_reports_the_error() {
-        let mut state =
-            LoadState::empty().with_load_input(chosen("first.nes", Ok(test_ines())), test_texture);
+        let mut state = LoadState::empty().with_load_input(
+            chosen("first.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
         if let LoadState::Running { machine, .. } = &mut state {
             let _ = machine.tick();
         }
@@ -5444,6 +5668,7 @@ mod tests {
 
         let state = state.with_load_input(
             chosen("broken.nes", Err("invalid iNES header".to_owned())),
+            audio::DEFAULT_SAMPLE_RATE,
             test_texture,
         );
 
@@ -5463,6 +5688,7 @@ mod tests {
     fn failure_from_empty_stays_empty_and_reports_the_error() {
         let state = LoadState::empty().with_load_input(
             chosen("broken.nes", Err("invalid iNES header".to_owned())),
+            audio::DEFAULT_SAMPLE_RATE,
             test_texture,
         );
 
@@ -5473,11 +5699,18 @@ mod tests {
     #[test]
     fn cancel_changes_nothing() {
         let empty = LoadState::empty();
-        let cancelled = empty.with_load_input(LoadInput::Cancelled, test_texture);
+        let cancelled = empty.with_load_input(
+            LoadInput::Cancelled,
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
         assert_eq!(cancelled.status_text(), "No ROM loaded");
 
-        let mut running =
-            LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture);
+        let mut running = LoadState::empty().with_load_input(
+            chosen("game.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
         if let LoadState::Running { machine, .. } = &mut running {
             let _ = machine.tick();
         }
@@ -5485,7 +5718,11 @@ mod tests {
             LoadState::Running { machine, .. } => machine.clock_cycles(),
             LoadState::Empty { .. } => panic!("expected a running machine"),
         };
-        let cancelled = running.with_load_input(LoadInput::Cancelled, test_texture);
+        let cancelled = running.with_load_input(
+            LoadInput::Cancelled,
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
         assert_eq!(cancelled.status_text(), "Loaded: game.nes");
         match cancelled {
             LoadState::Running { machine, .. } => assert_eq!(machine.clock_cycles(), clock),
@@ -5495,8 +5732,11 @@ mod tests {
 
     #[test]
     fn hard_reset_clears_the_halt_and_restarts_the_clock() {
-        let mut state =
-            LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture);
+        let mut state = LoadState::empty().with_load_input(
+            chosen("game.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
         if let LoadState::Running { machine, .. } = &mut state {
             let _ = machine.tick();
         }
@@ -5523,8 +5763,11 @@ mod tests {
 
     #[test]
     fn soft_reset_clears_the_halt_and_keeps_running() {
-        let mut state =
-            LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture);
+        let mut state = LoadState::empty().with_load_input(
+            chosen("game.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
         if let LoadState::Running { machine, .. } = &mut state {
             let _ = machine.tick();
         }
@@ -5562,8 +5805,11 @@ mod tests {
 
     #[test]
     fn halt_freezes_on_the_last_frame_with_the_halt_status() {
-        let mut state =
-            LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture);
+        let mut state = LoadState::empty().with_load_input(
+            chosen("game.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
 
         state.record_frame_result(ExecuteResult::Halt);
 
@@ -5574,8 +5820,11 @@ mod tests {
 
     #[test]
     fn stop_freezes_with_its_code() {
-        let mut state =
-            LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture);
+        let mut state = LoadState::empty().with_load_input(
+            chosen("game.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
 
         state.record_frame_result(ExecuteResult::Stop(7));
 
@@ -5586,8 +5835,11 @@ mod tests {
 
     #[test]
     fn should_reset_keeps_running() {
-        let mut state =
-            LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture);
+        let mut state = LoadState::empty().with_load_input(
+            chosen("game.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
 
         state.record_frame_result(ExecuteResult::ShouldReset);
 
@@ -5598,8 +5850,11 @@ mod tests {
 
     #[test]
     fn continue_keeps_running() {
-        let mut state =
-            LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture);
+        let mut state = LoadState::empty().with_load_input(
+            chosen("game.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
 
         state.record_frame_result(ExecuteResult::Continue);
 
@@ -5613,6 +5868,7 @@ mod tests {
         assert!(!LoadState::empty().wants_repaint());
         let failed = LoadState::empty().with_load_input(
             chosen("broken.nes", Err("invalid iNES header".to_owned())),
+            audio::DEFAULT_SAMPLE_RATE,
             test_texture,
         );
         assert!(!failed.wants_repaint());
@@ -5620,12 +5876,19 @@ mod tests {
 
     #[test]
     fn loading_a_new_rom_clears_the_halt() {
-        let mut state =
-            LoadState::empty().with_load_input(chosen("first.nes", Ok(test_ines())), test_texture);
+        let mut state = LoadState::empty().with_load_input(
+            chosen("first.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
         state.record_frame_result(ExecuteResult::Halt);
         assert!(state.is_halted());
 
-        let state = state.with_load_input(chosen("second.nes", Ok(test_ines())), test_texture);
+        let state = state.with_load_input(
+            chosen("second.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
 
         assert!(!state.is_halted());
         assert!(state.wants_repaint());
@@ -5634,12 +5897,16 @@ mod tests {
 
     #[test]
     fn a_failed_load_keeps_a_halted_machine_halted() {
-        let mut state =
-            LoadState::empty().with_load_input(chosen("game.nes", Ok(test_ines())), test_texture);
+        let mut state = LoadState::empty().with_load_input(
+            chosen("game.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
         state.record_frame_result(ExecuteResult::Halt);
 
         let state = state.with_load_input(
             chosen("broken.nes", Err("invalid iNES header".to_owned())),
+            audio::DEFAULT_SAMPLE_RATE,
             test_texture,
         );
 
@@ -6079,7 +6346,11 @@ mod tests {
         run_frames(&mut state, 24);
         assert_eq!(buffered_entries(&state), 2);
 
-        state = state.with_load_input(chosen("other.nes", Ok(test_ines())), test_texture);
+        state = state.with_load_input(
+            chosen("other.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
 
         assert_eq!(buffered_entries(&state), 0, "history never spans machines");
     }
@@ -6120,7 +6391,11 @@ mod tests {
         run_frames(&mut state, 24);
         assert!(state.enter_rewind());
 
-        state = state.with_load_input(chosen("other.nes", Ok(test_ines())), test_texture);
+        state = state.with_load_input(
+            chosen("other.nes", Ok(test_ines())),
+            audio::DEFAULT_SAMPLE_RATE,
+            test_texture,
+        );
 
         assert!(!state.rewind_active(), "the old mode does not survive");
         assert_eq!(buffered_entries(&state), 0, "history never spans machines");
@@ -6138,7 +6413,7 @@ mod tests {
 
             let (output, sink) = audio_output();
             let mut audio = GuiAudio::new();
-            audio.ensure_open(|| Ok(output));
+            audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
             audio.set_rewind_muted(true);
             let mut pacer = FramePacer::new(Instant::now() - Duration::from_secs(1));
 
@@ -6174,7 +6449,7 @@ mod tests {
 
         let (output, sink) = audio_output();
         let mut audio = GuiAudio::new();
-        audio.ensure_open(|| Ok(output));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
         audio.set_rewind_muted(true);
         let mut pacer = FramePacer::new(Instant::now() - Duration::from_secs(1));
 
@@ -6205,7 +6480,7 @@ mod tests {
 
         let (output, sink) = audio_output();
         let mut audio = GuiAudio::new();
-        audio.ensure_open(|| Ok(output));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
         audio.set_rewind_muted(true);
         let mut pacer = FramePacer::new(Instant::now() - Duration::from_secs(1));
 
@@ -6232,7 +6507,7 @@ mod tests {
 
         let (output, _sink) = audio_output();
         let mut audio = GuiAudio::new();
-        audio.ensure_open(|| Ok(output));
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
         audio.set_rewind_muted(true);
         let mut pacer = FramePacer::new(Instant::now());
         leave_rewind_for_config(&mut state, &mut audio, &mut pacer);
