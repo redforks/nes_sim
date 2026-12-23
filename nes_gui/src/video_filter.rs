@@ -26,6 +26,9 @@ pub(crate) enum VideoFilter {
     LcdGrid,
     /// Scale2x/EPX: edge-directed 2x pixel-art smoothing.
     Scale2x,
+    /// Super Eagle: edge-directed 2x pixel-art smoothing with diagonal
+    /// interpolation.
+    SuperEagle,
     /// HQ2x: pattern-classified 2x pixel-art smoothing.
     Hq2x,
     /// xBR: edge-directed 2x pixel-art smoothing with corner detection.
@@ -36,7 +39,7 @@ pub(crate) enum VideoFilter {
 
 impl VideoFilter {
     /// Every filter, in menu order: Off first.
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Off,
         Self::Scanlines,
         Self::CrtLite,
@@ -46,6 +49,7 @@ impl VideoFilter {
         Self::Hq2x,
         Self::Xbr,
         Self::TwoXSai,
+        Self::SuperEagle,
     ];
 
     /// The stable kebab-case id persisted in `[video] filter`.
@@ -57,6 +61,7 @@ impl VideoFilter {
             Self::CrtArcade => "crt-arcade",
             Self::LcdGrid => "lcd-grid",
             Self::Scale2x => "scale2x",
+            Self::SuperEagle => "super-eagle",
             Self::Hq2x => "hq2x",
             Self::Xbr => "xbr",
             Self::TwoXSai => "2xsai",
@@ -72,6 +77,7 @@ impl VideoFilter {
             Self::CrtArcade => "menu.config.video_filter.crt-arcade",
             Self::LcdGrid => "menu.config.video_filter.lcd-grid",
             Self::Scale2x => "menu.config.video_filter.scale2x",
+            Self::SuperEagle => "menu.config.video_filter.super-eagle",
             Self::Hq2x => "menu.config.video_filter.hq2x",
             Self::Xbr => "menu.config.video_filter.xbr",
             Self::TwoXSai => "menu.config.video_filter.2xsai",
@@ -88,6 +94,7 @@ impl VideoFilter {
             "crt-arcade" => Self::CrtArcade,
             "lcd-grid" => Self::LcdGrid,
             "scale2x" => Self::Scale2x,
+            "super-eagle" => Self::SuperEagle,
             "hq2x" => Self::Hq2x,
             "xbr" => Self::Xbr,
             "2xsai" => Self::TwoXSai,

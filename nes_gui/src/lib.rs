@@ -355,6 +355,7 @@ struct FrameGpu {
     crt_arcade: wgpu::RenderPipeline,
     lcd_grid: wgpu::RenderPipeline,
     scale2x: wgpu::RenderPipeline,
+    super_eagle: wgpu::RenderPipeline,
     hq2x: wgpu::RenderPipeline,
     xbr: wgpu::RenderPipeline,
     two_x_sai: wgpu::RenderPipeline,
@@ -515,6 +516,18 @@ impl FrameGpu {
                 "fs_scale2x"
             },
         );
+        let super_eagle = Self::pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            "nes frame Super Eagle pipeline",
+            if is_srgb(target_format) {
+                "fs_super_eagle_srgb"
+            } else {
+                "fs_super_eagle"
+            },
+        );
         let hq2x = Self::pipeline(
             device,
             &shader,
@@ -564,6 +577,7 @@ impl FrameGpu {
             crt_arcade,
             lcd_grid,
             scale2x,
+            super_eagle,
             hq2x,
             xbr,
             two_x_sai,
@@ -579,6 +593,7 @@ impl FrameGpu {
             VideoFilter::CrtArcade => &self.crt_arcade,
             VideoFilter::LcdGrid => &self.lcd_grid,
             VideoFilter::Scale2x => &self.scale2x,
+            VideoFilter::SuperEagle => &self.super_eagle,
             VideoFilter::Hq2x => &self.hq2x,
             VideoFilter::Xbr => &self.xbr,
             VideoFilter::TwoXSai => &self.two_x_sai,
@@ -6472,6 +6487,8 @@ mod tests {
             "fs_lcd_grid_srgb",
             "fs_scale2x",
             "fs_scale2x_srgb",
+            "fs_super_eagle",
+            "fs_super_eagle_srgb",
             "fs_hq2x",
             "fs_hq2x_srgb",
             "fs_xbr",
@@ -6527,6 +6544,7 @@ mod tests {
             VideoFilter::CrtArcade,
             VideoFilter::LcdGrid,
             VideoFilter::Scale2x,
+            VideoFilter::SuperEagle,
             VideoFilter::Hq2x,
             VideoFilter::Xbr,
             VideoFilter::TwoXSai,
@@ -6683,6 +6701,7 @@ mod tests {
             VideoFilter::CrtArcade,
             VideoFilter::LcdGrid,
             VideoFilter::Scale2x,
+            VideoFilter::SuperEagle,
             VideoFilter::Hq2x,
             VideoFilter::Xbr,
             VideoFilter::TwoXSai,
