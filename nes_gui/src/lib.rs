@@ -19,6 +19,8 @@ mod recent;
 mod rewind;
 mod rewind_settings;
 mod routing;
+#[cfg(test)]
+mod test_support;
 mod video_filter;
 mod zoom;
 
@@ -79,8 +81,10 @@ const FRAME_WIDTH: usize = 256;
 /// Height of the NES visible frame in pixels.
 const FRAME_HEIGHT: usize = 240;
 /// One NTSC PPU frame: 89,342 dots at 5,369,318 Hz (~60.0988 Hz). Pacing at
-/// this rate makes the APU produce exactly `Apu::SAMPLE_RATE` samples per
-/// second, so the live audio queue neither drains nor overflows.
+/// this rate keeps the APU's sample production matched to the frame cadence
+/// at whatever APU Sample Rate the machine was built at (the core default is
+/// 44 100 Hz; the GUI player may choose another), so the live audio queue
+/// neither drains nor overflows.
 const FRAME_DURATION: Duration = Duration::from_nanos(16_639_357);
 /// Height of one APU Monitor graph, in pixels.
 const MONITOR_GRAPH_HEIGHT: f32 = 70.0;
@@ -1412,10 +1416,12 @@ impl GuiAudio {
     /// Open the device at `sample_rate` when no stream is live, or when the
     /// live one was opened for another rate; a stream at the same rate is
     /// kept, so it survives reloads. A successful open inherits the current
-    /// mute state and width. A failed open leaves the slot empty: a stream
-    /// opened for another rate cannot play the new machine's samples, so it
-    /// is dropped rather than kept at the wrong pitch, and the reason goes to
-    /// the status line.
+    /// mute state and width and clears any stale rate-change reason. A failed
+    /// open leaves the slot empty: a stream opened for another rate cannot
+    /// play the new machine's samples, so it is dropped rather than kept at
+    /// the wrong pitch, and the reason goes to the status line. This differs
+    /// from [`Self::reopen`], which keeps the old stream because its caller
+    /// abandons the change as a whole.
     fn ensure_open(
         &mut self,
         sample_rate: u32,
@@ -1431,6 +1437,7 @@ impl GuiAudio {
                 self.output = Some(output);
                 self.sample_rate = Some(sample_rate);
                 self.error = None;
+                self.rate_error = None;
             }
             Err(error) => {
                 if self.sample_rate != Some(sample_rate) {
@@ -1444,9 +1451,10 @@ impl GuiAudio {
 
     /// Replace the live stream with a freshly opened one at `sample_rate`,
     /// keeping the old stream until the new one is ready. On success the new
-    /// stream inherits mute and `width`; on failure the old stream stays, the
-    /// width and rate are not changed, and the device reason goes to the
-    /// status line. Returns whether the swap happened.
+    /// stream inherits mute and `width` and any stale rate-change reason is
+    /// cleared; on failure the old stream stays, the width and rate are not
+    /// changed, and the device reason goes to the status line. Returns
+    /// whether the swap happened.
     fn reopen(
         &mut self,
         open: impl FnOnce() -> Result<AudioOutput, String>,
@@ -1467,6 +1475,7 @@ impl GuiAudio {
                 self.width = width;
                 self.sample_rate = Some(sample_rate);
                 self.error = None;
+                self.rate_error = None;
                 true
             }
             Err(error) => {
@@ -1555,7 +1564,8 @@ impl GuiAudio {
         }
     }
 
-    /// Remember why a rate change was abandoned; cleared by the next attempt.
+    /// Remember why a rate change was abandoned; cleared by the next attempt
+    /// or the next successful audio open.
     fn set_rate_error(&mut self, error: RateChangeError) {
         self.rate_error = Some(error);
     }
@@ -4718,20 +4728,6 @@ mod tests {
         assert_eq!(machine.mcu().apu().sample_rate(), 48_000);
     }
 
-    /// A settings file under the temp dir holding `body`, loaded as an
-    /// `AudioConfig`; the caller removes the directory with `cleanup_store`.
-    fn temp_audio_config(tag: &str, body: &str) -> (AudioConfig, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("nes_gui_rate_{}_{tag}", std::process::id()));
-        let store = dir.join("settings.toml");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(&store, body).unwrap();
-        (AudioConfig::load_from(Some(store.clone())), store)
-    }
-
-    fn cleanup_store(store: &std::path::Path) {
-        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
-    }
-
     fn machine_clock(state: &LoadState) -> u64 {
         match state {
             LoadState::Running { machine, .. } => machine.clock_cycles(),
@@ -4797,6 +4793,54 @@ mod tests {
     }
 
     #[test]
+    fn a_live_rate_change_leaves_the_next_frame_deadline_untouched() {
+        // The swap rebuilds the machine and the stream but must not re-arm or
+        // flush the pacer: the next frame stays due at the same deadline, so
+        // no catch-up burst follows. The pacer is a separate value in the app
+        // loop, so this is the closest seam the headless tests have; a full
+        // `update` pass needs a real `eframe::Frame`.
+        let mut state = running_state();
+        run_frames(&mut state, 24);
+        let (old_output, _sink) = audio_output();
+        let mut audio = GuiAudio::new();
+        audio.ensure_open(48_000, || Ok(old_output));
+        let mut config = AudioConfig::default();
+        let palette = PaletteState::default();
+
+        let now = Instant::now();
+        let mut pacer = FramePacer::new(now);
+        assert_eq!(pacer.steps(now), 1, "the first frame is due immediately");
+        let deadline = pacer.time_until_next(now);
+        assert_eq!(deadline, FRAME_DURATION);
+
+        let applied = apply_sample_rate_setting(
+            &mut state,
+            &mut audio,
+            &mut config,
+            &palette,
+            96_000,
+            |_mode, _rate| {
+                let (output, _sink) = audio_output();
+                Ok(output)
+            },
+            restore_snapshot,
+        );
+
+        assert!(applied);
+        assert_eq!(
+            pacer.time_until_next(now),
+            deadline,
+            "the swap must not move the next frame deadline"
+        );
+        assert_eq!(pacer.steps(now), 0, "no frame is due yet");
+        assert_eq!(
+            pacer.steps(now + deadline),
+            1,
+            "exactly one frame is due at the deadline: no catch-up burst"
+        );
+    }
+
+    #[test]
     fn a_live_rate_change_keeps_the_rewind_buffer_usable() {
         let mut state = running_state();
         run_frames(&mut state, 120);
@@ -4841,8 +4885,8 @@ mod tests {
         let (old_output, old_sink) = audio_output();
         let mut audio = GuiAudio::new();
         audio.ensure_open(48_000, || Ok(old_output));
-        let (mut config, store) =
-            temp_audio_config("restore_fail", "[audio]\nsample_rate = 48000\n");
+        let store = test_support::write_store("restore_fail", "[audio]\nsample_rate = 48000\n");
+        let mut config = AudioConfig::load_from(Some(store.clone()));
         let palette = PaletteState::default();
 
         let applied = apply_sample_rate_setting(
@@ -4881,7 +4925,7 @@ mod tests {
             !old_sink.chunks.borrow().is_empty(),
             "the old stream still receives audio"
         );
-        cleanup_store(&store);
+        test_support::cleanup(&store);
     }
 
     #[test]
@@ -4892,8 +4936,8 @@ mod tests {
         let (old_output, old_sink) = audio_output();
         let mut audio = GuiAudio::new();
         audio.ensure_open(48_000, || Ok(old_output));
-        let (mut config, store) =
-            temp_audio_config("stream_fail", "[audio]\nsample_rate = 48000\n");
+        let store = test_support::write_store("stream_fail", "[audio]\nsample_rate = 48000\n");
+        let mut config = AudioConfig::load_from(Some(store.clone()));
         let palette = PaletteState::default();
 
         let applied = apply_sample_rate_setting(
@@ -4923,12 +4967,13 @@ mod tests {
         let persisted = std::fs::read_to_string(&store).unwrap();
         assert!(persisted.contains("sample_rate = 48000"), "{persisted}");
         assert_eq!(old_sink.discarded.get(), 0, "nothing was dropped");
-        cleanup_store(&store);
+        test_support::cleanup(&store);
     }
 
     #[test]
     fn a_rate_choice_with_no_game_is_persisted_for_the_next_load() {
-        let (mut config, store) = temp_audio_config("no_game", "");
+        let store = test_support::write_store("no_game", "");
+        let mut config = AudioConfig::load_from(Some(store.clone()));
         let mut state = LoadState::empty();
         let mut audio = GuiAudio::new();
         let palette = PaletteState::default();
@@ -4947,7 +4992,7 @@ mod tests {
         assert_eq!(config.sample_rate(), 96_000);
         let persisted = std::fs::read_to_string(&store).unwrap();
         assert!(persisted.contains("sample_rate = 96000"), "{persisted}");
-        cleanup_store(&store);
+        test_support::cleanup(&store);
     }
 
     /// The top-left RGBA pixel of the next rendered frame.
@@ -5702,6 +5747,29 @@ mod tests {
     }
 
     #[test]
+    fn a_successful_reopen_clears_a_stale_rate_change_error() {
+        let mut audio = GuiAudio::new();
+        let (output, _sink) = audio_output();
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+        audio.set_rate_error(RateChangeError::Restore("injected".to_owned()));
+        assert!(
+            audio
+                .status_text("Loaded: game.nes".to_owned())
+                .contains("injected"),
+            "the abandoned rate change is reported first"
+        );
+
+        let (new_output, _new_sink) = audio_output();
+        assert!(audio.reopen(|| Ok(new_output), 0.0, audio::DEFAULT_SAMPLE_RATE));
+
+        assert_eq!(
+            audio.status_text("Loaded: game.nes".to_owned()),
+            "Loaded: game.nes",
+            "a later successful audio operation clears the stale reason"
+        );
+    }
+
+    #[test]
     fn enabling_the_widener_reopens_and_reapplies_mute_and_width() {
         let mut audio = GuiAudio::new();
         let (old_output, old_sink) = audio_output();
@@ -6313,9 +6381,10 @@ mod tests {
 
     #[test]
     fn the_pacer_steps_at_the_nes_frame_rate_whatever_the_repaint_rate() {
-        // The audio device consumes Apu::SAMPLE_RATE samples per second, so the
-        // pacer must produce one NES frame per FRAME_DURATION regardless of how
-        // often egui repaints.
+        // The audio device consumes the machine's APU Sample Rate in samples
+        // per second (44 100 Hz by default; the GUI choice may differ), so the
+        // pacer must produce one NES frame per FRAME_DURATION regardless of
+        // how often egui repaints.
         let expected = (10.0 / FRAME_DURATION.as_secs_f64()).round() as i64;
         for hz in [58, 60, 144] {
             let steps = paced_steps(hz, 10) as i64;
