@@ -331,6 +331,31 @@ fn frame_rect(available: egui::Rect, zoom: Zoom, pixels_per_point: f32) -> egui:
     egui::Rect::from_center_size(available.center(), size)
 }
 
+/// Height of the top-edge strip that reveals the floating menu bar.
+const MENU_REVEAL_STRIP: f32 = 4.0;
+
+/// Whether the floating menu bar is revealed in fullscreen. A pointer in the
+/// top strip or a held Alt/Option reveals it; an open popup or a pointer over
+/// the bar keeps it visible until both are gone and the pointer leaves.
+fn menu_revealed(
+    fullscreen: bool,
+    pointer: Option<egui::Pos2>,
+    alt_held: bool,
+    popup_open: bool,
+    bar_rect: Option<egui::Rect>,
+) -> bool {
+    if !fullscreen {
+        return false;
+    }
+    if popup_open || alt_held {
+        return true;
+    }
+    let Some(pointer) = pointer else {
+        return false;
+    };
+    pointer.y <= MENU_REVEAL_STRIP || bar_rect.is_some_and(|bar| bar.contains(pointer))
+}
+
 fn draw_rewind_overlay(ui: &Ui, frame: egui::Rect, text: &str, timeline: f32) {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let padding = egui::vec2(12.0, 6.0);
@@ -1485,6 +1510,9 @@ pub struct NesGuiApp {
     /// Why the gamepad subsystem failed to open, shown in the input window so
     /// it is distinct from a working system with no pad connected.
     gamepad_error: Option<String>,
+    /// The floating fullscreen menu bar's rect from the last pass, so a
+    /// pointer resting on the revealed bar keeps it visible.
+    menu_bar_rect: Option<egui::Rect>,
 }
 
 impl NesGuiApp {
@@ -1538,6 +1566,7 @@ impl NesGuiApp {
             pending_key_resume: false,
             gamepads,
             gamepad_error,
+            menu_bar_rect: None,
         };
         // Restore the saved family (the only way to know whether it is still
         // installed) and install the CJK fallback when Chinese is active.
@@ -1928,9 +1957,10 @@ impl NesGuiApp {
     /// Leave fullscreen on `Escape`, which never enters it. Only called when
     /// no config window is open, so a window that consumed `Escape` first
     /// keeps it; the attribution modal is also skipped because it closes on
-    /// `Escape` itself.
-    fn handle_escape_fullscreen(&self, ui: &Ui) {
-        if !Self::is_fullscreen(ui.ctx()) || self.attribution.is_open() {
+    /// `Escape` itself. `popup_was_open` reports a menu popup that egui closes
+    /// on this same press, so one press does one thing.
+    fn handle_escape_fullscreen(&self, ui: &Ui, popup_was_open: bool) {
+        if !Self::is_fullscreen(ui.ctx()) || self.attribution.is_open() || popup_was_open {
             return;
         }
         let pressed = ui.input(|state| {
@@ -1954,184 +1984,208 @@ impl NesGuiApp {
     fn show_menu(&mut self, ui: &mut Ui) {
         let is_mac = ui.ctx().os().is_mac();
         Panel::top("menu_bar").show(ui, |ui| {
-            MenuBar::new().ui(ui, |ui| {
-                ui.menu_button(t!("menu.file"), |ui| {
-                    if ui.button(t!("menu.file.load")).clicked() {
-                        let picked = rfd::FileDialog::new()
-                            .add_filter("NES ROM", &["nes"])
-                            .pick_file();
-                        match picked {
-                            Some(path) => self.load_path(ui.ctx(), &path),
-                            // A cancelled dialog is a no-op in the load seam.
-                            None => self.load_rom(ui.ctx(), LoadInput::Cancelled),
-                        }
-                        ui.close();
-                    }
+            MenuBar::new().ui(ui, |ui| self.menu_bar_contents(ui, is_mac));
+        });
+    }
 
-                    if !self.recent.is_empty() {
-                        let mut chosen = None;
-                        ui.menu_button(t!("menu.file.recent_roms"), |ui| {
-                            for path in self.recent.paths() {
-                                if ui.button(rom_display_name(path)).clicked() {
-                                    chosen = Some(path.clone());
-                                    ui.close();
-                                }
-                            }
-                            ui.separator();
-                            if ui.button(t!("menu.file.clear_recent")).clicked() {
-                                self.recent.clear();
-                                ui.close();
-                            }
-                        });
-                        if let Some(path) = chosen {
-                            self.load_path(ui.ctx(), &path);
-                        }
-                    }
-
-                    let hint = self.shortcut_hint(HotkeyCommand::Exit, is_mac);
-                    if command_button(ui, &t!("menu.file.exit"), hint, true).clicked() {
-                        self.request_exit(ui.ctx());
-                    }
-                });
-
-                ui.menu_button(t!("menu.control"), |ui| {
-                    let muted = self.audio.is_muted();
-                    let hint = self.shortcut_hint(HotkeyCommand::Mute, is_mac);
-                    // `Button::selected` only tints the row; a check mark is
-                    // what makes the toggle state readable in a menu.
-                    let mute = t!("menu.control.mute");
-                    let label = if muted {
-                        format!("✔ {mute}")
-                    } else {
-                        mute.to_string()
-                    };
-                    let mut button = egui::Button::new(label);
-                    if let Some(hint) = hint {
-                        button = button.shortcut_text(hint);
-                    }
-                    if ui.add(button).clicked() {
-                        self.toggle_mute();
-                        ui.close();
-                    }
-                    ui.separator();
-                    let enabled = matches!(&self.load, LoadState::Running { .. });
-                    let hint = self.shortcut_hint(HotkeyCommand::HardReset, is_mac);
-                    if command_button(ui, &t!("menu.control.hard_reset"), hint, enabled).clicked() {
-                        reset_machine_and_monitor(
-                            &mut self.load,
-                            &mut self.monitor,
-                            ResetKind::Hard,
-                        );
-                        ui.close();
-                    }
-                    let hint = self.shortcut_hint(HotkeyCommand::SoftReset, is_mac);
-                    if command_button(ui, &t!("menu.control.soft_reset"), hint, enabled).clicked() {
-                        reset_machine_and_monitor(
-                            &mut self.load,
-                            &mut self.monitor,
-                            ResetKind::Soft,
-                        );
-                        ui.close();
-                    }
-                });
-
-                ui.menu_button(t!("menu.config"), |ui| {
-                    let hint = self.shortcut_hint(HotkeyCommand::OpenInput, is_mac);
-                    if command_button(ui, &t!("menu.config.input"), hint, true).clicked() {
-                        self.open_config(ConfigWindow::Input);
-                        ui.close();
-                    }
-                    let hint = self.shortcut_hint(HotkeyCommand::OpenHotkeys, is_mac);
-                    if command_button(ui, &t!("menu.config.hotkeys"), hint, true).clicked() {
-                        self.open_config(ConfigWindow::Hotkeys);
-                        ui.close();
-                    }
-                    if ui.button(t!("menu.config.rewind")).clicked() {
-                        self.open_config(ConfigWindow::Rewind);
-                        ui.close();
-                    }
-                    if ui.button(t!("menu.config.font")).clicked() {
-                        self.font_filter.clear();
-                        let current = self.font.choice();
-                        self.font_window.begin(current);
-                        ui.close();
-                    }
-                    ui.menu_button(t!("menu.config.language"), |ui| {
-                        for language in Language::ALL {
-                            // Native labels are never translated: each entry
-                            // is written in the language it selects.
-                            if ui
-                                .radio(self.language == language, language.native_label())
-                                .clicked()
-                            {
-                                self.set_language(ui.ctx(), language);
-                                ui.close();
-                            }
-                        }
-                    });
-                    ui.menu_button(t!("menu.config.palette"), |ui| {
-                        let active = self.palette.active();
-                        for builtin in BuiltinPalette::ALL {
-                            let selection = PaletteSelection::Builtin(builtin);
-                            if ui.radio(active == selection, builtin.label()).clicked() {
-                                self.set_palette(selection);
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        // The custom entry is status, not a choice: the file
-                        // dialog is the only reload action.
-                        if let PaletteSelection::Custom(path) = &active {
-                            ui.label(rom_display_name(path))
-                                .on_hover_text(path.display().to_string());
-                        }
-                        if ui.button(t!("menu.config.palette.load")).clicked() {
-                            let filter = t!("palette.dialog.filter").to_string();
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter(&filter, &["pal"])
-                                .pick_file()
-                            {
-                                self.set_palette(PaletteSelection::Custom(path));
-                            }
-                            ui.close();
-                        }
-                        if ui.button(t!("menu.config.palette.about")).clicked() {
-                            // Attribution only: it never loads or changes a palette.
-                            self.attribution.open();
-                            ui.close();
-                        }
-                    });
-                    ui.menu_button(t!("menu.config.zoom"), |ui| {
-                        let current = self.zoom.zoom();
-                        for zoom in Zoom::all() {
-                            let label = match zoom {
-                                Zoom::Fit => t!("menu.config.zoom.fit").into_owned(),
-                                Zoom::Fixed(n) => format!("{n}×"),
-                            };
-                            if ui.radio(current == zoom, label).clicked() {
-                                self.set_zoom(zoom);
-                                ui.close();
-                            }
-                        }
-                    });
-                    let mut monitor_open = self.monitor.is_open();
-                    if ui
-                        .checkbox(&mut monitor_open, t!("menu.config.apu_monitor"))
-                        .changed()
-                    {
-                        self.monitor.set_open(monitor_open);
-                        ui.close();
-                    }
-                    let mut fullscreen = Self::is_fullscreen(ui.ctx());
-                    if ui
-                        .checkbox(&mut fullscreen, t!("menu.config.fullscreen"))
-                        .changed()
-                    {
-                        Self::set_fullscreen(ui.ctx(), fullscreen);
-                        ui.close();
-                    }
+    /// The floating menu bar drawn over the picture in fullscreen. It never
+    /// takes layout space: an [`egui::Area`] is its own layer, so revealing or
+    /// hiding it cannot move or resize the frame.
+    fn show_floating_menu(&mut self, ctx: &egui::Context, popup_open: bool) {
+        let revealed = menu_revealed(
+            true,
+            ctx.pointer_hover_pos(),
+            ctx.input(|input| input.modifiers.alt),
+            popup_open,
+            self.menu_bar_rect,
+        );
+        if !revealed {
+            self.menu_bar_rect = None;
+            return;
+        }
+        let is_mac = ctx.os().is_mac();
+        let area = egui::Area::new(egui::Id::unique("floating_menu_bar"))
+            .fixed_pos(egui::Pos2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    MenuBar::new().ui(ui, |ui| self.menu_bar_contents(ui, is_mac));
                 });
             });
+        self.menu_bar_rect = Some(area.response.rect);
+    }
+
+    /// The File, Control and Config menus, shared by the docked bar and the
+    /// floating fullscreen bar.
+    fn menu_bar_contents(&mut self, ui: &mut Ui, is_mac: bool) {
+        ui.menu_button(t!("menu.file"), |ui| {
+            if ui.button(t!("menu.file.load")).clicked() {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("NES ROM", &["nes"])
+                    .pick_file();
+                match picked {
+                    Some(path) => self.load_path(ui.ctx(), &path),
+                    // A cancelled dialog is a no-op in the load seam.
+                    None => self.load_rom(ui.ctx(), LoadInput::Cancelled),
+                }
+                ui.close();
+            }
+
+            if !self.recent.is_empty() {
+                let mut chosen = None;
+                ui.menu_button(t!("menu.file.recent_roms"), |ui| {
+                    for path in self.recent.paths() {
+                        if ui.button(rom_display_name(path)).clicked() {
+                            chosen = Some(path.clone());
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(t!("menu.file.clear_recent")).clicked() {
+                        self.recent.clear();
+                        ui.close();
+                    }
+                });
+                if let Some(path) = chosen {
+                    self.load_path(ui.ctx(), &path);
+                }
+            }
+
+            let hint = self.shortcut_hint(HotkeyCommand::Exit, is_mac);
+            if command_button(ui, &t!("menu.file.exit"), hint, true).clicked() {
+                self.request_exit(ui.ctx());
+            }
+        });
+
+        ui.menu_button(t!("menu.control"), |ui| {
+            let muted = self.audio.is_muted();
+            let hint = self.shortcut_hint(HotkeyCommand::Mute, is_mac);
+            // `Button::selected` only tints the row; a check mark is
+            // what makes the toggle state readable in a menu.
+            let mute = t!("menu.control.mute");
+            let label = if muted {
+                format!("✔ {mute}")
+            } else {
+                mute.to_string()
+            };
+            let mut button = egui::Button::new(label);
+            if let Some(hint) = hint {
+                button = button.shortcut_text(hint);
+            }
+            if ui.add(button).clicked() {
+                self.toggle_mute();
+                ui.close();
+            }
+            ui.separator();
+            let enabled = matches!(&self.load, LoadState::Running { .. });
+            let hint = self.shortcut_hint(HotkeyCommand::HardReset, is_mac);
+            if command_button(ui, &t!("menu.control.hard_reset"), hint, enabled).clicked() {
+                reset_machine_and_monitor(&mut self.load, &mut self.monitor, ResetKind::Hard);
+                ui.close();
+            }
+            let hint = self.shortcut_hint(HotkeyCommand::SoftReset, is_mac);
+            if command_button(ui, &t!("menu.control.soft_reset"), hint, enabled).clicked() {
+                reset_machine_and_monitor(&mut self.load, &mut self.monitor, ResetKind::Soft);
+                ui.close();
+            }
+        });
+
+        ui.menu_button(t!("menu.config"), |ui| {
+            let hint = self.shortcut_hint(HotkeyCommand::OpenInput, is_mac);
+            if command_button(ui, &t!("menu.config.input"), hint, true).clicked() {
+                self.open_config(ConfigWindow::Input);
+                ui.close();
+            }
+            let hint = self.shortcut_hint(HotkeyCommand::OpenHotkeys, is_mac);
+            if command_button(ui, &t!("menu.config.hotkeys"), hint, true).clicked() {
+                self.open_config(ConfigWindow::Hotkeys);
+                ui.close();
+            }
+            if ui.button(t!("menu.config.rewind")).clicked() {
+                self.open_config(ConfigWindow::Rewind);
+                ui.close();
+            }
+            if ui.button(t!("menu.config.font")).clicked() {
+                self.font_filter.clear();
+                let current = self.font.choice();
+                self.font_window.begin(current);
+                ui.close();
+            }
+            ui.menu_button(t!("menu.config.language"), |ui| {
+                for language in Language::ALL {
+                    // Native labels are never translated: each entry
+                    // is written in the language it selects.
+                    if ui
+                        .radio(self.language == language, language.native_label())
+                        .clicked()
+                    {
+                        self.set_language(ui.ctx(), language);
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button(t!("menu.config.palette"), |ui| {
+                let active = self.palette.active();
+                for builtin in BuiltinPalette::ALL {
+                    let selection = PaletteSelection::Builtin(builtin);
+                    if ui.radio(active == selection, builtin.label()).clicked() {
+                        self.set_palette(selection);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                // The custom entry is status, not a choice: the file
+                // dialog is the only reload action.
+                if let PaletteSelection::Custom(path) = &active {
+                    ui.label(rom_display_name(path))
+                        .on_hover_text(path.display().to_string());
+                }
+                if ui.button(t!("menu.config.palette.load")).clicked() {
+                    let filter = t!("palette.dialog.filter").to_string();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter(&filter, &["pal"])
+                        .pick_file()
+                    {
+                        self.set_palette(PaletteSelection::Custom(path));
+                    }
+                    ui.close();
+                }
+                if ui.button(t!("menu.config.palette.about")).clicked() {
+                    // Attribution only: it never loads or changes a palette.
+                    self.attribution.open();
+                    ui.close();
+                }
+            });
+            ui.menu_button(t!("menu.config.zoom"), |ui| {
+                let current = self.zoom.zoom();
+                for zoom in Zoom::all() {
+                    let label = match zoom {
+                        Zoom::Fit => t!("menu.config.zoom.fit").into_owned(),
+                        Zoom::Fixed(n) => format!("{n}×"),
+                    };
+                    if ui.radio(current == zoom, label).clicked() {
+                        self.set_zoom(zoom);
+                        ui.close();
+                    }
+                }
+            });
+            let mut monitor_open = self.monitor.is_open();
+            if ui
+                .checkbox(&mut monitor_open, t!("menu.config.apu_monitor"))
+                .changed()
+            {
+                self.monitor.set_open(monitor_open);
+                ui.close();
+            }
+            let mut fullscreen = Self::is_fullscreen(ui.ctx());
+            if ui
+                .checkbox(&mut fullscreen, t!("menu.config.fullscreen"))
+                .changed()
+            {
+                Self::set_fullscreen(ui.ctx(), fullscreen);
+                ui.close();
+            }
         });
     }
 
@@ -3092,7 +3146,13 @@ impl App for NesGuiApp {
         // Fullscreen hides the chrome; an OS- or window-manager-initiated
         // exit flips the viewport flag and the next pass draws it again.
         let fullscreen = Self::is_fullscreen(ui.ctx());
-        if !fullscreen {
+        // A popup open at the start of this pass consumes `Escape` when egui
+        // closes it, so the same press must not also leave fullscreen.
+        let popup_was_open = ui.ctx().any_popup_open();
+        if fullscreen {
+            self.show_floating_menu(ui.ctx(), popup_was_open);
+        } else {
+            self.menu_bar_rect = None;
             self.show_menu(ui);
         }
 
@@ -3100,7 +3160,7 @@ impl App for NesGuiApp {
             self.handle_key_capture(ui);
         } else {
             self.handle_hotkeys(ui);
-            self.handle_escape_fullscreen(ui);
+            self.handle_escape_fullscreen(ui, popup_was_open);
         }
 
         // A menu or hotkey reset clears the buffer and with it the mode; leave
@@ -3545,6 +3605,91 @@ mod tests {
         // Height is the limiting axis, so the picture fills it instead of
         // being clipped at 9x.
         assert!((rect.height() - available.height()).abs() < 0.01);
+    }
+
+    fn menu_bar_rect() -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 20.0))
+    }
+
+    #[test]
+    fn the_menu_bar_is_never_revealed_outside_fullscreen() {
+        assert!(!menu_revealed(
+            false,
+            Some(egui::pos2(50.0, 1.0)),
+            true,
+            true,
+            Some(menu_bar_rect())
+        ));
+    }
+
+    #[test]
+    fn the_pointer_in_the_top_strip_reveals_the_menu_bar() {
+        assert!(menu_revealed(
+            true,
+            Some(egui::pos2(50.0, 1.0)),
+            false,
+            false,
+            None
+        ));
+        assert!(!menu_revealed(
+            true,
+            Some(egui::pos2(50.0, 50.0)),
+            false,
+            false,
+            None
+        ));
+    }
+
+    #[test]
+    fn holding_alt_reveals_the_menu_bar() {
+        assert!(menu_revealed(
+            true,
+            Some(egui::pos2(50.0, 500.0)),
+            true,
+            false,
+            None
+        ));
+        assert!(!menu_revealed(
+            true,
+            Some(egui::pos2(50.0, 500.0)),
+            false,
+            false,
+            None
+        ));
+    }
+
+    #[test]
+    fn an_open_popup_keeps_the_menu_bar_revealed() {
+        assert!(menu_revealed(
+            true,
+            Some(egui::pos2(50.0, 500.0)),
+            false,
+            true,
+            None
+        ));
+    }
+
+    #[test]
+    fn the_pointer_over_the_bar_keeps_it_revealed() {
+        assert!(menu_revealed(
+            true,
+            Some(egui::pos2(50.0, 10.0)),
+            false,
+            false,
+            Some(menu_bar_rect())
+        ));
+        assert!(!menu_revealed(
+            true,
+            Some(egui::pos2(50.0, 30.0)),
+            false,
+            false,
+            Some(menu_bar_rect())
+        ));
+    }
+
+    #[test]
+    fn a_gone_pointer_hides_the_menu_bar() {
+        assert!(!menu_revealed(true, None, false, false, None));
     }
 
     fn test_texture() -> TextureHandle {
