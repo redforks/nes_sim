@@ -262,6 +262,166 @@ fn fs_scale2x_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(srgb_to_linear(mix(nearest.rgb, scale2x(grid), grid.fade)), nearest.a);
 }
 
+// 2xSaI on the 2x virtual grid. The classic decision tree compares whole
+// packed pixels: the reference runs on RGB565, so two colours are "equal"
+// here when they agree after truncation to 5-6-5 bits, which keeps every
+// branch on the same side as the 16-bit original. Blends run in float with
+// the reference weights.
+//
+// Adapted from libretro/RetroArch `gfx/video_filters/2xsai.c` at commit
+// 6a1cd6a33ed1a1a3707e7231d3cc7bf10b1e29d6
+// (https://github.com/libretro/RetroArch), GPL-3.0. Original algorithm by
+// Derek Liauw Kie Fa (Kreed), who released 2xSaI under GPL-2.0-or-later.
+//
+// Neighbourhood map (A is the source pixel under the fragment):
+//   I E F J
+//   G A B K
+//   H C D L
+//   M N O P
+// The four outputs are A (top-left), product (top-right), product1
+// (bottom-left) and product2 (bottom-right); `grid.sub` picks one.
+
+/// The RGB565 comparison key of a colour: 5 red bits, 6 green, 5 blue.
+fn sai_key(c: vec3<f32>) -> vec3<u32> {
+    let u = vec3<u32>(round(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0));
+    return vec3<u32>(u.r >> 3u, u.g >> 2u, u.b >> 3u);
+}
+
+/// Pixel equality at the reference's 16-bit precision.
+fn sai_eq(a: vec3<f32>, b: vec3<f32>) -> bool {
+    return all(sai_key(a) == sai_key(b));
+}
+
+fn sai_ne(a: vec3<f32>, b: vec3<f32>) -> bool {
+    return !sai_eq(a, b);
+}
+
+/// Blend_1 / `twoxsai_interpolate_rgb565`: the two-pixel average.
+fn sai_blend1(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    return (a + b) * 0.5;
+}
+
+/// Blend_2 / `twoxsai_interpolate2_rgb565`: the four-pixel average.
+fn sai_blend2(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+    return (a + b + c + d) * 0.25;
+}
+
+/// `twoxsai_result`: one per pair that disagrees, minus one per pair that
+/// agrees, so the caller can pick a side from the sign.
+fn sai_result(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> i32 {
+    let first = select(0, 1, sai_ne(a, c) || sai_ne(a, d));
+    let second = select(0, 1, sai_ne(b, c) || sai_ne(b, d));
+    return first - second;
+}
+
+fn twoxsai(grid: VirtualGrid) -> vec3<f32> {
+    let cell = grid.cell;
+    let a = nes_texel(cell);
+    let b = nes_texel(cell + vec2<f32>(1.0, 0.0));
+    let c = nes_texel(cell + vec2<f32>(0.0, 1.0));
+    let d = nes_texel(cell + vec2<f32>(1.0, 1.0));
+    let e = nes_texel(cell + vec2<f32>(0.0, -1.0));
+    let f = nes_texel(cell + vec2<f32>(1.0, -1.0));
+    let g = nes_texel(cell + vec2<f32>(-1.0, 0.0));
+    let h = nes_texel(cell + vec2<f32>(-1.0, 1.0));
+    let i = nes_texel(cell + vec2<f32>(-1.0, -1.0));
+    let j = nes_texel(cell + vec2<f32>(2.0, -1.0));
+    let k = nes_texel(cell + vec2<f32>(2.0, 0.0));
+    let l = nes_texel(cell + vec2<f32>(2.0, 1.0));
+    let m = nes_texel(cell + vec2<f32>(-1.0, 2.0));
+    let n = nes_texel(cell + vec2<f32>(0.0, 2.0));
+    let o = nes_texel(cell + vec2<f32>(1.0, 2.0));
+
+    var product = a;
+    var product1 = a;
+    var product2 = a;
+
+    if (sai_eq(a, d) && sai_ne(b, c)) {
+        if ((sai_eq(a, e) && sai_eq(b, l))
+            || (sai_eq(a, c) && sai_eq(a, f) && sai_ne(b, e) && sai_eq(b, j))) {
+            product = a;
+        } else {
+            product = sai_blend1(a, b);
+        }
+        if ((sai_eq(a, g) && sai_eq(c, o))
+            || (sai_eq(a, b) && sai_eq(a, h) && sai_ne(g, c) && sai_eq(c, m))) {
+            product1 = a;
+        } else {
+            product1 = sai_blend1(a, c);
+        }
+        product2 = a;
+    } else if (sai_eq(b, c) && sai_ne(a, d)) {
+        if ((sai_eq(b, f) && sai_eq(a, h))
+            || (sai_eq(b, e) && sai_eq(b, d) && sai_ne(a, f) && sai_eq(a, i))) {
+            product = b;
+        } else {
+            product = sai_blend1(a, b);
+        }
+        if ((sai_eq(c, h) && sai_eq(a, f))
+            || (sai_eq(c, g) && sai_eq(c, d) && sai_ne(a, h) && sai_eq(a, i))) {
+            product1 = c;
+        } else {
+            product1 = sai_blend1(a, c);
+        }
+        product2 = b;
+    } else if (sai_eq(a, d) && sai_eq(b, c)) {
+        if (sai_eq(a, b)) {
+            product = a;
+            product1 = a;
+            product2 = a;
+        } else {
+            var r = 0;
+            product1 = sai_blend1(a, c);
+            product = sai_blend1(a, b);
+            r += sai_result(a, b, g, e);
+            r += sai_result(b, a, k, f);
+            r += sai_result(b, a, h, n);
+            r += sai_result(a, b, l, o);
+            if (r > 0) {
+                product2 = a;
+            } else if (r < 0) {
+                product2 = b;
+            } else {
+                product2 = sai_blend2(a, b, c, d);
+            }
+        }
+    } else {
+        product2 = sai_blend2(a, b, c, d);
+        if (sai_eq(a, c) && sai_eq(a, f) && sai_ne(b, e) && sai_eq(b, j)) {
+            product = a;
+        } else if (sai_eq(b, e) && sai_eq(b, d) && sai_ne(a, f) && sai_eq(a, i)) {
+            product = b;
+        } else {
+            product = sai_blend1(a, b);
+        }
+        if (sai_eq(a, b) && sai_eq(a, h) && sai_ne(g, c) && sai_eq(c, m)) {
+            product1 = a;
+        } else if (sai_eq(c, g) && sai_eq(c, d) && sai_ne(a, h) && sai_eq(a, i)) {
+            product1 = c;
+        } else {
+            product1 = sai_blend1(a, c);
+        }
+    }
+
+    let top = select(product, a, grid.sub.x == 0.0);
+    let bottom = select(product2, product1, grid.sub.x == 0.0);
+    return select(bottom, top, grid.sub.y == 0.0);
+}
+
+@fragment
+fn fs_2xsai(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(mix(nearest.rgb, twoxsai(grid), grid.fade), nearest.a);
+}
+
+@fragment
+fn fs_2xsai_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(srgb_to_linear(mix(nearest.rgb, twoxsai(grid), grid.fade)), nearest.a);
+}
+
 /// HQ2x on the 2x virtual grid: classify the 3x3 neighbourhood, then pick one
 /// of twelve hqx interpolation codes per output quadrant. For each source
 /// pixel E (w[5]) the eight neighbours are
