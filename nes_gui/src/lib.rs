@@ -10,6 +10,7 @@ mod config;
 mod font;
 mod gamepad;
 mod hotkeys;
+mod idle;
 mod input;
 mod language;
 mod monitor;
@@ -51,6 +52,7 @@ use gamepad::{ConnectedPad, Gamepads};
 use hotkeys::{
     Hotkey, HotkeyCaptureResult, HotkeyCommand, HotkeysConfig, captured_hotkey, dispatch,
 };
+use idle::{IdleGuard, SystemInhibitor, should_inhibit};
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadPresses,
     PadStatus, PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
@@ -1380,6 +1382,9 @@ pub struct NesGuiApp {
     audio: GuiAudio,
     /// Wall-clock frame pacing, so repaints do not set the emulation rate.
     pacer: FramePacer,
+    /// Holds the OS idle assertion while gameplay runs, so the screen does
+    /// not blank or sleep mid-level.
+    idle: IdleGuard<SystemInhibitor>,
     /// Per-port keyboard mapping, persisted in the shared settings file.
     input: InputConfig,
     /// GUI command shortcuts, persisted in the shared settings file.
@@ -1467,6 +1472,7 @@ impl NesGuiApp {
             recent: RecentRoms::load(),
             audio: GuiAudio::new(),
             pacer: FramePacer::new(Instant::now()),
+            idle: IdleGuard::new(SystemInhibitor),
             input: InputConfig::load(),
             hotkeys: HotkeysConfig::load(),
             config: ConfigWindowState::default(),
@@ -1498,6 +1504,25 @@ impl NesGuiApp {
         // installed) and install the CJK fallback when Chinese is active.
         app.sync_preview_font(&cc.egui_ctx);
         app
+    }
+
+    /// Hold the OS idle assertion exactly while gameplay runs: a machine is
+    /// stepping frames, no config window or Rewind Mode pauses it, and the
+    /// window is not minimized. Both `ui` and `logic` call this: eframe runs
+    /// no `ui` pass while minimized, so `logic` is the only place a minimize
+    /// can release the assertion, and `ui` is the only place a halt (which
+    /// requests no further pass) can.
+    fn sync_idle_inhibition(&mut self, frame: &eframe::Frame) {
+        let minimized = frame
+            .winit_window()
+            .and_then(|window| window.is_minimized())
+            .unwrap_or(false);
+        self.idle.sync(should_inhibit(
+            self.load.wants_repaint(),
+            self.config.is_open(),
+            self.load.rewind_active(),
+            minimized,
+        ));
     }
 
     /// The cached system font database, scanned on first use.
@@ -2888,7 +2913,14 @@ fn hotkey_capture_conflict(input: &InputConfig, hotkey: Hotkey, is_mac: bool) ->
 }
 
 impl App for NesGuiApp {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    /// eframe runs no `ui` pass while the window is hidden or minimized, but
+    /// still calls `logic` for a requested repaint: the only chance to
+    /// release the idle assertion when the game is minimized.
+    fn logic(&mut self, _ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.sync_idle_inhibition(frame);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         // Derive every text style from one size before drawing: the menu bar,
         // the Font window and the status bar are separate Uis, so only a
         // global style reaches all of them. The draft previews while the Font
@@ -3129,6 +3161,10 @@ impl App for NesGuiApp {
             ui.ctx()
                 .request_repaint_after(self.pacer.time_until_next(Instant::now()));
         }
+
+        // Hold the OS awake exactly while gameplay runs. Stepping stops on
+        // halt, config windows and Rewind Mode; `logic` covers minimized.
+        self.sync_idle_inhibition(frame);
 
         // Drawn last so it sits above the menu bar, frame and status bar.
         self.attribution.show(ui.ctx());

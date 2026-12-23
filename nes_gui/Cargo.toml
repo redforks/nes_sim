@@ -13,6 +13,8 @@ nes_core = { workspace = true }
 nes_audio = { workspace = true, features = ["cpal"] }
 log = { workspace = true }
 gilrs = { workspace = true }
+# Hold an OS idle assertion while gameplay runs.
+keepawake = "0.6.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
 toml_edit = { version = "0.25", features = ["serde"] }
