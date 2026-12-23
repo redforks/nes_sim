@@ -65,3 +65,15 @@ Fit mode, and the two front ends should not disagree about the range.
 - **Integer Fit.** Rejected: it changes the existing fill behavior and wastes
   window space for no requested gain.
 - **Session-only zoom.** Rejected: every other GUI display preference persists.
+
+## Amendment (fullscreen, spec #323)
+
+Fullscreen keeps this decision's zoom vocabulary but not its window sizing:
+Fit fills the monitor and a fixed N still means N physical device pixels,
+centered and capped by the available area. Choosing a fixed level while
+fullscreen persists and draws it but never resizes the window, because the
+viewport already owns the size; leaving fullscreen restores the windowed size
+from before the excursion. Fullscreen also adds one hotkey command
+(`Fullscreen`, F11 by default), so "Menu only" above no longer holds for it,
+though no other zoom hotkey was added. See `GLOSSARY.md` for the `Fullscreen`
+term.
