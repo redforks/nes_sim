@@ -19,6 +19,7 @@ mod recent;
 mod rewind;
 mod rewind_settings;
 mod routing;
+mod zoom;
 
 // Catalogs live under the crate root and are embedded at compile time; English
 // is the fallback for any key a translation is missing.
@@ -68,6 +69,7 @@ use rewind::{
 };
 use rewind_settings::{MAX_DEPTH_SECONDS, MIN_DEPTH_SECONDS, RewindCaptureResult, RewindConfig};
 use routing::HeldKeys;
+use zoom::{Zoom, ZoomConfig};
 
 /// Width of the NES visible frame in pixels.
 const FRAME_WIDTH: usize = 256;
@@ -79,6 +81,10 @@ const FRAME_HEIGHT: usize = 240;
 const FRAME_DURATION: Duration = Duration::from_nanos(16_639_357);
 /// Height of one APU Monitor graph, in pixels.
 const MONITOR_GRAPH_HEIGHT: f32 = 70.0;
+/// A fixed Window Zoom may miss the fit by one window-system rounding step.
+/// Drawing a hair past the edge is invisible; capping would make every fixed
+/// level permanently short.
+const ZOOM_ROUNDING_SLACK: f32 = 1.0;
 
 /// Converts egui's irregular repaint cadence into the NES frame cadence.
 ///
@@ -304,29 +310,53 @@ fn all_pad_releases() -> impl Iterator<Item = PadEdge> {
 /// plus the `A Resume` / `B Cancel` hints, and a timeline bar of the buffered
 /// range with the cursor marked. The text uses the installed text style, so
 /// the Font setting reaches it like every other surface (ADR 0039).
-/// Fit the NES frame into `available` at the largest scale that keeps its
-/// aspect ratio, centered on both axes so the leftover space becomes even
-/// letterbox bars.
-fn frame_rect(available: egui::Rect) -> egui::Rect {
-    let scale =
+/// Fit the NES frame into `available`, centered on both axes so the leftover
+/// space becomes even letterbox bars. Fit uses the largest aspect-preserving
+/// fractional scale; a fixed Window Zoom uses `N` physical pixels per NES
+/// pixel (converted to egui points), capped at the fit scale so a smaller
+/// window shrinks the picture instead of clipping it.
+fn frame_rect(available: egui::Rect, zoom: Zoom, pixels_per_point: f32) -> egui::Rect {
+    let fit =
         (available.width() / FRAME_WIDTH as f32).min(available.height() / FRAME_HEIGHT as f32);
+    let scale = match zoom {
+        Zoom::Fit => fit,
+        Zoom::Fixed(n) => {
+            let fixed = n as f32 / pixels_per_point;
+            let fits = fixed * FRAME_WIDTH as f32 <= available.width() + ZOOM_ROUNDING_SLACK
+                && fixed * FRAME_HEIGHT as f32 <= available.height() + ZOOM_ROUNDING_SLACK;
+            if fits { fixed } else { fit }
+        }
+    };
     let size = egui::vec2(FRAME_WIDTH as f32 * scale, FRAME_HEIGHT as f32 * scale);
     egui::Rect::from_center_size(available.center(), size)
 }
 
 fn draw_rewind_overlay(ui: &Ui, frame: egui::Rect, text: &str, timeline: f32) {
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font, Color32::WHITE);
-    let text_size = galley.size();
     let padding = egui::vec2(12.0, 6.0);
     let bar_height = 4.0;
     let gap = 6.0;
-    let width = text_size.x.max(160.0);
+    // A fixed Window Zoom can make the frame smaller than the UI text (1x on
+    // a 2x display is 128x120 points). Wrap to the frame and hide rather than
+    // draw something clipped or illegible.
+    let wrap_width = (frame.width() - padding.x * 2.0).max(0.0);
+    if wrap_width <= 0.0 {
+        return;
+    }
+    let galley = ui
+        .painter()
+        .layout(text.to_owned(), font, Color32::WHITE, wrap_width);
+    let text_size = galley.size();
+    let width = text_size.x.max(160.0).min(wrap_width);
     let size = egui::vec2(width, text_size.y + gap + bar_height) + padding * 2.0;
+    if size.x > frame.width() || size.y > frame.height() {
+        return;
+    }
     let center = egui::pos2(frame.center().x, frame.bottom() - size.y * 0.5 - 12.0);
     let background = egui::Rect::from_center_size(center, size);
+    if background.top() < frame.top() {
+        return;
+    }
     let painter = ui.painter();
     painter.rect_filled(background, 6.0, Color32::from_black_alpha(180));
     painter.galley(background.min + padding, galley, Color32::WHITE);
@@ -1436,6 +1466,11 @@ pub struct NesGuiApp {
     rewind_config: RewindConfig,
     /// Why the last Rewind binding capture was refused, shown beside its row.
     rewind_notice: Option<(RewindCommand, BindingKind, Notice)>,
+    /// Window Zoom choice, persisted in the shared settings file.
+    zoom: ZoomConfig,
+    /// A fixed Window Zoom was chosen or restored: resize the window to it
+    /// at the end of this pass.
+    pending_zoom_resize: bool,
     /// Latched Turbo A/B state and the combined A/B resolver.
     turbo: TurboState,
     /// Keys whose press reached the controller; a release only reaches it
@@ -1467,6 +1502,8 @@ impl NesGuiApp {
         let mut language_config = LanguageConfig::load();
         let language = language_config.resolve(sys_locale::get_locale().as_deref());
         rust_i18n::set_locale(language.tag());
+        let zoom = ZoomConfig::load();
+        let pending_zoom_resize = zoom.zoom().fixed().is_some();
         let mut app = Self {
             load: LoadState::empty(),
             recent: RecentRoms::load(),
@@ -1494,6 +1531,8 @@ impl NesGuiApp {
             pin_notice: None,
             rewind_config: RewindConfig::load(),
             rewind_notice: None,
+            zoom,
+            pending_zoom_resize,
             turbo: TurboState::default(),
             held_keys: HeldKeys::default(),
             pending_key_resume: false,
@@ -1811,6 +1850,15 @@ impl NesGuiApp {
         self.rewind_notice = None;
     }
 
+    /// Choose a Window Zoom level. A fixed level queues the window resize
+    /// that makes its N× frame fit; Fit leaves the window alone.
+    fn set_zoom(&mut self, zoom: Zoom) {
+        self.zoom.set(zoom);
+        if zoom.fixed().is_some() {
+            self.pending_zoom_resize = true;
+        }
+    }
+
     /// Apply a new Rewind depth live: the running buffer resizes (trimming the
     /// oldest entries) and the setting is persisted by the caller when the
     /// slider interaction ends.
@@ -2012,6 +2060,19 @@ impl NesGuiApp {
                             ui.close();
                         }
                     });
+                    ui.menu_button(t!("menu.config.zoom"), |ui| {
+                        let current = self.zoom.zoom();
+                        for zoom in Zoom::all() {
+                            let label = match zoom {
+                                Zoom::Fit => t!("menu.config.zoom.fit").into_owned(),
+                                Zoom::Fixed(n) => format!("{n}×"),
+                            };
+                            if ui.radio(current == zoom, label).clicked() {
+                                self.set_zoom(zoom);
+                                ui.close();
+                            }
+                        }
+                    });
                     let mut monitor_open = self.monitor.is_open();
                     if ui
                         .checkbox(&mut monitor_open, t!("menu.config.apu_monitor"))
@@ -2025,27 +2086,60 @@ impl NesGuiApp {
         });
     }
 
-    fn show_frame(&self, ui: &mut Ui) {
-        CentralPanel::default().show(ui, |ui| match &self.load {
-            LoadState::Running { texture, .. } => {
-                let rect = frame_rect(ui.available_rect_before_wrap());
-                let response = ui.put(
-                    rect,
-                    Image::from_texture(texture).fit_to_exact_size(rect.size()),
-                );
-                if self.rewind_config.overlay()
-                    && let (Some(text), Some(timeline)) = (
-                        self.load.rewind_overlay_text(),
-                        self.load.rewind_timeline_position(),
-                    )
-                {
-                    draw_rewind_overlay(ui, response.rect, &text, timeline);
+    fn show_frame(&mut self, ui: &mut Ui) {
+        let zoom = self.zoom.zoom();
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        let mut frame_area = egui::Rect::ZERO;
+        CentralPanel::default().show(ui, |ui| {
+            frame_area = ui.available_rect_before_wrap();
+            match &self.load {
+                LoadState::Running { texture, .. } => {
+                    let rect = frame_rect(frame_area, zoom, pixels_per_point);
+                    let response = ui.put(
+                        rect,
+                        Image::from_texture(texture).fit_to_exact_size(rect.size()),
+                    );
+                    if self.rewind_config.overlay()
+                        && let (Some(text), Some(timeline)) = (
+                            self.load.rewind_overlay_text(),
+                            self.load.rewind_timeline_position(),
+                        )
+                    {
+                        draw_rewind_overlay(ui, response.rect, &text, timeline);
+                    }
+                }
+                LoadState::Empty { .. } => {
+                    ui.label(t!("status.no_rom_loaded"));
                 }
             }
-            LoadState::Empty { .. } => {
-                ui.label(t!("status.no_rom_loaded"));
-            }
         });
+        self.apply_pending_zoom_resize(ui.ctx(), frame_area);
+    }
+
+    /// Grow the window to hold the selected fixed Window Zoom plus the menu
+    /// and status chrome, clamped to the monitor. Fit never resizes. A window
+    /// that is still too small is capped by [`frame_rect`], not clipped.
+    fn apply_pending_zoom_resize(&mut self, ctx: &egui::Context, frame_area: egui::Rect) {
+        if !std::mem::take(&mut self.pending_zoom_resize) {
+            return;
+        }
+        let Some(n) = self.zoom.zoom().fixed() else {
+            return;
+        };
+        let points_per_pixel = n as f32 / ctx.pixels_per_point();
+        let frame = egui::vec2(
+            FRAME_WIDTH as f32 * points_per_pixel,
+            FRAME_HEIGHT as f32 * points_per_pixel,
+        );
+        // Everything outside the frame: menu bar, status bar and margins.
+        let viewport = ctx.input(|input| input.viewport_rect().size());
+        let chrome = (viewport - frame_area.size()).max(egui::Vec2::ZERO);
+        let mut desired = frame + chrome;
+        if let Some(monitor) = ctx.input(|input| input.viewport().monitor_size) {
+            desired.x = desired.x.min(monitor.x);
+            desired.y = desired.y.min(monitor.y);
+        }
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(desired));
     }
 
     /// Feed one key event to the armed capture, or close the Hotkeys window
@@ -3341,7 +3435,7 @@ mod tests {
     fn the_frame_is_centered_with_even_letterbox_bars() {
         let available =
             egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(1000.0, 500.0));
-        let rect = frame_rect(available);
+        let rect = frame_rect(available, Zoom::Fit, 1.0);
 
         assert_eq!(rect.center(), available.center());
         // Height is the limiting axis here, so the frame fills it and the
@@ -3357,11 +3451,42 @@ mod tests {
     #[test]
     fn a_width_limited_frame_keeps_its_aspect_and_centers_vertically() {
         let available = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(512.0, 1000.0));
-        let rect = frame_rect(available);
+        let rect = frame_rect(available, Zoom::Fit, 1.0);
 
         assert_eq!(rect.center(), available.center());
         assert!((rect.width() - available.width()).abs() < 0.01);
         assert!((rect.height() - 512.0 * FRAME_HEIGHT as f32 / FRAME_WIDTH as f32).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_fixed_zoom_is_exact_when_it_fits() {
+        let available = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0));
+        let rect = frame_rect(available, Zoom::Fixed(2), 1.0);
+
+        assert_eq!(rect.center(), available.center());
+        assert!((rect.width() - 512.0).abs() < 0.01);
+        assert!((rect.height() - 480.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_fixed_zoom_is_physical_pixels_on_a_hidpi_display() {
+        let available = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0));
+        // 4 device pixels per NES pixel is 2 points at a 2x pixels-per-point.
+        let rect = frame_rect(available, Zoom::Fixed(4), 2.0);
+
+        assert!((rect.width() - 512.0).abs() < 0.01);
+        assert!((rect.height() - 480.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_fixed_zoom_larger_than_the_window_is_capped_at_fit() {
+        let available = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 200.0));
+        let rect = frame_rect(available, Zoom::Fixed(9), 1.0);
+
+        assert_eq!(rect.center(), available.center());
+        // Height is the limiting axis, so the picture fills it instead of
+        // being clipped at 9x.
+        assert!((rect.height() - available.height()).abs() < 0.01);
     }
 
     fn test_texture() -> TextureHandle {

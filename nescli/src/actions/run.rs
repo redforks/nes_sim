@@ -16,15 +16,15 @@ use nes_core::{
 };
 use std::{cell::Cell, fs, io::Write, path::PathBuf, rc::Rc, sync::mpsc, thread};
 
-/// Parse `--zoom N` (1-8). Clap rejects out-of-range pre-window.
+/// Parse `--zoom N` (1-9). Clap rejects out-of-range pre-window.
 fn parse_zoom(s: &str) -> Result<u8, String> {
     let n: u8 = s
         .parse()
-        .map_err(|_| format!("zoom must be 1-8, got `{s}`"))?;
-    if (1..=8).contains(&n) {
+        .map_err(|_| format!("zoom must be 1-9, got `{s}`"))?;
+    if (1..=9).contains(&n) {
         Ok(n)
     } else {
-        Err(format!("zoom must be 1-8, got `{s}`"))
+        Err(format!("zoom must be 1-9, got `{s}`"))
     }
 }
 
@@ -1003,16 +1003,16 @@ mod tests {
         }
 
         #[test]
-        fn zoom_defaults_to_2_and_parses_1_through_8() {
+        fn zoom_defaults_to_2_and_parses_1_through_9() {
             let cli = TestCli::try_parse_from(["test", "game.nes"]).unwrap();
             assert_eq!(cli.run.zoom, 2);
-            for n in 1u8..=8 {
+            for n in 1u8..=9 {
                 let cli = TestCli::try_parse_from(["test", "game.nes", "--zoom", &n.to_string()])
                     .unwrap();
                 assert_eq!(cli.run.zoom, n);
             }
             assert!(TestCli::try_parse_from(["test", "game.nes", "--zoom", "0"]).is_err());
-            assert!(TestCli::try_parse_from(["test", "game.nes", "--zoom", "9"]).is_err());
+            assert!(TestCli::try_parse_from(["test", "game.nes", "--zoom", "10"]).is_err());
         }
 
         #[test]
