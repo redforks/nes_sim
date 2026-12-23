@@ -129,6 +129,6 @@ profile-cachegrind frames="200":
     if command -v cg_annotate >/dev/null 2>&1; then cg_annotate /tmp/cachegrind.out | head -n 80; else echo "cg_annotate not found; raw output at /tmp/cachegrind.out"; fi
 
 
-# The opt-in Video Filter GPU golden: needs a wgpu adapter (lavapipe in CI).
+# The opt-in Video Filter GPU golden and 4K timing: needs a wgpu adapter (lavapipe in CI).
 video-filter-gpu-test:
-    cargo test -p nes_gui --lib video_filter_golden -- --ignored --nocapture
+    cargo test -p nes_gui --lib video_filter -- --ignored --nocapture

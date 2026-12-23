@@ -18,17 +18,32 @@ pub(crate) enum VideoFilter {
     Off,
     /// Scanlines plus an RGB aperture triad.
     CrtLite,
+    /// Scanlines only.
+    Scanlines,
+    /// Barrel curvature, scanlines, aperture triad and vignette.
+    CrtArcade,
+    /// LCD pixel grid with an RGB subpixel tint.
+    LcdGrid,
 }
 
 impl VideoFilter {
     /// Every filter, in menu order: Off first.
-    pub(crate) const ALL: [Self; 2] = [Self::Off, Self::CrtLite];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Scanlines,
+        Self::CrtLite,
+        Self::CrtArcade,
+        Self::LcdGrid,
+    ];
 
     /// The stable kebab-case id persisted in `[video] filter`.
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::CrtLite => "crt-lite",
+            Self::Scanlines => "scanlines",
+            Self::CrtArcade => "crt-arcade",
+            Self::LcdGrid => "lcd-grid",
         }
     }
 
@@ -37,6 +52,9 @@ impl VideoFilter {
         match self {
             Self::Off => "menu.config.video_filter.off",
             Self::CrtLite => "menu.config.video_filter.crt-lite",
+            Self::Scanlines => "menu.config.video_filter.scanlines",
+            Self::CrtArcade => "menu.config.video_filter.crt-arcade",
+            Self::LcdGrid => "menu.config.video_filter.lcd-grid",
         }
     }
 
@@ -46,6 +64,9 @@ impl VideoFilter {
         match id {
             "off" => Self::Off,
             "crt-lite" => Self::CrtLite,
+            "scanlines" => Self::Scanlines,
+            "crt-arcade" => Self::CrtArcade,
+            "lcd-grid" => Self::LcdGrid,
             other => {
                 log::debug!("unknown [video] filter {other:?}; using off");
                 Self::Off
