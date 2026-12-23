@@ -302,6 +302,16 @@ fn all_pad_releases() -> impl Iterator<Item = PadEdge> {
 /// plus the `A Resume` / `B Cancel` hints, and a timeline bar of the buffered
 /// range with the cursor marked. The text uses the installed text style, so
 /// the Font setting reaches it like every other surface (ADR 0039).
+/// Fit the NES frame into `available` at the largest scale that keeps its
+/// aspect ratio, centered on both axes so the leftover space becomes even
+/// letterbox bars.
+fn frame_rect(available: egui::Rect) -> egui::Rect {
+    let scale =
+        (available.width() / FRAME_WIDTH as f32).min(available.height() / FRAME_HEIGHT as f32);
+    let size = egui::vec2(FRAME_WIDTH as f32 * scale, FRAME_HEIGHT as f32 * scale);
+    egui::Rect::from_center_size(available.center(), size)
+}
+
 fn draw_rewind_overlay(ui: &Ui, frame: egui::Rect, text: &str, timeline: f32) {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let galley = ui
@@ -1981,11 +1991,11 @@ impl NesGuiApp {
     fn show_frame(&self, ui: &mut Ui) {
         CentralPanel::default().show(ui, |ui| match &self.load {
             LoadState::Running { texture, .. } => {
-                let available = ui.available_size();
-                let scale =
-                    (available.x / FRAME_WIDTH as f32).min(available.y / FRAME_HEIGHT as f32);
-                let size = egui::vec2(FRAME_WIDTH as f32 * scale, FRAME_HEIGHT as f32 * scale);
-                let response = ui.add(Image::from_texture(texture).fit_to_exact_size(size));
+                let rect = frame_rect(ui.available_rect_before_wrap());
+                let response = ui.put(
+                    rect,
+                    Image::from_texture(texture).fit_to_exact_size(rect.size()),
+                );
                 if self.rewind_config.overlay()
                     && let (Some(text), Some(timeline)) = (
                         self.load.rewind_overlay_text(),
@@ -3276,6 +3286,33 @@ mod tests {
         cell::{Cell, RefCell},
         rc::Rc,
     };
+
+    #[test]
+    fn the_frame_is_centered_with_even_letterbox_bars() {
+        let available =
+            egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(1000.0, 500.0));
+        let rect = frame_rect(available);
+
+        assert_eq!(rect.center(), available.center());
+        // Height is the limiting axis here, so the frame fills it and the
+        // horizontal bars take the rest.
+        assert!((rect.height() - available.height()).abs() < 0.01);
+        assert!((rect.width() - 500.0 * FRAME_WIDTH as f32 / FRAME_HEIGHT as f32).abs() < 0.01);
+        assert!(
+            (rect.left() - available.left()).abs() - (available.right() - rect.right()).abs()
+                < 0.01
+        );
+    }
+
+    #[test]
+    fn a_width_limited_frame_keeps_its_aspect_and_centers_vertically() {
+        let available = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(512.0, 1000.0));
+        let rect = frame_rect(available);
+
+        assert_eq!(rect.center(), available.center());
+        assert!((rect.width() - available.width()).abs() < 0.01);
+        assert!((rect.height() - 512.0 * FRAME_HEIGHT as f32 / FRAME_WIDTH as f32).abs() < 0.01);
+    }
 
     fn test_texture() -> TextureHandle {
         Context::default().load_texture(
