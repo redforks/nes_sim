@@ -17,6 +17,7 @@ menu.config.video_filter.crt-lite: "CRT-lite"
 menu.config.video_filter.scanlines: "Scanlines"
 menu.config.video_filter.crt-arcade: "CRT-arcade"
 menu.config.video_filter.lcd-grid: "LCD grid"
+menu.config.video_filter.scale2x: "Scale2x"
 menu.config.apu_monitor: "APU Monitor..."
 menu.config.fullscreen: "Fullscreen"
 

@@ -24,16 +24,19 @@ pub(crate) enum VideoFilter {
     CrtArcade,
     /// LCD pixel grid with an RGB subpixel tint.
     LcdGrid,
+    /// Scale2x/EPX: edge-directed 2x pixel-art smoothing.
+    Scale2x,
 }
 
 impl VideoFilter {
     /// Every filter, in menu order: Off first.
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Off,
         Self::Scanlines,
         Self::CrtLite,
         Self::CrtArcade,
         Self::LcdGrid,
+        Self::Scale2x,
     ];
 
     /// The stable kebab-case id persisted in `[video] filter`.
@@ -44,6 +47,7 @@ impl VideoFilter {
             Self::Scanlines => "scanlines",
             Self::CrtArcade => "crt-arcade",
             Self::LcdGrid => "lcd-grid",
+            Self::Scale2x => "scale2x",
         }
     }
 
@@ -55,6 +59,7 @@ impl VideoFilter {
             Self::Scanlines => "menu.config.video_filter.scanlines",
             Self::CrtArcade => "menu.config.video_filter.crt-arcade",
             Self::LcdGrid => "menu.config.video_filter.lcd-grid",
+            Self::Scale2x => "menu.config.video_filter.scale2x",
         }
     }
 
@@ -67,6 +72,7 @@ impl VideoFilter {
             "scanlines" => Self::Scanlines,
             "crt-arcade" => Self::CrtArcade,
             "lcd-grid" => Self::LcdGrid,
+            "scale2x" => Self::Scale2x,
             other => {
                 log::debug!("unknown [video] filter {other:?}; using off");
                 Self::Off
@@ -156,19 +162,26 @@ mod tests {
     }
 
     #[test]
-    fn a_chosen_filter_round_trips() {
-        let store = temp_store("filter_round_trip");
-        let mut config = VideoFilterConfig::load_from(Some(store.clone()));
-        config.set(VideoFilter::CrtLite);
+    fn every_chosen_filter_round_trips() {
+        for filter in VideoFilter::ALL {
+            let store = temp_store(&format!("filter_round_trip_{}", filter.id()));
+            let mut config = VideoFilterConfig::load_from(Some(store.clone()));
+            config.set(filter);
 
-        let body = std::fs::read_to_string(&store).unwrap();
-        assert!(body.contains("[video]"), "{body}");
-        assert!(body.contains("filter = \"crt-lite\""), "{body}");
-        assert_eq!(
-            VideoFilterConfig::load_from(Some(store.clone())).filter(),
-            VideoFilter::CrtLite
-        );
-        cleanup(&store);
+            let body = std::fs::read_to_string(&store).unwrap();
+            assert!(body.contains("[video]"), "{body}");
+            assert!(
+                body.contains(&format!("filter = \"{}\"", filter.id())),
+                "{body}"
+            );
+            assert_eq!(
+                VideoFilterConfig::load_from(Some(store.clone())).filter(),
+                filter,
+                "{} did not survive save/load",
+                filter.id()
+            );
+            cleanup(&store);
+        }
     }
 
     #[test]
