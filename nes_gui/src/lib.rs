@@ -19,6 +19,7 @@ mod recent;
 mod rewind;
 mod rewind_settings;
 mod routing;
+mod video_filter;
 mod zoom;
 
 // Catalogs live under the crate root and are embedded at compile time; English
@@ -70,6 +71,7 @@ use rewind::{
 };
 use rewind_settings::{MAX_DEPTH_SECONDS, MIN_DEPTH_SECONDS, RewindCaptureResult, RewindConfig};
 use routing::HeldKeys;
+use video_filter::{VideoFilter, VideoFilterConfig};
 use zoom::{Zoom, ZoomConfig};
 
 /// Width of the NES visible frame in pixels.
@@ -1831,6 +1833,8 @@ pub struct NesGuiApp {
     rewind_notice: Option<(RewindCommand, BindingKind, Notice)>,
     /// Window Zoom choice, persisted in the shared settings file.
     zoom: ZoomConfig,
+    /// Video Filter selection, persisted in the shared settings file.
+    video_filter: VideoFilterConfig,
     /// A fixed Window Zoom was chosen or restored: resize the window to it
     /// at the end of this pass.
     pending_zoom_resize: bool,
@@ -1874,6 +1878,7 @@ impl NesGuiApp {
         rust_i18n::set_locale(language.tag());
         let zoom = ZoomConfig::load();
         let pending_zoom_resize = zoom.zoom().fixed().is_some();
+        let video_filter = VideoFilterConfig::load();
         // The passthrough pipeline lives in the renderer's callback
         // resources: `paint` cannot reach the renderer itself.
         if let Some(render_state) = &cc.wgpu_render_state {
@@ -1914,6 +1919,7 @@ impl NesGuiApp {
             rewind_config: RewindConfig::load(),
             rewind_notice: None,
             zoom,
+            video_filter,
             pending_zoom_resize,
             windowed_size: WindowedSize::default(),
             turbo: TurboState::default(),
@@ -2544,6 +2550,18 @@ impl NesGuiApp {
                     };
                     if ui.radio(current == zoom, label).clicked() {
                         self.set_zoom(ui.ctx(), zoom);
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button(t!("menu.config.video_filter"), |ui| {
+                let current = self.video_filter.filter();
+                for filter in VideoFilter::ALL {
+                    if ui
+                        .radio(current == filter, t!(filter.label_key()))
+                        .clicked()
+                    {
+                        self.video_filter.set(filter);
                         ui.close();
                     }
                 }
