@@ -356,6 +356,7 @@ struct FrameGpu {
     lcd_grid: wgpu::RenderPipeline,
     scale2x: wgpu::RenderPipeline,
     hq2x: wgpu::RenderPipeline,
+    xbr: wgpu::RenderPipeline,
 }
 
 impl FrameGpu {
@@ -525,6 +526,18 @@ impl FrameGpu {
                 "fs_hq2x"
             },
         );
+        let xbr = Self::pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            "nes frame xBR pipeline",
+            if is_srgb(target_format) {
+                "fs_xbr_srgb"
+            } else {
+                "fs_xbr"
+            },
+        );
         if let Some(error) = pollster::block_on(error_scope.pop()) {
             log::warn!("Video Filter pipeline unavailable ({error}); using the plain frame");
             return None;
@@ -539,6 +552,7 @@ impl FrameGpu {
             lcd_grid,
             scale2x,
             hq2x,
+            xbr,
         })
     }
 
@@ -552,6 +566,7 @@ impl FrameGpu {
             VideoFilter::LcdGrid => &self.lcd_grid,
             VideoFilter::Scale2x => &self.scale2x,
             VideoFilter::Hq2x => &self.hq2x,
+            VideoFilter::Xbr => &self.xbr,
         }
     }
 
@@ -6444,6 +6459,8 @@ mod tests {
             "fs_scale2x_srgb",
             "fs_hq2x",
             "fs_hq2x_srgb",
+            "fs_xbr",
+            "fs_xbr_srgb",
         ] {
             assert!(
                 entries.contains(&required),
@@ -6494,6 +6511,7 @@ mod tests {
             VideoFilter::LcdGrid,
             VideoFilter::Scale2x,
             VideoFilter::Hq2x,
+            VideoFilter::Xbr,
         ] {
             let target = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("video filter golden target"),
@@ -6648,6 +6666,7 @@ mod tests {
             VideoFilter::LcdGrid,
             VideoFilter::Scale2x,
             VideoFilter::Hq2x,
+            VideoFilter::Xbr,
         ] {
             let mut warmup =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
