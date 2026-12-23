@@ -6,7 +6,7 @@
 
 use crate::recording_send::RecordingSendPolicy;
 use anyhow::Result;
-use nes_audio::{AUDIO_SAMPLE_RATE, AudioOutput};
+use nes_audio::AudioOutput;
 use std::{cell::Cell, rc::Rc, sync::mpsc};
 
 /// CLI audio sink. Single source for `--audio-out`.
@@ -104,7 +104,7 @@ pub fn create_audio_driver(
             #[cfg(feature = "cpal")]
             {
                 Some(AudioOutput::new(Box::new(nes_audio::CpalAudioSink::open(
-                    AUDIO_SAMPLE_RATE as u32,
+                    nes_audio::AUDIO_SAMPLE_RATE,
                 )?)))
             }
             #[cfg(not(feature = "cpal"))]

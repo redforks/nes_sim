@@ -1,7 +1,5 @@
 use super::*;
-
-const CPU_CLOCK_HZ: u32 = 1_789_773;
-const OFFERED_SAMPLE_RATES: [u32; 6] = [11_025, 22_050, 32_000, 44_100, 48_000, 96_000];
+use crate::test_utils::{COMMON_SAMPLE_RATES, CPU_CLOCK_HZ};
 
 #[test]
 fn default_sample_rate_is_44100() {
@@ -13,7 +11,7 @@ fn default_sample_rate_is_44100() {
 
 #[test]
 fn constructed_sample_rate_emits_that_many_samples_per_emulated_second() {
-    for rate in OFFERED_SAMPLE_RATES {
+    for rate in COMMON_SAMPLE_RATES {
         let mut apu = Apu::with_sample_rate(rate);
         for _ in 0..CPU_CLOCK_HZ {
             apu.tick();

@@ -293,6 +293,18 @@ pub(super) trait McuUtils: Mcu {
 // Blanket implementation for all Mcu types
 impl<T: Mcu> McuUtils for T {}
 
+/// Common APU Sample Rates the rate tests exercise: the GUI's offered set,
+/// restated here as plain rates because the core offers a rate, not a menu
+/// (ADR 0054).
+pub(crate) const COMMON_SAMPLE_RATES: [u32; 6] = [11_025, 22_050, 32_000, 44_100, 48_000, 96_000];
+
+/// The CPU clock: the rate the APU mixer's sample count is measured against.
+pub(crate) const CPU_CLOCK_HZ: u32 = 1_789_773;
+
+/// PPU/master clocks per emulated second: the bus clock advances one per PPU
+/// dot, three per CPU cycle.
+pub(crate) const MASTER_CLOCK_HZ: u64 = 3 * CPU_CLOCK_HZ as u64;
+
 #[cfg(test)]
 mod tests {
     use super::*;
