@@ -12,6 +12,7 @@ menu.config.palette.about: "About Builtin Palettes..."
 menu.config.zoom: "Zoom"
 menu.config.zoom.fit: "Fit to window"
 menu.config.apu_monitor: "APU Monitor..."
+menu.config.fullscreen: "Fullscreen"
 
 # File and Control menus (ticket #285).
 menu.file: "File"
@@ -64,6 +65,7 @@ hotkeys.command.soft_reset: "Soft Reset"
 hotkeys.command.open_input: "Input"
 hotkeys.command.open_hotkeys: "Hotkeys"
 hotkeys.command.exit: "Exit"
+hotkeys.command.fullscreen: "Fullscreen"
 hotkeys.conflict_controller: "%{hotkey} is already bound to Controller %{port} %{button}."
 hotkeys.conflict_command: "%{hotkey} is already bound to %{command}."
 # Font window (ticket #288).
