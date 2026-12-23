@@ -261,3 +261,160 @@ fn fs_scale2x_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     let grid = virtual_grid(in.uv);
     return vec4<f32>(srgb_to_linear(mix(nearest.rgb, scale2x(grid), grid.fade)), nearest.a);
 }
+
+/// The RGB565 key of a colour: Super Eagle's decision tree compares pixels
+/// for equality the way the 16-bit C reference does, while the output keeps
+/// the full float colour.
+fn super_eagle_key(c: vec3<f32>) -> u32 {
+    let r = u32(clamp(c.r, 0.0, 1.0) * 255.0 + 0.5) >> 3u;
+    let g = u32(clamp(c.g, 0.0, 1.0) * 255.0 + 0.5) >> 2u;
+    let b = u32(clamp(c.b, 0.0, 1.0) * 255.0 + 0.5) >> 3u;
+    return (r << 11u) | (g << 5u) | b;
+}
+
+/// The reference's two-pixel average, in float: `(A + B) / 2`.
+fn super_eagle_interp(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    return (a + b) * 0.5;
+}
+
+/// The reference's four-pixel average, in float: `(A + B + C + D) / 4`.
+fn super_eagle_interp2(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+    return (a + b + c + d) * 0.25;
+}
+
+/// The reference's tie-break term:
+/// `(A != C || A != D) - (B != C || B != D)` as -1, 0 or 1.
+fn super_eagle_result(a: u32, b: u32, c: u32, d: u32) -> i32 {
+    let positive = select(0, 1, a != c || a != d);
+    let negative = select(0, 1, b != c || b != d);
+    return positive - negative;
+}
+
+/// Super Eagle on the 2x virtual grid: an edge-directed 2x2 upscaler that
+/// interpolates across diagonals. For each source pixel the C reference
+/// examines a 3x3 neighbourhood plus the two pixels to the right and the two
+/// rows below, deciding each of the four 2x2 outputs from equality tests.
+///
+/// Adapted from libretro/RetroArch `gfx/video_filters/supereagle.c` at
+/// commit 6a1cd6a33ed1a1a3707e7231d3cc7bf10b1e29d6
+/// (https://github.com/libretro/RetroArch), GPL-3.0. Original algorithm by
+/// Dirk Stevens.
+fn super_eagle(grid: VirtualGrid) -> vec3<f32> {
+    // The neighbourhood the reference reads, in its own names: the centre
+    // (color5), the row above (B1, B2), the row itself (4, 6, S2), the row
+    // below (1, 2, 3, S1) and the row below that (A1, A2).
+    let c5 = nes_texel(grid.cell);
+    let cB1 = nes_texel(grid.cell + vec2<f32>(0.0, -1.0));
+    let cB2 = nes_texel(grid.cell + vec2<f32>(1.0, -1.0));
+    let c4 = nes_texel(grid.cell + vec2<f32>(-1.0, 0.0));
+    let c6 = nes_texel(grid.cell + vec2<f32>(1.0, 0.0));
+    let cS2 = nes_texel(grid.cell + vec2<f32>(2.0, 0.0));
+    let c1 = nes_texel(grid.cell + vec2<f32>(-1.0, 1.0));
+    let c2 = nes_texel(grid.cell + vec2<f32>(0.0, 1.0));
+    let c3 = nes_texel(grid.cell + vec2<f32>(1.0, 1.0));
+    let cS1 = nes_texel(grid.cell + vec2<f32>(2.0, 1.0));
+    let cA1 = nes_texel(grid.cell + vec2<f32>(0.0, 2.0));
+    let cA2 = nes_texel(grid.cell + vec2<f32>(1.0, 2.0));
+
+    let k5 = super_eagle_key(c5);
+    let kB1 = super_eagle_key(cB1);
+    let kB2 = super_eagle_key(cB2);
+    let k4 = super_eagle_key(c4);
+    let k6 = super_eagle_key(c6);
+    let kS2 = super_eagle_key(cS2);
+    let k1 = super_eagle_key(c1);
+    let k2 = super_eagle_key(c2);
+    let k3 = super_eagle_key(c3);
+    let kS1 = super_eagle_key(cS1);
+    let kA1 = super_eagle_key(cA1);
+    let kA2 = super_eagle_key(cA2);
+
+    var p1a: vec3<f32>;
+    var p1b: vec3<f32>;
+    var p2a: vec3<f32>;
+    var p2b: vec3<f32>;
+
+    if k2 == k6 && k5 != k3 {
+        p1b = c2;
+        p2a = c2;
+        if k1 == k2 || k6 == kB2 {
+            p1a = super_eagle_interp(c2, super_eagle_interp(c2, c5));
+        } else {
+            p1a = super_eagle_interp(c5, c6);
+        }
+        if k6 == kS2 || k2 == kA1 {
+            p2b = super_eagle_interp(c2, super_eagle_interp(c2, c3));
+        } else {
+            p2b = super_eagle_interp(c2, c3);
+        }
+    } else if k5 == k3 && k2 != k6 {
+        p2b = c5;
+        p1a = c5;
+        if kB1 == k5 || k3 == kS1 {
+            p1b = super_eagle_interp(c5, super_eagle_interp(c5, c6));
+        } else {
+            p1b = super_eagle_interp(c5, c6);
+        }
+        if k3 == kA2 || k4 == k5 {
+            p2a = super_eagle_interp(c5, super_eagle_interp(c5, c2));
+        } else {
+            p2a = super_eagle_interp(c2, c3);
+        }
+    } else if k5 == k3 && k2 == k6 {
+        if k5 == k6 {
+            p1a = c5;
+            p1b = c5;
+            p2a = c5;
+            p2b = c5;
+        } else {
+            var r = 0;
+            r += super_eagle_result(k6, k5, k1, kA1);
+            r += super_eagle_result(k6, k5, k4, kB1);
+            r += super_eagle_result(k6, k5, kA2, kS1);
+            r += super_eagle_result(k6, k5, kB2, kS2);
+            if r > 0 {
+                p1b = c2;
+                p2a = c2;
+                p1a = super_eagle_interp(c5, c6);
+                p2b = super_eagle_interp(c5, c6);
+            } else if r < 0 {
+                p2b = c5;
+                p1a = c5;
+                p1b = super_eagle_interp(c5, c6);
+                p2a = super_eagle_interp(c5, c6);
+            } else {
+                p2b = c5;
+                p1a = c5;
+                p1b = c2;
+                p2a = c2;
+            }
+        }
+    } else {
+        p2b = super_eagle_interp(c2, c6);
+        p1a = super_eagle_interp(c2, c6);
+        p2b = super_eagle_interp2(c3, c3, c3, p2b);
+        p1a = super_eagle_interp2(c5, c5, c5, p1a);
+        p2a = super_eagle_interp(c5, c3);
+        p1b = super_eagle_interp(c5, c3);
+        p2a = super_eagle_interp2(c2, c2, c2, p2a);
+        p1b = super_eagle_interp2(c6, c6, c6, p1b);
+    }
+
+    let top = select(p1b, p1a, grid.sub.x == 0.0);
+    let bottom = select(p2b, p2a, grid.sub.x == 0.0);
+    return select(bottom, top, grid.sub.y == 0.0);
+}
+
+@fragment
+fn fs_super_eagle(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(mix(nearest.rgb, super_eagle(grid), grid.fade), nearest.a);
+}
+
+@fragment
+fn fs_super_eagle_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(srgb_to_linear(mix(nearest.rgb, super_eagle(grid), grid.fade)), nearest.a);
+}
