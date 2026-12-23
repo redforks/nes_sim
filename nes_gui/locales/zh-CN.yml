@@ -113,6 +113,7 @@ status.halted_invalid_instruction: "已停止：无效指令"
 status.stopped_with_code: "已停止，代码 %{code}"
 status.audio_unavailable: "音频不可用：%{error}"
 status.palette_unavailable: "调色板不可用：%{error}"
+status.rate_change_failed: "采样率切换失败：%{error}"
 status.with_error: "%{base} | %{error}"
 
 # Turbo status suffix (ticket #290).
