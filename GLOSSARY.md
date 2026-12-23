@@ -392,6 +392,14 @@ _Avoid_: oscilloscope (no trigger or zoom), spectrum analyzer (time domain)
 The `nes_gui` playback multiplier applied to the mixed samples (mono, or interleaved stereo when the Stereo APU Mix is on) on their way to the live audio sink: linear, `0.0..=4.0`, default `1.0`, persisted as `[audio] gain` in `settings.toml` and applied even while the APU Monitor is closed. It scales the sink path only, after the monitor tap, so the APU Trace Tap, the mixed ring, the graphs and the Min/Max readout stay at the ROM's raw levels; the scaled sample is then clamped to `-1.0..=1.0`. Mute still silences the sink. ADR 0043 owns the contract.
 _Avoid_: volume (it is a linear multiplier, not a level control), dB (there is no decibel scale)
 
+**APU Sample Rate**:
+The rate, in samples per second, at which the APU mixer emits mixed samples. In `nes_gui` the player chooses one of 11025, 22050, 32000, 44100, 48000 or 96000 Hz (default 48000), persisted as `[audio] sample_rate` in `settings.toml`; it is presentation and device-matching state, so it is excluded from save states and a snapshot restores into a machine at any rate. Changing it changes samples per second, not pitch or emulation timing.
+_Avoid_: device sample rate (the rate the audio device runs at), output rate (ambiguous about which side changed)
+
+**Device Sample Rate**:
+The rate, in samples per second, at which the opened cpal stream runs. The **Audio Sink** tries the **APU Sample Rate** first and falls back to a device-supported rate with resampling when the device does not offer it, so the two rates may differ.
+_Avoid_: APU sample rate (the mixer emission rate), hardware rate
+
 **Stereo Widener**:
 The optional `nes_gui` live-playback effect that spreads the mono mix across the device's first channel pair with a complementary comb: a 4 ms delayed copy is high-passed (one-pole at 400 Hz) into a side signal, added to the left channel and subtracted from the right, so the mono sum stays the original mix and bass stays centered. Off by default, toggled in the APU Monitor window, and persisted as `[audio.stereo_widener] enabled` in `settings.toml`. It runs only in the cpal sink after the monitor tap, so the APU Trace Tap, graphs, trace, recording and core output stay mono and unchanged. Toggling reopens the stream with a two-channel config; a failed reopen keeps the old stream and reverts the toggle. Mutually exclusive with the Stereo APU Mix: enabling either turns the other off, and the widener controls are disabled while the mix is on. ADR 0046 owns the contract.
 _Avoid_: pseudo-stereo, stereoizer, chorus (it is a widener, not a modulated effect)

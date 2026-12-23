@@ -3,14 +3,15 @@ use crate::{
     bus::Bus,
     dma_bus::{BusOwner, DmaBus},
     ines::INesFile,
-    nes::{Mmc3IrqOverride, NesMcu, controller::Button, ppu::palette::ColorTheme},
+    nes::{Mmc3IrqOverride, NesMcu, apu::Apu, controller::Button, ppu::palette::ColorTheme},
 };
 
 /// Borrowed output of one emulated frame.
 ///
 /// `frame` is the PPU RGBA bytes (`256*240*4`, row-major) and `audio` is
-/// the mixed mono samples (`f32`, [`crate::nes::apu::Apu::SAMPLE_RATE`])
-/// for the frame. `audio_stereo` is the optional interleaved left/right
+/// the mixed mono samples (`f32`, at the machine's APU Sample Rate, which
+/// defaults to [`crate::nes::apu::Apu::SAMPLE_RATE`]) for the frame.
+/// `audio_stereo` is the optional interleaved left/right
 /// buffer (`L, R, L, R, ...`, two entries per mono sample), present only
 /// while the Stereo APU Mix is enabled; `audio` stays the mono mix either
 /// way. This struct is the per-frame read: consumers that step with
@@ -74,7 +75,37 @@ where
         plugin: P,
         irq_override: Mmc3IrqOverride,
     ) -> Self {
-        let mcu = NesMcu::new_with_mmc3_irq_override(file, irq_override);
+        Self::new_with_mmc3_irq_override_and_sample_rate(
+            file,
+            plugin,
+            irq_override,
+            Apu::SAMPLE_RATE,
+        )
+    }
+
+    /// [`Self::new`] with an explicit APU Sample Rate (Hz): the mixer emits
+    /// that many samples per emulated second instead of the default
+    /// [`Apu::SAMPLE_RATE`]. Only samples per second change — pitch, frame
+    /// pacing and CPU timing are untouched. The rate is host presentation
+    /// configuration: it is not part of save states, and a snapshot restores
+    /// into a machine built at any rate.
+    pub fn new_with_sample_rate(file: &INesFile, plugin: P, sample_rate: u32) -> Self {
+        Self::new_with_mmc3_irq_override_and_sample_rate(
+            file,
+            plugin,
+            Mmc3IrqOverride::Auto,
+            sample_rate,
+        )
+    }
+
+    fn new_with_mmc3_irq_override_and_sample_rate(
+        file: &INesFile,
+        plugin: P,
+        irq_override: Mmc3IrqOverride,
+        sample_rate: u32,
+    ) -> Self {
+        let mcu =
+            NesMcu::new_with_mmc3_irq_override_and_sample_rate(file, irq_override, sample_rate);
         Self {
             cpu: Cpu::new(),
             p: plugin,
@@ -402,7 +433,8 @@ where
         self.bus.mcu().apu().stereo_mix_enabled()
     }
 
-    /// Mixed samples buffered so far (`f32` mono, [`crate::nes::apu::Apu::SAMPLE_RATE`]).
+    /// Mixed samples buffered so far (`f32` mono, at the machine's APU
+    /// Sample Rate, which defaults to [`crate::nes::apu::Apu::SAMPLE_RATE`]).
     ///
     /// Kept for tick-stepped capture (e.g. `--dump-audio`): that loop
     /// accumulates the live buffer across many frames without a per-frame
@@ -494,7 +526,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::{EmptyPlugin, nes::ppu::TOTAL_PIXELS};
+    use crate::test_utils::{COMMON_SAMPLE_RATES, MASTER_CLOCK_HZ};
+    use crate::{EmptyPlugin, nes::apu::Apu, nes::ppu::TOTAL_PIXELS};
 
     use super::*;
 
@@ -528,6 +561,70 @@ mod tests {
         rom.extend(std::iter::repeat_n(0, 8 * 1024));
 
         INesFile::new(rom).unwrap()
+    }
+
+    /// Tick until one emulated second has elapsed, returning the exact bus
+    /// clock reached (tick granularity overshoots by at most an instruction).
+    fn run_one_second(machine: &mut NesMachine<EmptyPlugin<NesMcu>>) -> u64 {
+        while machine.clock_cycles() < MASTER_CLOCK_HZ {
+            machine.tick();
+        }
+        machine.clock_cycles()
+    }
+
+    fn samples_per_second(samples: usize, cycles: u64, rate: u32) -> f64 {
+        samples as f64 * MASTER_CLOCK_HZ as f64 / cycles as f64 - f64::from(rate)
+    }
+
+    #[test]
+    fn default_construction_still_emits_44100_samples_per_second() {
+        let file = test_nes_file();
+        let mut machine = NesMachine::new(&file, EmptyPlugin::new());
+        let cycles = run_one_second(&mut machine);
+        let samples = machine.audio_samples().len();
+        assert!(
+            samples_per_second(samples, cycles, Apu::SAMPLE_RATE).abs() <= 1.0,
+            "default construction must stay at 44100 Hz, got {samples} samples"
+        );
+    }
+
+    #[test]
+    fn offered_sample_rates_emit_their_rate_and_keep_timing() {
+        let file = test_nes_file();
+        let mut baseline: Option<(u64, usize)> = None;
+        for rate in COMMON_SAMPLE_RATES {
+            let mut machine = NesMachine::new_with_sample_rate(&file, EmptyPlugin::new(), rate);
+            let cycles = run_one_second(&mut machine);
+            let samples = machine.audio_samples().len();
+            assert!(
+                samples_per_second(samples, cycles, rate).abs() <= 1.0,
+                "{rate} Hz construction emitted {samples} samples in {cycles} cycles"
+            );
+
+            let timing = (cycles, machine.frame_no());
+            match baseline {
+                None => baseline = Some(timing),
+                Some(expected) => assert_eq!(
+                    timing, expected,
+                    "{rate} Hz must not change stepping, frame count or CPU timing"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn hard_reset_keeps_the_constructed_sample_rate() {
+        let file = test_nes_file();
+        let mut machine = NesMachine::new_with_sample_rate(&file, EmptyPlugin::new(), 22_050);
+        run_one_second(&mut machine);
+
+        machine.hard_reset();
+        let cycles = run_one_second(&mut machine);
+        let samples = machine.audio_samples().len();
+        assert!(
+            samples_per_second(samples, cycles, 22_050).abs() <= 1.0,
+            "power cycle rebuilt the mixer at the wrong rate: {samples} samples"
+        );
     }
 
     #[test]

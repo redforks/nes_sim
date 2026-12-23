@@ -23,8 +23,31 @@ pub(crate) const DEFAULT_GAIN: f32 = 1.0;
 pub(crate) const MIN_GAIN: f32 = 0.0;
 pub(crate) const MAX_GAIN: f32 = 4.0;
 
+/// The APU Sample Rates the GUI offers, in Hz. The list is closed: a
+/// persisted value outside it is treated as corrupt and falls back to the
+/// default.
+pub(crate) const OFFERED_SAMPLE_RATES: [u32; 6] = [11_025, 22_050, 32_000, 44_100, 48_000, 96_000];
+
+/// The GUI's default APU Sample Rate, and the fallback for a missing or
+/// unrecognised persisted value.
+pub(crate) const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+
 fn default_gain() -> f32 {
     DEFAULT_GAIN
+}
+
+fn default_sample_rate() -> u32 {
+    DEFAULT_SAMPLE_RATE
+}
+
+/// Repair a rate the GUI cannot offer: anything outside the closed list is
+/// corrupt, not a value to round.
+pub(crate) fn sanitize_sample_rate(rate: u32) -> u32 {
+    if OFFERED_SAMPLE_RATES.contains(&rate) {
+        rate
+    } else {
+        DEFAULT_SAMPLE_RATE
+    }
 }
 
 fn default_width() -> f32 {
@@ -74,6 +97,22 @@ impl Default for GainSection {
     }
 }
 
+/// The `[audio] sample_rate` key, read and written on its own so a malformed
+/// rate cannot reset gain (and vice versa).
+#[derive(Debug, Serialize, Deserialize)]
+struct SampleRateSection {
+    #[serde(default = "default_sample_rate")]
+    sample_rate: u32,
+}
+
+impl Default for SampleRateSection {
+    fn default() -> Self {
+        Self {
+            sample_rate: DEFAULT_SAMPLE_RATE,
+        }
+    }
+}
+
 /// Which live-audio shape the current settings need. The mutual exclusion
 /// between the Stereo Widener and the Stereo APU Mix means at most one of the
 /// two effects is on at a time (ADR 0048).
@@ -92,6 +131,9 @@ pub(crate) enum PlaybackMode {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AudioConfig {
     gain: f32,
+    /// The APU Sample Rate the mixer and the sink's preferred Device Sample
+    /// Rate follow, persisted as `[audio] sample_rate`.
+    sample_rate: u32,
     stereo_widener: StereoWidenerConfig,
     stereo_mix: StereoMixConfig,
     store: Store,
@@ -101,6 +143,7 @@ impl Default for AudioConfig {
     fn default() -> Self {
         Self {
             gain: DEFAULT_GAIN,
+            sample_rate: DEFAULT_SAMPLE_RATE,
             stereo_widener: StereoWidenerConfig::default(),
             stereo_mix: StereoMixConfig::default(),
             store: Store::default(),
@@ -127,6 +170,10 @@ impl AudioConfig {
             .read_section::<GainSection>(&["audio"], "audio config")
             .unwrap_or_default()
             .gain;
+        let sample_rate = store
+            .read_section::<SampleRateSection>(&["audio"], "audio config")
+            .unwrap_or_default()
+            .sample_rate;
         let stereo_widener = store
             .read_section::<StereoWidenerConfig>(&["audio", "stereo_widener"], "stereo widener")
             .unwrap_or_default();
@@ -135,6 +182,7 @@ impl AudioConfig {
             .unwrap_or_default();
         let mut config = Self {
             gain,
+            sample_rate,
             stereo_widener,
             stereo_mix,
             store,
@@ -152,6 +200,18 @@ impl AudioConfig {
     /// slider drag applies immediately but persists only when it ends.
     pub(crate) fn set_gain(&mut self, gain: f32) {
         self.gain = clamp_gain(gain);
+    }
+
+    /// The APU Sample Rate currently chosen, in Hz. Always one of
+    /// [`OFFERED_SAMPLE_RATES`].
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Change the APU Sample Rate in memory, repairing an unoffered value,
+    /// without touching the file.
+    pub(crate) fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.sample_rate = sanitize_sample_rate(sample_rate);
     }
 
     /// Whether the Stereo Widener is switched on.
@@ -230,6 +290,18 @@ impl AudioConfig {
             .update_section(&["audio"], &GainSection { gain: self.gain }, "audio config");
     }
 
+    /// Write the APU Sample Rate back, leaving gain, the stereo tables,
+    /// comments and unknown keys alone.
+    pub(crate) fn save_sample_rate(&self) {
+        self.store.update_section(
+            &["audio"],
+            &SampleRateSection {
+                sample_rate: self.sample_rate,
+            },
+            "audio config",
+        );
+    }
+
     /// Write the Stereo Widener table back, leaving gain, comments and
     /// unknown keys alone.
     pub(crate) fn save_stereo_widener(&self) {
@@ -251,6 +323,7 @@ impl AudioConfig {
     /// non-finite.
     fn sanitize(&mut self) {
         self.gain = clamp_gain(self.gain);
+        self.sample_rate = sanitize_sample_rate(self.sample_rate);
         self.stereo_widener.width = clamp_stereo_width(self.stereo_widener.width);
         // A hand-edited file may enable both strategies. Resolve to one
         // deterministic winner so the checkboxes and the sink mode agree:
@@ -284,26 +357,8 @@ pub(crate) fn apply_gain(sample: f32, gain: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{cleanup, temp_store, write_store};
     use nes_audio::{MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
-    use std::path::Path;
-
-    /// A unique settings path under the temp dir, cleaned by the caller.
-    fn temp_store(tag: &str) -> PathBuf {
-        std::env::temp_dir()
-            .join(format!("nes_gui_audio_{}_{tag}", std::process::id()))
-            .join("settings.toml")
-    }
-
-    fn write_store(tag: &str, body: &str) -> PathBuf {
-        let store = temp_store(tag);
-        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
-        std::fs::write(&store, body).unwrap();
-        store
-    }
-
-    fn cleanup(store: &Path) {
-        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
-    }
 
     #[test]
     fn unity_gain_leaves_samples_unchanged() {
@@ -850,6 +905,111 @@ mod tests {
         assert_eq!(config.effective_width(), 0.0);
         config.set_stereo_enabled(true);
         assert_eq!(config.effective_width(), 0.8);
+    }
+
+    #[test]
+    fn the_offered_sample_rates_are_exactly_the_six_common_ones() {
+        assert_eq!(
+            OFFERED_SAMPLE_RATES,
+            [11_025, 22_050, 32_000, 44_100, 48_000, 96_000]
+        );
+    }
+
+    #[test]
+    fn the_sample_rate_defaults_to_48k() {
+        assert_eq!(DEFAULT_SAMPLE_RATE, 48_000);
+        assert_eq!(AudioConfig::default().sample_rate(), DEFAULT_SAMPLE_RATE);
+    }
+
+    #[test]
+    fn a_missing_sample_rate_yields_the_default() {
+        let store = write_store("rate_missing", "[audio]\ngain = 2.0\n");
+
+        let config = AudioConfig::load_from(Some(store.clone()));
+        assert_eq!(config.gain(), 2.0);
+        assert_eq!(config.sample_rate(), DEFAULT_SAMPLE_RATE);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn an_unrecognised_persisted_sample_rate_falls_back() {
+        for (tag, value) in [("rate_odd", "12345"), ("rate_zero", "0")] {
+            let store = write_store(tag, &format!("[audio]\nsample_rate = {value}\n"));
+            assert_eq!(
+                AudioConfig::load_from(Some(store.clone())).sample_rate(),
+                DEFAULT_SAMPLE_RATE,
+                "{tag}"
+            );
+            cleanup(&store);
+        }
+    }
+
+    #[test]
+    fn every_offered_sample_rate_round_trips() {
+        for rate in OFFERED_SAMPLE_RATES {
+            let store = temp_store(&format!("rate_{rate}"));
+            let mut config = AudioConfig::load_from(Some(store.clone()));
+            config.set_sample_rate(rate);
+            config.save_sample_rate();
+
+            let body = std::fs::read_to_string(&store).unwrap();
+            assert!(body.contains(&format!("sample_rate = {rate}")), "{body}");
+            assert_eq!(
+                AudioConfig::load_from(Some(store.clone())).sample_rate(),
+                rate
+            );
+            cleanup(&store);
+        }
+    }
+
+    #[test]
+    fn set_sample_rate_rejects_unoffered_values() {
+        let mut config = AudioConfig::default();
+        config.set_sample_rate(12_345);
+        assert_eq!(config.sample_rate(), DEFAULT_SAMPLE_RATE);
+        config.set_sample_rate(96_000);
+        assert_eq!(config.sample_rate(), 96_000);
+    }
+
+    #[test]
+    fn a_malformed_sample_rate_falls_back_alone() {
+        let store = write_store(
+            "rate_malformed",
+            "[audio]\ngain = 2.5\nsample_rate = \"fast\"\n",
+        );
+
+        let config = AudioConfig::load_from(Some(store.clone()));
+        assert_eq!(config.gain(), 2.5, "the malformed rate must not reset gain");
+        assert_eq!(config.sample_rate(), DEFAULT_SAMPLE_RATE);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn saving_the_sample_rate_keeps_gain_comments_and_other_sections() {
+        let store = write_store(
+            "rate_preserve",
+            "# my settings\n\n[audio]\ngain = 0.5 # chosen\nfuture = \"keep\" # newer build\n\n[language]\ntag = \"en\"\n",
+        );
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+
+        config.set_sample_rate(96_000);
+        config.save_sample_rate();
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        for kept in [
+            "# my settings",
+            "gain = 0.5 # chosen",
+            "future = \"keep\" # newer build",
+            "[language]",
+            "tag = \"en\"",
+            "sample_rate = 96000",
+        ] {
+            assert!(body.contains(kept), "{kept:?} lost from:\n{body}");
+        }
+        let reloaded = AudioConfig::load_from(Some(store.clone()));
+        assert_eq!(reloaded.gain(), 0.5);
+        assert_eq!(reloaded.sample_rate(), 96_000);
+        cleanup(&store);
     }
 
     #[test]

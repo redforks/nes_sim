@@ -1,12 +1,34 @@
 use super::*;
+use crate::test_utils::{COMMON_SAMPLE_RATES, CPU_CLOCK_HZ};
 
 #[test]
-fn sample_rate_is_fixed_at_associated_path() {
-    // The output rate is a fixed associated const (usable in const
-    // position: no setter can exist). Value pinned: 44.1 kHz mono.
-    const RATE: u32 = Apu::SAMPLE_RATE;
-    assert_eq!(RATE, 44_100);
+fn default_sample_rate_is_44100() {
+    // The associated const stays the default construction rate; the mixer
+    // is configured per machine at construction.
     assert_eq!(Apu::SAMPLE_RATE, 44_100);
+    assert_eq!(Apu::new().sample_rate(), 44_100);
+}
+
+#[test]
+fn constructed_sample_rate_emits_that_many_samples_per_emulated_second() {
+    for rate in COMMON_SAMPLE_RATES {
+        let mut apu = Apu::with_sample_rate(rate);
+        for _ in 0..CPU_CLOCK_HZ {
+            apu.tick();
+        }
+        assert_eq!(
+            apu.audio_samples().len(),
+            rate as usize,
+            "one emulated second at {rate} Hz"
+        );
+    }
+}
+
+#[test]
+fn hard_reset_keeps_the_constructed_sample_rate() {
+    let mut apu = Apu::with_sample_rate(22_050);
+    apu.reset_hard();
+    assert_eq!(apu.sample_rate(), 22_050);
 }
 
 #[test]
