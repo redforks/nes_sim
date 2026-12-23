@@ -72,8 +72,9 @@ hardening (#316) and this ADR/glossary record (#317).
   defaults are Y = Rewind, A = Commit, B = Cancel, rebindable in the Rewind
   window (#315). While the mode is active, every other NES edge is suppressed,
   the frame loop does not step, and repaints continue so pad polling keeps
-  working. Entering clears Turbo latches, ends keyboard holds, releases every
-  controller button and mutes the sink. Leaving unmutes, discards queued audio
+  working. Entering preserves Turbo latches, ends keyboard holds, releases
+  every controller button and mutes the sink; a config window, pad loss, focus
+  loss, halt or ROM load still clears a latch. Leaving unmutes, discards queued audio
   (`nes_audio`'s discard, #312), re-arms the pacer and
   releases every button again before forgetting pad held state, so the next
   poll re-presses what is physically down. The pass that enters or leaves is

@@ -1754,14 +1754,14 @@ impl NesGuiApp {
         ui.input(|state| state.key_down(key))
     }
 
-    /// Enter Rewind Mode: clear every Turbo latch, suspend keyboard holds,
-    /// release every controller button and mute the sink. Controller input is
-    /// suppressed while the mode is active.
+    /// Enter Rewind Mode: keep every Turbo latch but re-resolve it on exit,
+    /// suspend keyboard holds, release every controller button and mute the
+    /// sink. Controller input is suppressed while the mode is active.
     fn begin_rewind(&mut self) {
         let mut immediate = Vec::new();
         let releases = self.held_keys.suspend(&self.input);
         self.feed_edges(releases, &mut immediate);
-        immediate.extend(self.turbo.clear_all());
+        self.turbo.pause_for_rewind();
         self.load.forward_pad_edges(immediate);
         self.load.forward_pad_edges(all_pad_releases());
         self.load.release_rewind_hold();
@@ -3088,7 +3088,14 @@ impl App for NesGuiApp {
 
             if handled {
                 // Paused: keep polling the pad for the next command and
-                // forward nothing to the machine this pass.
+                // forward nothing to the machine this pass. A pad that leaves
+                // still clears its Turbo latches: its releases may never come.
+                for edge in turbo_edges {
+                    if let TurboEdge::Cancel(port) = edge {
+                        let releases = self.turbo.clear_port(port);
+                        self.load.forward_pad_edges(releases);
+                    }
+                }
                 ui.ctx().request_repaint();
             } else {
                 let key_input =

@@ -39,4 +39,5 @@ The user's rule was explicit: the turbo state locks after the turbo button is pu
 - Turbo is runtime state only, never persisted: a restart starts with no latch.
 - The resolver adds per-port A/B normal-hold counts and phase counters to the front end; the pure part lives in `nes_gui/src/input.rs` and is unit-tested.
 - The Input window clears latches, so the status indicator is the only live turbo surface.
+- Rewind Mode preserves latches across its pause (ADR 0049). Every other clear point still applies.
 - A hand-edited file with the same key as a normal and a turbo cell keeps the normal cell; the turbo cell loads unbound.
