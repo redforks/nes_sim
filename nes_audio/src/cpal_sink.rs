@@ -26,7 +26,9 @@ use std::{
 };
 
 /// Half a second of audio in chunks at `device_rate`: the queue-pressure
-/// budget, sized from the rate the stream actually opened at.
+/// budget, sized from the Device Sample Rate the stream actually opened at.
+/// The chunks themselves carry samples at the input (APU) rate; only this
+/// budget follows the opened device rate.
 fn queue_chunks(device_rate: u32) -> usize {
     ((device_rate as usize) / 2 / AUDIO_CHUNK_SAMPLES).max(1)
 }
@@ -773,7 +775,7 @@ mod tests {
     }
 
     /// The default input rate: what the core APU produces.
-    const RATE: u32 = crate::AUDIO_SAMPLE_RATE as u32;
+    const RATE: u32 = crate::AUDIO_SAMPLE_RATE;
 
     fn feeder_with(samples: &[f32], device_rate: u32) -> SampleFeeder {
         feeder_at(samples, RATE, device_rate)

@@ -10,7 +10,8 @@ use crate::{
 ///
 /// `frame` is the PPU RGBA bytes (`256*240*4`, row-major) and `audio` is
 /// the mixed mono samples (`f32`, at the machine's APU Sample Rate, which
-/// defaults to [`crate::nes::apu::Apu::SAMPLE_RATE`]) for the frame. `audio_stereo` is the optional interleaved left/right
+/// defaults to [`crate::nes::apu::Apu::SAMPLE_RATE`]) for the frame.
+/// `audio_stereo` is the optional interleaved left/right
 /// buffer (`L, R, L, R, ...`, two entries per mono sample), present only
 /// while the Stereo APU Mix is enabled; `audio` stays the mono mix either
 /// way. This struct is the per-frame read: consumers that step with
@@ -525,6 +526,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use crate::test_utils::{COMMON_SAMPLE_RATES, MASTER_CLOCK_HZ};
     use crate::{EmptyPlugin, nes::apu::Apu, nes::ppu::TOTAL_PIXELS};
 
     use super::*;
@@ -561,11 +563,6 @@ mod tests {
         INesFile::new(rom).unwrap()
     }
 
-    /// PPU/master clocks per emulated second: the bus clock advances one
-    /// per PPU dot, three per CPU cycle (`CPU_CLOCK_HZ` = 1_789_773).
-    const MASTER_CLOCK_HZ: u64 = 3 * 1_789_773;
-    const OFFERED_SAMPLE_RATES: [u32; 6] = [11_025, 22_050, 32_000, 44_100, 48_000, 96_000];
-
     /// Tick until one emulated second has elapsed, returning the exact bus
     /// clock reached (tick granularity overshoots by at most an instruction).
     fn run_one_second(machine: &mut NesMachine<EmptyPlugin<NesMcu>>) -> u64 {
@@ -595,7 +592,7 @@ mod tests {
     fn offered_sample_rates_emit_their_rate_and_keep_timing() {
         let file = test_nes_file();
         let mut baseline: Option<(u64, usize)> = None;
-        for rate in OFFERED_SAMPLE_RATES {
+        for rate in COMMON_SAMPLE_RATES {
             let mut machine = NesMachine::new_with_sample_rate(&file, EmptyPlugin::new(), rate);
             let cycles = run_one_second(&mut machine);
             let samples = machine.audio_samples().len();

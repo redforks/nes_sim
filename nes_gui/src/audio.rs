@@ -357,26 +357,8 @@ pub(crate) fn apply_gain(sample: f32, gain: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{cleanup, temp_store, write_store};
     use nes_audio::{MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
-    use std::path::Path;
-
-    /// A unique settings path under the temp dir, cleaned by the caller.
-    fn temp_store(tag: &str) -> PathBuf {
-        std::env::temp_dir()
-            .join(format!("nes_gui_audio_{}_{tag}", std::process::id()))
-            .join("settings.toml")
-    }
-
-    fn write_store(tag: &str, body: &str) -> PathBuf {
-        let store = temp_store(tag);
-        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
-        std::fs::write(&store, body).unwrap();
-        store
-    }
-
-    fn cleanup(store: &Path) {
-        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
-    }
 
     #[test]
     fn unity_gain_leaves_samples_unchanged() {
