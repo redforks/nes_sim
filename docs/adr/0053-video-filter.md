@@ -76,6 +76,13 @@ emulation or a save state.
 - **Failure is visible, not fatal.** If the filter pipeline cannot be created,
   the app logs once and draws the plain frame; the Filter Selection is kept.
 
+- **Licensing and shader provenance.** `nes_gui` is `GPL-3.0-or-later` and
+  ships its own `LICENSE`. A filter algorithm is adapted only from a
+  GPL-3-compatible reference (GPL-3.0, LGPL-2.1-or-later, or a permissive
+  MIT-style license); GPL-2.0-only and unlicensed sources are excluded. Every
+  adapted shader records its source URL, commit and license in a comment near
+  the algorithm.
+
 ## Consequences
 
 - The filter is presentation only: it never reaches `nes_core`, a save state
