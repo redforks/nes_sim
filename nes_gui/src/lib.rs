@@ -385,6 +385,21 @@ fn queues_zoom_resize(zoom: Zoom, fullscreen: bool) -> bool {
     !fullscreen && zoom.fixed().is_some()
 }
 
+/// Whether an `Escape` press this pass should leave fullscreen. It never
+/// enters it, and it only leaves when nothing else consumed the press first:
+/// the attribution modal closes on `Escape`, a menu popup closes on it, and an
+/// open config surface may consume it (see
+/// [`ConfigWindowState::consumes_escape`]). An Input or Rewind window that is
+/// not capturing does not consume it, so `Escape` still leaves fullscreen.
+fn escape_leaves_fullscreen(
+    fullscreen: bool,
+    attribution_open: bool,
+    popup_was_open: bool,
+    escape_consumed_by_config: bool,
+) -> bool {
+    fullscreen && !attribution_open && !popup_was_open && !escape_consumed_by_config
+}
+
 /// Remembers the windowed size across a fullscreen excursion so leaving
 /// restores it exactly, whether Escape, a hotkey, the menu or the window
 /// manager ends it. Fullscreen itself is derived from the viewport; this only
@@ -398,63 +413,98 @@ struct WindowedSize {
 }
 
 impl WindowedSize {
-    /// Remember `size` before entering fullscreen.
-    fn remember(&mut self, size: egui::Vec2) {
-        self.saved = Some(size);
-    }
-
-    /// Feed the current fullscreen flag; returns the size to restore when a
-    /// fullscreen excursion just ended, exactly once.
-    fn observe(&mut self, fullscreen: bool) -> Option<egui::Vec2> {
+    /// Feed the current fullscreen flag and window size. On a windowed pass it
+    /// saves the latest size (so an OS- or window-manager-initiated entry is
+    /// covered too) and returns the size to restore exactly once when a
+    /// fullscreen excursion just ended. A fullscreen pass changes nothing.
+    fn observe(&mut self, fullscreen: bool, current: egui::Vec2) -> Option<egui::Vec2> {
         let left = self.was_fullscreen && !fullscreen;
         self.was_fullscreen = fullscreen;
-        if left { self.saved.take() } else { None }
+        if left {
+            return self.saved.take();
+        }
+        if !fullscreen {
+            self.saved = Some(current);
+        }
+        None
     }
 }
 
-fn draw_rewind_overlay(ui: &Ui, frame: egui::Rect, text: &str, timeline: f32) {
+/// The floating box shared by the Rewind and failure overlays near the
+/// bottom of `frame`: it wraps `text` to the frame, draws the translucent
+/// background and the text, and hides instead of drawing something clipped
+/// when the box cannot fit. `extra_height` reserves room below the text for
+/// caller-drawn content.
+struct OverlayBox {
+    painter: egui::Painter,
+    background: egui::Rect,
+    padding: egui::Vec2,
+    text_size: egui::Vec2,
+    width: f32,
+}
+
+fn overlay_box(ui: &Ui, frame: egui::Rect, text: &str, extra_height: f32) -> Option<OverlayBox> {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let padding = egui::vec2(12.0, 6.0);
-    let bar_height = 4.0;
-    let gap = 6.0;
     // A fixed Window Zoom can make the frame smaller than the UI text (1x on
     // a 2x display is 128x120 points). Wrap to the frame and hide rather than
     // draw something clipped or illegible.
     let wrap_width = (frame.width() - padding.x * 2.0).max(0.0);
     if wrap_width <= 0.0 {
-        return;
+        return None;
     }
     let galley = ui
         .painter()
         .layout(text.to_owned(), font, Color32::WHITE, wrap_width);
     let text_size = galley.size();
     let width = text_size.x.max(160.0).min(wrap_width);
-    let size = egui::vec2(width, text_size.y + gap + bar_height) + padding * 2.0;
+    let size = egui::vec2(width, text_size.y + extra_height) + padding * 2.0;
     if size.x > frame.width() || size.y > frame.height() {
-        return;
+        return None;
     }
     let center = egui::pos2(frame.center().x, frame.bottom() - size.y * 0.5 - 12.0);
     let background = egui::Rect::from_center_size(center, size);
     if background.top() < frame.top() {
-        return;
+        return None;
     }
-    let painter = ui.painter();
+    let painter = ui.painter().clone();
     painter.rect_filled(background, 6.0, Color32::from_black_alpha(180));
     painter.galley(background.min + padding, galley, Color32::WHITE);
+    Some(OverlayBox {
+        painter,
+        background,
+        padding,
+        text_size,
+        width,
+    })
+}
+
+/// Paint the Rewind Mode overlay near the bottom of the frame: the offset
+/// plus the `A Resume` / `B Cancel` hints, and a timeline bar of the buffered
+/// range with the cursor marked. The text uses the installed text style, so
+/// the Font setting reaches it like every other surface (ADR 0039).
+fn draw_rewind_overlay(ui: &Ui, frame: egui::Rect, text: &str, timeline: f32) {
+    let bar_height = 4.0;
+    let gap = 6.0;
+    let Some(overlay) = overlay_box(ui, frame, text, gap + bar_height) else {
+        return;
+    };
 
     // The track spans the buffered range (oldest left, newest right); the
     // filled part is how far back the cursor sits.
     let bar = egui::Rect::from_min_size(
         egui::pos2(
-            background.min.x + padding.x,
-            background.min.y + padding.y + text_size.y + gap,
+            overlay.background.min.x + overlay.padding.x,
+            overlay.background.min.y + overlay.padding.y + overlay.text_size.y + gap,
         ),
-        egui::vec2(width, bar_height),
+        egui::vec2(overlay.width, bar_height),
     );
     let radius = bar_height * 0.5;
-    painter.rect_filled(bar, radius, Color32::from_white_alpha(60));
+    overlay
+        .painter
+        .rect_filled(bar, radius, Color32::from_white_alpha(60));
     let position = timeline.clamp(0.0, 1.0);
-    painter.rect_filled(
+    overlay.painter.rect_filled(
         egui::Rect::from_min_max(
             bar.min,
             egui::pos2(bar.min.x + bar.width() * position, bar.max.y),
@@ -468,31 +518,7 @@ fn draw_rewind_overlay(ui: &Ui, frame: egui::Rect, text: &str, timeline: f32) {
 /// status bar is hidden, but a halt, stop or load failure must not be silent.
 /// The box matches the Rewind overlay's so it stays legible on any palette.
 fn draw_status_overlay(ui: &Ui, frame: egui::Rect, text: &str) {
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let padding = egui::vec2(12.0, 6.0);
-    // A fixed Window Zoom can make the frame smaller than the UI text; wrap
-    // to the frame and hide rather than draw something clipped.
-    let wrap_width = (frame.width() - padding.x * 2.0).max(0.0);
-    if wrap_width <= 0.0 {
-        return;
-    }
-    let galley = ui
-        .painter()
-        .layout(text.to_owned(), font, Color32::WHITE, wrap_width);
-    let text_size = galley.size();
-    let width = text_size.x.max(160.0).min(wrap_width);
-    let size = egui::vec2(width, text_size.y) + padding * 2.0;
-    if size.x > frame.width() || size.y > frame.height() {
-        return;
-    }
-    let center = egui::pos2(frame.center().x, frame.bottom() - size.y * 0.5 - 12.0);
-    let background = egui::Rect::from_center_size(center, size);
-    if background.top() < frame.top() {
-        return;
-    }
-    let painter = ui.painter();
-    painter.rect_filled(background, 6.0, Color32::from_black_alpha(180));
-    painter.galley(background.min + padding, galley, Color32::WHITE);
+    let _ = overlay_box(ui, frame, text, 0.0);
 }
 
 impl LoadState {
@@ -1421,6 +1447,13 @@ impl ConfigWindowState {
         self.capture = None;
     }
 
+    /// Whether this surface consumes an `Escape` press this pass: an armed
+    /// capture cancels, and the Hotkeys window closes when nothing is armed.
+    /// The Input and Rewind windows leave `Escape` alone otherwise.
+    fn consumes_escape(&self) -> bool {
+        self.capture.is_some() || self.is_showing(ConfigWindow::Hotkeys)
+    }
+
     /// Keep suppressed release edges so closing cannot strand a button.
     fn suppress(&mut self, edges: impl IntoIterator<Item = PadEdge>) {
         self.pending_pad_releases.extend(
@@ -1596,7 +1629,9 @@ pub struct NesGuiApp {
     /// A fixed Window Zoom was chosen or restored: resize the window to it
     /// at the end of this pass.
     pending_zoom_resize: bool,
-    /// The windowed size to put back when a fullscreen excursion ends.
+    /// The windowed size to put back when a fullscreen excursion ends; it
+    /// tracks the latest windowed size every pass so an OS-initiated entry is
+    /// restored too.
     windowed_size: WindowedSize,
     /// Latched Turbo A/B state and the combined A/B resolver.
     turbo: TurboState,
@@ -2051,31 +2086,42 @@ impl NesGuiApp {
         ctx.input(|input| input.viewport().fullscreen.unwrap_or(false))
     }
 
-    /// Ask the viewport to enter or leave OS fullscreen.
-    fn set_fullscreen(ctx: &egui::Context, fullscreen: bool) {
+    /// The one fullscreen entry/exit path: the Config checkbox, the Fullscreen
+    /// hotkey and `Escape` all come through here so none can diverge. Entering
+    /// drops any queued zoom resize because fullscreen owns the viewport size;
+    /// the windowed size to restore is tracked by [`WindowedSize::observe`] on
+    /// every windowed pass, so nothing is remembered here.
+    fn set_fullscreen(&mut self, ctx: &egui::Context, fullscreen: bool) {
+        if fullscreen == Self::is_fullscreen(ctx) {
+            return;
+        }
+        if fullscreen {
+            self.pending_zoom_resize = false;
+        }
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(fullscreen));
     }
 
-    /// Toggle fullscreen, remembering the windowed size on the way in and
-    /// dropping any queued zoom resize: fullscreen owns the viewport size, so
-    /// a fixed Window Zoom chosen there must not fight it.
+    /// Flip fullscreen through the one entry/exit path.
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
-        if Self::is_fullscreen(ctx) {
-            Self::set_fullscreen(ctx, false);
-        } else {
-            self.windowed_size.remember(ctx.viewport_rect().size());
-            self.pending_zoom_resize = false;
-            Self::set_fullscreen(ctx, true);
-        }
+        let fullscreen = !Self::is_fullscreen(ctx);
+        self.set_fullscreen(ctx, fullscreen);
     }
 
-    /// Leave fullscreen on `Escape`, which never enters it. Only called when
-    /// no config window is open, so a window that consumed `Escape` first
-    /// keeps it; the attribution modal is also skipped because it closes on
-    /// `Escape` itself. `popup_was_open` reports a menu popup that egui closes
-    /// on this same press, so one press does one thing.
-    fn handle_escape_fullscreen(&self, ui: &Ui, popup_was_open: bool) {
-        if !Self::is_fullscreen(ui.ctx()) || self.attribution.is_open() || popup_was_open {
+    /// Leave fullscreen on `Escape`, which never enters it. The press is only
+    /// acted on when nothing else consumed it first; see
+    /// [`escape_leaves_fullscreen`].
+    fn handle_escape_fullscreen(
+        &mut self,
+        ui: &Ui,
+        popup_was_open: bool,
+        escape_consumed_by_config: bool,
+    ) {
+        if !escape_leaves_fullscreen(
+            Self::is_fullscreen(ui.ctx()),
+            self.attribution.is_open(),
+            popup_was_open,
+            escape_consumed_by_config,
+        ) {
             return;
         }
         let pressed = ui.input(|state| {
@@ -2092,7 +2138,7 @@ impl NesGuiApp {
             })
         });
         if pressed {
-            Self::set_fullscreen(ui.ctx(), false);
+            self.set_fullscreen(ui.ctx(), false);
         }
     }
 
@@ -2298,7 +2344,7 @@ impl NesGuiApp {
                 .checkbox(&mut fullscreen, t!("menu.config.fullscreen"))
                 .changed()
             {
-                Self::set_fullscreen(ui.ctx(), fullscreen);
+                self.set_fullscreen(ui.ctx(), fullscreen);
                 ui.close();
             }
         });
@@ -2310,7 +2356,7 @@ impl NesGuiApp {
         // Fullscreen is edge to edge: the default panel margin would leave an
         // 8-point border around the picture, so Fit could never fill the
         // monitor.
-        let panel = if Self::is_fullscreen(ui.ctx()) {
+        let panel = if fullscreen {
             CentralPanel::no_frame()
         } else {
             CentralPanel::default()
@@ -3288,15 +3334,21 @@ impl App for NesGuiApp {
         // Fullscreen hides the chrome; an OS- or window-manager-initiated
         // exit flips the viewport flag and the next pass draws it again.
         let fullscreen = Self::is_fullscreen(ui.ctx());
-        // Leaving fullscreen puts back the windowed size captured on entry,
-        // however it was left. One pass later, so the viewport has already
-        // left fullscreen when the size command lands.
-        if let Some(size) = self.windowed_size.observe(fullscreen) {
+        // Leaving fullscreen puts back the windowed size tracked on earlier
+        // windowed passes, however it was left. One pass later, so the
+        // viewport has already left fullscreen when the size command lands.
+        if let Some(size) = self
+            .windowed_size
+            .observe(fullscreen, ui.ctx().viewport_rect().size())
+        {
             ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
         // A popup open at the start of this pass consumes `Escape` when egui
         // closes it, so the same press must not also leave fullscreen.
         let popup_was_open = ui.ctx().any_popup_open();
+        // The config surface that consumed `Escape` this pass, if any: the
+        // decision is taken before `handle_key_capture` closes a window.
+        let escape_consumed_by_config = self.config.consumes_escape();
         if fullscreen {
             self.show_floating_menu(ui.ctx(), popup_was_open);
         } else {
@@ -3308,8 +3360,8 @@ impl App for NesGuiApp {
             self.handle_key_capture(ui);
         } else {
             self.handle_hotkeys(ui);
-            self.handle_escape_fullscreen(ui, popup_was_open);
         }
+        self.handle_escape_fullscreen(ui, popup_was_open, escape_consumed_by_config);
 
         // A menu or hotkey reset clears the buffer and with it the mode; leave
         // Rewind Mode's temporary mute and pacing behind too, so audio cannot
@@ -3515,7 +3567,8 @@ impl App for NesGuiApp {
         // The status bar is drawn after stepping: a `Stop`/`Halt` result sets
         // its status during the step, and the halted pass requests no further
         // repaint, so drawing it earlier would leave the old text on screen.
-        // Fullscreen hides it; a failure overlay is a later ticket.
+        // Fullscreen hides it; a halt, stop or load failure still overlays the
+        // picture through `fullscreen_overlay`.
         if !fullscreen {
             Panel::bottom("status_bar").show(ui, |ui| {
                 let mut status = palette_status(
@@ -3841,6 +3894,50 @@ mod tests {
     }
 
     #[test]
+    fn escape_leaves_fullscreen_when_nothing_consumed_it() {
+        assert!(escape_leaves_fullscreen(true, false, false, false));
+    }
+
+    #[test]
+    fn escape_never_enters_fullscreen() {
+        assert!(!escape_leaves_fullscreen(false, false, false, false));
+    }
+
+    #[test]
+    fn escape_that_closed_the_attribution_modal_does_not_leave_fullscreen() {
+        assert!(!escape_leaves_fullscreen(true, true, false, false));
+    }
+
+    #[test]
+    fn escape_that_closed_a_menu_popup_does_not_leave_fullscreen() {
+        assert!(!escape_leaves_fullscreen(true, false, true, false));
+    }
+
+    #[test]
+    fn escape_consumed_by_a_config_surface_does_not_leave_fullscreen() {
+        assert!(!escape_leaves_fullscreen(true, false, false, true));
+    }
+
+    #[test]
+    fn the_hotkeys_window_consumes_escape_but_the_input_and_rewind_windows_do_not() {
+        let mut config = ConfigWindowState::default();
+        config.open(ConfigWindow::Input);
+        assert!(!config.consumes_escape());
+        config.open(ConfigWindow::Hotkeys);
+        assert!(config.consumes_escape());
+        config.open(ConfigWindow::Rewind);
+        assert!(!config.consumes_escape());
+    }
+
+    #[test]
+    fn an_armed_capture_consumes_escape_in_any_window() {
+        let mut config = ConfigWindowState::default();
+        config.open(ConfigWindow::Input);
+        config.capture = Some(CaptureRequest::Hotkey(HotkeyCommand::Mute));
+        assert!(config.consumes_escape());
+    }
+
+    #[test]
     fn fit_fills_a_fullscreen_monitor_with_the_largest_aspect_preserving_picture() {
         let monitor = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
         let rect = frame_rect(monitor, Zoom::Fit, 1.0);
@@ -3873,35 +3970,58 @@ mod tests {
     #[test]
     fn leaving_fullscreen_restores_the_size_from_before_it() {
         let mut size = WindowedSize::default();
-        assert_eq!(size.observe(false), None);
-
-        size.remember(egui::vec2(800.0, 600.0));
-        assert_eq!(size.observe(true), None);
-        assert_eq!(size.observe(true), None);
-        assert_eq!(size.observe(false), Some(egui::vec2(800.0, 600.0)));
+        // Every windowed pass saves the latest size; the last one before the
+        // excursion is what comes back.
+        assert_eq!(size.observe(false, egui::vec2(1024.0, 768.0)), None);
+        assert_eq!(size.observe(false, egui::vec2(800.0, 600.0)), None);
+        assert_eq!(size.observe(true, egui::vec2(1920.0, 1080.0)), None);
+        assert_eq!(size.observe(true, egui::vec2(1920.0, 1080.0)), None);
+        assert_eq!(
+            size.observe(false, egui::vec2(1920.0, 1080.0)),
+            Some(egui::vec2(800.0, 600.0))
+        );
         // Restored once: later windowed passes change nothing.
-        assert_eq!(size.observe(false), None);
+        assert_eq!(size.observe(false, egui::vec2(800.0, 600.0)), None);
     }
 
     #[test]
     fn an_os_initiated_fullscreen_exit_restores_the_same_size() {
         // Nothing calls a toggle on the way out: the viewport flag flips.
         let mut size = WindowedSize::default();
-        size.remember(egui::vec2(640.0, 480.0));
-        assert_eq!(size.observe(true), None);
-        assert_eq!(size.observe(false), Some(egui::vec2(640.0, 480.0)));
+        size.observe(false, egui::vec2(640.0, 480.0));
+        assert_eq!(size.observe(true, egui::vec2(1920.0, 1080.0)), None);
+        assert_eq!(
+            size.observe(false, egui::vec2(1920.0, 1080.0)),
+            Some(egui::vec2(640.0, 480.0))
+        );
+    }
+
+    #[test]
+    fn entering_without_an_explicit_remember_still_restores() {
+        // No toggle path ran before the viewport reported fullscreen, yet the
+        // windowed pass already saved the size.
+        let mut size = WindowedSize::default();
+        size.observe(false, egui::vec2(900.0, 700.0));
+        size.observe(true, egui::vec2(1600.0, 900.0));
+        assert_eq!(
+            size.observe(false, egui::vec2(1600.0, 900.0)),
+            Some(egui::vec2(900.0, 700.0))
+        );
     }
 
     #[test]
     fn a_new_fullscreen_excursion_remembers_the_new_size() {
         let mut size = WindowedSize::default();
-        size.remember(egui::vec2(800.0, 600.0));
-        size.observe(true);
-        size.observe(false);
+        size.observe(false, egui::vec2(800.0, 600.0));
+        size.observe(true, egui::vec2(1920.0, 1080.0));
+        size.observe(false, egui::vec2(1920.0, 1080.0));
 
-        size.remember(egui::vec2(1024.0, 768.0));
-        size.observe(true);
-        assert_eq!(size.observe(false), Some(egui::vec2(1024.0, 768.0)));
+        size.observe(false, egui::vec2(1024.0, 768.0));
+        size.observe(true, egui::vec2(1920.0, 1080.0));
+        assert_eq!(
+            size.observe(false, egui::vec2(1920.0, 1080.0)),
+            Some(egui::vec2(1024.0, 768.0))
+        );
     }
 
     fn test_texture() -> TextureHandle {
