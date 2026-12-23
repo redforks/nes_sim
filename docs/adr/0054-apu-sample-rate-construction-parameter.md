@@ -63,5 +63,6 @@ not invalidate stored states.
 - Tests that pinned the fixed-rate claim are re-parameterized over the offered
   rates, plus a default-construction test that pins 44 100 Hz for existing
   front ends.
-- The GUI owns the enum, the 48 000 Hz default, persistence as
-  `[audio] sample_rate`, and the live machine/stream swap.
+- The GUI owns the offered-rate list (a fixed array of common rates), the
+  48 000 Hz default, persistence as `[audio] sample_rate`, and the live
+  machine/stream swap.
