@@ -37,7 +37,9 @@ use eframe::egui::{
     Ui, ViewportCommand,
 };
 use eframe::{egui_wgpu, wgpu};
-use nes_audio::{AudioOutput, CpalAudioSink, MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
+use nes_audio::{
+    AUDIO_SAMPLE_RATE, AudioOutput, CpalAudioSink, MAX_STEREO_WIDTH, MIN_STEREO_WIDTH,
+};
 use nes_core::{
     EmptyPlugin, ExecuteResult,
     ines::INesFile,
@@ -1633,10 +1635,11 @@ fn apply_stereo_setting(
 /// stereo effect is on, the mono-preferring choice otherwise. A failure is
 /// returned raw; the status line renders it in the current language.
 fn open_cpal_audio(mode: PlaybackMode) -> Result<AudioOutput, String> {
+    let rate = AUDIO_SAMPLE_RATE as u32;
     let sink = match mode {
-        PlaybackMode::Mono => CpalAudioSink::open(),
-        PlaybackMode::Widener => CpalAudioSink::open_stereo(),
-        PlaybackMode::StereoMix => CpalAudioSink::open_stereo_mix(),
+        PlaybackMode::Mono => CpalAudioSink::open(rate),
+        PlaybackMode::Widener => CpalAudioSink::open_stereo(rate),
+        PlaybackMode::StereoMix => CpalAudioSink::open_stereo_mix(rate),
     };
     sink.map(|sink| AudioOutput::new(Box::new(sink)))
         .map_err(|error| format!("{error:#}"))

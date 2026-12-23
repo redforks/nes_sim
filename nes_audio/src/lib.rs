@@ -12,7 +12,8 @@ mod cpal_sink;
 #[cfg(feature = "cpal")]
 pub use cpal_sink::CpalAudioSink;
 
-/// The core sample rate every live sink consumes.
+/// The core sample rate, and the rate existing front ends feed live sinks at.
+/// A sink may be opened at another rate (see `CpalAudioSink::open`).
 #[cfg_attr(not(feature = "cpal"), allow(dead_code))]
 pub const AUDIO_SAMPLE_RATE: i32 = nes_core::nes::apu::Apu::SAMPLE_RATE as i32;
 
