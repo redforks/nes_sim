@@ -354,6 +354,7 @@ struct FrameGpu {
     scanlines: wgpu::RenderPipeline,
     crt_arcade: wgpu::RenderPipeline,
     lcd_grid: wgpu::RenderPipeline,
+    scale2x: wgpu::RenderPipeline,
 }
 
 impl FrameGpu {
@@ -499,6 +500,18 @@ impl FrameGpu {
                 "fs_lcd_grid"
             },
         );
+        let scale2x = Self::pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            "nes frame Scale2x pipeline",
+            if is_srgb(target_format) {
+                "fs_scale2x_srgb"
+            } else {
+                "fs_scale2x"
+            },
+        );
         if let Some(error) = pollster::block_on(error_scope.pop()) {
             log::warn!("Video Filter pipeline unavailable ({error}); using the plain frame");
             return None;
@@ -511,6 +524,7 @@ impl FrameGpu {
             scanlines,
             crt_arcade,
             lcd_grid,
+            scale2x,
         })
     }
 
@@ -522,6 +536,7 @@ impl FrameGpu {
             VideoFilter::Scanlines => &self.scanlines,
             VideoFilter::CrtArcade => &self.crt_arcade,
             VideoFilter::LcdGrid => &self.lcd_grid,
+            VideoFilter::Scale2x => &self.scale2x,
         }
     }
 
@@ -2659,6 +2674,10 @@ impl NesGuiApp {
             ui.menu_button(t!("menu.config.video_filter"), |ui| {
                 let current = self.video_filter.filter();
                 for filter in VideoFilter::ALL {
+                    // The upscalers form their own group after the effects.
+                    if filter == VideoFilter::Scale2x {
+                        ui.separator();
+                    }
                     if ui
                         .radio(current == filter, t!(filter.label_key()))
                         .clicked()
@@ -6406,6 +6425,8 @@ mod tests {
             "fs_crt_arcade_srgb",
             "fs_lcd_grid",
             "fs_lcd_grid_srgb",
+            "fs_scale2x",
+            "fs_scale2x_srgb",
         ] {
             assert!(
                 entries.contains(&required),
@@ -6454,6 +6475,7 @@ mod tests {
             VideoFilter::CrtLite,
             VideoFilter::CrtArcade,
             VideoFilter::LcdGrid,
+            VideoFilter::Scale2x,
         ] {
             let target = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("video filter golden target"),
@@ -6606,6 +6628,7 @@ mod tests {
             VideoFilter::CrtLite,
             VideoFilter::CrtArcade,
             VideoFilter::LcdGrid,
+            VideoFilter::Scale2x,
         ] {
             let mut warmup =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
