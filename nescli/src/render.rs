@@ -261,7 +261,7 @@ fn blit_icon(
 }
 
 pub(crate) struct NesRender {
-    /// Zoom factor N (1-8): recording frames are `256*N x 240*N`; the wgpu
+    /// Zoom factor N (1-9): recording frames are `256*N x 240*N`; the wgpu
     /// window is `256*N x 240*N`; terminal is Nx display (sixel wire Nx, kitty
     /// wire 1x with `c,r` display rect, fallback wire Nx). PPU stays 1x.
     zoom: u8,
