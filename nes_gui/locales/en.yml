@@ -9,6 +9,8 @@ menu.config.font: "Font..."
 menu.config.language: "Language"
 menu.config.palette: "Palette"
 menu.config.palette.about: "About Builtin Palettes..."
+menu.config.zoom: "Zoom"
+menu.config.zoom.fit: "Fit to window"
 menu.config.apu_monitor: "APU Monitor..."
 
 # File and Control menus (ticket #285).
