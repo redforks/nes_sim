@@ -22,3 +22,7 @@ serde_json = { workspace = true }
 toml_edit = { version = "0.25", features = ["serde"] }
 rust-i18n = { workspace = true }
 sys-locale = { workspace = true }
+
+[dev-dependencies]
+# WGSL parse and validation in unit tests, the same validator wgpu uses.
+naga = { version = "30", features = ["wgsl-in"] }

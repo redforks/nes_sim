@@ -2884,6 +2884,7 @@ dependencies = [
  "gilrs",
  "keepawake",
  "log",
+ "naga",
  "nes_audio",
  "nes_core",
  "pollster",
