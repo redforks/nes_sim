@@ -355,6 +355,7 @@ struct FrameGpu {
     crt_arcade: wgpu::RenderPipeline,
     lcd_grid: wgpu::RenderPipeline,
     scale2x: wgpu::RenderPipeline,
+    hq2x: wgpu::RenderPipeline,
     xbr: wgpu::RenderPipeline,
 }
 
@@ -513,6 +514,18 @@ impl FrameGpu {
                 "fs_scale2x"
             },
         );
+        let hq2x = Self::pipeline(
+            device,
+            &shader,
+            &pipeline_layout,
+            target_format,
+            "nes frame HQ2x pipeline",
+            if is_srgb(target_format) {
+                "fs_hq2x_srgb"
+            } else {
+                "fs_hq2x"
+            },
+        );
         let xbr = Self::pipeline(
             device,
             &shader,
@@ -538,6 +551,7 @@ impl FrameGpu {
             crt_arcade,
             lcd_grid,
             scale2x,
+            hq2x,
             xbr,
         })
     }
@@ -551,6 +565,7 @@ impl FrameGpu {
             VideoFilter::CrtArcade => &self.crt_arcade,
             VideoFilter::LcdGrid => &self.lcd_grid,
             VideoFilter::Scale2x => &self.scale2x,
+            VideoFilter::Hq2x => &self.hq2x,
             VideoFilter::Xbr => &self.xbr,
         }
     }
@@ -6442,6 +6457,8 @@ mod tests {
             "fs_lcd_grid_srgb",
             "fs_scale2x",
             "fs_scale2x_srgb",
+            "fs_hq2x",
+            "fs_hq2x_srgb",
             "fs_xbr",
             "fs_xbr_srgb",
         ] {
@@ -6493,6 +6510,7 @@ mod tests {
             VideoFilter::CrtArcade,
             VideoFilter::LcdGrid,
             VideoFilter::Scale2x,
+            VideoFilter::Hq2x,
             VideoFilter::Xbr,
         ] {
             let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -6647,6 +6665,7 @@ mod tests {
             VideoFilter::CrtArcade,
             VideoFilter::LcdGrid,
             VideoFilter::Scale2x,
+            VideoFilter::Hq2x,
             VideoFilter::Xbr,
         ] {
             let mut warmup =
