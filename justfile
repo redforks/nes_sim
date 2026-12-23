@@ -128,3 +128,7 @@ profile-cachegrind frames="200":
     valgrind --tool=cachegrind --cachegrind-out-file=/tmp/cachegrind.out -- /tmp/nes-sim-target/profiling/nescli run "$NES_ROM" --movie "$NES_MOVIE" --no-throttle --video-out none --trim-after {{ frames }}
     if command -v cg_annotate >/dev/null 2>&1; then cg_annotate /tmp/cachegrind.out | head -n 80; else echo "cg_annotate not found; raw output at /tmp/cachegrind.out"; fi
 
+
+# The opt-in Video Filter GPU golden: needs a wgpu adapter (lavapipe in CI).
+video-filter-gpu-test:
+    cargo test -p nes_gui --lib video_filter_golden -- --ignored --nocapture
