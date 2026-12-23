@@ -379,6 +379,14 @@ fn menu_revealed(
     pointer.y <= MENU_REVEAL_STRIP || bar_rect.is_some_and(|bar| bar.contains(pointer))
 }
 
+/// Whether a menu or other memory-tracked popup is open. [`Context::any_popup_open`]
+/// only sees popups drawn earlier in the *current* pass, so it reads false at the
+/// start of a pass; the reveal and `Escape` decisions need the state carried over
+/// from the previous pass, which egui keeps in memory.
+fn menu_popup_open(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx)
+}
+
 /// Whether choosing `zoom` should grow the window to hold it. Fullscreen owns
 /// the viewport size, so a fixed level there only changes the picture.
 fn queues_zoom_resize(zoom: Zoom, fullscreen: bool) -> bool {
@@ -3345,7 +3353,7 @@ impl App for NesGuiApp {
         }
         // A popup open at the start of this pass consumes `Escape` when egui
         // closes it, so the same press must not also leave fullscreen.
-        let popup_was_open = ui.ctx().any_popup_open();
+        let popup_was_open = menu_popup_open(ui.ctx());
         // The config surface that consumed `Escape` this pass, if any: the
         // decision is taken before `handle_key_capture` closes a window.
         let escape_consumed_by_config = self.config.consumes_escape();
@@ -5974,5 +5982,30 @@ mod tests {
         run_frames(&mut state, 24);
 
         assert_eq!(buffered_entries(&state), before);
+    }
+
+    #[test]
+    fn an_open_menu_popup_is_seen_at_the_start_of_the_next_pass() {
+        let ctx = Context::default();
+        let popup = egui::Id::unique("menu_popup_regression");
+        // A menu opens during one pass...
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::Popup::open_id(ctx, popup);
+        });
+        output.textures_delta.clear();
+        // ...and the next pass decides whether to reveal the floating bar
+        // before drawing any menu. ctx.any_popup_open() only sees popups drawn
+        // in the current pass, so it reads false here; menu_popup_open must
+        // see the state carried over from the previous pass.
+        let mut seen = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            seen = Some((menu_popup_open(ctx), ctx.any_popup_open()));
+        });
+        output.textures_delta.clear();
+        assert_eq!(
+            seen,
+            Some((true, false)),
+            "the reveal decision needs the popup state from the previous pass"
+        );
     }
 }
