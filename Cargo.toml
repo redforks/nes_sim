@@ -44,8 +44,9 @@ test-log = "0.2"
 rstest = { version = "0.23", default-features = false }
 criterion = { version = "0.5" }
 
-# Windowed wgpu video sink (optional in nescli)
-wgpu = { version = "31.0.1", default-features = false, features = [
+# Windowed wgpu video sink (optional in nescli). Pinned to the version
+# egui-wgpu 0.38.1 resolves, so the workspace has a single wgpu.
+wgpu = { version = "30.0.2", default-features = false, features = [
     "std",
     "vulkan",
     "wgsl",
@@ -80,7 +81,7 @@ web-sys = { version = "0.3", features = [
 ] }
 
 # eframe GUI front end. default-features = false + the explicit list keeps
-# eframe's default wgpu backend out (the workspace already pins wgpu 31 for
+# eframe's default wgpu backend out (the workspace pins wgpu 30 for
 # nescli); glow is the renderer. wayland/x11 are required to compile on Linux.
 eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
