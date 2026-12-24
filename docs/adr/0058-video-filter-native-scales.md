@@ -72,6 +72,29 @@ omitted, the display-resolution final stage taking its place (ticket
 #388). `super-xbr-pass0b.glsl`, which starts the second round of the
 6p preset, is algorithmically identical to pass0.
 
+## xBR-Hybrid provenance and license basis
+
+The xBR-Hybrid passes in `frame.wgsl` are adapted from
+libretro/glsl-shaders
+`xbr/shaders/xbr-hybrid/2xbr-hybrid-v5-gamma.glsl` (Hyllian/Jararaca
+2011/2012, plus the ReverseAA part by Christoph Feck 2012) at commit
+`69d34290a8bb300764b7fcf4171c820874c6e09a`
+(<https://github.com/libretro/glsl-shaders>), applied twice exactly as
+the reference `xbr-hybrid.glslp` preset does (source-relative 2x, then
+512x480 -> 512x480; the stock final pass is replaced by the
+display-resolution final stage). The xBR part is GPL-2.0-or-later and
+the ReverseAA part is BSD-3-Clause (both texts are in the reference
+file). GPL-2.0-or-later is combinable into this GPL-3.0-or-later crate
+-- the same basis on which the existing 2xSaI adaptation already rests
+-- so the filter passes ADR 0053's gate on that documented basis
+(ticket #390). The reference's gamma wrap (`pow(c, 2.4)` in,
+`pow(c, 1/2.2)` out) is stripped to identity: an independent Python
+port shows the 2.4/2.2 mismatch compounds over the preset's two
+applications and darkens flat colours (128, 64, 200) -> (112, 49, 191),
+whereas the house pipeline keeps the frame gamma-encoded until the
+final stage's sRGB twin decodes it, as the xBR-lv3 and Super xBR cores
+already do. The reasoning is recorded in full at the shader section.
+
 ## Measured 4K pass timing
 
 Recorded, not asserted (same opt-in `video_filter_4k_timing` test and
@@ -87,4 +110,6 @@ timing-test run; a repeat measured 1.845 ms. The timing loop
 includes its native-resolution chain passes, only the final stage
 runs at 4K). For scale only, the same run
 measured `scale2x` 2.997 ms and `xbr` 16.338 ms, consistent with ADR 0053's
-recorded values on this machine.
+recorded values on this machine. `xbr-hybrid` 1.989 ms (2026-12-24, fresh
+timing-test run; the timing loop includes its two native-resolution chain
+passes, only the final stage runs at 4K).

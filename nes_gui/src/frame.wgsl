@@ -1,7 +1,7 @@
 // Frame presentation into the callback's viewport: a passthrough blit, plus
 // the Video Filter catalog (scanlines, CRT-lite, CRT-arcade, LCD grid and the
 // pixel-art upscalers: Scale2x, Scale3x, Scale4x, HQ2x, HQ3x, xBR, Super xBR,
-// 2xSaI, Super 2xSaI and Super Eagle).
+// xBR-Hybrid, 2xSaI, Super 2xSaI and Super Eagle).
 //
 // The frame texture holds gamma-encoded bytes (egui textures and the NES RGBA
 // frame are both `Rgba8Unorm`), so the non-sRGB path copies them verbatim and
@@ -2162,5 +2162,327 @@ fn fs_super_xbr_final(in: VertexOutput) -> @location(0) vec4<f32> {
 @fragment
 fn fs_super_xbr_final_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     let c = super_xbr_final(in);
+    return vec4<f32>(srgb_to_linear(c.rgb), c.a);
+}
+
+// ---- xBR-Hybrid (multi-pass render-target chain, native 2x) ----
+//
+// Adapted from libretro/glsl-shaders `xbr/shaders/xbr-hybrid/
+// 2xbr-hybrid-v5-gamma.glsl` ("Hyllian's 2xBR v3.8c+ReverseAA (squared)
+// Shader", Hyllian/Jararaca 2011/2012, plus its ReverseAA part by
+// Christoph Feck 2012) at commit
+// 69d34290a8bb300764b7fcf4171c820874c6e09a
+// (https://github.com/libretro/glsl-shaders).
+// Licence: the xBR part is GPL-2.0-or-later ("version 2 ... or (at your
+// option) any later version" in the file header); the ReverseAA part is
+// BSD-3-Clause (full text in the reference file). GPL-2.0-or-later is
+// combinable into this GPL-3.0-or-later crate -- the same basis the 2xSaI
+// adaptation already rests on -- so the filter passes ADR 0053's gate as
+// documented in ADR 0058.
+//
+// Preset resolution: `xbr/xbr-hybrid.glslp` applies this one shader twice
+// with source-relative scale 2.0, then a stock display blit. Source-
+// relative means relative to the original frame, so the second
+// application does not compound to 4x: pass0 256x240 -> 512x480, pass1
+// 512x480 -> 512x480 (its taps are texels of the 512 intermediate). Our
+// chain is those two applications; the display-resolution final stage
+// below replaces stock. The reference has no `#pragma parameter`:
+// all constants are in-shader and ported verbatim. The reference vertex
+// shader scales TEX0 by 1.0004, and the taps and `fp` below use that
+// scaled coordinate (cf. Super xBR's 1.0001 above).
+//
+// Gamma decision (#390): the reference wraps its final blend in
+// GAMMA_IN (`pow(c, 2.4)`) / GAMMA_OUT (`pow(c, 1/2.2)`). That wrap is
+// stripped to identity here (only the clamp remains). The house
+// pipeline keeps the frame gamma-encoded until the final `_srgb` twin
+// decodes -- as the xBR-lv3 and Super xBR cores do -- and the ReverseAA
+// math itself runs on the encoded samples in the reference, before its
+// gamma wrap, so stripping changes only the blend's colour space. The
+// 2.4/2.2 mismatch is not identity on flat areas (each application maps
+// `c` to `c^(2.4/2.2)` when no quadrant fires), and the preset applies
+// the shader twice: an independent Python port of the reference maps
+// the flat colour (128, 64, 200) to (112, 49, 191) over the two passes,
+// while every other filter leaves flat areas exact. Blending in the
+// encoded space matches the house xBR-lv3 core instead. See ADR 0058.
+//
+// Neighbourhood layout (the reference comment diagram):
+//      A1 B1 C1
+//  A0  A  B  C  C4
+//  D0  D  E  F  F4
+//  G0  G  H  I  I4
+//      G5 H5 I5
+
+const XBRH_EQ_THRESHOLD: f32 = 15.0;
+const XBRH_EQ2_THRESHOLD: f32 = 2.0;
+const XBRH_EQ3_THRESHOLD: f32 = 5.0;
+const XBRH_COEF: f32 = 2.0;
+const XBRH_DELTA: vec4<f32> = vec4<f32>(0.5);
+const XBRH_SHARPNESS: f32 = 0.65;
+
+/// The reference vertex shader's TEX0 scale.
+const XBRH_UV_SCALE: f32 = 1.0004;
+
+fn xbrh_eq(a: vec4<f32>, b: vec4<f32>) -> vec4<bool> {
+    return xbr_df(a, b) < vec4<f32>(XBRH_EQ_THRESHOLD);
+}
+
+fn xbrh_eq2(a: vec4<f32>, b: vec4<f32>) -> vec4<bool> {
+    return xbr_df(a, b) < vec4<f32>(XBRH_EQ2_THRESHOLD);
+}
+
+fn xbrh_eq3(a: vec4<f32>, b: vec4<f32>) -> vec4<bool> {
+    return xbr_df(a, b) < vec4<f32>(XBRH_EQ3_THRESHOLD);
+}
+
+struct XbrHybridNeigh {
+    a1: vec3<f32>,
+    b1: vec3<f32>,
+    c1: vec3<f32>,
+    a: vec3<f32>,
+    b: vec3<f32>,
+    c: vec3<f32>,
+    d: vec3<f32>,
+    e: vec3<f32>,
+    f: vec3<f32>,
+    g: vec3<f32>,
+    h: vec3<f32>,
+    i: vec3<f32>,
+    g5: vec3<f32>,
+    h5: vec3<f32>,
+    i5: vec3<f32>,
+    a0: vec3<f32>,
+    d0: vec3<f32>,
+    g0: vec3<f32>,
+    c4: vec3<f32>,
+    f4: vec3<f32>,
+    i4: vec3<f32>,
+}
+
+/// One ReverseAA stage from the reference: `t` is clamped by the
+/// sharpness-scaled neighbouring deltas and by `s`'s distance to the
+/// nearest rail, then applied along the axis `fp_comp` selects (the
+/// vertical stage uses `fp.y`, the horizontal `fp.x`).
+fn xbrh_reverse_aa(
+    s_in: vec3<f32>,
+    n1: vec3<f32>,
+    n2: vec3<f32>,
+    n3: vec3<f32>,
+    n4: vec3<f32>,
+    fp_comp: f32,
+) -> vec3<f32> {
+    let aa = n2 - n1;
+    let bb = s_in - n2;
+    let cc = n3 - s_in;
+    let dd = n4 - n3;
+    var t = (7.0 * (bb + cc) - 3.0 * (aa + dd)) / 16.0;
+    var m = select(2.0 * (vec3<f32>(1.0) - s_in), 2.0 * s_in, s_in < vec3<f32>(0.5));
+    m = min(m, XBRH_SHARPNESS * abs(bb));
+    m = min(m, XBRH_SHARPNESS * abs(cc));
+    t = clamp(t, -m, m);
+    return (2.0 * fp_comp - 1.0) * t + s_in;
+}
+
+/// The shared xBR-Hybrid core: Hyllian's 2xBR v3.8c quadrant rules plus
+/// the ReverseAA result `s0`. `fp` is the continuous position inside
+/// the source texel (the chain passes are not on a virtual grid, so
+/// pass1's `fp` sits near each 512 texel's centre). The quadrant
+/// priority x > y > z > w and the `yes`/`s0` selection are the
+/// reference's, verbatim (no gamma wrap; see the section header).
+fn xbr_hybrid_core(n: XbrHybridNeigh, fp: vec2<f32>) -> vec3<f32> {
+    let bv = xbr_yvec(n.b, n.d, n.h, n.f);
+    let cv = xbr_yvec(n.c, n.a, n.g, n.i);
+    let ev = xbr_yvec(n.e, n.e, n.e, n.e);
+    let dv = bv.yzwx;
+    let fv = bv.wxyz;
+    let gv = cv.zwxy;
+    let hv = bv.zwxy;
+    let iv = cv.wxyz;
+
+    let i4v = xbr_yvec(n.i4, n.c1, n.a0, n.g5);
+    let i5v = xbr_yvec(n.i5, n.c4, n.a1, n.g0);
+    let h5v = xbr_yvec(n.h5, n.f4, n.b1, n.d0);
+    let f4v = h5v.yzwx;
+
+    let ao = vec4<f32>(1.0, -1.0, -1.0, 1.0);
+    let bo = vec4<f32>(1.0, 1.0, -1.0, -1.0);
+    let co = vec4<f32>(1.5, 0.5, -0.5, 0.5);
+    let ax = vec4<f32>(1.0, -1.0, -1.0, 1.0);
+    let bx = vec4<f32>(0.5, 2.0, -0.5, -2.0);
+    let cx = vec4<f32>(1.0, 1.0, -0.5, 0.0);
+    let ay = vec4<f32>(1.0, -1.0, -1.0, 1.0);
+    let by = vec4<f32>(2.0, 0.5, -2.0, -0.5);
+    let cy = vec4<f32>(2.0, 0.0, -1.0, 0.5);
+
+    let fx = ao * fp.y + bo * fp.x;
+    let fx_left = ax * fp.y + bx * fp.x;
+    let fx_up = ay * fp.y + by * fp.x;
+
+    let block1 = xbr_and(xbr_not(xbrh_eq(hv, h5v)), xbr_not(xbrh_eq(hv, i5v)));
+    let block2 = xbr_and(xbr_not(xbrh_eq(fv, f4v)), xbr_not(xbrh_eq(fv, i4v)));
+    let block3 = xbr_and(xbr_not(xbrh_eq(hv, dv)), xbr_not(xbrh_eq(hv, gv)));
+    let block4 = xbr_and(xbr_not(xbrh_eq(fv, bv)), xbr_not(xbrh_eq(fv, cv)));
+    let block5 = xbr_and(xbrh_eq(ev, iv), xbr_or(block2, block1));
+    let block_comp = xbr_or(
+        block4,
+        xbr_or(block3, xbr_or(block5, xbr_or(xbrh_eq(ev, gv), xbrh_eq(ev, cv)))),
+    );
+
+    let interp_restriction_lv1 = xbr_and(xbr_and(ev != fv, ev != hv), block_comp);
+    let interp_restriction_lv2_left = xbr_and(ev != gv, dv != gv);
+    let interp_restriction_lv2_up = xbr_and(ev != cv, bv != cv);
+
+    let fx45 = smoothstep(co - XBRH_DELTA, co + XBRH_DELTA, fx);
+    let fx30 = smoothstep(cx - XBRH_DELTA, cx + XBRH_DELTA, fx_left);
+    let fx60 = smoothstep(cy - XBRH_DELTA, cy + XBRH_DELTA, fx_up);
+
+    let edr = xbr_and(
+        xbr_weighted_distance(ev, cv, gv, iv, h5v, f4v, hv, fv) + vec4<f32>(3.5)
+            < xbr_weighted_distance(hv, dv, i5v, fv, i4v, bv, ev, iv),
+        interp_restriction_lv1,
+    );
+    let edr_left = xbr_and(
+        XBRH_COEF * xbr_df(fv, gv) <= xbr_df(hv, cv),
+        interp_restriction_lv2_left,
+    );
+    let edr_up = xbr_and(
+        xbr_df(fv, gv) >= XBRH_COEF * xbr_df(hv, cv),
+        interp_restriction_lv2_up,
+    );
+
+    let zero = vec4<f32>(0.0);
+    let nc45 = xbr_and(edr, fx45 != zero);
+    let nc30 = xbr_and(edr, xbr_and(edr_left, fx30 != zero));
+    let nc60 = xbr_and(edr, xbr_and(edr_up, fx60 != zero));
+
+    let px = xbr_df(ev, fv) <= xbr_df(ev, hv);
+
+    // ReverseAA: vertical stage (B1..H5 through E along fp.y), then the
+    // horizontal stage on its result (D0..F4 along fp.x).
+    let s1 = xbrh_reverse_aa(n.e, n.b1, n.b, n.h, n.h5, fp.y);
+    let s0 = xbrh_reverse_aa(s1, n.d0, n.d, n.f, n.f4, fp.x);
+
+    let nc = vec4<bool>(
+        nc30.x || nc60.x || nc45.x,
+        nc30.y || nc60.y || nc45.y,
+        nc30.z || nc60.z || nc45.z,
+        nc30.w || nc60.w || nc45.w,
+    );
+
+    let r1 = select(ev, fv, edr);
+    let yeseq3 = all(xbrh_eq3(r1, ev));
+
+    var res = n.e;
+    if yeseq3 {
+        res = s0;
+    }
+    var pix = res;
+
+    // `mix(f, h, px)` in the reference: component picks h where px holds.
+    let yes = xbr_and(vec4<bool>(yeseq3), xbrh_eq2(ev, select(fv, hv, px)));
+
+    let final45 = select(zero, fx45, nc45);
+    let final30 = select(zero, fx30, nc30);
+    let final60 = select(zero, fx60, nc60);
+    let maximo = max(max(final30, final60), final45);
+
+    var blend = 0.0;
+    if nc.x {
+        pix = select(n.h, n.f, px.x);
+        blend = maximo.x;
+        if yes.x {
+            pix = s0;
+            res = s0;
+        } else {
+            res = n.e;
+        }
+    } else if nc.y {
+        pix = select(n.f, n.b, px.y);
+        blend = maximo.y;
+        if yes.y {
+            pix = s0;
+            res = s0;
+        } else {
+            res = n.e;
+        }
+    } else if nc.z {
+        pix = select(n.b, n.d, px.z);
+        blend = maximo.z;
+        if yes.z {
+            pix = s0;
+            res = s0;
+        } else {
+            res = n.e;
+        }
+    } else if nc.w {
+        pix = select(n.d, n.h, px.w);
+        blend = maximo.w;
+        if yes.w {
+            pix = s0;
+            res = s0;
+        } else {
+            res = n.e;
+        }
+    }
+
+    return clamp(mix(res, pix, blend), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+/// Neighbourhood tap on the primary input (binding 0), at an already
+/// UV-scaled coordinate.
+fn xbrh_tap(uv: vec2<f32>, o: vec2<f32>) -> vec3<f32> {
+    return textureSample(frame_texture, frame_sampler, uv + o).rgb;
+}
+
+/// One application of the hybrid shader over `src`-sized input texels:
+/// `fp` and the taps follow the reference vertex offsets at that size.
+fn xbr_hybrid_at(in: VertexOutput, src: vec2<f32>) -> vec3<f32> {
+    let uv = in.uv * XBRH_UV_SCALE;
+    let fp = fract(uv * src);
+    let dx = 1.0 / src.x;
+    let dy = 1.0 / src.y;
+    let n = XbrHybridNeigh(
+        xbrh_tap(uv, vec2<f32>(-dx, -2.0 * dy)), xbrh_tap(uv, vec2<f32>(0.0, -2.0 * dy)), xbrh_tap(uv, vec2<f32>(dx, -2.0 * dy)),
+        xbrh_tap(uv, vec2<f32>(-dx, -dy)), xbrh_tap(uv, vec2<f32>(0.0, -dy)), xbrh_tap(uv, vec2<f32>(dx, -dy)),
+        xbrh_tap(uv, vec2<f32>(-dx, 0.0)), xbrh_tap(uv, vec2<f32>(0.0, 0.0)), xbrh_tap(uv, vec2<f32>(dx, 0.0)),
+        xbrh_tap(uv, vec2<f32>(-dx, dy)), xbrh_tap(uv, vec2<f32>(0.0, dy)), xbrh_tap(uv, vec2<f32>(dx, dy)),
+        xbrh_tap(uv, vec2<f32>(-dx, 2.0 * dy)), xbrh_tap(uv, vec2<f32>(0.0, 2.0 * dy)), xbrh_tap(uv, vec2<f32>(dx, 2.0 * dy)),
+        xbrh_tap(uv, vec2<f32>(-2.0 * dx, -dy)), xbrh_tap(uv, vec2<f32>(-2.0 * dx, 0.0)), xbrh_tap(uv, vec2<f32>(-2.0 * dx, dy)),
+        xbrh_tap(uv, vec2<f32>(2.0 * dx, -dy)), xbrh_tap(uv, vec2<f32>(2.0 * dx, 0.0)), xbrh_tap(uv, vec2<f32>(2.0 * dx, dy)),
+    );
+    return xbr_hybrid_core(n, fp);
+}
+
+/// Pass 0: 256x240 frame -> 512x480.
+@fragment
+fn fs_xbr_hybrid_pass0(in: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(xbr_hybrid_at(in, vec2<f32>(256.0, 240.0)), 1.0);
+}
+
+/// Pass 1: pass0 output (binding 0, 512x480) -> 512x480 (source-relative
+/// 2x: the second application runs at the intermediate's texel size).
+@fragment
+fn fs_xbr_hybrid_pass1(in: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(xbr_hybrid_at(in, vec2<f32>(512.0, 480.0)), 1.0);
+}
+
+/// Chain final stage at display resolution: binding 0 is the plain frame,
+/// binding 2 the last intermediate. Mixed by the N=2 fade, so fixed 1x is
+/// exactly the plain frame and fractional Fit scales fade in. Sampled at
+/// the reference 1.0004 UV scale (see Super xBR's final-stage note).
+fn xbr_hybrid_final(in: VertexOutput) -> vec4<f32> {
+    let plain = textureSample(frame_texture, frame_sampler, in.uv * XBRH_UV_SCALE);
+    let chained = textureSample(secondary_texture, frame_sampler, in.uv * XBRH_UV_SCALE);
+    let fade = virtual_grid_n(in.uv, 2.0).fade;
+    return vec4<f32>(mix(plain.rgb, chained.rgb, fade), plain.a);
+}
+
+@fragment
+fn fs_xbr_hybrid_final(in: VertexOutput) -> @location(0) vec4<f32> {
+    return xbr_hybrid_final(in);
+}
+
+@fragment
+fn fs_xbr_hybrid_final_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let c = xbr_hybrid_final(in);
     return vec4<f32>(srgb_to_linear(c.rgb), c.a);
 }
