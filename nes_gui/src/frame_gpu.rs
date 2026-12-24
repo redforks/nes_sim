@@ -235,8 +235,41 @@ const SCALEFX_CHAIN: ChainSpec = ChainSpec {
     final_secondary: SecondarySource::Pass(3),
 };
 
+/// xBR-Hybrid chain (spec #382, ticket #390): the reference preset applies
+/// `2xbr-hybrid-v5-gamma.glsl` twice, source-relative: pass0 (frame ->
+/// 512x480), pass1 (pass0 out -> 512x480, same size -- it does not compound
+/// to 4x), then the display-resolution final stage (plain frame primary,
+/// pass1 out as secondary). Both intermediates are `Rgba8Unorm` (the
+/// `format` field #389 added to `ChainPassSpec`, set explicitly here).
+const XBR_HYBRID_CHAIN: ChainSpec = ChainSpec {
+    filter: VideoFilter::XbrHybrid,
+    passes: &[
+        ChainPassSpec {
+            label: "nes frame xBR-Hybrid pass0 pipeline",
+            entry_point: "fs_xbr_hybrid_pass0",
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: FRAME_WIDTH as u32 * 2,
+            height: FRAME_HEIGHT as u32 * 2,
+            primary: PassSource::Frame,
+            secondary: SecondarySource::None,
+        },
+        ChainPassSpec {
+            label: "nes frame xBR-Hybrid pass1 pipeline",
+            entry_point: "fs_xbr_hybrid_pass1",
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: FRAME_WIDTH as u32 * 2,
+            height: FRAME_HEIGHT as u32 * 2,
+            primary: PassSource::Previous,
+            secondary: SecondarySource::None,
+        },
+    ],
+    final_label: "nes frame xBR-Hybrid final pipeline",
+    final_entry_point: "fs_xbr_hybrid_final",
+    final_secondary: SecondarySource::Pass(1),
+};
+
 /// Every chain Video Filter. A filter appears here xor in [`PIPELINES`].
-const CHAINS: [&ChainSpec; 2] = [&SUPER_XBR_CHAIN, &SCALEFX_CHAIN];
+const CHAINS: [&ChainSpec; 3] = [&SUPER_XBR_CHAIN, &SCALEFX_CHAIN, &XBR_HYBRID_CHAIN];
 
 /// The chain spec for one Filter Selection, if it is a chain filter.
 pub(crate) fn chain_spec_for(filter: VideoFilter) -> Option<&'static ChainSpec> {
