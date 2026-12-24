@@ -47,6 +47,8 @@ pub(crate) enum VideoFilter {
     Xbr,
     /// Super xBR: Hyllian's multi-pass edge-directed 2x smoothing.
     SuperXbr,
+    /// xBR-Hybrid: multi-pass xBR smoothing combined with Reverse-AA.
+    XbrHybrid,
     /// 2xSaI: edge-directed 2x pixel-art smoothing with blended edges.
     TwoXSai,
     /// Super 2xSaI: edge-directed 2x pixel-art smoothing with blended
@@ -56,7 +58,7 @@ pub(crate) enum VideoFilter {
 
 impl VideoFilter {
     /// Every filter, in menu order: Off first.
-    pub(crate) const ALL: [Self; 17] = [
+    pub(crate) const ALL: [Self; 18] = [
         Self::Off,
         Self::Scanlines,
         Self::CrtLite,
@@ -71,6 +73,7 @@ impl VideoFilter {
         Self::Hq4x,
         Self::Xbr,
         Self::SuperXbr,
+        Self::XbrHybrid,
         Self::TwoXSai,
         Self::SuperTwoXSai,
         Self::SuperEagle,
@@ -94,6 +97,7 @@ impl VideoFilter {
             Self::Hq4x => "hq4x",
             Self::Xbr => "xbr",
             Self::SuperXbr => "super-xbr",
+            Self::XbrHybrid => "xbr-hybrid",
             Self::TwoXSai => "2xsai",
             Self::SuperTwoXSai => "super-2xsai",
         }
@@ -117,6 +121,7 @@ impl VideoFilter {
             Self::Hq4x => "menu.config.video_filter.hq4x",
             Self::Xbr => "menu.config.video_filter.xbr",
             Self::SuperXbr => "menu.config.video_filter.super-xbr",
+            Self::XbrHybrid => "menu.config.video_filter.xbr-hybrid",
             Self::TwoXSai => "menu.config.video_filter.2xsai",
             Self::SuperTwoXSai => "menu.config.video_filter.super-2xsai",
         }
@@ -141,6 +146,7 @@ impl VideoFilter {
             "hq4x" => Self::Hq4x,
             "xbr" => Self::Xbr,
             "super-xbr" => Self::SuperXbr,
+            "xbr-hybrid" => Self::XbrHybrid,
             "2xsai" => Self::TwoXSai,
             "super-2xsai" => Self::SuperTwoXSai,
             other => {
@@ -154,8 +160,8 @@ impl VideoFilter {
     /// full-strength at. Upscalers declare 2, 3 or 4; screen effects and
     /// `off` declare 1 (no Nx grid, so they never use the Nx fade formula).
     /// Golden renders use `max(3, N)` device pixels per NES pixel. The
-    /// golden/fade tests consume it today; the stage-2 chain tickets
-    /// (#388-#390) consume it in production.
+    /// golden/fade tests and the chain filters (#388-#390) consume it
+    /// in production.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn native_scale(self) -> u32 {
         match self {
@@ -163,6 +169,7 @@ impl VideoFilter {
             | Self::Hq2x
             | Self::Xbr
             | Self::SuperXbr
+            | Self::XbrHybrid
             | Self::TwoXSai
             | Self::SuperTwoXSai
             | Self::SuperEagle => 2,
@@ -345,6 +352,7 @@ mod tests {
                 "hq4x",
                 "xbr",
                 "super-xbr",
+                "xbr-hybrid",
                 "2xsai",
                 "super-2xsai",
                 "super-eagle",
@@ -363,6 +371,7 @@ mod tests {
         assert_eq!(VideoFilter::Hq4x.native_scale(), 4);
         assert_eq!(VideoFilter::ScaleFx.native_scale(), 3);
         assert_eq!(VideoFilter::SuperXbr.native_scale(), 2);
+        assert_eq!(VideoFilter::XbrHybrid.native_scale(), 2);
         assert_eq!(VideoFilter::SuperTwoXSai.native_scale(), 2);
         assert_eq!(VideoFilter::Off.native_scale(), 1);
         assert_eq!(VideoFilter::Scanlines.native_scale(), 1);

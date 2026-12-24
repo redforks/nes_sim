@@ -3947,6 +3947,10 @@ fn the_frame_shader_validates() {
         "fs_scalefx_pass3",
         "fs_scalefx_final",
         "fs_scalefx_final_srgb",
+        "fs_xbr_hybrid_pass0",
+        "fs_xbr_hybrid_pass1",
+        "fs_xbr_hybrid_final",
+        "fs_xbr_hybrid_final_srgb",
     ] {
         assert!(
             entries.contains(&required),
