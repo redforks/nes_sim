@@ -39,9 +39,10 @@ matters: two players sharing one session may want different behavior.
   source counting: the first source to engage starts the phase, a second
   source joining does not restart it, and turbo stays engaged until both
   release. The clear points (config window, focus loss, pad loss, halt, ROM
-  load) end Hold turbo exactly as they end latches, and Rewind Mode preserves
-  an active Hold's state and phase as it preserves latches — including
-  clearing a port whose pad is lost during Rewind. A binding still physically
+  load) end Hold turbo exactly as they end latches, and Rewind Mode and a
+  user Pause preserve an active Hold's state and phase as they preserve
+  latches — including clearing a port whose pad is lost during Rewind or
+  during a user Pause. A binding still physically
   held across a config pause does not engage until it is released and pressed
   again. Only the normal-input interaction differs by mode: in Latch mode a
   normal press clears the latch and a Turbo press while normal A/B is held is
