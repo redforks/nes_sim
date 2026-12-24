@@ -381,6 +381,17 @@ impl TurboMode {
         Self::ALL.into_iter().find(|mode| mode.name() == name)
     }
 
+    /// The Turbo edge a binding going down reports in this mode: a Latch
+    /// press toggles, a Hold press engages. Both device front ends (the
+    /// keyboard router and the gamepad poll) translate through here, so a
+    /// Turbo binding means the same thing from either device.
+    pub(crate) fn down_edge(self, port: PadPort, button: Button) -> TurboEdge {
+        match self {
+            Self::Latch => TurboEdge::Press(port, button),
+            Self::Hold => TurboEdge::Engage(port, button),
+        }
+    }
+
     /// The Input window label for this mode.
     pub(crate) fn label(self) -> String {
         match self {
@@ -1234,20 +1245,22 @@ fn persisted_port(
     (!persisted.is_empty()).then_some(persisted)
 }
 
-/// One Turbo slot's runtime state: whether it is latched, how many Hold
-/// sources currently engage it, and where it is in the six-frame phase.
-/// Latch and Hold are independent drivers of the same autofire: the slot
-/// is active while either one is.
+/// One Turbo slot's runtime state: whether its Latch is toggled on, how
+/// many Hold sources currently engage it, and where it is in the six-frame
+/// phase. Latch and Hold are independent drivers of the same autofire: the
+/// slot is active while either one is, and `is_active` is that combined
+/// question — callers that need only the latch (the status suffix) read
+/// `latch` directly.
 #[derive(Debug, Clone, Copy, Default)]
-struct TurboLatch {
-    active: bool,
+struct TurboSlot {
+    latch: bool,
     hold_sources: u8,
     phase: u8,
 }
 
-impl TurboLatch {
+impl TurboSlot {
     fn is_active(&self) -> bool {
-        self.active || self.hold_sources > 0
+        self.latch || self.hold_sources > 0
     }
 }
 
@@ -1260,7 +1273,7 @@ impl TurboLatch {
 /// `resolved = normal > 0 OR turbo phase ON` while either driver is active.
 #[derive(Debug)]
 pub(crate) struct TurboState {
-    latches: [[TurboLatch; 2]; PadPort::ALL.len()],
+    slots: [[TurboSlot; 2]; PadPort::ALL.len()],
     normal: [[u8; 2]; PadPort::ALL.len()],
     resolved: [[bool; 2]; PadPort::ALL.len()],
 }
@@ -1268,7 +1281,7 @@ pub(crate) struct TurboState {
 impl Default for TurboState {
     fn default() -> Self {
         Self {
-            latches: [[TurboLatch::default(); 2]; PadPort::ALL.len()],
+            slots: [[TurboSlot::default(); 2]; PadPort::ALL.len()],
             normal: [[0; 2]; PadPort::ALL.len()],
             resolved: [[false; 2]; PadPort::ALL.len()],
         }
@@ -1290,10 +1303,10 @@ impl TurboState {
         };
         let port_slot = port.index();
         self.normal[port_slot][button_slot] = self.normal[port_slot][button_slot].saturating_add(1);
-        let latch = &mut self.latches[port_slot][button_slot];
-        latch.active = false;
-        if !latch.is_active() {
-            latch.phase = 0;
+        let slot = &mut self.slots[port_slot][button_slot];
+        slot.latch = false;
+        if !slot.is_active() {
+            slot.phase = 0;
         }
     }
 
@@ -1317,12 +1330,12 @@ impl TurboState {
         if self.normal[port_slot][button_slot] > 0 {
             return;
         }
-        let latch = &mut self.latches[port_slot][button_slot];
-        if latch.hold_sources > 0 {
+        let slot = &mut self.slots[port_slot][button_slot];
+        if slot.hold_sources > 0 {
             return;
         }
-        latch.active = !latch.active;
-        latch.phase = 0;
+        slot.latch = !slot.latch;
+        slot.phase = 0;
     }
 
     /// One Hold source engages: the first engagement of an inactive slot
@@ -1334,11 +1347,11 @@ impl TurboState {
         let Some(button_slot) = turbo_index(button) else {
             return;
         };
-        let latch = &mut self.latches[port.index()][button_slot];
-        if !latch.is_active() {
-            latch.phase = 0;
+        let slot = &mut self.slots[port.index()][button_slot];
+        if !slot.is_active() {
+            slot.phase = 0;
         }
-        latch.hold_sources = latch.hold_sources.saturating_add(1);
+        slot.hold_sources = slot.hold_sources.saturating_add(1);
     }
 
     /// One Hold source lets go. The slot's autofire ends only when every
@@ -1347,8 +1360,8 @@ impl TurboState {
         let Some(button_slot) = turbo_index(button) else {
             return;
         };
-        let latch = &mut self.latches[port.index()][button_slot];
-        latch.hold_sources = latch.hold_sources.saturating_sub(1);
+        let slot = &mut self.slots[port.index()][button_slot];
+        slot.hold_sources = slot.hold_sources.saturating_sub(1);
     }
 
     /// Advance one emulated frame and return the A/B edges the combined
@@ -1358,8 +1371,8 @@ impl TurboState {
         for port in PadPort::ALL {
             for (button_slot, button) in TURBO_BUTTONS.into_iter().enumerate() {
                 let port_slot = port.index();
-                let latch = &mut self.latches[port_slot][button_slot];
-                let turbo_on = latch.is_active() && latch.phase < Self::ON_FRAMES;
+                let slot = &mut self.slots[port_slot][button_slot];
+                let turbo_on = slot.is_active() && slot.phase < Self::ON_FRAMES;
                 let resolved = self.normal[port_slot][button_slot] > 0 || turbo_on;
                 if resolved != self.resolved[port_slot][button_slot] {
                     self.resolved[port_slot][button_slot] = resolved;
@@ -1369,8 +1382,8 @@ impl TurboState {
                         PadEdge::Release(port, button)
                     });
                 }
-                if latch.is_active() {
-                    latch.phase = (latch.phase + 1) % Self::PERIOD_FRAMES;
+                if slot.is_active() {
+                    slot.phase = (slot.phase + 1) % Self::PERIOD_FRAMES;
                 }
             }
         }
@@ -1395,7 +1408,7 @@ impl TurboState {
         for port in ports {
             for (button_slot, button) in TURBO_BUTTONS.into_iter().enumerate() {
                 let port_slot = port.index();
-                self.latches[port_slot][button_slot] = TurboLatch::default();
+                self.slots[port_slot][button_slot] = TurboSlot::default();
                 if self.resolved[port_slot][button_slot] && self.normal[port_slot][button_slot] == 0
                 {
                     self.resolved[port_slot][button_slot] = false;
@@ -1419,7 +1432,7 @@ impl TurboState {
 
     /// Whether any latch or Hold is active.
     pub(crate) fn any_active(&self) -> bool {
-        self.latches.iter().flatten().any(TurboLatch::is_active)
+        self.slots.iter().flatten().any(TurboSlot::is_active)
     }
 
     /// The status-bar suffix while any Latch-mode latch is active, in port
@@ -1436,7 +1449,7 @@ impl TurboState {
                 continue;
             }
             for (button_slot, button) in TURBO_BUTTONS.into_iter().enumerate() {
-                if self.latches[port.index()][button_slot].active {
+                if self.slots[port.index()][button_slot].latch {
                     parts.push(t!(
                         "turbo.button",
                         port = port.number(),

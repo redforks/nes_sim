@@ -23,16 +23,31 @@ pub(crate) struct KeyInput {
     pub(crate) turbo: Vec<TurboEdge>,
 }
 
+/// One keyboard Hold Turbo engagement: the key that engaged `button` (a
+/// Turbo A/B button) on `port`. One entry per source, so a release (or a
+/// clear) disengages exactly what its press engaged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeldTurboKey {
+    key: Key,
+    port: PadPort,
+    button: Button,
+}
+
+impl HeldTurboKey {
+    fn disengage(self) -> TurboEdge {
+        TurboEdge::Disengage(self.port, self.button)
+    }
+}
+
 /// Keys whose press reached the controller. Tracking them is what makes a
 /// release safe: a modified press never enters the set, so its release is
 /// dropped, while a modified release of a key held unmodified still leaves.
 #[derive(Debug, Default)]
 pub(crate) struct HeldKeys {
     held: std::collections::BTreeSet<Key>,
-    /// Hold-mode Turbo engagements from real presses: one entry per source,
-    /// so a release (or a clear) disengages exactly what its press engaged.
-    /// Latch-mode presses are not tracked: their release emits nothing.
-    turbo_held: Vec<(Key, PadPort, Button)>,
+    /// Hold-mode Turbo engagements from real presses. Latch-mode presses
+    /// are not tracked: their release emits nothing.
+    turbo_held: Vec<HeldTurboKey>,
     /// Keys released when a modal Rewind session began. They stay down
     /// physically until the player lets go, so exit re-presses the ones still
     /// down instead of waiting for a press that will never arrive.
@@ -40,7 +55,7 @@ pub(crate) struct HeldKeys {
     /// Hold-mode Turbo engagements suspended for Rewind Mode, mirroring
     /// [`Self::suspended`]: the resolver keeps their count and phase, so a
     /// still-down key resumes silently and a let-go key disengages on resume.
-    suspended_turbo: Vec<(Key, PadPort, Button)>,
+    suspended_turbo: Vec<HeldTurboKey>,
 }
 
 impl HeldKeys {
@@ -87,15 +102,20 @@ impl HeldKeys {
                     let Some(button) = input.turbo_keyboard_button(port, *key) else {
                         continue;
                     };
-                    match input.turbo_mode(port) {
-                        TurboMode::Latch => routed.turbo.push(TurboEdge::Press(port, button)),
+                    let mode = input.turbo_mode(port);
+                    match mode {
+                        TurboMode::Latch => routed.turbo.push(mode.down_edge(port, button)),
                         TurboMode::Hold => {
-                            let entry = (*key, port, button);
+                            let entry = HeldTurboKey {
+                                key: *key,
+                                port,
+                                button,
+                            };
                             if !self.turbo_held.contains(&entry)
                                 && !self.suspended_turbo.contains(&entry)
                             {
                                 self.turbo_held.push(entry);
-                                routed.turbo.push(TurboEdge::Engage(port, button));
+                                routed.turbo.push(mode.down_edge(port, button));
                             }
                         }
                     }
@@ -110,7 +130,7 @@ impl HeldKeys {
                         .extend(input.keyboard_edges(*key, false, false));
                 }
                 for entry in self.take_turbo_for_key(*key) {
-                    routed.turbo.push(TurboEdge::Disengage(entry.1, entry.2));
+                    routed.turbo.push(entry.disengage());
                 }
             }
         }
@@ -125,12 +145,12 @@ impl HeldKeys {
 
     /// Remove and return every Hold engagement for `key`, from the active
     /// set and from a suspended (Rewind) one alike.
-    fn take_turbo_for_key(&mut self, key: Key) -> Vec<(Key, PadPort, Button)> {
+    fn take_turbo_for_key(&mut self, key: Key) -> Vec<HeldTurboKey> {
         let mut taken = Vec::new();
         for set in [&mut self.turbo_held, &mut self.suspended_turbo] {
             let mut index = 0;
             while index < set.len() {
-                if set[index].0 == key {
+                if set[index].key == key {
                     taken.push(set.remove(index));
                 } else {
                     index += 1;
@@ -178,10 +198,10 @@ impl HeldKeys {
             resumed.edges.extend(input.keyboard_edges(key, true, false));
         }
         for entry in suspended_turbo {
-            if is_down(entry.0) {
+            if is_down(entry.key) {
                 self.turbo_held.push(entry);
             } else {
-                resumed.turbo.push(TurboEdge::Disengage(entry.1, entry.2));
+                resumed.turbo.push(entry.disengage());
             }
         }
         resumed
@@ -207,7 +227,7 @@ impl HeldKeys {
             turbo: suspended_turbo
                 .into_iter()
                 .chain(turbo_held)
-                .map(|entry| TurboEdge::Disengage(entry.1, entry.2))
+                .map(HeldTurboKey::disengage)
                 .collect(),
         }
     }
