@@ -54,8 +54,8 @@ use hotkeys::{
 use idle::{IdleGuard, SystemInhibitor, should_inhibit};
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadPresses,
-    PadStatus, PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
-    gamepad_button_name, pad_status, turbo_index,
+    PadStatus, PadUuid, TURBO_BUTTONS, TurboEdge, TurboMode, TurboState, captured_key,
+    captured_pad_button, gamepad_button_name, pad_status, turbo_index,
 };
 use language::{Language, LanguageConfig};
 use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
@@ -1071,14 +1071,23 @@ impl NesGuiApp {
         self.audio.set_rewind_muted(true);
     }
 
-    /// Clear the Turbo latches of pads that left while Rewind Mode was
-    /// active: their releases may never arrive, so a preserved latch would
-    /// strand on.
-    fn clear_lost_pad_turbo(&mut self, edges: Vec<TurboEdge>) {
+    /// Apply the Turbo edges that must land while Rewind Mode is active,
+    /// where every other edge is suppressed. A pad that left clears its
+    /// port's Turbo (its releases may never arrive, so a preserved latch
+    /// or Hold would strand on), and a Hold release disengages: dropping
+    /// it would strand the preserved Hold after the re-poll on exit.
+    /// Engagements are dropped like every other press: the trigger's held
+    /// state is kept across the exit re-poll, so a still-held trigger does
+    /// not engage until it is released and pressed again.
+    fn apply_turbo_edges_while_rewinding(&mut self, edges: Vec<TurboEdge>) {
         for edge in edges {
-            if let TurboEdge::Cancel(port) = edge {
-                let releases = self.turbo.clear_port(port);
-                self.load.forward_pad_edges(releases);
+            match edge {
+                TurboEdge::Cancel(port) => {
+                    let releases = self.turbo.clear_port(port);
+                    self.load.forward_pad_edges(releases);
+                }
+                TurboEdge::Disengage(port, button) => self.turbo.disengage(port, button),
+                TurboEdge::Press(..) | TurboEdge::Engage(..) => {}
             }
         }
     }
@@ -1095,6 +1104,15 @@ impl NesGuiApp {
             gamepads.forget_held();
         }
         self.pending_key_resume = true;
+    }
+
+    /// Choose one port's Turbo Mode (persisted by the input config) and
+    /// clear that port's Turbo state: a latch or Hold engaged under the old
+    /// mode must not carry into the new one.
+    fn set_turbo_mode(&mut self, port: PadPort, mode: TurboMode) {
+        self.input.set_turbo_mode(port, mode);
+        let releases = self.turbo.clear_port(port);
+        self.load.forward_pad_edges(releases);
     }
 
     /// Choose a Video Palette: persist it and recolor the running machine.
@@ -1820,6 +1838,20 @@ impl NesGuiApp {
                     }
                     ui.add_space(4.0);
                     ui.label(t!("input.turbo"));
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [96.0, 20.0],
+                            egui::Label::new(t!("input.turbo_mode").to_string()),
+                        );
+                        let current = app.input.turbo_mode(port);
+                        for mode in TurboMode::ALL {
+                            if ui.selectable_label(mode == current, mode.label()).clicked()
+                                && mode != current
+                            {
+                                app.set_turbo_mode(port, mode);
+                            }
+                        }
+                    });
                     for button in TURBO_BUTTONS {
                         app.binding_row(ui, port, button, true, &pad_names);
                     }
@@ -2694,9 +2726,9 @@ impl App for NesGuiApp {
 
             if handled {
                 // Paused: keep polling the pad for the next command and
-                // forward nothing to the machine this pass. A pad that leaves
-                // still clears its Turbo latches: its releases may never come.
-                self.clear_lost_pad_turbo(turbo_edges);
+                // forward nothing to the machine this pass. Turbo releases
+                // and pad losses still apply: their edges may never come again.
+                self.apply_turbo_edges_while_rewinding(turbo_edges);
                 ui.ctx().request_repaint();
             } else {
                 let key_input =
@@ -2708,6 +2740,8 @@ impl App for NesGuiApp {
                 for edge in turbo_edges {
                     match edge {
                         TurboEdge::Press(port, button) => self.turbo.toggle(port, button),
+                        TurboEdge::Engage(port, button) => self.turbo.engage(port, button),
+                        TurboEdge::Disengage(port, button) => self.turbo.disengage(port, button),
                         TurboEdge::Cancel(port) => immediate.extend(self.turbo.clear_port(port)),
                     }
                 }
