@@ -1,0 +1,3171 @@
+//! App-level tests for `lib.rs`: layout/menu helpers, session and rewind
+//! behaviour driven through `super::*`, and app construction.
+//! Module-local tests live beside their owning submodules.
+
+use super::*;
+use crate::audio::PlaybackMode;
+use crate::frame_gpu::is_srgb;
+use crate::hotkeys::HotkeyModifiers;
+use crate::palette::PaletteError;
+use crate::session::{NesGuiMachine, RateChangeError, push_gained};
+use eframe::egui::{Color32, ColorImage, Context, Key, TextureHandle, TextureOptions};
+use eframe::wgpu;
+use nes_audio::{AudioOutput, LiveAudio};
+use nes_core::{ExecuteResult, SystemClock, ines::INesFile, mcu::Mcu, nes::controller::Button};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+#[test]
+fn the_frame_is_centered_with_even_letterbox_bars() {
+    let available = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(1000.0, 500.0));
+    let rect = frame_rect(available, Zoom::Fit, 1.0);
+
+    assert_eq!(rect.center(), available.center());
+    // Height is the limiting axis here, so the frame fills it and the
+    // horizontal bars take the rest.
+    assert!((rect.height() - available.height()).abs() < 0.01);
+    assert!((rect.width() - 500.0 * FRAME_WIDTH as f32 / FRAME_HEIGHT as f32).abs() < 0.01);
+    assert!(
+        (rect.left() - available.left()).abs() - (available.right() - rect.right()).abs() < 0.01
+    );
+}
+
+#[test]
+fn a_width_limited_frame_keeps_its_aspect_and_centers_vertically() {
+    let available = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(512.0, 1000.0));
+    let rect = frame_rect(available, Zoom::Fit, 1.0);
+
+    assert_eq!(rect.center(), available.center());
+    assert!((rect.width() - available.width()).abs() < 0.01);
+    assert!((rect.height() - 512.0 * FRAME_HEIGHT as f32 / FRAME_WIDTH as f32).abs() < 0.01);
+}
+
+#[test]
+fn a_fixed_zoom_is_exact_when_it_fits() {
+    let available = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0));
+    let rect = frame_rect(available, Zoom::Fixed(2), 1.0);
+
+    assert_eq!(rect.center(), available.center());
+    assert!((rect.width() - 512.0).abs() < 0.01);
+    assert!((rect.height() - 480.0).abs() < 0.01);
+}
+
+#[test]
+fn a_fixed_zoom_is_physical_pixels_on_a_hidpi_display() {
+    let available = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0));
+    // 4 device pixels per NES pixel is 2 points at a 2x pixels-per-point.
+    let rect = frame_rect(available, Zoom::Fixed(4), 2.0);
+
+    assert!((rect.width() - 512.0).abs() < 0.01);
+    assert!((rect.height() - 480.0).abs() < 0.01);
+}
+
+#[test]
+fn a_fixed_zoom_larger_than_the_window_is_capped_at_fit() {
+    let available = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 200.0));
+    let rect = frame_rect(available, Zoom::Fixed(9), 1.0);
+
+    assert_eq!(rect.center(), available.center());
+    // Height is the limiting axis, so the picture fills it instead of
+    // being clipped at 9x.
+    assert!((rect.height() - available.height()).abs() < 0.01);
+}
+
+fn menu_bar_rect() -> egui::Rect {
+    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 20.0))
+}
+
+#[test]
+fn the_menu_bar_is_never_revealed_outside_fullscreen() {
+    assert!(!menu_revealed(
+        false,
+        Some(egui::pos2(50.0, 1.0)),
+        true,
+        true,
+        Some(menu_bar_rect())
+    ));
+}
+
+#[test]
+fn the_pointer_in_the_top_strip_reveals_the_menu_bar() {
+    assert!(menu_revealed(
+        true,
+        Some(egui::pos2(50.0, 1.0)),
+        false,
+        false,
+        None
+    ));
+    assert!(!menu_revealed(
+        true,
+        Some(egui::pos2(50.0, 50.0)),
+        false,
+        false,
+        None
+    ));
+}
+
+#[test]
+fn holding_alt_reveals_the_menu_bar() {
+    assert!(menu_revealed(
+        true,
+        Some(egui::pos2(50.0, 500.0)),
+        true,
+        false,
+        None
+    ));
+    assert!(!menu_revealed(
+        true,
+        Some(egui::pos2(50.0, 500.0)),
+        false,
+        false,
+        None
+    ));
+}
+
+#[test]
+fn an_open_popup_keeps_the_menu_bar_revealed() {
+    assert!(menu_revealed(
+        true,
+        Some(egui::pos2(50.0, 500.0)),
+        false,
+        true,
+        None
+    ));
+}
+
+#[test]
+fn the_pointer_over_the_bar_keeps_it_revealed() {
+    assert!(menu_revealed(
+        true,
+        Some(egui::pos2(50.0, 10.0)),
+        false,
+        false,
+        Some(menu_bar_rect())
+    ));
+    assert!(!menu_revealed(
+        true,
+        Some(egui::pos2(50.0, 30.0)),
+        false,
+        false,
+        Some(menu_bar_rect())
+    ));
+}
+
+#[test]
+fn a_gone_pointer_hides_the_menu_bar() {
+    assert!(!menu_revealed(true, None, false, false, None));
+}
+
+#[test]
+fn escape_leaves_fullscreen_when_nothing_consumed_it() {
+    assert!(escape_leaves_fullscreen(true, false, false, false));
+}
+
+#[test]
+fn escape_never_enters_fullscreen() {
+    assert!(!escape_leaves_fullscreen(false, false, false, false));
+}
+
+#[test]
+fn escape_that_closed_the_attribution_modal_does_not_leave_fullscreen() {
+    assert!(!escape_leaves_fullscreen(true, true, false, false));
+}
+
+#[test]
+fn escape_that_closed_a_menu_popup_does_not_leave_fullscreen() {
+    assert!(!escape_leaves_fullscreen(true, false, true, false));
+}
+
+#[test]
+fn escape_consumed_by_a_config_surface_does_not_leave_fullscreen() {
+    assert!(!escape_leaves_fullscreen(true, false, false, true));
+}
+
+#[test]
+fn the_hotkeys_window_consumes_escape_but_the_input_and_rewind_windows_do_not() {
+    let mut config = ConfigWindowState::default();
+    config.open(ConfigWindow::Input);
+    assert!(!config.consumes_escape());
+    config.open(ConfigWindow::Hotkeys);
+    assert!(config.consumes_escape());
+    config.open(ConfigWindow::Rewind);
+    assert!(!config.consumes_escape());
+}
+
+#[test]
+fn an_armed_capture_consumes_escape_in_any_window() {
+    let mut config = ConfigWindowState::default();
+    config.open(ConfigWindow::Input);
+    config.capture = Some(CaptureRequest::Hotkey(HotkeyCommand::Mute));
+    assert!(config.consumes_escape());
+}
+
+#[test]
+fn fit_fills_a_fullscreen_monitor_with_the_largest_aspect_preserving_picture() {
+    let monitor = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+    let rect = frame_rect(monitor, Zoom::Fit, 1.0);
+
+    assert_eq!(rect.center(), monitor.center());
+    // A 16:9 monitor is wider than the 4:3 frame, so height is limiting.
+    assert!((rect.height() - monitor.height()).abs() < 0.01);
+    assert!((rect.width() - 1080.0 * FRAME_WIDTH as f32 / FRAME_HEIGHT as f32).abs() < 0.01);
+}
+
+#[test]
+fn a_fixed_zoom_in_fullscreen_stays_exact_and_centered() {
+    let monitor = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(1920.0, 1080.0));
+    let rect = frame_rect(monitor, Zoom::Fixed(3), 1.0);
+
+    assert_eq!(rect.center(), monitor.center());
+    assert!((rect.width() - 768.0).abs() < 0.01);
+    assert!((rect.height() - 720.0).abs() < 0.01);
+}
+
+#[test]
+fn a_fixed_zoom_in_fullscreen_never_queues_a_window_resize() {
+    assert!(!queues_zoom_resize(Zoom::Fixed(3), true));
+    assert!(queues_zoom_resize(Zoom::Fixed(3), false));
+    assert!(!queues_zoom_resize(Zoom::Fit, true));
+    assert!(!queues_zoom_resize(Zoom::Fit, false));
+}
+
+#[test]
+fn leaving_fullscreen_restores_the_size_from_before_it() {
+    let mut size = WindowedSize::default();
+    // Every windowed pass saves the latest size; the last one before the
+    // excursion is what comes back.
+    assert_eq!(size.observe(false, egui::vec2(1024.0, 768.0)), None);
+    assert_eq!(size.observe(false, egui::vec2(800.0, 600.0)), None);
+    assert_eq!(size.observe(true, egui::vec2(1920.0, 1080.0)), None);
+    assert_eq!(size.observe(true, egui::vec2(1920.0, 1080.0)), None);
+    assert_eq!(
+        size.observe(false, egui::vec2(1920.0, 1080.0)),
+        Some(egui::vec2(800.0, 600.0))
+    );
+    // Restored once: later windowed passes change nothing.
+    assert_eq!(size.observe(false, egui::vec2(800.0, 600.0)), None);
+}
+
+#[test]
+fn an_os_initiated_fullscreen_exit_restores_the_same_size() {
+    // Nothing calls a toggle on the way out: the viewport flag flips.
+    let mut size = WindowedSize::default();
+    size.observe(false, egui::vec2(640.0, 480.0));
+    assert_eq!(size.observe(true, egui::vec2(1920.0, 1080.0)), None);
+    assert_eq!(
+        size.observe(false, egui::vec2(1920.0, 1080.0)),
+        Some(egui::vec2(640.0, 480.0))
+    );
+}
+
+#[test]
+fn entering_without_an_explicit_remember_still_restores() {
+    // No toggle path ran before the viewport reported fullscreen, yet the
+    // windowed pass already saved the size.
+    let mut size = WindowedSize::default();
+    size.observe(false, egui::vec2(900.0, 700.0));
+    size.observe(true, egui::vec2(1600.0, 900.0));
+    assert_eq!(
+        size.observe(false, egui::vec2(1600.0, 900.0)),
+        Some(egui::vec2(900.0, 700.0))
+    );
+}
+
+#[test]
+fn a_new_fullscreen_excursion_remembers_the_new_size() {
+    let mut size = WindowedSize::default();
+    size.observe(false, egui::vec2(800.0, 600.0));
+    size.observe(true, egui::vec2(1920.0, 1080.0));
+    size.observe(false, egui::vec2(1920.0, 1080.0));
+
+    size.observe(false, egui::vec2(1024.0, 768.0));
+    size.observe(true, egui::vec2(1920.0, 1080.0));
+    assert_eq!(
+        size.observe(false, egui::vec2(1920.0, 1080.0)),
+        Some(egui::vec2(1024.0, 768.0))
+    );
+}
+
+fn test_texture() -> TextureHandle {
+    Context::default().load_texture(
+        "test",
+        ColorImage::filled([1, 1], Color32::BLACK),
+        TextureOptions::NEAREST,
+    )
+}
+
+/// A minimal valid iNES image: NROM, one 16 KiB PRG page, no CHR.
+fn test_ines() -> INesFile {
+    let mut image = vec![0x4e, 0x45, 0x53, 0x1a, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    image.extend(std::iter::repeat_n(0u8, 16 * 1024));
+    INesFile::new(image).expect("minimal test ROM is valid")
+}
+
+fn chosen(file_name: &str, rom: Result<INesFile, String>) -> LoadInput {
+    LoadInput::Chosen {
+        file_name: file_name.to_owned(),
+        rom,
+    }
+}
+
+/// Records emitted audio chunks through shared state, so a test can
+/// inspect them after `step_frame` returns.
+#[derive(Clone, Default)]
+struct RecordingSink {
+    chunks: Rc<RefCell<Vec<Vec<f32>>>>,
+    stereo_chunks: Rc<RefCell<Vec<Vec<f32>>>>,
+    muted: Rc<Cell<bool>>,
+    width: Rc<Cell<f32>>,
+    discarded: Rc<Cell<usize>>,
+}
+
+impl LiveAudio for RecordingSink {
+    fn push(&mut self, chunk: &[f32]) {
+        self.chunks.borrow_mut().push(chunk.to_vec());
+    }
+
+    fn push_stereo(&mut self, chunk: &[f32]) {
+        self.stereo_chunks.borrow_mut().push(chunk.to_vec());
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        self.muted.set(muted);
+    }
+
+    fn set_stereo_width(&mut self, width: f32) {
+        self.width.set(width);
+    }
+
+    fn discard(&mut self) {
+        self.discarded.set(self.discarded.get() + 1);
+    }
+}
+
+fn audio_output() -> (AudioOutput, RecordingSink) {
+    let sink = RecordingSink::default();
+    (AudioOutput::new(Box::new(sink.clone())), sink)
+}
+
+fn running_state() -> LoadState {
+    LoadState::empty().with_load_input(
+        chosen("game.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    )
+}
+
+#[test]
+fn a_rom_load_builds_the_machine_at_the_chosen_apu_sample_rate() {
+    let state = LoadState::empty().with_load_input(
+        chosen("game.nes", Ok(test_ines())),
+        22_050,
+        test_texture,
+    );
+
+    let LoadState::Running { machine, .. } = &state else {
+        panic!("expected a running machine");
+    };
+    assert_eq!(machine.mcu().apu().sample_rate(), 22_050);
+}
+
+#[test]
+fn the_default_config_loads_a_game_at_48k() {
+    let config = AudioConfig::default();
+    assert_eq!(config.sample_rate(), 48_000);
+
+    let state = LoadState::empty().with_load_input(
+        chosen("game.nes", Ok(test_ines())),
+        config.sample_rate(),
+        test_texture,
+    );
+
+    let LoadState::Running { machine, .. } = &state else {
+        panic!("expected a running machine");
+    };
+    assert_eq!(machine.mcu().apu().sample_rate(), 48_000);
+}
+
+fn machine_clock(state: &LoadState) -> u64 {
+    match state {
+        LoadState::Running { machine, .. } => machine.clock_cycles(),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+}
+
+fn machine_apu_rate(state: &LoadState) -> u32 {
+    match state {
+        LoadState::Running { machine, .. } => machine.mcu().apu().sample_rate(),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+}
+
+/// The real restore step the app passes into the transaction.
+fn restore_snapshot(machine: &mut NesGuiMachine, snapshot: &str) -> Result<(), String> {
+    load_state_json(machine, snapshot).map_err(|error| error.to_string())
+}
+
+#[test]
+fn a_live_rate_change_rebuilds_the_machine_and_stream_together() {
+    let mut state = running_state();
+    run_frames(&mut state, 24);
+    let frame = emulated_frame(&state);
+    let clock = machine_clock(&state);
+    let (old_output, old_sink) = audio_output();
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(48_000, || Ok(old_output));
+    let mut config = AudioConfig::default();
+    let palette = PaletteState::default();
+    let opened = Rc::new(Cell::new(0));
+    let opened_seen = opened.clone();
+
+    let applied = apply_sample_rate_setting(
+        &mut state,
+        &mut audio,
+        &mut config,
+        &palette,
+        96_000,
+        move |_mode, rate| {
+            opened_seen.set(rate);
+            let (output, _sink) = audio_output();
+            Ok(output)
+        },
+        restore_snapshot,
+    );
+
+    assert!(applied);
+    assert_eq!(opened.get(), 96_000, "the sink is asked for the new rate");
+    assert_eq!(audio.sample_rate(), Some(96_000));
+    assert_eq!(config.sample_rate(), 96_000);
+    assert_eq!(machine_apu_rate(&state), 96_000);
+    assert_eq!(emulated_frame(&state), frame, "same frame position");
+    assert_eq!(machine_clock(&state), clock, "same emulated clock");
+    assert_eq!(
+        old_sink.discarded.get(),
+        1,
+        "queued old-rate audio is dropped"
+    );
+
+    run_frames(&mut state, 1);
+    assert_eq!(emulated_frame(&state), frame + 1, "the game continues");
+}
+
+#[test]
+fn a_live_rate_change_leaves_the_next_frame_deadline_untouched() {
+    // The swap rebuilds the machine and the stream but must not re-arm or
+    // flush the pacer: the next frame stays due at the same deadline, so
+    // no catch-up burst follows. The pacer is a separate value in the app
+    // loop, so this is the closest seam the headless tests have; a full
+    // `update` pass needs a real `eframe::Frame`.
+    let mut state = running_state();
+    run_frames(&mut state, 24);
+    let (old_output, _sink) = audio_output();
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(48_000, || Ok(old_output));
+    let mut config = AudioConfig::default();
+    let palette = PaletteState::default();
+
+    let now = Instant::now();
+    let mut pacer = FramePacer::new(now);
+    assert_eq!(pacer.steps(now), 1, "the first frame is due immediately");
+    let deadline = pacer.time_until_next(now);
+    assert_eq!(deadline, FRAME_DURATION);
+
+    let applied = apply_sample_rate_setting(
+        &mut state,
+        &mut audio,
+        &mut config,
+        &palette,
+        96_000,
+        |_mode, _rate| {
+            let (output, _sink) = audio_output();
+            Ok(output)
+        },
+        restore_snapshot,
+    );
+
+    assert!(applied);
+    assert_eq!(
+        pacer.time_until_next(now),
+        deadline,
+        "the swap must not move the next frame deadline"
+    );
+    assert_eq!(pacer.steps(now), 0, "no frame is due yet");
+    assert_eq!(
+        pacer.steps(now + deadline),
+        1,
+        "exactly one frame is due at the deadline: no catch-up burst"
+    );
+}
+
+#[test]
+fn a_live_rate_change_keeps_the_rewind_buffer_usable() {
+    let mut state = running_state();
+    run_frames(&mut state, 120);
+    assert_eq!(buffered_entries(&state), 10);
+    let mut audio = GuiAudio::new();
+    let (output, _sink) = audio_output();
+    audio.ensure_open(48_000, || Ok(output));
+    let mut config = AudioConfig::default();
+    let palette = PaletteState::default();
+
+    let applied = apply_sample_rate_setting(
+        &mut state,
+        &mut audio,
+        &mut config,
+        &palette,
+        22_050,
+        |_mode, _rate| {
+            let (output, _sink) = audio_output();
+            Ok(output)
+        },
+        restore_snapshot,
+    );
+
+    assert!(applied);
+    assert_eq!(buffered_entries(&state), 10, "entries survive the swap");
+    assert!(state.enter_rewind());
+    assert_eq!(state.rewind_preview_frame(), Some(120));
+    assert!(state.step_rewind());
+    assert!(
+        state.commit_rewind(),
+        "an entry saved at the old rate restores best-effort"
+    );
+    assert_eq!(emulated_frame(&state), 60);
+}
+
+#[test]
+fn a_failed_restore_keeps_the_old_machine_stream_and_rate() {
+    let mut state = running_state();
+    run_frames(&mut state, 24);
+    let frame = emulated_frame(&state);
+    let clock = machine_clock(&state);
+    let (old_output, old_sink) = audio_output();
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(48_000, || Ok(old_output));
+    let store = test_support::write_store("restore_fail", "[audio]\nsample_rate = 48000\n");
+    let mut config = AudioConfig::load_from(Some(store.clone()));
+    let palette = PaletteState::default();
+
+    let applied = apply_sample_rate_setting(
+        &mut state,
+        &mut audio,
+        &mut config,
+        &palette,
+        96_000,
+        |_mode, _rate| {
+            let (output, _sink) = audio_output();
+            Ok(output)
+        },
+        |_machine, _snapshot| Err("injected restore failure".to_owned()),
+    );
+
+    assert!(!applied);
+    assert_eq!(config.sample_rate(), 48_000, "the dropdown reverts");
+    assert_eq!(
+        audio.sample_rate(),
+        Some(48_000),
+        "the old stream rate stays"
+    );
+    assert_eq!(machine_apu_rate(&state), 48_000, "the old machine stays");
+    assert_eq!(emulated_frame(&state), frame);
+    assert_eq!(machine_clock(&state), clock);
+    assert!(
+        audio
+            .status_text("Loaded: game.nes".to_owned())
+            .contains("injected restore failure")
+    );
+    let persisted = std::fs::read_to_string(&store).unwrap();
+    assert!(persisted.contains("sample_rate = 48000"), "{persisted}");
+    assert_eq!(old_sink.discarded.get(), 0, "nothing was dropped");
+    audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
+    assert!(
+        !old_sink.chunks.borrow().is_empty(),
+        "the old stream still receives audio"
+    );
+    test_support::cleanup(&store);
+}
+
+#[test]
+fn a_failed_stream_reopen_keeps_the_old_machine_stream_and_rate() {
+    let mut state = running_state();
+    run_frames(&mut state, 24);
+    let frame = emulated_frame(&state);
+    let (old_output, old_sink) = audio_output();
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(48_000, || Ok(old_output));
+    let store = test_support::write_store("stream_fail", "[audio]\nsample_rate = 48000\n");
+    let mut config = AudioConfig::load_from(Some(store.clone()));
+    let palette = PaletteState::default();
+
+    let applied = apply_sample_rate_setting(
+        &mut state,
+        &mut audio,
+        &mut config,
+        &palette,
+        96_000,
+        |_mode, _rate| Err("no default cpal output device".to_owned()),
+        restore_snapshot,
+    );
+
+    assert!(!applied);
+    assert_eq!(config.sample_rate(), 48_000, "the dropdown reverts");
+    assert_eq!(
+        audio.sample_rate(),
+        Some(48_000),
+        "the old stream rate stays"
+    );
+    assert_eq!(machine_apu_rate(&state), 48_000, "the old machine stays");
+    assert_eq!(emulated_frame(&state), frame);
+    assert!(
+        audio
+            .status_text("Loaded: game.nes".to_owned())
+            .contains("no default cpal output device")
+    );
+    let persisted = std::fs::read_to_string(&store).unwrap();
+    assert!(persisted.contains("sample_rate = 48000"), "{persisted}");
+    assert_eq!(old_sink.discarded.get(), 0, "nothing was dropped");
+    test_support::cleanup(&store);
+}
+
+#[test]
+fn a_rate_choice_with_no_game_is_persisted_for_the_next_load() {
+    let store = test_support::write_store("no_game", "");
+    let mut config = AudioConfig::load_from(Some(store.clone()));
+    let mut state = LoadState::empty();
+    let mut audio = GuiAudio::new();
+    let palette = PaletteState::default();
+
+    let applied = apply_sample_rate_setting(
+        &mut state,
+        &mut audio,
+        &mut config,
+        &palette,
+        96_000,
+        |_mode, _rate| panic!("nothing loaded: no stream is opened"),
+        |_machine, _snapshot| panic!("nothing loaded: no machine is rebuilt"),
+    );
+
+    assert!(applied);
+    assert_eq!(config.sample_rate(), 96_000);
+    let persisted = std::fs::read_to_string(&store).unwrap();
+    assert!(persisted.contains("sample_rate = 96000"), "{persisted}");
+    test_support::cleanup(&store);
+}
+
+/// The top-left RGBA pixel of the next rendered frame.
+fn first_frame_pixel(state: &mut LoadState) -> [u8; 4] {
+    let LoadState::Running { machine, .. } = state else {
+        panic!("expected a running machine");
+    };
+    let output = machine.process_frame();
+    output.frame[0..4]
+        .try_into()
+        .expect("the frame starts with a whole RGBA pixel")
+}
+
+#[test]
+fn selecting_a_palette_recolors_the_next_frame() {
+    let mut default_state = running_state();
+    let default_pixel = first_frame_pixel(&mut default_state);
+
+    let mut recolored = running_state();
+    let mut palette = PaletteState::default();
+    recolored.set_color_theme(
+        palette
+            .select(PaletteSelection::Builtin(BuiltinPalette::DigitalPrime))
+            .expect("a builtin resolves"),
+    );
+
+    assert_ne!(
+        first_frame_pixel(&mut recolored),
+        default_pixel,
+        "the next rendered frame uses the chosen palette"
+    );
+}
+
+#[test]
+fn a_palette_chosen_before_a_load_reaches_the_new_machine() {
+    let mut palette = PaletteState::default();
+    palette
+        .select(PaletteSelection::Builtin(BuiltinPalette::Magnum))
+        .expect("a builtin resolves");
+
+    let mut loaded = LoadState::empty().with_load_input(
+        chosen("game.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+    // The same helper load_rom calls: the new machine receives the active
+    // palette after construction.
+    apply_active_palette(&mut loaded, &palette);
+
+    let mut default_state = running_state();
+    assert_ne!(
+        first_frame_pixel(&mut loaded),
+        first_frame_pixel(&mut default_state)
+    );
+}
+
+#[test]
+fn setting_a_palette_with_nothing_loaded_is_a_no_op() {
+    let mut state = LoadState::empty();
+
+    state.set_color_theme(PaletteState::default().theme());
+
+    assert!(matches!(state, LoadState::Empty { .. }));
+}
+
+#[test]
+fn palette_status_appends_the_localized_reason() {
+    let error = PaletteError::UnknownBuiltin("nope".to_owned());
+
+    assert_eq!(
+        palette_status("Loaded: game.nes".to_owned(), Some(&error)),
+        "Loaded: game.nes | palette unavailable: Unknown builtin palette: nope"
+    );
+    assert_eq!(
+        palette_status("Loaded: game.nes".to_owned(), None),
+        "Loaded: game.nes"
+    );
+}
+
+#[test]
+fn a_halt_status_overlays_in_fullscreen() {
+    let mut state = running_state();
+    state.record_frame_result(ExecuteResult::Halt);
+    let line = state.status_text();
+
+    assert_eq!(
+        fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+        Some("Halted: invalid instruction".to_owned())
+    );
+}
+
+#[test]
+fn a_stop_status_overlays_in_fullscreen() {
+    let mut state = running_state();
+    state.record_frame_result(ExecuteResult::Stop(7));
+    let line = state.status_text();
+
+    assert_eq!(
+        fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+        Some("Stopped with code 7".to_owned())
+    );
+}
+
+#[test]
+fn a_load_failure_overlays_in_fullscreen() {
+    let state = LoadState::empty().with_load_input(
+        chosen("broken.nes", Err("invalid iNES header".to_owned())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+    let line = state.status_text();
+
+    assert_eq!(
+        fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+        Some("Failed to load: invalid iNES header".to_owned())
+    );
+}
+
+#[test]
+fn a_normal_status_does_not_overlay_in_fullscreen() {
+    let state = running_state();
+    let line = state.status_text();
+
+    assert_eq!(
+        fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+        None
+    );
+}
+
+#[test]
+fn an_audio_reason_does_not_overlay_in_fullscreen() {
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || {
+        Err("no default cpal output device".to_owned())
+    });
+    let state = running_state();
+    let line = audio.status_text(state.status_text());
+
+    assert!(
+        line.contains("audio unavailable"),
+        "the reason must be on the line for this test to bite"
+    );
+    assert_eq!(
+        fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+        None
+    );
+}
+
+#[test]
+fn a_turbo_suffix_does_not_overlay_in_fullscreen() {
+    let mut turbo = TurboState::default();
+    turbo.toggle(PadPort::A, Button::A);
+    let state = running_state();
+    let suffix = turbo.status_suffix().expect("the latch is active");
+    let line = format!("{}{}", state.status_text(), suffix);
+
+    assert!(
+        line.contains("Turbo"),
+        "the suffix must be on the line for this test to bite"
+    );
+    assert_eq!(
+        fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+        None
+    );
+}
+
+#[test]
+fn a_failure_does_not_overlay_outside_fullscreen() {
+    let mut state = running_state();
+    state.record_frame_result(ExecuteResult::Halt);
+    let line = state.status_text();
+
+    assert_eq!(
+        fullscreen_overlay(false, &line, state.failure_text().as_deref()),
+        None
+    );
+}
+
+#[test]
+fn a_failure_overlay_drops_the_audio_reason() {
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || {
+        Err("no default cpal output device".to_owned())
+    });
+    let mut state = running_state();
+    state.record_frame_result(ExecuteResult::Halt);
+    let line = audio.status_text(state.status_text());
+
+    assert_eq!(
+        fullscreen_overlay(true, &line, state.failure_text().as_deref()),
+        Some("Halted: invalid instruction".to_owned())
+    );
+}
+
+#[test]
+fn a_running_frame_forwards_its_samples() {
+    let mut state = running_state();
+    let (mut audio, sink) = audio_output();
+
+    state.step_frame(Some(&mut audio), &mut ApuMonitor::new(), 1.0);
+
+    assert!(
+        !sink.chunks.borrow().is_empty(),
+        "the frame's flushed tail reaches the sink"
+    );
+}
+
+#[test]
+fn a_running_frame_forwards_its_stereo_buffer_when_the_mix_is_on() {
+    let mut state = running_state();
+    state.set_stereo_mix(true);
+    let (mut audio, sink) = audio_output();
+
+    state.step_frame(Some(&mut audio), &mut ApuMonitor::new(), 1.0);
+
+    let stereo = sink.stereo_chunks.borrow();
+    assert!(!stereo.is_empty(), "the stereo path reaches the sink");
+    assert!(
+        stereo.iter().all(|chunk| chunk.len() % 2 == 0),
+        "every chunk carries whole left/right frames"
+    );
+    assert!(
+        sink.chunks.borrow().is_empty(),
+        "the mono path is not used while the mix is on"
+    );
+}
+
+#[test]
+fn stereo_mix_setting_reaches_the_machine() {
+    let mut state = running_state();
+
+    state.set_stereo_mix(true);
+    let LoadState::Running { machine, .. } = &state else {
+        panic!("expected a running machine");
+    };
+    assert!(machine.stereo_mix_enabled());
+
+    state.set_stereo_mix(false);
+    let LoadState::Running { machine, .. } = &state else {
+        panic!("expected a running machine");
+    };
+    assert!(!machine.stereo_mix_enabled());
+}
+
+#[test]
+fn monitor_records_mixed_samples_without_an_audio_device() {
+    let mut state = running_state();
+    let mut monitor = ApuMonitor::new();
+    monitor.set_open(true);
+
+    state.step_frame(None, &mut monitor, 1.0);
+
+    assert!(
+        monitor.mixed().len() > 0,
+        "the monitor does not depend on cpal opening"
+    );
+}
+
+#[test]
+fn closed_monitor_records_no_mixed_samples() {
+    let mut state = running_state();
+    let mut monitor = ApuMonitor::new();
+
+    state.step_frame(None, &mut monitor, 1.0);
+
+    assert_eq!(monitor.mixed().len(), 0);
+}
+
+/// Samples in one channel ring of the active trace, or zero when the tap
+/// is off.
+fn traced_samples(state: &LoadState) -> usize {
+    let LoadState::Running { machine, .. } = state else {
+        return 0;
+    };
+    machine
+        .mcu()
+        .apu_trace()
+        .map_or(0, |trace| trace.channel(ApuTraceChannel::Pulse1).len())
+}
+
+#[test]
+fn channel_and_mixed_rings_receive_the_same_frames() {
+    let mut state = running_state();
+    let mut monitor = ApuMonitor::new();
+    monitor.set_open(true);
+    sync_apu_trace(&mut state, &monitor);
+
+    for _ in 0..3 {
+        state.step_frame(None, &mut monitor, 1.0);
+    }
+
+    let LoadState::Running { machine, .. } = &state else {
+        panic!("expected a running machine");
+    };
+    let trace = machine.mcu().apu_trace().expect("tap is enabled");
+    assert!(monitor.mixed().len() > 0);
+    for channel in ApuTraceChannel::ALL {
+        assert_eq!(
+            trace.channel(channel).len(),
+            monitor.mixed().len(),
+            "{channel:?} and the mixed ring saw the same frames"
+        );
+    }
+}
+
+#[test]
+fn enabling_and_disabling_the_monitor_clears_both_rings() {
+    let mut state = running_state();
+    let mut monitor = ApuMonitor::new();
+    monitor.set_open(true);
+    sync_apu_trace(&mut state, &monitor);
+    state.step_frame(None, &mut monitor, 1.0);
+    assert!(monitor.mixed().len() > 0);
+    assert!(traced_samples(&state) > 0);
+
+    monitor.set_open(false);
+    sync_apu_trace(&mut state, &monitor);
+    assert_eq!(monitor.mixed().len(), 0, "disabling clears the mixed ring");
+    assert_eq!(
+        traced_samples(&state),
+        0,
+        "disabling drops the channel rings"
+    );
+
+    monitor.set_open(true);
+    sync_apu_trace(&mut state, &monitor);
+    assert_eq!(
+        monitor.mixed().len(),
+        0,
+        "enabling starts the mixed ring empty"
+    );
+    assert_eq!(
+        traced_samples(&state),
+        0,
+        "enabling starts the channel rings empty"
+    );
+}
+
+#[test]
+fn freeze_pauses_both_channel_and_mixed_acquisition() {
+    let mut state = running_state();
+    let mut monitor = ApuMonitor::new();
+    monitor.set_open(true);
+    sync_apu_trace(&mut state, &monitor);
+    state.step_frame(None, &mut monitor, 1.0);
+    let channel_samples = traced_samples(&state);
+    let mixed_samples = monitor.mixed().len();
+    assert!(channel_samples > 0 && mixed_samples > 0);
+
+    monitor.set_frozen(true);
+    sync_apu_trace(&mut state, &monitor);
+    for _ in 0..2 {
+        state.step_frame(None, &mut monitor, 1.0);
+    }
+    assert_eq!(
+        traced_samples(&state),
+        channel_samples,
+        "freeze holds the channel rings"
+    );
+    assert_eq!(
+        monitor.mixed().len(),
+        mixed_samples,
+        "freeze holds the mixed ring"
+    );
+
+    monitor.set_frozen(false);
+    sync_apu_trace(&mut state, &monitor);
+    state.step_frame(None, &mut monitor, 1.0);
+    assert!(
+        traced_samples(&state) > channel_samples,
+        "unfreeze resumes the channel rings"
+    );
+    assert!(
+        monitor.mixed().len() > mixed_samples,
+        "unfreeze resumes the mixed ring"
+    );
+}
+
+#[test]
+fn hard_reset_clears_both_histories_but_soft_reset_keeps_them() {
+    let mut state = running_state();
+    let mut monitor = ApuMonitor::new();
+    monitor.set_open(true);
+    sync_apu_trace(&mut state, &monitor);
+    state.step_frame(None, &mut monitor, 1.0);
+    assert!(traced_samples(&state) > 0 && monitor.mixed().len() > 0);
+
+    reset_machine_and_monitor(&mut state, &mut monitor, ResetKind::Soft);
+    state.step_frame(None, &mut monitor, 1.0);
+    assert!(
+        traced_samples(&state) > 0,
+        "soft reset keeps the channel history"
+    );
+    assert!(
+        monitor.mixed().len() > 0,
+        "soft reset keeps the mixed history"
+    );
+
+    reset_machine_and_monitor(&mut state, &mut monitor, ResetKind::Hard);
+    assert_eq!(
+        traced_samples(&state),
+        0,
+        "hard reset clears the channel history"
+    );
+    assert_eq!(
+        monitor.mixed().len(),
+        0,
+        "hard reset clears the mixed history"
+    );
+}
+
+#[test]
+fn muting_playback_does_not_change_the_mixed_ring() {
+    let mut muted_state = running_state();
+    let mut plain_state = running_state();
+    let mut muted_monitor = ApuMonitor::new();
+    let mut plain_monitor = ApuMonitor::new();
+    muted_monitor.set_open(true);
+    plain_monitor.set_open(true);
+    let (mut muted_audio, _) = audio_output();
+    muted_audio.set_muted(true);
+    let (mut plain_audio, _) = audio_output();
+
+    muted_state.step_frame(Some(&mut muted_audio), &mut muted_monitor, 1.0);
+    plain_state.step_frame(Some(&mut plain_audio), &mut plain_monitor, 1.0);
+
+    assert_eq!(
+        muted_monitor.mixed().slices(),
+        plain_monitor.mixed().slices(),
+        "the mixed ring taps before the sink, so mute cannot change it"
+    );
+}
+
+fn flattened(sink: &RecordingSink) -> Vec<f32> {
+    sink.chunks.borrow().iter().flatten().copied().collect()
+}
+
+#[test]
+fn gain_scales_and_clamps_samples_before_the_sink() {
+    let (mut audio, sink) = audio_output();
+
+    push_gained(
+        &mut audio,
+        &[0.25, -0.25, 0.75, -0.75],
+        2.0,
+        AudioOutput::push_samples,
+        AudioOutput::flush_frame,
+    );
+
+    assert_eq!(flattened(&sink), vec![0.5, -0.5, 1.0, -1.0]);
+}
+
+#[test]
+fn zero_gain_sends_silence_to_the_sink() {
+    let (mut audio, sink) = audio_output();
+
+    push_gained(
+        &mut audio,
+        &[0.25, -0.75],
+        0.0,
+        AudioOutput::push_samples,
+        AudioOutput::flush_frame,
+    );
+
+    assert_eq!(flattened(&sink), vec![0.0, 0.0]);
+}
+
+#[test]
+fn stereo_gain_scales_and_clamps_pairs_before_the_sink() {
+    let (mut audio, sink) = audio_output();
+
+    push_gained(
+        &mut audio,
+        &[0.25, -0.25, 0.75, -0.75],
+        2.0,
+        AudioOutput::push_stereo_samples,
+        AudioOutput::flush_stereo_frame,
+    );
+
+    let flat: Vec<f32> = sink
+        .stereo_chunks
+        .borrow()
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(flat, vec![0.5, -0.5, 1.0, -1.0]);
+}
+
+#[test]
+fn gain_does_not_change_the_mixed_ring() {
+    let mut silent_state = running_state();
+    let mut plain_state = running_state();
+    let mut silent_monitor = ApuMonitor::new();
+    let mut plain_monitor = ApuMonitor::new();
+    silent_monitor.set_open(true);
+    plain_monitor.set_open(true);
+    let (mut silent_audio, _) = audio_output();
+    let (mut plain_audio, _) = audio_output();
+
+    silent_state.step_frame(Some(&mut silent_audio), &mut silent_monitor, 0.0);
+    plain_state.step_frame(Some(&mut plain_audio), &mut plain_monitor, 1.0);
+
+    assert_eq!(
+        silent_monitor.mixed().slices(),
+        plain_monitor.mixed().slices(),
+        "the mixed ring taps before gain"
+    );
+}
+
+#[test]
+fn nothing_loaded_forwards_no_samples() {
+    let mut state = LoadState::empty();
+    let (mut audio, sink) = audio_output();
+
+    state.step_frame(Some(&mut audio), &mut ApuMonitor::new(), 1.0);
+
+    assert!(sink.chunks.borrow().is_empty());
+}
+
+#[test]
+fn a_halted_machine_forwards_no_samples() {
+    let mut state = running_state();
+    state.record_frame_result(ExecuteResult::Halt);
+    let (mut audio, sink) = audio_output();
+
+    state.step_frame(Some(&mut audio), &mut ApuMonitor::new(), 1.0);
+
+    assert!(sink.chunks.borrow().is_empty());
+}
+
+#[test]
+fn audio_opens_once_and_survives_reloads() {
+    let mut audio = GuiAudio::new();
+    let opens = Rc::new(RefCell::new(0));
+
+    for _ in 0..2 {
+        let opens = opens.clone();
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, move || {
+            *opens.borrow_mut() += 1;
+            let (output, _sink) = audio_output();
+            Ok(output)
+        });
+    }
+
+    assert_eq!(*opens.borrow(), 1, "the stream opens only once");
+    assert!(audio.output_mut().is_some());
+}
+
+#[test]
+fn a_stream_opened_for_another_rate_is_reopened_and_reapplies_mute_and_width() {
+    let mut audio = GuiAudio::new();
+    let (old_output, old_sink) = audio_output();
+    audio.ensure_open(44_100, || Ok(old_output));
+    audio.set_muted(true);
+    audio.set_stereo_width(0.5);
+
+    let (new_output, new_sink) = audio_output();
+    audio.ensure_open(96_000, || Ok(new_output));
+
+    assert_eq!(audio.sample_rate(), Some(96_000));
+    assert!(new_sink.muted.get(), "mute is reapplied");
+    assert_eq!(new_sink.width.get(), 0.5, "the width is reapplied");
+    audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
+    assert!(
+        old_sink.chunks.borrow().is_empty(),
+        "the old stream is dropped"
+    );
+    assert!(!new_sink.chunks.borrow().is_empty());
+}
+
+#[test]
+fn a_failed_open_at_another_rate_drops_the_old_stream() {
+    let mut audio = GuiAudio::new();
+    let (old_output, _) = audio_output();
+    audio.ensure_open(44_100, || Ok(old_output));
+
+    audio.ensure_open(96_000, || Err("no default cpal output device".to_owned()));
+
+    assert!(
+        audio.output_mut().is_none(),
+        "a stream at another rate cannot play the new machine"
+    );
+    assert_eq!(audio.sample_rate(), None);
+    assert_eq!(
+        audio.status_text("Loaded: game.nes".to_owned()),
+        "Loaded: game.nes | audio unavailable: no default cpal output device"
+    );
+}
+
+#[test]
+fn a_widener_toggle_reopens_at_the_configured_rate() {
+    let mut audio = GuiAudio::new();
+    let (old_output, _) = audio_output();
+    audio.ensure_open(44_100, || Ok(old_output));
+    let mut config = AudioConfig::default();
+    config.set_sample_rate(96_000);
+
+    let applied =
+        apply_stereo_setting(&mut audio, &mut config, StereoChoice::Widener, true, |_| {
+            let (output, _sink) = audio_output();
+            Ok(output)
+        });
+
+    assert!(applied);
+    assert_eq!(audio.sample_rate(), Some(96_000));
+}
+
+#[test]
+fn mute_reaches_the_open_sink_and_survives_reopening() {
+    let mut audio = GuiAudio::new();
+    audio.set_muted(true);
+
+    let (output, sink) = audio_output();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+
+    assert!(sink.muted.get(), "opening applies the current mute state");
+    assert!(audio.output_mut().is_some(), "the stream stays available");
+
+    audio.set_muted(false);
+    assert!(!sink.muted.get(), "unmuting reaches the sink");
+}
+
+#[test]
+fn audio_open_failure_is_reported_and_the_next_attempt_succeeds() {
+    let mut audio = GuiAudio::new();
+    let opens = Rc::new(RefCell::new(0));
+
+    let first = opens.clone();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, move || {
+        *first.borrow_mut() += 1;
+        Err("no default cpal output device".to_owned())
+    });
+    assert!(audio.output_mut().is_none());
+    assert_eq!(
+        audio.status_text("Loaded: game.nes".to_owned()),
+        "Loaded: game.nes | audio unavailable: no default cpal output device"
+    );
+
+    let second = opens.clone();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, move || {
+        *second.borrow_mut() += 1;
+        let (output, _sink) = audio_output();
+        Ok(output)
+    });
+
+    assert_eq!(*opens.borrow(), 2, "a failed open is retried");
+    assert!(audio.output_mut().is_some());
+    assert_eq!(
+        audio.status_text("Loaded: game.nes".to_owned()),
+        "Loaded: game.nes"
+    );
+}
+
+#[test]
+fn opening_applies_the_current_width() {
+    let mut audio = GuiAudio::new();
+    audio.set_stereo_width(0.25);
+    let (output, sink) = audio_output();
+
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+
+    assert_eq!(sink.width.get(), 0.25, "opening applies the current width");
+}
+
+#[test]
+fn width_reaches_the_open_sink() {
+    let mut audio = GuiAudio::new();
+    let (output, sink) = audio_output();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+
+    audio.set_stereo_width(0.5);
+
+    assert_eq!(sink.width.get(), 0.5);
+}
+
+#[test]
+fn rewind_mute_is_temporary_and_independent_of_the_user_mute() {
+    let mut audio = GuiAudio::new();
+    let (output, sink) = audio_output();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+
+    audio.set_rewind_muted(true);
+    assert!(sink.muted.get(), "entering Rewind Mode mutes the sink");
+    audio.set_rewind_muted(false);
+    assert!(
+        !sink.muted.get(),
+        "leaving restores the user's unmuted state"
+    );
+
+    audio.set_muted(true);
+    audio.set_rewind_muted(true);
+    audio.set_rewind_muted(false);
+    assert!(sink.muted.get(), "the user's mute survives leaving rewind");
+}
+
+#[test]
+fn discard_reaches_the_open_sink() {
+    let mut audio = GuiAudio::new();
+    let (output, sink) = audio_output();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+
+    audio.discard();
+
+    assert_eq!(sink.discarded.get(), 1);
+}
+
+#[test]
+fn a_successful_reopen_swaps_the_sink_and_reapplies_mute_and_width() {
+    let mut audio = GuiAudio::new();
+    let (old_output, old_sink) = audio_output();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
+    audio.set_muted(true);
+
+    let (new_output, new_sink) = audio_output();
+    assert!(audio.reopen(|| Ok(new_output), 0.75, audio::DEFAULT_SAMPLE_RATE));
+
+    assert!(new_sink.muted.get(), "mute is reapplied to the new stream");
+    assert_eq!(new_sink.width.get(), 0.75, "the new width is applied");
+    assert_eq!(audio.width(), 0.75);
+
+    // Feeding now reaches the new sink only: the old stream is dropped.
+    audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
+    assert!(!new_sink.chunks.borrow().is_empty());
+    assert!(old_sink.chunks.borrow().is_empty());
+}
+
+#[test]
+fn a_failed_reopen_keeps_the_old_stream_and_reports_the_error() {
+    let mut audio = GuiAudio::new();
+    let (old_output, old_sink) = audio_output();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
+
+    assert!(!audio.reopen(
+        || Err("no two-channel cpal output config".to_owned()),
+        0.75,
+        audio::DEFAULT_SAMPLE_RATE
+    ));
+
+    assert_eq!(audio.width(), 0.0, "a failed reopen keeps the old width");
+    assert!(audio.output_mut().is_some(), "the old stream stays open");
+
+    audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
+    assert!(
+        !old_sink.chunks.borrow().is_empty(),
+        "the old sink is still fed"
+    );
+    assert_eq!(
+        audio.status_text("Loaded: game.nes".to_owned()),
+        "Loaded: game.nes | audio unavailable: no two-channel cpal output config"
+    );
+}
+
+#[test]
+fn a_successful_reopen_clears_a_stale_rate_change_error() {
+    let mut audio = GuiAudio::new();
+    let (output, _sink) = audio_output();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+    audio.set_rate_error(RateChangeError::Restore("injected".to_owned()));
+    assert!(
+        audio
+            .status_text("Loaded: game.nes".to_owned())
+            .contains("injected"),
+        "the abandoned rate change is reported first"
+    );
+
+    let (new_output, _new_sink) = audio_output();
+    assert!(audio.reopen(|| Ok(new_output), 0.0, audio::DEFAULT_SAMPLE_RATE));
+
+    assert_eq!(
+        audio.status_text("Loaded: game.nes".to_owned()),
+        "Loaded: game.nes",
+        "a later successful audio operation clears the stale reason"
+    );
+}
+
+#[test]
+fn enabling_the_widener_reopens_and_reapplies_mute_and_width() {
+    let mut audio = GuiAudio::new();
+    let (old_output, old_sink) = audio_output();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
+    audio.set_muted(true);
+    let mut config = AudioConfig::default();
+
+    let (new_output, new_sink) = audio_output();
+    let applied =
+        apply_stereo_setting(&mut audio, &mut config, StereoChoice::Widener, true, |_| {
+            Ok(new_output)
+        });
+
+    assert!(applied, "a successful reopen keeps the toggle");
+    assert!(config.stereo_enabled());
+    assert!(new_sink.muted.get(), "Mute is reapplied to the new stream");
+    assert_eq!(
+        new_sink.width.get(),
+        config.effective_width(),
+        "the effective width is forwarded"
+    );
+    audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
+    assert!(!new_sink.chunks.borrow().is_empty());
+    assert!(
+        old_sink.chunks.borrow().is_empty(),
+        "the old stream is dropped"
+    );
+}
+
+#[test]
+fn a_failed_reopen_reverts_the_widener_toggle() {
+    let mut audio = GuiAudio::new();
+    let (old_output, old_sink) = audio_output();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
+    let mut config = AudioConfig::default();
+
+    let applied =
+        apply_stereo_setting(&mut audio, &mut config, StereoChoice::Widener, true, |_| {
+            Err("no two-channel cpal output config".to_owned())
+        });
+
+    assert!(!applied);
+    assert!(
+        !config.stereo_enabled(),
+        "the failed toggle is reverted, not persisted"
+    );
+    audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
+    assert!(
+        !old_sink.chunks.borrow().is_empty(),
+        "the old stream is still fed"
+    );
+    assert_eq!(
+        audio.status_text("Loaded: game.nes".to_owned()),
+        "Loaded: game.nes | audio unavailable: no two-channel cpal output config"
+    );
+}
+
+#[test]
+fn enabling_the_stereo_mix_turns_the_widener_off_and_reopens() {
+    let mut audio = GuiAudio::new();
+    let (old_output, old_sink) = audio_output();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
+    audio.set_muted(true);
+    let mut config = AudioConfig::default();
+    config.set_stereo_enabled(true);
+    config.set_stereo_width(0.8);
+
+    let (new_output, new_sink) = audio_output();
+    let applied = apply_stereo_setting(&mut audio, &mut config, StereoChoice::Mix, true, |_| {
+        Ok(new_output)
+    });
+
+    assert!(applied);
+    assert!(config.stereo_mix_enabled());
+    assert!(!config.stereo_enabled(), "the widener is turned off first");
+    assert!(new_sink.muted.get(), "Mute is reapplied");
+    assert_eq!(new_sink.width.get(), 0.0, "the widener width is zeroed");
+    audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
+    assert!(!new_sink.chunks.borrow().is_empty());
+    assert!(
+        old_sink.chunks.borrow().is_empty(),
+        "the old stream is dropped"
+    );
+}
+
+#[test]
+fn a_failed_stereo_mix_reopen_reverts_both_toggles() {
+    let mut audio = GuiAudio::new();
+    let (old_output, old_sink) = audio_output();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
+    let mut config = AudioConfig::default();
+    config.set_stereo_enabled(true);
+
+    let applied = apply_stereo_setting(&mut audio, &mut config, StereoChoice::Mix, true, |_| {
+        Err("no two-channel cpal output config".to_owned())
+    });
+
+    assert!(!applied);
+    assert!(!config.stereo_mix_enabled(), "the mix toggle is reverted");
+    assert!(config.stereo_enabled(), "the widener toggle is restored");
+    audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
+    assert!(
+        !old_sink.chunks.borrow().is_empty(),
+        "the old stream is still fed"
+    );
+    assert_eq!(
+        audio.status_text("Loaded: game.nes".to_owned()),
+        "Loaded: game.nes | audio unavailable: no two-channel cpal output config"
+    );
+}
+
+#[test]
+fn stereo_mix_without_an_open_stream_applies_on_the_next_open() {
+    let mut audio = GuiAudio::new();
+    let mut config = AudioConfig::default();
+
+    assert!(apply_stereo_setting(
+        &mut audio,
+        &mut config,
+        StereoChoice::Mix,
+        true,
+        |_| panic!("nothing to reopen when no stream is open"),
+    ));
+    assert!(config.stereo_mix_enabled());
+    assert_eq!(audio.width(), 0.0);
+}
+
+#[test]
+fn a_widener_toggle_reopens_in_widener_mode_and_stops_the_mix() {
+    let mut audio = GuiAudio::new();
+    let (old_output, _old_sink) = audio_output();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
+    let mut config = AudioConfig::default();
+    config.set_stereo_mix_enabled(true);
+
+    let (new_output, new_sink) = audio_output();
+    let opened = Rc::new(RefCell::new(None));
+    let seen = opened.clone();
+    let applied = apply_stereo_setting(
+        &mut audio,
+        &mut config,
+        StereoChoice::Widener,
+        true,
+        move |mode| {
+            *seen.borrow_mut() = Some(mode);
+            Ok(new_output)
+        },
+    );
+
+    assert!(applied);
+    assert_eq!(*opened.borrow(), Some(PlaybackMode::Widener));
+    assert!(config.stereo_enabled());
+    assert!(!config.stereo_mix_enabled(), "the mix is turned off first");
+    assert_eq!(new_sink.width.get(), config.effective_width());
+}
+
+#[test]
+fn status_text_is_unchanged_without_an_audio_error() {
+    assert_eq!(
+        GuiAudio::new().status_text("Loaded: game.nes".to_owned()),
+        "Loaded: game.nes"
+    );
+}
+
+#[test]
+fn default_keys_map_to_port_one_and_not_port_two() {
+    let input = InputConfig::default();
+    let table = [
+        (Key::Z, Button::A),
+        (Key::X, Button::B),
+        (Key::Space, Button::Select),
+        (Key::Enter, Button::Start),
+        (Key::ArrowUp, Button::Up),
+        (Key::ArrowDown, Button::Down),
+        (Key::ArrowLeft, Button::Left),
+        (Key::ArrowRight, Button::Right),
+    ];
+    for (key, button) in table {
+        assert_eq!(
+            input.keyboard_button(PadPort::A, key),
+            Some(button),
+            "key {key:?}"
+        );
+        assert_eq!(input.keyboard_button(PadPort::B, key), None, "key {key:?}");
+    }
+    // The old hardcoded aliases are no longer bound: the config defaults
+    // replaced that table.
+    for key in [Key::M, Key::W, Key::E, Key::J, Key::Q, Key::K] {
+        assert_eq!(
+            input.keyboard_button(PadPort::A, key),
+            None,
+            "alias {key:?}"
+        );
+    }
+    assert_eq!(input.keyboard_button(PadPort::A, Key::F2), None);
+    assert_eq!(input.keyboard_button(PadPort::A, Key::Escape), None);
+}
+
+#[test]
+fn repeats_do_not_press_but_release_always_releases() {
+    let input = InputConfig::default();
+
+    assert_eq!(
+        input.keyboard_edges(Key::Z, true, false),
+        vec![PadEdge::Press(PadPort::A, Button::A)]
+    );
+    assert!(input.keyboard_edges(Key::Z, true, true).is_empty());
+    assert_eq!(
+        input.keyboard_edges(Key::Z, false, false),
+        vec![PadEdge::Release(PadPort::A, Button::A)]
+    );
+    assert!(input.keyboard_edges(Key::F2, true, false).is_empty());
+}
+
+/// The A-button line of both pads, sampled through the controller strobe.
+fn a_button_held(state: &mut LoadState) -> (bool, bool) {
+    let LoadState::Running { machine, .. } = state else {
+        panic!("expected a running machine");
+    };
+    let clock = SystemClock::default();
+    machine.mcu_mut().write(0x4016, 1, clock);
+    let pads = (
+        machine.mcu().peek(0x4016) & 0x01 == 0x01,
+        machine.mcu().peek(0x4017) & 0x01 == 0x01,
+    );
+    machine.mcu_mut().write(0x4016, 0, clock);
+    pads
+}
+
+#[test]
+fn pad_edges_reach_the_controller_port_they_name() {
+    let mut state = running_state();
+
+    state.forward_pad_edges([
+        PadEdge::Press(PadPort::A, Button::A),
+        PadEdge::Press(PadPort::B, Button::A),
+    ]);
+    assert_eq!(a_button_held(&mut state), (true, true));
+
+    state.forward_pad_edges([PadEdge::Release(PadPort::A, Button::A)]);
+    assert_eq!(
+        a_button_held(&mut state),
+        (false, true),
+        "port B stays held"
+    );
+
+    state.forward_pad_edges([PadEdge::Release(PadPort::B, Button::A)]);
+    assert_eq!(a_button_held(&mut state), (false, false));
+
+    state.forward_pad_edges([PadEdge::Press(PadPort::B, Button::A)]);
+    assert_eq!(a_button_held(&mut state), (false, true), "only port B");
+}
+
+#[test]
+fn success_from_empty_runs_with_loaded_status() {
+    let state = LoadState::empty().with_load_input(
+        chosen("game.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+
+    match &state {
+        LoadState::Running { file_name, .. } => assert_eq!(file_name, "game.nes"),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+    assert_eq!(state.status_text(), "Loaded: game.nes");
+}
+
+#[test]
+fn success_while_running_replaces_the_machine() {
+    // Advance the running machine so replacement is observable.
+    let mut state = LoadState::empty().with_load_input(
+        chosen("first.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+    if let LoadState::Running { machine, .. } = &mut state {
+        let _ = machine.tick();
+    }
+
+    let state = state.with_load_input(
+        chosen("second.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+
+    match &state {
+        LoadState::Running {
+            machine, file_name, ..
+        } => {
+            assert_eq!(file_name, "second.nes");
+            assert_eq!(machine.clock_cycles(), 0, "fresh machine");
+        }
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+    assert_eq!(state.status_text(), "Loaded: second.nes");
+}
+
+#[test]
+fn failure_while_running_keeps_the_machine_and_reports_the_error() {
+    let mut state = LoadState::empty().with_load_input(
+        chosen("first.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+    if let LoadState::Running { machine, .. } = &mut state {
+        let _ = machine.tick();
+    }
+
+    let clock = match &state {
+        LoadState::Running { machine, .. } => machine.clock_cycles(),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    };
+    assert!(clock > 0);
+
+    let state = state.with_load_input(
+        chosen("broken.nes", Err("invalid iNES header".to_owned())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+
+    match &state {
+        LoadState::Running {
+            machine, file_name, ..
+        } => {
+            assert_eq!(file_name, "first.nes");
+            assert_eq!(machine.clock_cycles(), clock, "previous machine kept");
+        }
+        LoadState::Empty { .. } => panic!("expected the previous machine to be kept"),
+    }
+    assert_eq!(state.status_text(), "Failed to load: invalid iNES header");
+}
+
+#[test]
+fn failure_from_empty_stays_empty_and_reports_the_error() {
+    let state = LoadState::empty().with_load_input(
+        chosen("broken.nes", Err("invalid iNES header".to_owned())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+
+    assert!(matches!(state, LoadState::Empty { .. }));
+    assert_eq!(state.status_text(), "Failed to load: invalid iNES header");
+}
+
+#[test]
+fn cancel_changes_nothing() {
+    let empty = LoadState::empty();
+    let cancelled = empty.with_load_input(
+        LoadInput::Cancelled,
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+    assert_eq!(cancelled.status_text(), "No ROM loaded");
+
+    let mut running = LoadState::empty().with_load_input(
+        chosen("game.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+    if let LoadState::Running { machine, .. } = &mut running {
+        let _ = machine.tick();
+    }
+    let clock = match &running {
+        LoadState::Running { machine, .. } => machine.clock_cycles(),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    };
+    let cancelled = running.with_load_input(
+        LoadInput::Cancelled,
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+    assert_eq!(cancelled.status_text(), "Loaded: game.nes");
+    match cancelled {
+        LoadState::Running { machine, .. } => assert_eq!(machine.clock_cycles(), clock),
+        LoadState::Empty { .. } => panic!("expected the machine to survive a cancel"),
+    }
+}
+
+#[test]
+fn hard_reset_clears_the_halt_and_restarts_the_clock() {
+    let mut state = LoadState::empty().with_load_input(
+        chosen("game.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+    if let LoadState::Running { machine, .. } = &mut state {
+        let _ = machine.tick();
+    }
+    let clock = match &state {
+        LoadState::Running { machine, .. } => machine.clock_cycles(),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    };
+    assert!(
+        clock > 0,
+        "the tick must advance the clock for this test to bite"
+    );
+    state.record_frame_result(ExecuteResult::Stop(3));
+    assert!(state.is_halted());
+
+    state.apply_reset(ResetKind::Hard);
+
+    assert!(!state.is_halted());
+    assert!(state.wants_repaint());
+    match &state {
+        LoadState::Running { machine, .. } => assert_eq!(machine.clock_cycles(), 0),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+}
+
+#[test]
+fn soft_reset_clears_the_halt_and_keeps_running() {
+    let mut state = LoadState::empty().with_load_input(
+        chosen("game.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+    if let LoadState::Running { machine, .. } = &mut state {
+        let _ = machine.tick();
+    }
+    let clock = match &state {
+        LoadState::Running { machine, .. } => machine.clock_cycles(),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    };
+    assert!(
+        clock > 0,
+        "the tick must advance the clock for this test to bite"
+    );
+    state.record_frame_result(ExecuteResult::Halt);
+    assert!(state.is_halted());
+
+    state.apply_reset(ResetKind::Soft);
+
+    assert!(!state.is_halted());
+    assert!(state.wants_repaint());
+    assert_eq!(state.status_text(), "Loaded: game.nes");
+    match &state {
+        LoadState::Running { machine, .. } => assert_eq!(machine.clock_cycles(), clock),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+}
+
+#[test]
+fn reset_with_nothing_loaded_changes_nothing() {
+    let mut state = LoadState::empty();
+
+    state.apply_reset(ResetKind::Soft);
+
+    assert!(matches!(state, LoadState::Empty { .. }));
+    assert_eq!(state.status_text(), "No ROM loaded");
+}
+
+#[test]
+fn halt_freezes_on_the_last_frame_with_the_halt_status() {
+    let mut state = LoadState::empty().with_load_input(
+        chosen("game.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+
+    state.record_frame_result(ExecuteResult::Halt);
+
+    assert!(state.is_halted());
+    assert!(!state.wants_repaint(), "a halted machine must not repaint");
+    assert_eq!(state.status_text(), "Halted: invalid instruction");
+}
+
+#[test]
+fn stop_freezes_with_its_code() {
+    let mut state = LoadState::empty().with_load_input(
+        chosen("game.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+
+    state.record_frame_result(ExecuteResult::Stop(7));
+
+    assert!(state.is_halted());
+    assert!(!state.wants_repaint());
+    assert_eq!(state.status_text(), "Stopped with code 7");
+}
+
+#[test]
+fn should_reset_keeps_running() {
+    let mut state = LoadState::empty().with_load_input(
+        chosen("game.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+
+    state.record_frame_result(ExecuteResult::ShouldReset);
+
+    assert!(!state.is_halted());
+    assert!(state.wants_repaint());
+    assert_eq!(state.status_text(), "Loaded: game.nes");
+}
+
+#[test]
+fn continue_keeps_running() {
+    let mut state = LoadState::empty().with_load_input(
+        chosen("game.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+
+    state.record_frame_result(ExecuteResult::Continue);
+
+    assert!(!state.is_halted());
+    assert!(state.wants_repaint());
+    assert_eq!(state.status_text(), "Loaded: game.nes");
+}
+
+#[test]
+fn nothing_loaded_never_requests_repaints() {
+    assert!(!LoadState::empty().wants_repaint());
+    let failed = LoadState::empty().with_load_input(
+        chosen("broken.nes", Err("invalid iNES header".to_owned())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+    assert!(!failed.wants_repaint());
+}
+
+#[test]
+fn loading_a_new_rom_clears_the_halt() {
+    let mut state = LoadState::empty().with_load_input(
+        chosen("first.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+    state.record_frame_result(ExecuteResult::Halt);
+    assert!(state.is_halted());
+
+    let state = state.with_load_input(
+        chosen("second.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+
+    assert!(!state.is_halted());
+    assert!(state.wants_repaint());
+    assert_eq!(state.status_text(), "Loaded: second.nes");
+}
+
+#[test]
+fn a_failed_load_keeps_a_halted_machine_halted() {
+    let mut state = LoadState::empty().with_load_input(
+        chosen("game.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+    state.record_frame_result(ExecuteResult::Halt);
+
+    let state = state.with_load_input(
+        chosen("broken.nes", Err("invalid iNES header".to_owned())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+
+    assert!(state.is_halted());
+    assert!(!state.wants_repaint());
+    assert_eq!(state.status_text(), "Failed to load: invalid iNES header");
+}
+
+#[test]
+fn parse_failure_reads_invalid_ines_header() {
+    let path = std::env::temp_dir().join(format!(
+        "nes_gui_invalid_{}_{}.nes",
+        std::process::id(),
+        line!()
+    ));
+    std::fs::write(&path, b"not a rom").unwrap();
+
+    assert_eq!(load_ines_file(&path).unwrap_err(), "invalid iNES header");
+
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn unreadable_file_reports_the_os_error() {
+    let path = std::env::temp_dir().join(format!(
+        "nes_gui_missing_{}_{}.nes",
+        std::process::id(),
+        line!()
+    ));
+    let _ = std::fs::remove_file(&path);
+
+    let error = load_ines_file(&path).unwrap_err();
+
+    assert!(
+        error.contains("No such file or directory"),
+        "unexpected error: {error}"
+    );
+}
+
+/// Feed the pacer repaint timestamps at `hz` for `seconds` and count steps.
+fn paced_steps(hz: u32, seconds: u32) -> u32 {
+    let start = std::time::Instant::now();
+    let mut pacer = FramePacer::new(start);
+    let mut steps = 0;
+    for i in 1..=hz as u64 * seconds as u64 {
+        let now = start + Duration::from_secs_f64(i as f64 / hz as f64);
+        steps += pacer.steps(now);
+    }
+    steps
+}
+
+#[test]
+fn the_pacer_steps_at_the_nes_frame_rate_whatever_the_repaint_rate() {
+    // The audio device consumes the machine's APU Sample Rate in samples
+    // per second (44 100 Hz by default; the GUI choice may differ), so the
+    // pacer must produce one NES frame per FRAME_DURATION regardless of
+    // how often egui repaints.
+    let expected = (10.0 / FRAME_DURATION.as_secs_f64()).round() as i64;
+    for hz in [58, 60, 144] {
+        let steps = paced_steps(hz, 10) as i64;
+        assert!(
+            (steps - expected).abs() <= 1,
+            "repaint {hz} Hz stepped {steps} frames, expected ~{expected}"
+        );
+    }
+}
+
+#[test]
+fn repeated_repaints_at_the_same_instant_step_one_frame() {
+    let now = std::time::Instant::now();
+    let mut pacer = FramePacer::new(now);
+
+    assert_eq!(pacer.steps(now), 1);
+    for _ in 0..100 {
+        assert_eq!(pacer.steps(now), 0, "an event repaint must not add a frame");
+    }
+}
+
+#[test]
+fn a_long_stall_resyncs_instead_of_bursting() {
+    let start = std::time::Instant::now();
+    let mut pacer = FramePacer::new(start);
+    let stalled = start + Duration::from_secs(5);
+
+    assert_eq!(pacer.steps(stalled), FramePacer::MAX_CATCH_UP);
+    // The deadline resynced to the stall, so the next pass runs one frame.
+    assert_eq!(pacer.steps(stalled), 1);
+    assert!(pacer.time_until_next(stalled) <= FRAME_DURATION);
+}
+
+#[test]
+fn opening_a_config_window_marks_it_open_and_drops_the_capture() {
+    let mut config = ConfigWindowState {
+        capture: Some(CaptureRequest::Hotkey(HotkeyCommand::Mute)),
+        ..ConfigWindowState::default()
+    };
+
+    config.open(ConfigWindow::Input);
+
+    assert!(config.is_open());
+    assert!(config.is_showing(ConfigWindow::Input));
+    assert_eq!(
+        config.capture, None,
+        "the key that opened the window cannot bind a cell"
+    );
+}
+
+#[test]
+fn opening_one_config_window_replaces_the_other() {
+    let mut config = ConfigWindowState::default();
+    config.open(ConfigWindow::Input);
+
+    config.open(ConfigWindow::Hotkeys);
+
+    assert!(config.is_showing(ConfigWindow::Hotkeys));
+    assert!(!config.is_showing(ConfigWindow::Input));
+}
+
+#[test]
+fn closing_returns_the_releases_suppressed_while_open() {
+    let mut config = ConfigWindowState::default();
+    config.open(ConfigWindow::Input);
+    config.suppress([
+        PadEdge::Press(PadPort::A, Button::A),
+        PadEdge::Release(PadPort::A, Button::A),
+    ]);
+
+    config.close();
+
+    assert!(!config.is_open());
+    assert_eq!(
+        config.take_pending_releases(),
+        vec![PadEdge::Release(PadPort::A, Button::A)],
+        "only releases are replayed; a suppressed press never reached the machine"
+    );
+    assert!(
+        config.take_pending_releases().is_empty(),
+        "draining is one-shot"
+    );
+}
+
+#[test]
+fn an_unmodified_hotkey_refuses_a_controller_capture() {
+    let hotkeys = HotkeysConfig::default();
+
+    assert_eq!(
+        controller_capture_conflict(&hotkeys, Key::M).map(|notice| notice.text()),
+        Some("M is already bound to the Mute hotkey.".to_owned())
+    );
+    assert_eq!(
+        controller_capture_conflict(&hotkeys, Key::Q),
+        None,
+        "Ctrl+Q is modified and may share the base key"
+    );
+    assert_eq!(controller_capture_conflict(&hotkeys, Key::S), None);
+}
+
+#[test]
+fn a_controller_binding_refuses_an_unmodified_hotkey_capture() {
+    let input = InputConfig::default();
+
+    assert_eq!(
+        hotkey_capture_conflict(&input, Hotkey::new(Key::Z, HotkeyModifiers::NONE), false)
+            .map(|notice| notice.text()),
+        Some("Z is already bound to Controller 1 A.".to_owned())
+    );
+    assert_eq!(
+        hotkey_capture_conflict(&input, Hotkey::new(Key::Z, HotkeyModifiers::CTRL), false),
+        None,
+        "a modified hotkey may share the base key"
+    );
+    assert_eq!(
+        hotkey_capture_conflict(&input, Hotkey::new(Key::S, HotkeyModifiers::NONE), false),
+        None
+    );
+}
+
+#[test]
+fn a_turbo_keyboard_cell_also_refuses_an_unmodified_hotkey_capture() {
+    let mut input = InputConfig::default();
+    input.set_turbo_keyboard(PadPort::A, Button::A, Some(Key::T));
+
+    assert_eq!(
+        hotkey_capture_conflict(&input, Hotkey::new(Key::T, HotkeyModifiers::NONE), false)
+            .map(|notice| notice.text()),
+        Some("T is already bound to Controller 1 Turbo A.".to_owned())
+    );
+}
+
+/// A unique settings file under the temp dir, cleaned by the caller.
+fn temp_settings(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir()
+        .join(format!("nes_gui_cross_{}_{tag}", std::process::id()))
+        .join(config::SETTINGS_FILE)
+}
+
+#[test]
+fn all_settings_sections_coexist_in_one_document() {
+    let path = temp_settings("all");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        "# my settings\n\n# input stays here\n[input]\nfuture = \"keep\"\n\n# font stays here\n[font]\nfuture = \"keep\"\n\n# audio stays here\n[audio]\nfuture = \"keep\"\n\n# widener stays here\n[audio.stereo_widener]\nfuture = \"keep\"\n\n# hotkeys stay here\n[hotkeys]\nfuture = \"keep\"\n\n# language stays here\n[language]\nfuture = \"keep\"\n",
+    )
+    .unwrap();
+
+    let mut input = InputConfig::load_from(Some(path.clone()));
+    input.set_keyboard(PadPort::A, Button::A, Some(Key::Z));
+    let mut font = FontConfig::load_from(Some(path.clone()));
+    font.set(font::FontChoice {
+        size: 20.0,
+        family: Some("Cross Family".to_owned()),
+    });
+    let mut audio = AudioConfig::load_from(Some(path.clone()));
+    audio.set_gain(2.0);
+    audio.save_gain();
+    audio.set_stereo_enabled(true);
+    audio.set_stereo_width(0.75);
+    audio.save_stereo_widener();
+    let mut hotkeys = HotkeysConfig::load_from(Some(path.clone()));
+    hotkeys.set(
+        HotkeyCommand::Exit,
+        Some(Hotkey::new(Key::F7, HotkeyModifiers::CTRL)),
+    );
+    let mut language = LanguageConfig::load_from(Some(path.clone()));
+    language.set(Language::SimplifiedChinese);
+
+    // Each section reloads its own value from the shared document.
+    assert_eq!(
+        InputConfig::load_from(Some(path.clone())).keyboard_button(PadPort::A, Key::Z),
+        Some(Button::A)
+    );
+    let font = FontConfig::load_from(Some(path.clone()));
+    assert_eq!(font.base_size(), 20.0);
+    assert_eq!(font.family(), Some("Cross Family"));
+    let audio = AudioConfig::load_from(Some(path.clone()));
+    assert_eq!(audio.gain(), 2.0);
+    assert!(audio.stereo_enabled());
+    assert_eq!(audio.stereo_width(), 0.75);
+    assert_eq!(
+        HotkeysConfig::load_from(Some(path.clone())).binding(HotkeyCommand::Exit),
+        Some(Hotkey::new(Key::F7, HotkeyModifiers::CTRL))
+    );
+    assert_eq!(
+        LanguageConfig::load_from(Some(path.clone())).saved(),
+        Some(Language::SimplifiedChinese)
+    );
+
+    // ...and every save left the other sections' comments and unknown
+    // keys alone.
+    let body = std::fs::read_to_string(&path).unwrap();
+    for marker in [
+        "# my settings",
+        "# input stays here",
+        "# font stays here",
+        "# audio stays here",
+        "# widener stays here",
+        "# hotkeys stay here",
+        "# language stays here",
+    ] {
+        assert!(body.contains(marker), "lost {marker:?}: {body}");
+    }
+    for section in [
+        "input",
+        "font",
+        "audio",
+        "audio.stereo_widener",
+        "hotkeys",
+        "language",
+    ] {
+        assert!(
+            body.contains(&format!("[{section}]")),
+            "lost [{section}]: {body}"
+        );
+    }
+    assert_eq!(body.matches("future = \"keep\"").count(), 6, "{body}");
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn closing_drops_the_armed_capture() {
+    let mut config = ConfigWindowState {
+        capture: Some(CaptureRequest::Hotkey(HotkeyCommand::Mute)),
+        ..ConfigWindowState::default()
+    };
+
+    config.close();
+
+    assert_eq!(config.capture, None);
+}
+
+/// Step `frames` emulated frames with Rewind capture enabled.
+fn run_frames(state: &mut LoadState, frames: usize) {
+    let mut monitor = ApuMonitor::new();
+    for _ in 0..frames {
+        state.step_frame_with_capture(None, &mut monitor, 1.0, true);
+    }
+}
+
+fn emulated_frame(state: &LoadState) -> u64 {
+    match state {
+        LoadState::Running { machine, .. } => machine.frame_no() as u64,
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+}
+
+fn buffered_entries(state: &LoadState) -> usize {
+    match state {
+        LoadState::Running { rewind, .. } => rewind.len(),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+}
+
+#[test]
+fn rewind_captures_one_entry_every_twelfth_frame() {
+    let mut state = running_state();
+    run_frames(&mut state, 11);
+    assert_eq!(buffered_entries(&state), 0, "nothing before the boundary");
+    run_frames(&mut state, 1);
+    assert_eq!(buffered_entries(&state), 1, "first Frame boundary");
+    run_frames(&mut state, 24);
+    assert_eq!(buffered_entries(&state), 3);
+}
+
+#[test]
+fn rewind_steps_back_a_second_and_previews_the_stored_frame() {
+    let mut state = running_state();
+    run_frames(&mut state, 120); // entries at frames 12, 24, ..., 120
+    assert_eq!(buffered_entries(&state), 10);
+
+    assert!(state.enter_rewind());
+    assert_eq!(state.rewind_preview_frame(), Some(120));
+    assert_eq!(state.rewind_offset_seconds(), Some(0.0));
+
+    assert!(state.step_rewind());
+    assert_eq!(state.rewind_preview_frame(), Some(60), "one second back");
+    assert_eq!(state.rewind_offset_seconds(), Some(1.0));
+    assert_eq!(
+        state.rewind_overlay_text().as_deref(),
+        Some("Rewind 1.0s   A Resume   B Cancel")
+    );
+    assert_eq!(
+        emulated_frame(&state),
+        120,
+        "preview does not touch the machine"
+    );
+
+    assert!(state.step_rewind());
+    assert_eq!(
+        state.rewind_preview_frame(),
+        Some(12),
+        "clamped at the oldest"
+    );
+    assert!(state.step_rewind());
+    assert_eq!(state.rewind_preview_frame(), Some(12), "still clamped");
+}
+
+#[test]
+fn rewind_commit_restores_the_preview_and_keeps_older_history() {
+    let mut state = running_state();
+    run_frames(&mut state, 120);
+    assert!(state.enter_rewind());
+    assert!(state.step_rewind());
+    assert_eq!(state.rewind_preview_frame(), Some(60));
+
+    assert!(state.commit_rewind());
+
+    assert!(!state.rewind_active());
+    assert_eq!(
+        emulated_frame(&state),
+        60,
+        "the previewed entry is restored"
+    );
+    assert!(state.enter_rewind());
+    assert_eq!(
+        state.rewind_preview_frame(),
+        Some(60),
+        "newer entries are gone, so the committed entry is newest"
+    );
+    assert!(state.step_rewind());
+    assert_eq!(
+        state.rewind_preview_frame(),
+        Some(12),
+        "older history survived the commit"
+    );
+}
+
+#[test]
+fn rewind_cancel_restores_the_newest_and_keeps_the_buffer() {
+    let mut state = running_state();
+    run_frames(&mut state, 120);
+    assert!(state.enter_rewind());
+    assert!(state.step_rewind());
+    assert_eq!(state.rewind_preview_frame(), Some(60));
+
+    assert!(state.cancel_rewind());
+
+    assert!(!state.rewind_active());
+    assert_eq!(emulated_frame(&state), 120, "newest entry restored");
+    assert_eq!(buffered_entries(&state), 10, "cancel keeps the buffer");
+}
+
+#[test]
+fn rewind_works_from_a_halted_machine_and_commit_resumes_it() {
+    let mut state = running_state();
+    run_frames(&mut state, 24);
+    state.record_frame_result(ExecuteResult::Halt);
+    assert!(state.is_halted());
+
+    assert!(state.enter_rewind());
+    assert!(state.step_rewind());
+    assert!(state.commit_rewind());
+
+    assert!(!state.is_halted(), "a healthy restore clears the halt");
+    assert_eq!(emulated_frame(&state), 12);
+    run_frames(&mut state, 1);
+    assert!(emulated_frame(&state) > 12, "the machine runs again");
+}
+
+#[test]
+fn a_reset_clears_the_rewind_buffer() {
+    let mut state = running_state();
+    run_frames(&mut state, 24);
+    assert_eq!(buffered_entries(&state), 2);
+    state.apply_reset(ResetKind::Soft);
+    assert_eq!(buffered_entries(&state), 0, "soft reset clears");
+
+    let mut state = running_state();
+    run_frames(&mut state, 24);
+    assert_eq!(buffered_entries(&state), 2);
+    state.apply_reset(ResetKind::Hard);
+    assert_eq!(buffered_entries(&state), 0, "hard reset clears");
+}
+
+#[test]
+fn a_rom_load_clears_the_rewind_buffer() {
+    let mut state = running_state();
+    run_frames(&mut state, 24);
+    assert_eq!(buffered_entries(&state), 2);
+
+    state = state.with_load_input(
+        chosen("other.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+
+    assert_eq!(buffered_entries(&state), 0, "history never spans machines");
+}
+
+#[test]
+fn a_frame_loop_soft_reset_clears_rewind_and_leaves_the_mode() {
+    let mut state = running_state();
+    run_frames(&mut state, 24);
+    assert!(state.enter_rewind());
+
+    state.record_frame_result(ExecuteResult::ShouldReset);
+
+    assert!(!state.rewind_active());
+    assert_eq!(buffered_entries(&state), 0);
+    assert_eq!(state.rewind_preview_frame(), None);
+    assert!(!state.enter_rewind(), "no old entry can be restored");
+}
+
+#[test]
+fn a_reset_during_rewind_mode_forgets_every_entry() {
+    for kind in [ResetKind::Hard, ResetKind::Soft] {
+        let mut state = running_state();
+        run_frames(&mut state, 24);
+        assert!(state.enter_rewind());
+
+        state.apply_reset(kind);
+
+        assert!(!state.rewind_active(), "{kind:?} reset ends the mode");
+        assert_eq!(buffered_entries(&state), 0, "{kind:?} reset clears");
+        assert_eq!(state.rewind_preview_frame(), None);
+        assert!(!state.enter_rewind(), "{kind:?}: nothing to restore");
+    }
+}
+
+#[test]
+fn a_rom_load_during_rewind_mode_replaces_the_machine_and_the_mode() {
+    let mut state = running_state();
+    run_frames(&mut state, 24);
+    assert!(state.enter_rewind());
+
+    state = state.with_load_input(
+        chosen("other.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+
+    assert!(!state.rewind_active(), "the old mode does not survive");
+    assert_eq!(buffered_entries(&state), 0, "history never spans machines");
+    assert_eq!(state.rewind_preview_frame(), None);
+    assert!(!state.enter_rewind(), "no entry from the old machine");
+}
+
+#[test]
+fn commit_and_cancel_each_end_the_rewind_session_once() {
+    for commit in [true, false] {
+        let mut state = running_state();
+        run_frames(&mut state, 120);
+        assert!(state.enter_rewind());
+        assert!(state.step_rewind());
+
+        let (output, sink) = audio_output();
+        let mut audio = GuiAudio::new();
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+        audio.set_rewind_muted(true);
+        let mut pacer = FramePacer::new(Instant::now() - Duration::from_secs(1));
+
+        let restored = if commit {
+            state.commit_rewind()
+        } else {
+            state.cancel_rewind()
+        };
+        assert!(restored);
+        assert!(end_rewind_session(&mut state, &mut audio, &mut pacer));
+        assert!(
+            !end_rewind_session(&mut state, &mut audio, &mut pacer),
+            "a second call must not discard or re-arm again"
+        );
+
+        assert_eq!(sink.discarded.get(), 1, "queued audio dropped once");
+        assert!(!audio.rewind_muted());
+        assert_eq!(
+            pacer.steps(Instant::now()),
+            1,
+            "the pacer is re-armed: no catch-up burst"
+        );
+    }
+}
+
+#[test]
+fn opening_a_config_window_cancels_rewind_and_leaves_no_mode_state() {
+    let mut state = running_state();
+    run_frames(&mut state, 120);
+    assert!(state.enter_rewind());
+    assert!(state.step_rewind());
+    assert_eq!(state.rewind_preview_frame(), Some(60));
+
+    let (output, sink) = audio_output();
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+    audio.set_rewind_muted(true);
+    let mut pacer = FramePacer::new(Instant::now() - Duration::from_secs(1));
+
+    assert!(leave_rewind_for_config(&mut state, &mut audio, &mut pacer));
+
+    assert!(!state.rewind_active(), "the mode does not survive");
+    assert_eq!(state.rewind_preview_frame(), None);
+    assert_eq!(emulated_frame(&state), 120, "cancel restores newest");
+    assert_eq!(buffered_entries(&state), 10, "cancel keeps the buffer");
+    assert!(!audio.rewind_muted());
+    assert_eq!(sink.discarded.get(), 1);
+    assert_eq!(pacer.steps(Instant::now()), 1, "pacing restarts");
+
+    assert!(
+        !leave_rewind_for_config(&mut state, &mut audio, &mut pacer),
+        "closing the window has nothing left to clean up"
+    );
+    assert_eq!(sink.discarded.get(), 1);
+}
+
+#[test]
+fn opening_a_config_window_at_the_newest_entry_keeps_the_live_machine() {
+    let mut state = running_state();
+    run_frames(&mut state, 125); // live frame 125, newest entry 120
+
+    assert!(state.enter_rewind());
+    assert!(state.rewind_at_newest());
+
+    let (output, sink) = audio_output();
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+    audio.set_rewind_muted(true);
+    let mut pacer = FramePacer::new(Instant::now() - Duration::from_secs(1));
+
+    assert!(leave_rewind_for_config(&mut state, &mut audio, &mut pacer));
+
+    assert_eq!(
+        emulated_frame(&state),
+        125,
+        "opening a window must not silently rewind to the last capture"
+    );
+    assert!(!state.rewind_active(), "the mode does not survive");
+    assert_eq!(buffered_entries(&state), 10, "the buffer is kept");
+    assert!(!audio.rewind_muted());
+    assert_eq!(sink.discarded.get(), 1, "queued audio dropped once");
+    assert_eq!(pacer.steps(Instant::now()), 1, "pacing restarts");
+}
+
+#[test]
+fn the_config_pause_keeps_the_machine_runnable_after_it_closes() {
+    let mut state = running_state();
+    run_frames(&mut state, 120);
+    assert!(state.enter_rewind());
+    assert!(state.step_rewind());
+
+    let (output, _sink) = audio_output();
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+    audio.set_rewind_muted(true);
+    let mut pacer = FramePacer::new(Instant::now());
+    leave_rewind_for_config(&mut state, &mut audio, &mut pacer);
+
+    // Closing the window re-arms the pacer and the machine steps again
+    // from the restored newest frame, with no rewind state involved.
+    let pacer = FramePacer::new(Instant::now());
+    run_frames(&mut state, 12);
+
+    assert_eq!(emulated_frame(&state), 132, "emulation resumes");
+    assert!(!state.rewind_active());
+    assert_eq!(
+        pacer.time_until_next(Instant::now()),
+        Duration::ZERO,
+        "a fresh pacer is immediately due"
+    );
+}
+
+#[test]
+fn holding_y_scrubs_on_the_repeat_clock_and_release_stops() {
+    let mut state = running_state();
+    run_frames(&mut state, 120); // entries at frames 12..120
+    assert!(state.enter_rewind());
+    let start = Instant::now();
+
+    assert!(state.step_rewind(), "the tap steps one second");
+    assert_eq!(state.rewind_preview_frame(), Some(60));
+
+    assert!(state.hold_rewind(start), "arming keeps the preview");
+    assert_eq!(state.rewind_preview_frame(), Some(60), "no step yet");
+    assert!(state.hold_rewind(start + Duration::from_millis(49)));
+    assert_eq!(state.rewind_preview_frame(), Some(60), "not due");
+    assert!(state.hold_rewind(start + Duration::from_millis(50)));
+    assert_eq!(state.rewind_preview_frame(), Some(48), "4x: one entry");
+    assert!(state.hold_rewind(start + Duration::from_millis(100)));
+    assert_eq!(state.rewind_preview_frame(), Some(36));
+
+    state.release_rewind_hold();
+    assert!(state.hold_rewind(start + Duration::from_millis(500)));
+    assert_eq!(
+        state.rewind_preview_frame(),
+        Some(36),
+        "release stops immediately; a new hold re-arms"
+    );
+    assert!(state.hold_rewind(start + Duration::from_millis(550)));
+    assert_eq!(state.rewind_preview_frame(), Some(24));
+}
+
+#[test]
+fn the_hold_clamps_at_the_oldest_entry_and_the_overlay_shows_the_maximum() {
+    let mut state = running_state();
+    run_frames(&mut state, 120);
+    assert!(state.enter_rewind());
+    let start = Instant::now();
+    state.step_rewind();
+
+    for millis in (0..=1000).step_by(50) {
+        state.hold_rewind(start + Duration::from_millis(millis));
+    }
+
+    assert_eq!(state.rewind_preview_frame(), Some(12), "the oldest entry");
+    assert_eq!(
+        state.rewind_overlay_text().as_deref(),
+        Some("Rewind 1.8s (oldest)   A Resume   B Cancel")
+    );
+    // Further rewind input is a no-op, never a wrap.
+    state.hold_rewind(start + Duration::from_secs(60));
+    assert_eq!(state.rewind_preview_frame(), Some(12));
+    assert!(state.commit_rewind(), "the clamped entry commits");
+}
+
+#[test]
+fn disabling_rewind_clears_the_history_and_leaves_the_mode() {
+    let mut state = running_state();
+    run_frames(&mut state, 24);
+    assert!(state.enter_rewind());
+
+    state.clear_rewind();
+
+    assert_eq!(buffered_entries(&state), 0);
+    assert!(!state.rewind_active());
+}
+
+#[test]
+fn changing_depth_resizes_the_running_buffer_and_trims_the_oldest() {
+    let mut state = running_state();
+    run_frames(&mut state, 720); // 60 entries, capped at the 10 s capacity of 50
+    assert_eq!(buffered_entries(&state), 50);
+
+    state.set_rewind_depth(5);
+
+    assert_eq!(buffered_entries(&state), 25, "5 seconds of entries");
+    assert!(state.enter_rewind());
+    assert_eq!(
+        state.rewind_preview_frame(),
+        Some(720),
+        "the newest entry survives the trim"
+    );
+}
+
+#[test]
+fn capture_is_refused_while_rewind_mode_is_active() {
+    let mut state = running_state();
+    run_frames(&mut state, 24);
+    assert!(state.enter_rewind());
+    let before = buffered_entries(&state);
+
+    run_frames(&mut state, 24);
+
+    assert_eq!(buffered_entries(&state), before);
+}
+
+#[test]
+fn an_open_menu_popup_is_seen_at_the_start_of_the_next_pass() {
+    let ctx = Context::default();
+    let popup = egui::Id::unique("menu_popup_regression");
+    // A menu opens during one pass...
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+        egui::Popup::open_id(ctx, popup);
+    });
+    output.textures_delta.clear();
+    // ...and the next pass decides whether to reveal the floating bar
+    // before drawing any menu. ctx.any_popup_open() only sees popups drawn
+    // in the current pass, so it reads false here; menu_popup_open must
+    // see the state carried over from the previous pass.
+    let mut seen = None;
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+        seen = Some((menu_popup_open(ctx), ctx.any_popup_open()));
+    });
+    output.textures_delta.clear();
+    assert_eq!(
+        seen,
+        Some((true, false)),
+        "the reveal decision needs the popup state from the previous pass"
+    );
+}
+
+/// Only the two 8-bit sRGB surface formats take the linear-output path.
+#[test]
+fn only_srgb_texture_formats_take_the_linear_path() {
+    assert!(is_srgb(wgpu::TextureFormat::Bgra8UnormSrgb));
+    assert!(is_srgb(wgpu::TextureFormat::Rgba8UnormSrgb));
+    assert!(!is_srgb(wgpu::TextureFormat::Bgra8Unorm));
+    assert!(!is_srgb(wgpu::TextureFormat::Rgba8Unorm));
+}
+
+/// The frame shader parses and validates with naga, the validator wgpu
+/// itself uses, so a WGSL typo fails in `just unit-test` without a GPU.
+#[test]
+fn the_frame_shader_validates() {
+    let module =
+        naga::front::wgsl::parse_str(include_str!("frame.wgsl")).expect("frame.wgsl parses");
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .expect("frame.wgsl validates");
+
+    let entries: Vec<&str> = module
+        .entry_points
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    for required in [
+        "vs_main",
+        "fs_main",
+        "fs_main_srgb",
+        "fs_crt_lite",
+        "fs_crt_lite_srgb",
+        "fs_scanlines",
+        "fs_scanlines_srgb",
+        "fs_crt_arcade",
+        "fs_crt_arcade_srgb",
+        "fs_lcd_grid",
+        "fs_lcd_grid_srgb",
+        "fs_scale2x",
+        "fs_scale2x_srgb",
+        "fs_super_eagle",
+        "fs_super_eagle_srgb",
+        "fs_hq2x",
+        "fs_hq2x_srgb",
+        "fs_xbr",
+        "fs_xbr_srgb",
+        "fs_2xsai",
+        "fs_2xsai_srgb",
+    ] {
+        assert!(
+            entries.contains(&required),
+            "missing entry point {required}: {entries:?}"
+        );
+    }
+}
+
+/// A wgpu device plus the frame GPU built for it, shared by the opt-in
+/// GPU tests below.
+fn test_gpu() -> (wgpu::Device, wgpu::Queue, FrameGpu) {
+    let instance = wgpu::Instance::default();
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("an adapter");
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            .expect("a device");
+    let gpu = FrameGpu::new(&device, wgpu::TextureFormat::Rgba8Unorm).expect("pipelines");
+    (device, queue, gpu)
+}
+
+/// Deterministic and high-frequency: every NES pixel differs.
+fn test_frame() -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(FRAME_WIDTH * FRAME_HEIGHT * 4);
+    for y in 0..FRAME_HEIGHT {
+        for x in 0..FRAME_WIDTH {
+            rgba.extend_from_slice(&[
+                (x as u8).wrapping_mul(3),
+                (y as u8).wrapping_mul(5),
+                ((x ^ y) as u8).wrapping_mul(7),
+                255,
+            ]);
+        }
+    }
+    rgba
+}
+
+/// Render one Video Filter over the uploaded frame and read the whole RGBA
+/// image back, tightly packed (the wgpu row padding is stripped).
+fn render_filter(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    gpu: &FrameGpu,
+    filter: VideoFilter,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("video filter test target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("video filter test pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(gpu.pipeline_for(filter));
+        pass.set_bind_group(0, gpu.bind_group(), &[]);
+        pass.draw(0..3, 0..1);
+    }
+    let unpadded = width * 4;
+    let padded =
+        unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("video filter test readback"),
+        size: u64::from(padded) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &target,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("the readback maps");
+    let data = readback.slice(..).get_mapped_range().expect("mapped range");
+    let mut out = Vec::with_capacity((unpadded * height) as usize);
+    for row in 0..height {
+        let start = (row * padded) as usize;
+        out.extend_from_slice(&data[start..start + unpadded as usize]);
+    }
+    drop(data);
+    readback.unmap();
+    out
+}
+
+/// One RGBA pixel of a tightly packed image.
+fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let start = ((y * width + x) * 4) as usize;
+    rgba[start..start + 4].try_into().expect("four channels")
+}
+
+/// Opt-in GPU golden (#333): render each accepted filter look over a fixed
+/// synthetic frame at 3x and compare a 64x64 crop. It needs a wgpu adapter,
+/// so it is ignored by default and run by `just video-filter-gpu-test`.
+/// Set `NES_GUI_UPDATE_GOLDEN=1` to rewrite the goldens after an accepted
+/// look change.
+#[test]
+#[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
+fn video_filter_golden() {
+    let (device, queue, gpu) = test_gpu();
+    gpu.upload(&queue, &test_frame());
+
+    const SCALE: u32 = 3;
+    const CROP: u32 = 64;
+    let width = FRAME_WIDTH as u32 * SCALE;
+    let height = FRAME_HEIGHT as u32 * SCALE;
+    for filter in VideoFilter::ALL {
+        let rendered = render_filter(&device, &queue, &gpu, filter, width, height);
+        let mut got = Vec::with_capacity((CROP * CROP * 4) as usize);
+        for y in 0..CROP {
+            for x in 0..CROP {
+                got.extend_from_slice(&pixel(&rendered, width, x, y));
+            }
+        }
+
+        let golden_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "goldens/video-filter-{}-3x-64x64.rgba",
+            filter.id()
+        ));
+        if std::env::var_os("NES_GUI_UPDATE_GOLDEN").is_some() {
+            std::fs::create_dir_all(golden_path.parent().unwrap()).unwrap();
+            std::fs::write(&golden_path, &got).unwrap();
+            continue;
+        }
+        let golden = std::fs::read(&golden_path).unwrap_or_else(|error| {
+            panic!(
+                "cannot read {} ({error}); regenerate with NES_GUI_UPDATE_GOLDEN=1",
+                golden_path.display()
+            )
+        });
+        assert_eq!(got.len(), golden.len(), "{} golden size", filter.id());
+        let max_diff = got
+            .iter()
+            .zip(&golden)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 3,
+            "Video Filter {} golden drifted (max channel diff {max_diff}); if the look \
+             change is intended, regenerate with NES_GUI_UPDATE_GOLDEN=1",
+            filter.id()
+        );
+    }
+}
+
+/// Opt-in 4K timing companion to the golden: one full-frame pass per
+/// filter, printed for the record. No assertion: GPU clocks and adapters
+/// vary. Run with `just video-filter-gpu-test`.
+#[test]
+#[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
+fn video_filter_4k_timing() {
+    let (device, queue, gpu) = test_gpu();
+
+    const WIDTH: u32 = 3840;
+    const HEIGHT: u32 = 2160;
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("video filter 4K timing target"),
+        size: wgpu::Extent3d {
+            width: WIDTH,
+            height: HEIGHT,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+    for filter in VideoFilter::ALL {
+        let mut warmup = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = warmup.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("video filter 4K warmup"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(gpu.pipeline_for(filter));
+            pass.set_bind_group(0, gpu.bind_group(), &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([warmup.finish()]);
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("warmup done");
+
+        const RUNS: u32 = 5;
+        let start = std::time::Instant::now();
+        for _ in 0..RUNS {
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("video filter 4K timing"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(gpu.pipeline_for(filter));
+                pass.set_bind_group(0, gpu.bind_group(), &[]);
+                pass.draw(0..3, 0..1);
+            }
+            queue.submit([encoder.finish()]);
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("pass done");
+        }
+        println!(
+            "4K {}: {:.3} ms",
+            filter.id(),
+            start.elapsed().as_secs_f64() * 1000.0 / f64::from(RUNS)
+        );
+    }
+}
+
+/// Opt-in GPU no-op check: at exactly one device pixel per NES pixel every
+/// filter's fade is 0, so each must render byte-identically to Off.
+#[test]
+#[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
+fn video_filters_are_a_no_op_at_1x() {
+    let (device, queue, gpu) = test_gpu();
+    gpu.upload(&queue, &test_frame());
+
+    let width = FRAME_WIDTH as u32;
+    let height = FRAME_HEIGHT as u32;
+    let off = render_filter(&device, &queue, &gpu, VideoFilter::Off, width, height);
+    for filter in VideoFilter::ALL {
+        let got = render_filter(&device, &queue, &gpu, filter, width, height);
+        assert!(got == off, "{} is not a no-op at 1x", filter.id());
+    }
+}
+
+/// Opt-in GPU check at a fractional Fit scale (1.5x): the fade is 0.5, so
+/// each upscaled fragment must differ from both the nearest 1x sample and
+/// the full 2x algorithm output. That pins 0 < fade < 1.
+#[test]
+#[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
+fn video_filter_fades_in_at_a_fractional_scale() {
+    let (device, queue, gpu) = test_gpu();
+    // Flat 8x8 blocks: Scale2x only rewrites a pixel when its neighbours
+    // tie, which a per-pixel gradient almost never does.
+    const PALETTE: [[u8; 3]; 4] = [[220, 40, 40], [40, 200, 60], [50, 60, 230], [230, 210, 50]];
+    let mut frame = Vec::with_capacity(FRAME_WIDTH * FRAME_HEIGHT * 4);
+    for y in 0..FRAME_HEIGHT {
+        for x in 0..FRAME_WIDTH {
+            let color = PALETTE[((x / 8) * 3 + y / 8) % PALETTE.len()];
+            frame.extend_from_slice(&[color[0], color[1], color[2], 255]);
+        }
+    }
+    gpu.upload(&queue, &frame);
+
+    let nearest = render_filter(&device, &queue, &gpu, VideoFilter::Off, 256, 240);
+    let full = render_filter(&device, &queue, &gpu, VideoFilter::Scale2x, 512, 480);
+    let faded = render_filter(&device, &queue, &gpu, VideoFilter::Scale2x, 384, 360);
+
+    let mut pinned = 0;
+    for y in 0..360u32 {
+        for x in 0..384u32 {
+            // The shader's own cell/sub math at 1.5x.
+            let pos_x = (x as f32 + 0.5) / 1.5;
+            let pos_y = (y as f32 + 0.5) / 1.5;
+            let cell_x = pos_x.floor();
+            let cell_y = pos_y.floor();
+            let sub_x = (pos_x * 2.0).floor() - cell_x * 2.0;
+            let sub_y = (pos_y * 2.0).floor() - cell_y * 2.0;
+
+            let near = pixel(&nearest, 256, cell_x as u32, cell_y as u32);
+            let full_px = pixel(
+                &full,
+                512,
+                cell_x as u32 * 2 + sub_x as u32,
+                cell_y as u32 * 2 + sub_y as u32,
+            );
+            // Only pin fragments where nearest and the full algorithm
+            // differ enough that a 0.5 mix cannot round back to either.
+            let spread = near
+                .iter()
+                .zip(full_px.iter())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            if spread < 8 {
+                continue;
+            }
+            let got = pixel(&faded, 384, x, y);
+            assert_ne!(got, near, "fade is 0 at ({x}, {y})");
+            assert_ne!(got, full_px, "fade is 1 at ({x}, {y})");
+            pinned += 1;
+        }
+    }
+    assert!(pinned > 1000, "only {pinned} fragments pinned the fade");
+}
+
+/// The configs [`NesGuiApp::new`] would load, at their defaults: building
+/// the app from these touches no filesystem, locale, or GPU state.
+fn loaded_configs_for_test() -> LoadedConfigs {
+    LoadedConfigs {
+        recent: RecentRoms::default(),
+        input: InputConfig::default(),
+        hotkeys: HotkeysConfig::default(),
+        audio_config: AudioConfig::default(),
+        palette: PaletteState::default(),
+        font: FontConfig::default(),
+        language: Language::English,
+        language_config: LanguageConfig::default(),
+        rewind_config: RewindConfig::default(),
+        zoom: ZoomConfig::default(),
+        video_filter: VideoFilterConfig::default(),
+        gamepads: None,
+        gamepad_error: None,
+    }
+}
+
+#[test]
+fn the_app_builds_from_loaded_configs_without_startup_io() {
+    let app = NesGuiApp::with_loaded(loaded_configs_for_test());
+
+    // Idle startup state: nothing loaded, no fixed zoom to apply,
+    // the default APU Sample Rate, and no font definitions installed yet.
+    assert!(!app.load.wants_repaint());
+    assert!(!app.pending_zoom_resize);
+    assert_eq!(app.audio_config.sample_rate(), 48_000);
+    assert!(app.applied_family.is_none());
+    assert!(!app.applied_cjk);
+    assert!(app.recent.is_empty());
+}
