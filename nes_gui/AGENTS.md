@@ -13,6 +13,23 @@ Keyboard and gamepad sources feed one resolver per port in
 `nes_gui/src/routing.rs` (keyboard) and `nes_gui/src/gamepad.rs` (gamepad).
 See `docs/adr/0055-hold-turbo-mode.md` for the contract.
 
+## Playback Speed
+
+Holding a Player 1 (Pad Port A) speed binding runs the machine at 4x
+(fast) or 1/4x (slow); both held, or neither, is 1x, and release returns
+to 1x. The pure resolver is `SpeedState` in `nes_gui/src/input.rs`;
+remapped bindings live beside the Port A bindings in the shared
+settings file (gamepad LeftTrigger2/RightTrigger2 by default, keyboard
+unbound). Only Port A pad/keyboard sources count — Port B and Pad Pins
+permutations never engage it. Unlike Turbo, speed is never preserved
+across a suspension: entering Pause or Rewind Mode
+(`suspend_input_for_freeze` in `lib.rs`), opening a config window,
+losing the pad or window focus, halting, or loading a ROM/save state
+clears the held modifier and forgets the device engagements, so a
+still-held binding stays dead until released and pressed again.
+Non-1x speeds feed the live sink silence instead of resampled audio;
+see ADR 0057 (`docs/adr/0057-playback-speed-drops-audio-to-silence.md`).
+
 ## Pause and Resume
 
 The Control menu's Pause/Resume toggle (also the `PauseResume` hotkey, F5 by
