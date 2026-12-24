@@ -329,6 +329,27 @@ fn running_state_at(rom_path: &std::path::Path) -> LoadState {
     )
 }
 
+/// A second valid ROM image (one PRG byte differs, so its hash differs):
+/// the "different ROM" a switching load must move to.
+fn alt_rom_image() -> Vec<u8> {
+    let mut image = test_rom_image();
+    image[116] = 0x42;
+    image
+}
+
+/// A running session built from `ines` but identified by `rom_path`.
+fn running_state_with(rom_path: &std::path::Path, ines: INesFile) -> LoadState {
+    LoadState::empty().with_load_input(
+        LoadInput::Chosen {
+            file_name: rom_display_name(rom_path),
+            rom_path: Some(rom_path.to_path_buf()),
+            rom: Ok(ines),
+        },
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    )
+}
+
 static SAVE_STATE_DIR_COUNTER: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -3665,7 +3686,7 @@ fn save_dialog_seed_uses_the_rom_directory_and_stem_state_name() {
     assert!(state.can_load_state());
     assert_eq!(LoadState::empty().save_dialog_seed(), None);
     assert!(!LoadState::empty().can_save_state());
-    assert!(!LoadState::empty().can_load_state());
+    assert!(LoadState::empty().can_load_state());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3699,7 +3720,11 @@ fn a_save_writes_an_envelope_with_the_canonical_rom_path_and_a_round_tripping_sn
     // The nested DTO is the unchanged core snapshot: it restores cleanly.
     let mut fresh = running_state_at(&rom_path);
     run_frames(&mut fresh, 3);
-    assert!(fresh.load_state_from(&target));
+    assert!(
+        fresh
+            .load_state_from(&target, audio::DEFAULT_SAMPLE_RATE, test_texture)
+            .is_loaded()
+    );
     assert_eq!(emulated_frame(&fresh), saved_frame);
     assert_eq!(machine_clock(&fresh), saved_clock);
     let _ = std::fs::remove_dir_all(&dir);
@@ -3725,7 +3750,11 @@ fn a_successful_in_place_load_restores_and_clears_rewind_halt_and_pause() {
         *paused = true;
     }
 
-    assert!(state.load_state_from(&target));
+    assert!(
+        state
+            .load_state_from(&target, audio::DEFAULT_SAMPLE_RATE, test_texture)
+            .is_loaded()
+    );
     assert_eq!(emulated_frame(&state), saved_frame);
     assert_eq!(machine_clock(&state), saved_clock);
     assert_eq!(buffered_entries(&state), 0, "the Rewind Buffer is cleared");
@@ -3755,7 +3784,11 @@ fn an_in_place_load_never_consults_the_stored_rom_path() {
     std::fs::remove_file(&rom_path).unwrap();
     run_frames(&mut state, 12);
 
-    assert!(state.load_state_from(&target));
+    assert!(
+        state
+            .load_state_from(&target, audio::DEFAULT_SAMPLE_RATE, test_texture)
+            .is_loaded()
+    );
     assert_eq!(machine_clock(&state), saved_clock);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3778,7 +3811,11 @@ fn a_plain_no_envelope_snapshot_dto_loads_in_place() {
     let saved_clock = machine_clock(&state);
     run_frames(&mut state, 12);
 
-    assert!(state.load_state_from(&target));
+    assert!(
+        state
+            .load_state_from(&target, audio::DEFAULT_SAMPLE_RATE, test_texture)
+            .is_loaded()
+    );
     assert_eq!(machine_clock(&state), saved_clock);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3831,7 +3868,12 @@ fn refused_loads_leave_the_machine_rewind_halt_and_pause_untouched() {
             *paused = true;
         }
 
-        assert!(!state.load_state_from(&target), "{name} must be refused");
+        assert!(
+            !state
+                .load_state_from(&target, audio::DEFAULT_SAMPLE_RATE, test_texture)
+                .is_loaded(),
+            "{name} must be refused"
+        );
         assert_eq!(machine_clock(&state), clock, "{name}: clock untouched");
         assert_eq!(emulated_frame(&state), frame, "{name}: frame untouched");
         assert_eq!(
@@ -3917,7 +3959,11 @@ fn save_and_load_are_inert_during_rewind_mode() {
     let refused_target = dir.join("refused.state");
     assert!(!state.save_state_to(&refused_target));
     assert!(!refused_target.exists());
-    assert!(!state.load_state_from(&valid_target));
+    assert!(
+        !state
+            .load_state_from(&valid_target, audio::DEFAULT_SAMPLE_RATE, test_texture)
+            .is_loaded()
+    );
     assert_eq!(machine_clock(&state), clock);
     assert_eq!(state.status_text(), status);
     assert!(state.rewind_active());
@@ -3950,7 +3996,7 @@ fn a_successful_app_load_resets_turbo_held_audio_monitor_and_pause() {
     // Entering Pause already discarded once; the load discards again.
     let discarded_before_load = sink.discarded.get();
 
-    app.load_state(&target);
+    app.load_state(&Context::default(), &target);
 
     assert_eq!(
         sink.discarded.get(),
@@ -3963,6 +4009,433 @@ fn a_successful_app_load_resets_turbo_held_audio_monitor_and_pause() {
     assert_eq!(app.monitor.mixed().len(), 0, "monitor history clears");
     assert_eq!(machine_clock(&app.load), saved_clock);
     assert_eq!(app.load.status_text(), "Loaded state: game.state");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_from_empty_switches_to_the_stored_rom_and_restores() {
+    let dir = temp_save_dir("fromempty");
+    let alt_path = dir.join("alt game.nes");
+    std::fs::write(&alt_path, alt_rom_image()).unwrap();
+    let mut donor = running_state_with(
+        &alt_path,
+        INesFile::new(alt_rom_image()).expect("alt ROM is valid"),
+    );
+    run_frames(&mut donor, 12);
+    let saved_frame = emulated_frame(&donor);
+    let saved_clock = machine_clock(&donor);
+    let target = dir.join("alt.state");
+    assert!(donor.save_state_to(&target));
+    let canonical = std::fs::canonicalize(&alt_path).unwrap();
+
+    let mut state = LoadState::empty();
+    assert!(
+        state.can_load_state(),
+        "Load State is offered with no ROM loaded"
+    );
+    let outcome = state.load_state_from(&target, audio::DEFAULT_SAMPLE_RATE, test_texture);
+
+    assert_eq!(outcome, StateLoadOutcome::LoadedSwitched(canonical.clone()));
+    assert_eq!(emulated_frame(&state), saved_frame);
+    assert_eq!(machine_clock(&state), saved_clock);
+    assert_eq!(state.status_text(), "Loaded state: alt.state");
+    let LoadState::Running {
+        rom_path,
+        file_name,
+        ..
+    } = &state
+    else {
+        panic!("expected a running machine after a switching load");
+    };
+    assert_eq!(rom_path.as_deref(), Some(canonical.as_path()));
+    assert_eq!(file_name, "alt game.nes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_with_a_different_rom_loaded_swaps_only_after_verification() {
+    let dir = temp_save_dir("switch");
+    let alt_path = dir.join("alt.nes");
+    std::fs::write(&alt_path, alt_rom_image()).unwrap();
+    let mut donor = running_state_with(
+        &alt_path,
+        INesFile::new(alt_rom_image()).expect("alt ROM is valid"),
+    );
+    run_frames(&mut donor, 12);
+    let saved_frame = emulated_frame(&donor);
+    let saved_clock = machine_clock(&donor);
+    let target = dir.join("alt.state");
+    assert!(donor.save_state_to(&target));
+    let canonical = std::fs::canonicalize(&alt_path).unwrap();
+
+    let rom_path = dir.join("game.nes");
+    std::fs::write(&rom_path, test_rom_image()).unwrap();
+    let mut state = running_state_at(&rom_path);
+    run_frames(&mut state, 24);
+    assert_eq!(buffered_entries(&state), 2);
+    state.record_frame_result(ExecuteResult::Halt);
+    if let LoadState::Running { paused, .. } = &mut state {
+        *paused = true;
+    }
+
+    // Build at a non-default rate: the switched machine takes the
+    // configured rate the caller passes, exactly as a ROM load does.
+    let outcome = state.load_state_from(&target, 22_050, test_texture);
+
+    assert_eq!(outcome, StateLoadOutcome::LoadedSwitched(canonical.clone()));
+    assert_eq!(emulated_frame(&state), saved_frame);
+    assert_eq!(machine_clock(&state), saved_clock);
+    assert_eq!(machine_apu_rate(&state), 22_050);
+    assert_eq!(buffered_entries(&state), 0, "the Rewind Buffer is cleared");
+    assert!(!state.is_halted(), "halt cleared");
+    assert!(
+        !state.is_paused(),
+        "a switching load clears Pause like a ROM load"
+    );
+    assert_eq!(state.status_text(), "Loaded state: alt.state");
+    let LoadState::Running {
+        rom_path: stored,
+        file_name,
+        ..
+    } = &state
+    else {
+        panic!("expected a running machine after a switching load");
+    };
+    assert_eq!(stored.as_deref(), Some(canonical.as_path()));
+    assert_eq!(file_name, "alt.nes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Write the alt ROM, save a state from a short donor run, and return
+/// the save target plus the canonical alt ROM path stored in it.
+fn alt_envelope(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let alt_path = dir.join("alt.nes");
+    std::fs::write(&alt_path, alt_rom_image()).unwrap();
+    let mut donor = running_state_with(
+        &alt_path,
+        INesFile::new(alt_rom_image()).expect("alt ROM is valid"),
+    );
+    run_frames(&mut donor, 12);
+    let target = dir.join("alt.state");
+    assert!(donor.save_state_to(&target));
+    let canonical = std::fs::canonicalize(&alt_path).unwrap();
+    (target, canonical)
+}
+
+/// A running game-ROM session frozen by a halt and a user Pause, with
+/// Rewind entries buffered: the state a refused load must not touch.
+fn frozen_game_state(dir: &std::path::Path) -> LoadState {
+    let rom_path = dir.join("game.nes");
+    std::fs::write(&rom_path, test_rom_image()).unwrap();
+    let mut state = running_state_at(&rom_path);
+    run_frames(&mut state, 24);
+    state.record_frame_result(ExecuteResult::Halt);
+    if let LoadState::Running { paused, .. } = &mut state {
+        *paused = true;
+    }
+    state
+}
+
+fn assert_frozen_game_untouched(state: &LoadState, clock: u64, frame: u64, buffered: usize) {
+    assert_eq!(machine_clock(state), clock, "clock untouched");
+    assert_eq!(emulated_frame(state), frame, "frame untouched");
+    assert_eq!(buffered_entries(state), buffered, "Rewind Buffer untouched");
+    assert!(state.is_halted(), "halt untouched");
+    assert!(state.is_paused(), "Pause untouched");
+    assert!(
+        state.status_text().starts_with("Load state failed: "),
+        "{}",
+        state.status_text()
+    );
+}
+
+#[test]
+fn a_switching_load_with_a_missing_stored_rom_fails_untouched() {
+    let dir = temp_save_dir("missingrom");
+    let (target, canonical) = alt_envelope(&dir);
+    std::fs::remove_file(&canonical).unwrap();
+
+    // From empty: stays empty, one status-line failure.
+    let mut empty = LoadState::empty();
+    let outcome = empty.load_state_from(&target, audio::DEFAULT_SAMPLE_RATE, test_texture);
+    assert_eq!(outcome, StateLoadOutcome::Refused);
+    assert!(matches!(empty, LoadState::Empty { .. }));
+    assert!(
+        empty.status_text().starts_with("Load state failed: "),
+        "{}",
+        empty.status_text()
+    );
+
+    // With a different ROM loaded: machine, Rewind Buffer, halt and
+    // Pause all stay exactly as they were.
+    let mut state = frozen_game_state(&dir);
+    let clock = machine_clock(&state);
+    let frame = emulated_frame(&state);
+    let buffered = buffered_entries(&state);
+    let outcome = state.load_state_from(&target, audio::DEFAULT_SAMPLE_RATE, test_texture);
+    assert_eq!(outcome, StateLoadOutcome::Refused);
+    assert_frozen_game_untouched(&state, clock, frame, buffered);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_switching_load_with_an_unreadable_or_invalid_stored_rom_fails_untouched() {
+    let dir = temp_save_dir("badrom");
+    let (target, canonical) = alt_envelope(&dir);
+    let original = std::fs::read_to_string(&target).unwrap();
+
+    // Invalid ROM contents at the stored path.
+    std::fs::write(&canonical, b"not a ROM").unwrap();
+    let mut state = frozen_game_state(&dir);
+    let clock = machine_clock(&state);
+    let frame = emulated_frame(&state);
+    let buffered = buffered_entries(&state);
+    assert_eq!(
+        state.load_state_from(&target, audio::DEFAULT_SAMPLE_RATE, test_texture),
+        StateLoadOutcome::Refused
+    );
+    assert_frozen_game_untouched(&state, clock, frame, buffered);
+
+    // The stored path is now a directory: reading it fails.
+    std::fs::remove_file(&canonical).unwrap();
+    std::fs::create_dir(&canonical).unwrap();
+    assert_eq!(
+        state.load_state_from(&target, audio::DEFAULT_SAMPLE_RATE, test_texture),
+        StateLoadOutcome::Refused
+    );
+    assert_frozen_game_untouched(&state, clock, frame, buffered);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_switching_load_without_a_stored_rom_path_is_refused_untouched() {
+    let dir = temp_save_dir("norompath");
+    let alt_path = dir.join("alt.nes");
+    std::fs::write(&alt_path, alt_rom_image()).unwrap();
+    let mut donor = running_state_with(
+        &alt_path,
+        INesFile::new(alt_rom_image()).expect("alt ROM is valid"),
+    );
+    run_frames(&mut donor, 12);
+    let plain = match &donor {
+        LoadState::Running { machine, .. } => {
+            nes_core::snapshot::save_state_json(machine.as_ref()).unwrap()
+        }
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    };
+    let target = dir.join("plain.state");
+    std::fs::write(&target, &plain).unwrap();
+
+    // No ROM loaded: a plain DTO can only load on a hash match, and
+    // there is no loaded ROM to match.
+    let mut empty = LoadState::empty();
+    assert_eq!(
+        empty.load_state_from(&target, audio::DEFAULT_SAMPLE_RATE, test_texture),
+        StateLoadOutcome::Refused
+    );
+    assert!(matches!(empty, LoadState::Empty { .. }));
+    assert!(empty.status_text().starts_with("Load state failed: "));
+
+    // A different ROM loaded: same refusal, session untouched.
+    let mut state = frozen_game_state(&dir);
+    let clock = machine_clock(&state);
+    let frame = emulated_frame(&state);
+    let buffered = buffered_entries(&state);
+    assert_eq!(
+        state.load_state_from(&target, audio::DEFAULT_SAMPLE_RATE, test_texture),
+        StateLoadOutcome::Refused
+    );
+    assert_frozen_game_untouched(&state, clock, frame, buffered);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_replaced_rom_at_the_stored_path_is_refused_on_the_temporary_machine() {
+    let dir = temp_save_dir("replacedrom");
+    let (target, canonical) = alt_envelope(&dir);
+    // Same path, different bytes: the saved hash no longer matches.
+    std::fs::write(&canonical, test_rom_image()).unwrap();
+
+    let mut empty = LoadState::empty();
+    assert_eq!(
+        empty.load_state_from(&target, audio::DEFAULT_SAMPLE_RATE, test_texture),
+        StateLoadOutcome::Refused
+    );
+    assert!(matches!(empty, LoadState::Empty { .. }));
+
+    let mut state = frozen_game_state(&dir);
+    let clock = machine_clock(&state);
+    let frame = emulated_frame(&state);
+    let buffered = buffered_entries(&state);
+    assert_eq!(
+        state.load_state_from(&target, audio::DEFAULT_SAMPLE_RATE, test_texture),
+        StateLoadOutcome::Refused
+    );
+    assert_frozen_game_untouched(&state, clock, frame, buffered);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrupt_and_mismatched_files_are_refused_on_the_switching_path() {
+    let dir = temp_save_dir("switchcorrupt");
+    let (target, _canonical) = alt_envelope(&dir);
+    let envelope_text = std::fs::read_to_string(&target).unwrap();
+
+    // Corrupt save file, loaded from empty: the peek fails before any
+    // ROM is read, and the empty state is untouched but for the status.
+    let corrupt = dir.join("corrupt.state");
+    std::fs::write(&corrupt, &envelope_text[..envelope_text.len() / 2]).unwrap();
+    let mut empty = LoadState::empty();
+    assert_eq!(
+        empty.load_state_from(&corrupt, audio::DEFAULT_SAMPLE_RATE, test_texture),
+        StateLoadOutcome::Refused
+    );
+    assert!(matches!(empty, LoadState::Empty { .. }));
+    assert!(empty.status_text().starts_with("Load state failed: "));
+
+    // Wrong version and wrong mapper inside an otherwise valid
+    // envelope: the temporary machine refuses, a running different ROM
+    // is untouched.
+    for name in ["wrong_version", "wrong_mapper"] {
+        let mut envelope: serde_json::Value = serde_json::from_str(&envelope_text).unwrap();
+        if name == "wrong_version" {
+            envelope["snapshot"]["format_version"] = serde_json::json!(99);
+        } else {
+            envelope["snapshot"]["cartridge"]["mapper"] = serde_json::json!("MMC1");
+        }
+        let mutated = dir.join(format!("{name}.state"));
+        std::fs::write(&mutated, serde_json::to_string_pretty(&envelope).unwrap()).unwrap();
+
+        let mut state = frozen_game_state(&dir);
+        let clock = machine_clock(&state);
+        let frame = emulated_frame(&state);
+        let buffered = buffered_entries(&state);
+        assert_eq!(
+            state.load_state_from(&mutated, audio::DEFAULT_SAMPLE_RATE, test_texture),
+            StateLoadOutcome::Refused,
+            "{name} must be refused by the temporary machine"
+        );
+        assert_frozen_game_untouched(&state, clock, frame, buffered);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_successful_app_switching_load_applies_rom_load_side_effects() {
+    let dir = temp_save_dir("appswitch");
+    let alt_path = dir.join("alt.nes");
+    std::fs::write(&alt_path, alt_rom_image()).unwrap();
+    let mut donor = running_state_with(
+        &alt_path,
+        INesFile::new(alt_rom_image()).expect("alt ROM is valid"),
+    );
+    run_frames(&mut donor, 12);
+    let target = dir.join("alt.state");
+    assert!(donor.save_state_to(&target));
+    let canonical = std::fs::canonicalize(&alt_path).unwrap();
+
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.audio_config.set_sample_rate(22_050);
+    app.audio_config.set_stereo_mix_enabled(true);
+    app.palette
+        .select(PaletteSelection::Builtin(BuiltinPalette::Magnum))
+        .expect("a builtin resolves");
+    let rom_path = dir.join("game.nes");
+    std::fs::write(&rom_path, test_rom_image()).unwrap();
+    app.load = running_state_at(&rom_path);
+    run_frames(&mut app.load, 24);
+    app.turbo.toggle(PadPort::A, Button::A);
+    press_keyboard_key(&mut app, Key::ArrowRight);
+    assert!(app.turbo.any_active());
+    // Pre-open a recording sink at the configured rate, so the stream
+    // the switch keeps is the test's, never a real device.
+    let (output, sink) = audio_output();
+    app.audio.ensure_open(22_050, || Ok(output));
+    app.monitor.set_open(true);
+    app.monitor.push_mixed(&[0.25, -0.25]);
+    assert!(app.toggle_pause());
+    assert!(app.load.is_paused());
+    let discarded_before_load = sink.discarded.get();
+
+    app.load_state(&Context::default(), &target);
+
+    assert_eq!(
+        sink.discarded.get(),
+        discarded_before_load + 1,
+        "queued audio is discarded by the load"
+    );
+    assert!(!app.turbo.any_active(), "Turbo state resets");
+    assert!(!app.held_keys.any_held(), "held keys reset");
+    assert!(
+        !app.load.is_paused(),
+        "a switching load clears Pause like a ROM load"
+    );
+    assert_eq!(app.monitor.mixed().len(), 0, "monitor history clears");
+    assert_eq!(
+        app.recent.paths(),
+        [canonical.as_path()],
+        "the ROM is recorded in Recent ROMs"
+    );
+    assert_eq!(
+        machine_apu_rate(&app.load),
+        22_050,
+        "built at the configured rate"
+    );
+    let LoadState::Running { machine, .. } = &app.load else {
+        panic!("expected a running machine after a switching load");
+    };
+    assert!(
+        machine.stereo_mix_enabled(),
+        "stereo settings apply to the new machine"
+    );
+    assert_eq!(app.load.status_text(), "Loaded state: alt.state");
+
+    // The same donor timeline at the default palette: the next frame
+    // differs only by the active palette applied on the switch.
+    let mut default_alt = running_state_with(
+        &alt_path,
+        INesFile::new(alt_rom_image()).expect("alt ROM is valid"),
+    );
+    run_frames(&mut default_alt, 12);
+    assert_ne!(
+        first_frame_pixel(&mut app.load),
+        first_frame_pixel(&mut default_alt),
+        "the active palette reaches the switched machine"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_refused_app_switching_load_leaves_pause_turbo_and_recent_untouched() {
+    let dir = temp_save_dir("apprefusedswitch");
+    let (target, canonical) = alt_envelope(&dir);
+    std::fs::remove_file(&canonical).unwrap();
+
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    let rom_path = dir.join("game.nes");
+    std::fs::write(&rom_path, test_rom_image()).unwrap();
+    app.load = running_state_at(&rom_path);
+    run_frames(&mut app.load, 24);
+    let clock = machine_clock(&app.load);
+    app.turbo.toggle(PadPort::A, Button::A);
+    assert!(app.toggle_pause());
+    assert!(app.load.is_paused());
+
+    app.load_state(&Context::default(), &target);
+
+    assert!(app.load.is_paused(), "a failed load leaves Pause untouched");
+    assert!(
+        app.turbo.any_active(),
+        "a failed load leaves Turbo untouched"
+    );
+    assert!(app.recent.is_empty(), "a failed load records no Recent ROM");
+    assert_eq!(machine_clock(&app.load), clock, "the machine is untouched");
+    assert!(
+        app.load.status_text().starts_with("Load state failed: "),
+        "{}",
+        app.load.status_text()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -65,10 +65,10 @@ use rewind::{RewindCommand, RewindInput};
 use rewind_settings::{MAX_DEPTH_SECONDS, MIN_DEPTH_SECONDS, RewindCaptureResult, RewindConfig};
 use routing::{HeldKeys, KeyInput};
 use session::{
-    FramePacer, GuiAudio, LoadInput, LoadState, ResetKind, StereoChoice, apply_active_palette,
-    apply_sample_rate_setting, apply_stereo_setting, end_rewind_session, leave_rewind_for_config,
-    load_ines_file, open_cpal_audio, palette_status, reset_machine_and_monitor, rom_display_name,
-    sync_apu_trace, toggle_pause,
+    FramePacer, GuiAudio, LoadInput, LoadState, ResetKind, StateLoadOutcome, StereoChoice,
+    apply_active_palette, apply_sample_rate_setting, apply_stereo_setting, end_rewind_session,
+    leave_rewind_for_config, load_ines_file, open_cpal_audio, palette_status,
+    reset_machine_and_monitor, rom_display_name, sync_apu_trace, toggle_pause,
 };
 use video_filter::{VideoFilter, VideoFilterConfig};
 use zoom::{Zoom, ZoomConfig};
@@ -951,22 +951,60 @@ impl NesGuiApp {
         }
     }
 
-    /// Load the save state at `target` through the session seam. On
-    /// success the app layer resets exactly what a ROM load resets
-    /// (Turbo resolver, held keys, queued audio, monitor history); the
-    /// session has already cleared halt, Pause and the Rewind Buffer.
-    /// A user Pause cleared this way is finished by the per-frame pass
-    /// (`pause_suspended && !is_paused`), exactly like a ROM load. A
-    /// refused load resets nothing.
-    fn load_state(&mut self, target: &Path) {
-        if self.load.load_state_from(target) {
-            self.turbo = TurboState::default();
-            self.held_keys = HeldKeys::default();
-            self.audio.discard();
-            self.monitor.clear_history();
-            // The load pause is not replayed as a catch-up burst.
-            self.pacer = FramePacer::new(Instant::now());
+    /// Load the save state at `target` through the session seam. The
+    /// session verifies the restore (in place, or on a temporary machine
+    /// built from the envelope's stored ROM path) before anything here
+    /// is touched. On success the app layer resets exactly what a ROM
+    /// load resets (Turbo resolver, held keys, queued audio, monitor
+    /// history); the session has already cleared halt, Pause and the
+    /// Rewind Buffer. A switching load additionally behaves like a ROM
+    /// load: Recent ROMs, the configured-depth Rewind Buffer, the live
+    /// stream at the configured APU Sample Rate, the stereo settings
+    /// and the active palette all apply to the new machine. A user
+    /// Pause cleared by a successful load is finished by the per-frame
+    /// pass (`pause_suspended && !is_paused`), exactly like a ROM load;
+    /// a refused load leaves Pause (and everything else) untouched.
+    fn load_state(&mut self, ctx: &egui::Context, target: &Path) {
+        let sample_rate = self.audio_config.sample_rate();
+        let outcome = self.load.load_state_from(target, sample_rate, || {
+            ctx.load_texture(
+                "nes_frame",
+                ColorImage::filled([FRAME_WIDTH, FRAME_HEIGHT], Color32::BLACK),
+                TextureOptions::NEAREST,
+            )
+        });
+        match outcome {
+            StateLoadOutcome::LoadedSwitched(rom_path) => {
+                // A fresh machine starts clean, like a ROM load: a
+                // rate-change failure from the previous game no longer
+                // explains the status line, and the new buffer starts at
+                // the configured depth.
+                self.audio.clear_rate_error();
+                self.load
+                    .set_rewind_depth(self.rewind_config.depth_seconds());
+                // The stereo settings decide both the device config and
+                // the width the stream starts with; the machine gets the
+                // core stereo switch after construction. A stream already
+                // open at this rate is kept, as on a ROM load.
+                let mode = self.audio_config.playback_mode();
+                self.audio
+                    .set_stereo_width(self.audio_config.effective_width());
+                self.audio
+                    .ensure_open(sample_rate, || open_cpal_audio(mode, sample_rate));
+                self.load
+                    .set_stereo_mix(self.audio_config.stereo_mix_enabled());
+                apply_active_palette(&mut self.load, &self.palette);
+                self.recent.record(&rom_path);
+            }
+            StateLoadOutcome::LoadedInPlace => {}
+            StateLoadOutcome::Inert | StateLoadOutcome::Refused => return,
         }
+        self.turbo = TurboState::default();
+        self.held_keys = HeldKeys::default();
+        self.audio.discard();
+        self.monitor.clear_history();
+        // The load pause is not replayed as a catch-up burst.
+        self.pacer = FramePacer::new(Instant::now());
     }
 
     /// Save the running machine's state to `target` through the session
@@ -1526,7 +1564,7 @@ impl NesGuiApp {
                     dialog = dialog.set_directory(dir);
                 }
                 if let Some(path) = dialog.pick_file() {
-                    self.load_state(&path);
+                    self.load_state(ui.ctx(), &path);
                 }
                 ui.close();
             }
