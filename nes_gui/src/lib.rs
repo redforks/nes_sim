@@ -1305,14 +1305,23 @@ impl NesGuiApp {
     fn handle_hotkeys(&mut self, ui: &Ui) {
         let suppressed = self.config.is_open() || self.config.capture.is_some();
         let running = matches!(&self.load, LoadState::Running { .. });
+        let can_toggle_pause = self.load.can_toggle_pause();
         let input = &self.input;
         let command = ui.input(|state| {
-            dispatch(&self.hotkeys, &state.events, suppressed, running, |key| {
-                input.keyboard_owner(key).is_some()
-            })
+            dispatch(
+                &self.hotkeys,
+                &state.events,
+                suppressed,
+                running,
+                can_toggle_pause,
+                |key| input.keyboard_owner(key).is_some(),
+            )
         });
         match command {
             Some(HotkeyCommand::Mute) => self.toggle_mute(),
+            Some(HotkeyCommand::PauseResume) => {
+                self.toggle_pause();
+            }
             Some(HotkeyCommand::HardReset) => {
                 reset_machine_and_monitor(&mut self.load, &mut self.monitor, ResetKind::Hard)
             }
@@ -1473,7 +1482,8 @@ impl NesGuiApp {
             } else {
                 t!("menu.control.pause").to_string()
             };
-            if command_button(ui, &pause_label, None, self.load.can_toggle_pause()).clicked() {
+            let hint = self.shortcut_hint(HotkeyCommand::PauseResume, is_mac);
+            if command_button(ui, &pause_label, hint, self.load.can_toggle_pause()).clicked() {
                 self.toggle_pause();
                 ui.close();
             }
