@@ -4,6 +4,15 @@ The eframe GUI front end: menus, settings, input mapping, audio output and the
 wgpu frame renderer. Source lives in `nes_gui/src/`; the frame shader is
 `nes_gui/src/frame.wgsl`.
 
+## Input and Turbo Mode
+
+Each Pad Port has its own Turbo Mode: Latch (the default) toggles autofire
+on a Turbo press, Hold runs autofire only while a Turbo binding is held.
+Keyboard and gamepad sources feed one resolver per port in
+`nes_gui/src/input.rs` (`TurboState`); device-side hold tracking lives in
+`nes_gui/src/routing.rs` (keyboard) and `nes_gui/src/gamepad.rs` (gamepad).
+See `docs/adr/0055-hold-turbo-mode.md` for the contract.
+
 ## Licensing and shader provenance
 
 `nes_gui` is GPL-3.0-or-later (`nes_gui/Cargo.toml`); the full license text is
