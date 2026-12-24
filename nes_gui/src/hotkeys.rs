@@ -20,6 +20,7 @@ use crate::config::{self, Store};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum HotkeyCommand {
     Mute,
+    PauseResume,
     HardReset,
     SoftReset,
     OpenInput,
@@ -32,8 +33,9 @@ impl HotkeyCommand {
     /// Every command in Hotkeys window row order (the order the spec lists
     /// them), not the top-level menu-bar layout. Order is load-bearing:
     /// sanitizing keeps the first command's duplicate shortcut.
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Mute,
+        Self::PauseResume,
         Self::HardReset,
         Self::SoftReset,
         Self::OpenInput,
@@ -59,6 +61,7 @@ impl HotkeyCommand {
     fn texts(self) -> (&'static str, &'static str) {
         match self {
             Self::Mute => ("hotkeys.command.mute", "Mute"),
+            Self::PauseResume => ("hotkeys.command.pause_resume", "PauseResume"),
             Self::HardReset => ("hotkeys.command.hard_reset", "HardReset"),
             Self::SoftReset => ("hotkeys.command.soft_reset", "SoftReset"),
             Self::OpenInput => ("hotkeys.command.open_input", "OpenInput"),
@@ -226,13 +229,15 @@ fn is_modifier_key(key: Key) -> bool {
 /// A suppressed pass (either config window is open, or a capture is armed)
 /// does nothing. OS key repeats never fire, so one press is one action. The
 /// first non-repeat press bound to a command decides. A reset with no running
-/// machine is unavailable, exactly like its disabled menu item; every other
-/// command works with or without a ROM.
+/// machine is unavailable, exactly like its disabled menu item; PauseResume
+/// is unavailable exactly like its menu item (`can_toggle_pause`); every
+/// other command works with or without a ROM.
 pub(crate) fn dispatch(
     config: &HotkeysConfig,
     events: &[eframe::egui::Event],
     suppressed: bool,
     running: bool,
+    can_toggle_pause: bool,
     controller_owns: impl Fn(Key) -> bool,
 ) -> Option<HotkeyCommand> {
     if suppressed {
@@ -257,6 +262,7 @@ pub(crate) fn dispatch(
         }
         match config.command(pressed)? {
             HotkeyCommand::HardReset | HotkeyCommand::SoftReset if !running => None,
+            HotkeyCommand::PauseResume if !can_toggle_pause => None,
             command => Some(command),
         }
     })
@@ -277,6 +283,8 @@ impl Default for HotkeysConfig {
     fn default() -> Self {
         let mut bindings = [None; HotkeyCommand::COUNT];
         bindings[HotkeyCommand::Mute.index()] = Some(Hotkey::new(Key::M, HotkeyModifiers::NONE));
+        bindings[HotkeyCommand::PauseResume.index()] =
+            Some(Hotkey::new(Key::F5, HotkeyModifiers::NONE));
         bindings[HotkeyCommand::HardReset.index()] =
             Some(Hotkey::new(Key::H, HotkeyModifiers::CTRL));
         bindings[HotkeyCommand::SoftReset.index()] =
@@ -1116,6 +1124,11 @@ gain = 0.5
             Some(Hotkey::new(Key::M, HotkeyModifiers::NONE))
         );
         assert_eq!(
+            config.binding(HotkeyCommand::PauseResume),
+            Some(Hotkey::new(Key::F5, HotkeyModifiers::NONE)),
+            "F5 with no modifiers is the documented Pause/Resume default"
+        );
+        assert_eq!(
             config.binding(HotkeyCommand::HardReset),
             Some(Hotkey::new(Key::H, HotkeyModifiers::CTRL))
         );
@@ -1173,6 +1186,118 @@ gain = 0.5
     }
 
     #[test]
+    fn pause_resume_binding_round_trips_through_the_store() {
+        let store = temp_store("pause_resume_roundtrip");
+        let mut config = HotkeysConfig::load_from(Some(store.clone()));
+        config.set(
+            HotkeyCommand::PauseResume,
+            Some(Hotkey::new(
+                Key::F9,
+                HotkeyModifiers {
+                    alt: true,
+                    ..HotkeyModifiers::NONE
+                },
+            )),
+        );
+
+        let reloaded = HotkeysConfig::load_from(Some(store.clone()));
+
+        assert_eq!(
+            reloaded.binding(HotkeyCommand::PauseResume),
+            Some(Hotkey::new(
+                Key::F9,
+                HotkeyModifiers {
+                    alt: true,
+                    ..HotkeyModifiers::NONE
+                }
+            ))
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn pause_resume_defaults_on_a_fresh_or_legacy_file_without_a_hotkeys_section() {
+        // No file at all.
+        let fresh = HotkeysConfig::load_from(Some(temp_store("pause_resume_fresh")));
+        assert_eq!(
+            fresh.binding(HotkeyCommand::PauseResume),
+            Some(Hotkey::new(Key::F5, HotkeyModifiers::NONE))
+        );
+
+        // A legacy file that predates the hotkeys section: defaults apply.
+        let store = write_store("pause_resume_legacy", "[font]\nsize = 12.0\n");
+        let legacy = HotkeysConfig::load_from(Some(store.clone()));
+        assert_eq!(
+            legacy.binding(HotkeyCommand::PauseResume),
+            Some(Hotkey::new(Key::F5, HotkeyModifiers::NONE))
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn pause_resume_explicit_unbind_persists_once_a_hotkeys_section_exists() {
+        let store = temp_store("pause_resume_unbind");
+        let mut config = HotkeysConfig::load_from(Some(store.clone()));
+        config.clear(HotkeyCommand::PauseResume);
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        let document: toml_edit::DocumentMut = body.parse().unwrap();
+        assert!(
+            document["hotkeys"].get("PauseResume").is_none(),
+            "an unbound command leaves no row: {body}"
+        );
+
+        let reloaded = HotkeysConfig::load_from(Some(store.clone()));
+        assert_eq!(
+            reloaded.binding(HotkeyCommand::PauseResume),
+            None,
+            "the section exists, so a missing row means explicitly unbound"
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_hotkeys_section_without_a_pause_resume_row_loads_it_unbound() {
+        let store = write_store("pause_resume_missing_row", "[hotkeys.Mute]\nkey = \"M\"\n");
+
+        let config = HotkeysConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.binding(HotkeyCommand::PauseResume), None);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn sanitize_keeps_pause_resume_in_control_group_order() {
+        // Mute precedes PauseResume: a shared F5 stays with Mute and the
+        // later PauseResume row is cleared.
+        let store = write_store(
+            "pause_resume_sanitize_earlier",
+            "[hotkeys.Mute]\nkey = \"F5\"\n\n[hotkeys.PauseResume]\nkey = \"F5\"\n",
+        );
+        let config = HotkeysConfig::load_from(Some(store.clone()));
+        assert_eq!(
+            config.binding(HotkeyCommand::Mute),
+            Some(Hotkey::new(Key::F5, HotkeyModifiers::NONE))
+        );
+        assert_eq!(config.binding(HotkeyCommand::PauseResume), None);
+        cleanup(&store);
+
+        // PauseResume precedes HardReset: a shared F5 stays with
+        // PauseResume and the later HardReset row is cleared.
+        let store = write_store(
+            "pause_resume_sanitize_later",
+            "[hotkeys.PauseResume]\nkey = \"F5\"\n\n[hotkeys.HardReset]\nkey = \"F5\"\n",
+        );
+        let config = HotkeysConfig::load_from(Some(store.clone()));
+        assert_eq!(
+            config.binding(HotkeyCommand::PauseResume),
+            Some(Hotkey::new(Key::F5, HotkeyModifiers::NONE))
+        );
+        assert_eq!(config.binding(HotkeyCommand::HardReset), None);
+        cleanup(&store);
+    }
+
+    #[test]
     fn sanitize_strips_escape_from_fullscreen() {
         let store = write_store(
             "fullscreen_escape",
@@ -1195,6 +1320,7 @@ gain = 0.5
             names,
             [
                 "Mute",
+                "PauseResume",
                 "HardReset",
                 "SoftReset",
                 "OpenInput",
@@ -1224,15 +1350,15 @@ gain = 0.5
         let ctrl_q = key_event(Key::Q, HotkeyModifiers::CTRL, false);
 
         assert_eq!(
-            dispatch(&config, &[ctrl_i], false, false, |_| false),
+            dispatch(&config, &[ctrl_i], false, false, false, |_| false),
             Some(HotkeyCommand::OpenInput)
         );
         assert_eq!(
-            dispatch(&config, &[ctrl_k], false, false, |_| false),
+            dispatch(&config, &[ctrl_k], false, false, false, |_| false),
             Some(HotkeyCommand::OpenHotkeys)
         );
         assert_eq!(
-            dispatch(&config, &[ctrl_q], false, false, |_| false),
+            dispatch(&config, &[ctrl_q], false, false, false, |_| false),
             Some(HotkeyCommand::Exit)
         );
     }
@@ -1243,7 +1369,14 @@ gain = 0.5
         let press = key_event(Key::M, HotkeyModifiers::NONE, false);
 
         assert_eq!(
-            dispatch(&config, &[press], false, false, |_| false),
+            dispatch(
+                &config,
+                std::slice::from_ref(&press),
+                false,
+                false,
+                false,
+                |_| false
+            ),
             Some(HotkeyCommand::Mute)
         );
     }
@@ -1253,7 +1386,10 @@ gain = 0.5
         let config = HotkeysConfig::default();
         let repeat = key_event(Key::M, HotkeyModifiers::NONE, true);
 
-        assert_eq!(dispatch(&config, &[repeat], false, false, |_| false), None);
+        assert_eq!(
+            dispatch(&config, &[repeat], false, false, false, |_| false),
+            None
+        );
     }
 
     #[test]
@@ -1261,7 +1397,17 @@ gain = 0.5
         let config = HotkeysConfig::default();
         let press = key_event(Key::M, HotkeyModifiers::NONE, false);
 
-        assert_eq!(dispatch(&config, &[press], true, false, |_| false), None);
+        assert_eq!(
+            dispatch(
+                &config,
+                std::slice::from_ref(&press),
+                true,
+                false,
+                false,
+                |_| false
+            ),
+            None
+        );
     }
 
     #[test]
@@ -1277,7 +1423,7 @@ gain = 0.5
         );
 
         assert_eq!(
-            dispatch(&config, &[ctrl_shift_h], false, true, |_| false),
+            dispatch(&config, &[ctrl_shift_h], false, true, false, |_| false),
             None,
             "Ctrl+Shift+H must not fire the Ctrl+H hard reset"
         );
@@ -1290,7 +1436,7 @@ gain = 0.5
         let press = key_event(Key::M, HotkeyModifiers::NONE, false);
 
         assert_eq!(
-            dispatch(&config, &[repeat, press], false, false, |_| false),
+            dispatch(&config, &[repeat, press], false, false, false, |_| false),
             Some(HotkeyCommand::Mute),
             "only the non-repeat press counts"
         );
@@ -1303,12 +1449,12 @@ gain = 0.5
         let ctrl_q = key_event(Key::Q, HotkeyModifiers::CTRL, false);
 
         assert_eq!(
-            dispatch(&config, &[ctrl_m], false, false, |_| false),
+            dispatch(&config, &[ctrl_m], false, false, false, |_| false),
             None,
             "Ctrl+M matches no default hotkey"
         );
         assert_eq!(
-            dispatch(&config, &[ctrl_q], false, false, |_| false),
+            dispatch(&config, &[ctrl_q], false, false, false, |_| false),
             Some(HotkeyCommand::Exit)
         );
     }
@@ -1326,7 +1472,7 @@ gain = 0.5
         );
 
         assert_eq!(
-            dispatch(&config, &[shift_m], false, false, |_| false),
+            dispatch(&config, &[shift_m], false, false, false, |_| false),
             None,
             "Shift+M must not fire the unmodified Mute"
         );
@@ -1338,7 +1484,14 @@ gain = 0.5
         let press = key_event(Key::M, HotkeyModifiers::NONE, false);
 
         assert_eq!(
-            dispatch(&config, &[press], false, false, |_| false),
+            dispatch(
+                &config,
+                std::slice::from_ref(&press),
+                false,
+                false,
+                false,
+                |_| false
+            ),
             Some(HotkeyCommand::Mute)
         );
     }
@@ -1359,12 +1512,12 @@ gain = 0.5
         let owns_s = |key: Key| key == Key::S;
 
         assert_eq!(
-            dispatch(&config, &[plain_s], false, false, owns_s),
+            dispatch(&config, &[plain_s], false, false, false, owns_s),
             None,
             "the controller wins an unmodified key"
         );
         assert_eq!(
-            dispatch(&config, &[ctrl_s], false, false, owns_s),
+            dispatch(&config, &[ctrl_s], false, false, false, owns_s),
             Some(HotkeyCommand::Exit),
             "a modified key bypasses the controller"
         );
@@ -1376,15 +1529,166 @@ gain = 0.5
         let ctrl_h = key_event(Key::H, HotkeyModifiers::CTRL, false);
 
         assert_eq!(
-            dispatch(&config, std::slice::from_ref(&ctrl_h), false, false, |_| {
-                false
-            }),
+            dispatch(
+                &config,
+                std::slice::from_ref(&ctrl_h),
+                false,
+                false,
+                false,
+                |_| { false }
+            ),
             None,
             "no running machine, no reset"
         );
         assert_eq!(
-            dispatch(&config, &[ctrl_h], false, true, |_| false),
+            dispatch(&config, &[ctrl_h], false, true, false, |_| false),
             Some(HotkeyCommand::HardReset)
+        );
+    }
+
+    #[test]
+    fn capture_rebinds_and_clears_pause_resume_like_other_commands() {
+        let mut config = HotkeysConfig::default();
+
+        assert_eq!(
+            config.capture(
+                HotkeyCommand::PauseResume,
+                Hotkey::new(Key::M, HotkeyModifiers::NONE)
+            ),
+            HotkeyCaptureResult::Conflict(HotkeyCommand::Mute),
+            "capturing a combination another command owns is refused"
+        );
+        assert_eq!(
+            config.capture(
+                HotkeyCommand::PauseResume,
+                Hotkey::new(Key::Escape, HotkeyModifiers::NONE)
+            ),
+            HotkeyCaptureResult::Cancelled
+        );
+        assert_eq!(
+            config.binding(HotkeyCommand::PauseResume),
+            Some(Hotkey::new(Key::F5, HotkeyModifiers::NONE)),
+            "refused captures change nothing"
+        );
+
+        assert_eq!(
+            config.capture(
+                HotkeyCommand::PauseResume,
+                Hotkey::new(Key::F9, HotkeyModifiers::NONE)
+            ),
+            HotkeyCaptureResult::Assigned,
+            "rebinding Pause/Resume in Config > Hotkeys works as for others"
+        );
+        assert_eq!(
+            config.binding(HotkeyCommand::PauseResume),
+            Some(Hotkey::new(Key::F9, HotkeyModifiers::NONE))
+        );
+
+        config.clear(HotkeyCommand::PauseResume);
+        assert_eq!(config.binding(HotkeyCommand::PauseResume), None);
+    }
+
+    #[test]
+    fn pause_resume_hotkey_uses_the_menu_gating_and_suppression() {
+        let config = HotkeysConfig::default();
+        let press = key_event(Key::F5, HotkeyModifiers::NONE, false);
+        let repeat = key_event(Key::F5, HotkeyModifiers::NONE, true);
+
+        assert_eq!(
+            dispatch(
+                &config,
+                std::slice::from_ref(&press),
+                false,
+                true,
+                true,
+                |_| false
+            ),
+            Some(HotkeyCommand::PauseResume),
+            "fires while running (and again to resume while paused, where the caller also reports can_toggle_pause)"
+        );
+        assert_eq!(
+            dispatch(
+                &config,
+                std::slice::from_ref(&press),
+                false,
+                true,
+                false,
+                |_| false
+            ),
+            None,
+            "refused when the menu item is refused: nothing loaded, halted, or rewinding"
+        );
+        assert_eq!(
+            dispatch(
+                &config,
+                std::slice::from_ref(&press),
+                false,
+                false,
+                false,
+                |_| false
+            ),
+            None,
+            "no ROM loaded"
+        );
+        assert_eq!(
+            dispatch(
+                &config,
+                std::slice::from_ref(&press),
+                true,
+                true,
+                true,
+                |_| false
+            ),
+            None,
+            "suppressed while a config window is open or a capture is armed"
+        );
+        assert_eq!(
+            dispatch(&config, &[repeat], false, true, true, |_| false),
+            None,
+            "key repeats never fire"
+        );
+    }
+
+    #[test]
+    fn controller_binding_wins_unmodified_f5_over_pause_resume() {
+        let mut config = HotkeysConfig::default();
+        let press = key_event(Key::F5, HotkeyModifiers::NONE, false);
+        let owns_f5 = |key: Key| key == Key::F5;
+
+        assert_eq!(
+            dispatch(
+                &config,
+                std::slice::from_ref(&press),
+                false,
+                true,
+                true,
+                owns_f5
+            ),
+            None,
+            "an unmodified F5 bound to a controller button routes to the controller, not the hotkey"
+        );
+        assert_eq!(
+            dispatch(
+                &config,
+                std::slice::from_ref(&press),
+                false,
+                true,
+                true,
+                |_| false
+            ),
+            Some(HotkeyCommand::PauseResume)
+        );
+
+        // A modified binding is reserved for hotkeys and bypasses the
+        // controller even on a key the controller owns.
+        config.set(
+            HotkeyCommand::PauseResume,
+            Some(Hotkey::new(Key::F5, HotkeyModifiers::CTRL)),
+        );
+        let ctrl_press = key_event(Key::F5, HotkeyModifiers::CTRL, false);
+        assert_eq!(
+            dispatch(&config, &[ctrl_press], false, true, true, owns_f5),
+            Some(HotkeyCommand::PauseResume)
         );
     }
 
@@ -1393,6 +1697,10 @@ gain = 0.5
         let config = HotkeysConfig::default();
 
         assert_eq!(config.unmodified_owner(Key::M), Some(HotkeyCommand::Mute));
+        assert_eq!(
+            config.unmodified_owner(Key::F5),
+            Some(HotkeyCommand::PauseResume)
+        );
         assert_eq!(config.unmodified_owner(Key::Q), None, "Ctrl+Q is modified");
         assert_eq!(config.unmodified_owner(Key::S), None);
     }
