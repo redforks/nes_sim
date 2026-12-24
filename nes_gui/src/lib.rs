@@ -69,8 +69,9 @@ use routing::{HeldKeys, KeyInput};
 use session::{
     FramePacer, GuiAudio, LoadInput, LoadState, ResetKind, SilencePacing, StateLoadOutcome,
     StereoChoice, apply_active_palette, apply_sample_rate_setting, apply_stereo_setting,
-    end_rewind_session, leave_rewind_for_config, load_ines_file, open_cpal_audio, palette_status,
-    reset_machine_and_monitor, rom_display_name, sync_apu_trace, toggle_pause,
+    end_rewind_session, frozen_pass_repaints, leave_rewind_for_config, load_ines_file,
+    open_cpal_audio, palette_status, reset_machine_and_monitor, rom_display_name, sync_apu_trace,
+    toggle_pause,
 };
 use video_filter::{VideoFilter, VideoFilterConfig};
 use zoom::{Zoom, ZoomConfig};
@@ -3170,7 +3171,7 @@ impl App for NesGuiApp {
                 // while Rewind keeps polling for its modal commands.
                 self.apply_turbo_edges_while_frozen(turbo_edges);
                 self.apply_speed_edges_while_frozen(speed_edges);
-                if was_rewinding {
+                if frozen_pass_repaints(was_rewinding, &self.load) {
                     ui.ctx().request_repaint();
                 }
             } else {
