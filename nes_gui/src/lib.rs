@@ -68,7 +68,7 @@ use session::{
     FramePacer, GuiAudio, LoadInput, LoadState, ResetKind, StereoChoice, apply_active_palette,
     apply_sample_rate_setting, apply_stereo_setting, end_rewind_session, leave_rewind_for_config,
     load_ines_file, open_cpal_audio, palette_status, reset_machine_and_monitor, rom_display_name,
-    sync_apu_trace,
+    sync_apu_trace, toggle_pause,
 };
 use video_filter::{VideoFilter, VideoFilterConfig};
 use zoom::{Zoom, ZoomConfig};
@@ -785,8 +785,8 @@ impl NesGuiApp {
     }
 
     /// Hold the OS idle assertion exactly while gameplay runs: a machine is
-    /// stepping frames, no config window or Rewind Mode pauses it, and the
-    /// window is not minimized. Both `ui` and `logic` call this: eframe runs
+    /// stepping frames, no config window, Rewind Mode or user Pause stops
+    /// it, and the window is not minimized. Both `ui` and `logic` call this: eframe runs
     /// no `ui` pass while minimized, so `logic` is the only place a minimize
     /// can release the assertion, and `ui` is the only place a halt (which
     /// requests no further pass) can.
@@ -800,6 +800,7 @@ impl NesGuiApp {
             self.config.is_open(),
             self.load.rewind_active(),
             minimized,
+            self.load.is_paused(),
         ));
     }
 
@@ -1378,6 +1379,15 @@ impl NesGuiApp {
         });
 
         ui.menu_button(t!("menu.control"), |ui| {
+            let pause_label = if self.load.is_paused() {
+                t!("menu.control.resume").to_string()
+            } else {
+                t!("menu.control.pause").to_string()
+            };
+            if command_button(ui, &pause_label, None, self.load.can_toggle_pause()).clicked() {
+                toggle_pause(&mut self.load, &mut self.audio, &mut self.pacer);
+                ui.close();
+            }
             let muted = self.audio.is_muted();
             let hint = self.shortcut_hint(HotkeyCommand::Mute, is_mac);
             // `Button::selected` only tints the row; a check mark is
