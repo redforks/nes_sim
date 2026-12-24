@@ -3926,6 +3926,8 @@ fn the_frame_shader_validates() {
         "fs_super_eagle_srgb",
         "fs_hq2x",
         "fs_hq2x_srgb",
+        "fs_hq3x",
+        "fs_hq3x_srgb",
         "fs_xbr",
         "fs_xbr_srgb",
         "fs_2xsai",
@@ -4401,6 +4403,49 @@ fn scale4x_smoothing_at_a_corner_matches_epx_applied_twice() {
         for (col, want) in expected_row.iter().enumerate() {
             let got = pixel(&rendered, 1024, 40 + col as u32, 40 + row as u32);
             assert_eq!(&got, want, "scale4x corner block at ({col}, {row})");
+        }
+    }
+}
+
+/// Opt-in GPU check of the HQ3x pattern rules at native 3x: a two-colour
+/// corner (white above/left of (10,10), dark at and below/right of it)
+/// puts the dark centre pixel in pattern 239 (NW/N/NE/W differ, E/SW/S/SE
+/// do not). The reference case 239 is, in row-major output order:
+/// `if Diff(w4,w2) { PIXEL00_C } else { PIXEL00_2 }`, `PIXEL01_C`,
+/// `PIXEL02_1R`, `PIXEL10_C`, `PIXEL11`, `PIXEL12_1`,
+/// `if Diff(w8,w4) { PIXEL20_C } else { PIXEL20_2 }`, `PIXEL21_C`,
+/// `PIXEL22_1R`. Here both whites make the first test false, so
+/// PIXEL00_2 = (2E+W+W)/4, and dark-vs-white makes the second true, so
+/// PIXEL20_C; every other output resolves to the dark centre. Expected
+/// pixels are that hand-derived 3x3, not a re-render. Both colours are
+/// multiples of 16 per channel so every blend above is exact.
+#[test]
+#[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
+fn hq3x_smoothing_at_a_corner_matches_the_reference_rules() {
+    let (device, queue, gpu) = test_gpu();
+    const WHITE: [u8; 4] = [240, 240, 240, 255];
+    const DARK: [u8; 4] = [16, 16, 208, 255];
+    const BLEND: [u8; 4] = [128, 128, 224, 255];
+    let mut frame = Vec::with_capacity(FRAME_WIDTH * FRAME_HEIGHT * 4);
+    for y in 0..FRAME_HEIGHT {
+        for x in 0..FRAME_WIDTH {
+            let color = if x >= 10 && y >= 10 { DARK } else { WHITE };
+            frame.extend_from_slice(&color);
+        }
+    }
+    gpu.upload(&queue, &frame);
+
+    let rendered = render_filter(&device, &queue, &gpu, VideoFilter::Hq3x, 768, 720);
+    // Centre cell (10, 10) is the dark pixel enclosed by white above and
+    // left: its 3x3 block at device (30..33, 30..33) is
+    //   BLEND D D
+    //   D     D D
+    //   D     D D
+    let expected = [[BLEND, DARK, DARK], [DARK, DARK, DARK], [DARK, DARK, DARK]];
+    for (row, expected_row) in expected.iter().enumerate() {
+        for (col, want) in expected_row.iter().enumerate() {
+            let got = pixel(&rendered, 768, 30 + col as u32, 30 + row as u32);
+            assert_eq!(&got, want, "hq3x corner block at ({col}, {row})");
         }
     }
 }

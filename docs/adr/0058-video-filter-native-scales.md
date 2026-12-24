@@ -64,7 +64,8 @@ environment basis as ADR 0053: AMD Ryzen 7 9700X integrated Radeon, RADV,
 Mesa 26.3.2, Vulkan; debug test profile, milliseconds per pass): `scale3x`
 4.863 ms (2026-12-24, single-filter run). `scale4x` 12.456 ms
 (2026-12-24, fresh timing-test run; three consecutive runs that day ranged
-12.456-12.840 ms). `super-2xsai` 13.351 ms
+12.456-12.840 ms). `hq3x` 8.422 ms (2026-12-24, timing-test run).
+`super-2xsai` 13.351 ms
 (2026-12-24, fresh timing-test run; three consecutive runs that day ranged
 13.351-14.141 ms). For scale only, the same run
 measured `scale2x` 2.997 ms and `xbr` 16.338 ms, consistent with ADR 0053's
