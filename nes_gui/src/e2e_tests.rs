@@ -511,14 +511,16 @@ fn video_filter_submenu_choices_change_the_filter() {
         ("Scale4x", VideoFilter::Scale4x),
         ("HQ2x", VideoFilter::Hq2x),
         ("HQ3x", VideoFilter::Hq3x),
-        ("xBR", VideoFilter::Xbr),
+        ("xBR-lv3", VideoFilter::Xbr),
+        ("Super xBR", VideoFilter::SuperXbr),
         ("2xSaI", VideoFilter::TwoXSai),
         ("Super 2xSaI", VideoFilter::SuperTwoXSai),
         ("Super Eagle", VideoFilter::SuperEagle),
     ] {
         open_config_submenu(&mut h, "Video Filter");
-        // "2xSaI" is a substring of "Super 2xSaI"; click it exactly.
-        if label == "2xSaI" {
+        // "2xSaI" is a substring of "Super 2xSaI" and every xBR label
+        // shares the "xBR" substring; click those exactly.
+        if label == "2xSaI" || label.contains("xBR") {
             click_by_label(&h, label);
         } else {
             click_by_label_contains(&h, label);
