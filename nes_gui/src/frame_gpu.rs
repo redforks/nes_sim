@@ -22,7 +22,7 @@ pub(crate) fn is_srgb(format: wgpu::TextureFormat) -> bool {
 /// `frame.wgsl`. Multi-pass chain filters live in [`CHAINS`] instead:
 /// their final stage is created there and [`FrameGpu::pipeline_for`]
 /// resolves to it, so paint and the test harness treat every filter alike.
-const PIPELINES: [(VideoFilter, &str, &str); 14] = [
+const PIPELINES: [(VideoFilter, &str, &str); 15] = [
     (
         VideoFilter::Off,
         "nes frame passthrough pipeline",
@@ -70,6 +70,7 @@ const PIPELINES: [(VideoFilter, &str, &str); 14] = [
     ),
     (VideoFilter::Hq2x, "nes frame HQ2x pipeline", "fs_hq2x"),
     (VideoFilter::Hq3x, "nes frame HQ3x pipeline", "fs_hq3x"),
+    (VideoFilter::Hq4x, "nes frame HQ4x pipeline", "fs_hq4x"),
     (VideoFilter::Xbr, "nes frame xBR pipeline", "fs_xbr"),
     (VideoFilter::TwoXSai, "nes frame 2xSaI pipeline", "fs_2xsai"),
     (

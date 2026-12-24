@@ -511,6 +511,7 @@ fn video_filter_submenu_choices_change_the_filter() {
         ("Scale4x", VideoFilter::Scale4x),
         ("HQ2x", VideoFilter::Hq2x),
         ("HQ3x", VideoFilter::Hq3x),
+        ("HQ4x", VideoFilter::Hq4x),
         ("xBR-lv3", VideoFilter::Xbr),
         ("Super xBR", VideoFilter::SuperXbr),
         ("2xSaI", VideoFilter::TwoXSai),
