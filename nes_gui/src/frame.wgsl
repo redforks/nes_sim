@@ -1,7 +1,7 @@
 // Frame presentation into the callback's viewport: a passthrough blit, plus
 // the Video Filter catalog (scanlines, CRT-lite, CRT-arcade, LCD grid and the
-// pixel-art upscalers: Scale2x, Scale3x, HQ2x, xBR, 2xSaI, Super 2xSaI
-// and Super Eagle).
+// pixel-art upscalers: Scale2x, Scale3x, HQ2x, xBR, Super xBR, 2xSaI,
+// Super 2xSaI and Super Eagle).
 //
 // The frame texture holds gamma-encoded bytes (egui textures and the NES RGBA
 // frame are both `Rgba8Unorm`), so the non-sRGB path copies them verbatim and
@@ -32,6 +32,12 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
 
 @group(0) @binding(0) var frame_texture: texture_2d<f32>;
 @group(0) @binding(1) var frame_sampler: sampler;
+// Second input for multi-pass chain passes and the chain final stage:
+// binding 0 is the pass's primary input (the previous intermediate, or the
+// frame for pass 0), binding 2 is its secondary input (the original frame
+// for Super xBR pass1 and the final stage). Single-pass entries do not use
+// it and keep the two-binding layout (see `frame_gpu.rs`).
+@group(0) @binding(2) var secondary_texture: texture_2d<f32>;
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
@@ -1440,4 +1446,235 @@ fn fs_xbr_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     let nearest = textureSample(frame_texture, frame_sampler, in.uv);
     let grid = virtual_grid(in.uv);
     return vec4<f32>(srgb_to_linear(mix(nearest.rgb, xbr(grid), grid.fade)), nearest.a);
+}
+
+// ---- Super xBR (multi-pass render-target chain, native 2x) ----
+//
+// Adapted from libretro/glsl-shaders `xbr/shaders/super-xbr/
+// super-xbr-pass0.glsl`, `super-xbr-pass1.glsl` and `super-xbr-pass2.glsl`
+// (Hyllian, 2015) at commit
+// 69d34290a8bb300764b7fcf4171c820874c6e09a
+// (https://github.com/libretro/glsl-shaders), MIT-style license (full MIT
+// text in each reference file; GPL-3-compatible, see ADR 0053/0058).
+//
+// Preset resolution (pass0/pass0b question): the reference presets are
+// `super-xbr-3p-smoother.glslp` (pass0 -> pass1 -> pass2 -> jinc) and
+// `super-xbr-6p.glslp` (the same three passes twice, the second round
+// starting with pass0b). `super-xbr-pass0b.glsl` is algorithmically
+// identical to pass0 (a diff shows only the `#pragma parameter` block
+// removed); it exists only to start the second round of the 6p preset.
+// This chain is the 3p-smoother preset minus its final jinc pass:
+// pass0 (1x) -> pass1 (2x) -> pass2 (2x size), because the display-
+// resolution final stage below replaces jinc (the jinc variant,
+// `custom-jinc2-sharper.glsl`, is GPL-2.0-or-later and is omitted per
+// ADR 0058 / spec #382). Parameters are the reference defaults, fixed at
+// compile time: XBR_EDGE_STR 0.6, XBR_WEIGHT 1.0, XBR_ANTI_RINGING 1.0,
+// MODE 0.0 (Normal). ANTI_RINGING 1.0 makes the anti-ringing term
+// vanish, so the clamp below is exactly to min/max of (E, F, H, I).
+// The reference vertex shaders scale TEX0 by 1.0001, and so do the tap
+// helpers and the final stage below: inside the passes every tap sits
+// at least 0.25 texel from a boundary (centres in pass0/pass2,
+// quarter-texel positions in pass1), but the display-resolution final
+// stage can land exactly on an intermediate texel boundary (whenever
+// the display:intermediate ratio is a rational like 3:2, one display
+// column in three), where the +0.01% scale keeps the sample on the
+// texel the exact UV addresses instead of the one below it.
+//
+// Neighbourhood layout (the reference comment diagram):
+//   P0 B  C  P1
+//   D  E  F  F4
+//   G  H  I  I4
+//   P2 H5 I5 P3
+
+fn sxbr_df(a: f32, b: f32) -> f32 {
+    return abs(a - b);
+}
+
+fn sxbr_d_wd(
+    wp1: f32, wp2: f32, wp3: f32, wp4: f32, wp5: f32, wp6: f32,
+    b0: f32, b1: f32, c0: f32, c1: f32, c2: f32, d0: f32, d1: f32, d2: f32, d3: f32,
+    e1: f32, e2: f32, e3: f32, f2: f32, f3: f32,
+) -> f32 {
+    return wp1 * (sxbr_df(c1, c2) + sxbr_df(c1, c0) + sxbr_df(e2, e1) + sxbr_df(e2, e3))
+        + wp2 * (sxbr_df(d2, d3) + sxbr_df(d0, d1))
+        + wp3 * (sxbr_df(d1, d3) + sxbr_df(d0, d2))
+        + wp4 * sxbr_df(d1, d2)
+        + wp5 * (sxbr_df(c0, c2) + sxbr_df(e1, e3))
+        + wp6 * (sxbr_df(b0, b1) + sxbr_df(f2, f3));
+}
+
+fn sxbr_hv_wd(
+    wp1: f32, wp2: f32, wp3: f32, wp4: f32, wp5: f32, wp6: f32,
+    i1: f32, i2: f32, i3: f32, i4: f32, e1: f32, e2: f32, e3: f32, e4: f32,
+) -> f32 {
+    return wp4 * (sxbr_df(i1, i2) + sxbr_df(i3, i4))
+        + wp1 * (sxbr_df(i1, e1) + sxbr_df(i2, e2) + sxbr_df(i3, e3) + sxbr_df(i4, e4))
+        + wp3 * (sxbr_df(i1, e2) + sxbr_df(i3, e4) + sxbr_df(e1, i2) + sxbr_df(e3, i4));
+}
+
+struct SXbrNeigh {
+    p0: vec3<f32>,
+    p1: vec3<f32>,
+    p2: vec3<f32>,
+    p3: vec3<f32>,
+    b: vec3<f32>,
+    c: vec3<f32>,
+    d: vec3<f32>,
+    e: vec3<f32>,
+    f: vec3<f32>,
+    g: vec3<f32>,
+    h: vec3<f32>,
+    i: vec3<f32>,
+    f4: vec3<f32>,
+    i4: vec3<f32>,
+    h5: vec3<f32>,
+    i5: vec3<f32>,
+}
+
+/// The shared Super xBR core (MODE Normal): the three passes differ only
+/// in their pass-specific weights and in how their neighbourhood taps are
+/// sampled, so they share this verbatim port of the reference body.
+fn sxbr_core(
+    n: SXbrNeigh,
+    wp1: f32, wp2: f32, wp3: f32, wp4: f32, wp5: f32, wp6: f32,
+    weight1: f32, weight2: f32,
+) -> vec3<f32> {
+    let y = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let b = dot(n.b, y);
+    let c = dot(n.c, y);
+    let d = dot(n.d, y);
+    let e = dot(n.e, y);
+    let f = dot(n.f, y);
+    let g = dot(n.g, y);
+    let h = dot(n.h, y);
+    let i = dot(n.i, y);
+    let i4 = dot(n.i4, y);
+    let p0 = dot(n.p0, y);
+    let i5 = dot(n.i5, y);
+    let p1 = dot(n.p1, y);
+    let h5 = dot(n.h5, y);
+    let p2 = dot(n.p2, y);
+    let f4 = dot(n.f4, y);
+    let p3 = dot(n.p3, y);
+
+    let d_edge = sxbr_d_wd(wp1, wp2, wp3, wp4, wp5, wp6, d, b, g, e, c, p2, h, f, p1, h5, i, f4, i5, i4)
+        - sxbr_d_wd(wp1, wp2, wp3, wp4, wp5, wp6, c, f4, b, f, i4, p0, e, i, p3, d, h, i5, g, h5);
+    let hv_edge = sxbr_hv_wd(wp1, wp2, wp3, wp4, wp5, wp6, f, i, e, h, c, i5, b, h5)
+        - sxbr_hv_wd(wp1, wp2, wp3, wp4, wp5, wp6, e, f, h, i, d, f4, g, i4);
+
+    let edge_strength = smoothstep(0.0, 0.6 + 0.000001, abs(d_edge));
+
+    let w1 = vec4<f32>(-weight1, weight1 + 0.5, weight1 + 0.5, -weight1);
+    let w2 = vec4<f32>(-weight2, weight2 + 0.25, weight2 + 0.25, -weight2);
+    // `mul(w, M)` in the reference is `M * w`: columns dotted with w.
+    let c3 = w2.x * (n.d + n.g) + w2.y * (n.e + n.h) + w2.z * (n.f + n.i) + w2.w * (n.f4 + n.i4);
+    let c4 = w2.x * (n.c + n.b) + w2.y * (n.f + n.e) + w2.z * (n.i + n.h) + w2.w * (n.i5 + n.h5);
+    let c1 = w1.x * n.p2 + w1.y * n.h + w1.z * n.f + w1.w * n.p1;
+    let c2 = w1.x * n.p0 + w1.y * n.e + w1.z * n.i + w1.w * n.p3;
+
+    var color = mix(mix(c1, c2, step(0.0, d_edge)), mix(c3, c4, step(0.0, hv_edge)), 1.0 - edge_strength);
+    // Anti-ringing at level 1.0: see the section header.
+    let min_sample = min(n.e, min(n.f, min(n.h, n.i)));
+    let max_sample = max(n.e, max(n.f, max(n.h, n.i)));
+    color = clamp(color, min_sample, max_sample);
+    return color;
+}
+
+/// The reference vertex shaders' TEX0 scale (see the section header).
+const SXBR_UV_SCALE: f32 = 1.0001;
+
+/// Neighbourhood tap on the primary input (binding 0).
+fn sxbr_tap_primary(uv: vec2<f32>, o: vec2<f32>) -> vec3<f32> {
+    return textureSample(frame_texture, frame_sampler, uv * SXBR_UV_SCALE + o).rgb;
+}
+
+/// Neighbourhood tap on the secondary input (binding 2).
+fn sxbr_tap_secondary(uv: vec2<f32>, o: vec2<f32>) -> vec3<f32> {
+    return textureSample(secondary_texture, frame_sampler, uv * SXBR_UV_SCALE + o).rgb;
+}
+
+/// Pass 0: 256x240 frame -> 256x240 edge/weight-conditioned colours.
+/// Normal weights: wp (2, 1, -1, 4, -1, 1), weight1 0.129633,
+/// weight2 0.087534. Taps are the reference vertex offsets at 256x240.
+@fragment
+fn fs_super_xbr_pass0(in: VertexOutput) -> @location(0) vec4<f32> {
+    let uv = in.uv;
+    let dx = 1.0 / 256.0;
+    let dy = 1.0 / 240.0;
+    let n = SXbrNeigh(
+        sxbr_tap_primary(uv, vec2<f32>(-dx, -dy)), sxbr_tap_primary(uv, vec2<f32>(2.0 * dx, -dy)), sxbr_tap_primary(uv, vec2<f32>(-dx, 2.0 * dy)), sxbr_tap_primary(uv, vec2<f32>(2.0 * dx, 2.0 * dy)),
+        sxbr_tap_primary(uv, vec2<f32>(0.0, -dy)), sxbr_tap_primary(uv, vec2<f32>(dx, -dy)), sxbr_tap_primary(uv, vec2<f32>(-dx, 0.0)), sxbr_tap_primary(uv, vec2<f32>(0.0, 0.0)),
+        sxbr_tap_primary(uv, vec2<f32>(dx, 0.0)), sxbr_tap_primary(uv, vec2<f32>(-dx, dy)), sxbr_tap_primary(uv, vec2<f32>(0.0, dy)), sxbr_tap_primary(uv, vec2<f32>(dx, dy)),
+        sxbr_tap_primary(uv, vec2<f32>(2.0 * dx, 0.0)), sxbr_tap_primary(uv, vec2<f32>(2.0 * dx, dy)), sxbr_tap_primary(uv, vec2<f32>(0.0, 2.0 * dy)), sxbr_tap_primary(uv, vec2<f32>(dx, 2.0 * dy)),
+    );
+    let color = sxbr_core(n, 2.0, 1.0, -1.0, 4.0, -1.0, 1.0, 1.29633 / 10.0, 1.75068 / 10.0 / 2.0);
+    return vec4<f32>(color, 1.0);
+}
+
+/// Pass 1: pass0 output (binding 0, 256x240) plus the original frame
+/// (binding 2, 256x240) -> 512x480. Normal weights: wp (8, 0, 0, 0, 0, 0),
+/// weight1 0.175068, weight2 0.0648165. The reference's wrong-grid skip
+/// is kept verbatim: `fp = fract(uv * SourceSize)` picks Source vs
+/// Original there, and the g1/g2 half-texel taps elsewhere.
+@fragment
+fn fs_super_xbr_pass1(in: VertexOutput) -> @location(0) vec4<f32> {
+    let uv = in.uv;
+    let fp = fract(uv * vec2<f32>(256.0, 240.0));
+    let dir = fp - vec2<f32>(0.5, 0.5);
+    if dir.x * dir.y > 0.0 {
+        if fp.x > 0.5 {
+            return textureSample(frame_texture, frame_sampler, uv * SXBR_UV_SCALE);
+        }
+        return textureSample(secondary_texture, frame_sampler, uv * SXBR_UV_SCALE);
+    }
+    let g1 = select(vec2<f32>(0.0, 0.5 / 240.0), vec2<f32>(0.5 / 256.0, 0.0), fp.x > 0.5);
+    let g2 = select(vec2<f32>(0.5 / 256.0, 0.0), vec2<f32>(0.0, 0.5 / 240.0), fp.x > 0.5);
+    let n = SXbrNeigh(
+        sxbr_tap_secondary(uv, -3.0 * g1), sxbr_tap_primary(uv, -3.0 * g2), sxbr_tap_primary(uv, 3.0 * g2), sxbr_tap_secondary(uv, 3.0 * g1),
+        sxbr_tap_primary(uv, -2.0 * g1 - g2), sxbr_tap_secondary(uv, -g1 - 2.0 * g2), sxbr_tap_primary(uv, -2.0 * g1 + g2), sxbr_tap_secondary(uv, -g1),
+        sxbr_tap_primary(uv, -g2), sxbr_tap_secondary(uv, -g1 + 2.0 * g2), sxbr_tap_primary(uv, g2), sxbr_tap_secondary(uv, g1),
+        sxbr_tap_secondary(uv, g1 - 2.0 * g2), sxbr_tap_primary(uv, 2.0 * g1 - g2), sxbr_tap_secondary(uv, g1 + 2.0 * g2), sxbr_tap_primary(uv, 2.0 * g1 + g2),
+    );
+    let color = sxbr_core(n, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.75068 / 10.0, 1.29633 / 10.0 / 2.0);
+    return vec4<f32>(color, 1.0);
+}
+
+/// Pass 2: pass1 output (binding 0, 512x480) -> 512x480 smoothing.
+/// Normal weights: wp (1, 0, 2, 3, -2, 1), weight1 0.129633,
+/// weight2 0.087534. Taps are the reference vertex offsets at 512x480
+/// (E sits one texel up-left of the output pixel, as upstream).
+@fragment
+fn fs_super_xbr_pass2(in: VertexOutput) -> @location(0) vec4<f32> {
+    let uv = in.uv;
+    let dx = 1.0 / 512.0;
+    let dy = 1.0 / 480.0;
+    let n = SXbrNeigh(
+        sxbr_tap_primary(uv, vec2<f32>(-2.0 * dx, -2.0 * dy)), sxbr_tap_primary(uv, vec2<f32>(dx, -2.0 * dy)), sxbr_tap_primary(uv, vec2<f32>(-2.0 * dx, dy)), sxbr_tap_primary(uv, vec2<f32>(dx, dy)),
+        sxbr_tap_primary(uv, vec2<f32>(-dx, -2.0 * dy)), sxbr_tap_primary(uv, vec2<f32>(0.0, -2.0 * dy)), sxbr_tap_primary(uv, vec2<f32>(-2.0 * dx, -dy)), sxbr_tap_primary(uv, vec2<f32>(-dx, -dy)),
+        sxbr_tap_primary(uv, vec2<f32>(0.0, -dy)), sxbr_tap_primary(uv, vec2<f32>(-2.0 * dx, 0.0)), sxbr_tap_primary(uv, vec2<f32>(-dx, 0.0)), sxbr_tap_primary(uv, vec2<f32>(0.0, 0.0)),
+        sxbr_tap_primary(uv, vec2<f32>(dx, -dy)), sxbr_tap_primary(uv, vec2<f32>(dx, 0.0)), sxbr_tap_primary(uv, vec2<f32>(-dx, dy)), sxbr_tap_primary(uv, vec2<f32>(0.0, dy)),
+    );
+    let color = sxbr_core(n, 1.0, 0.0, 2.0, 3.0, -2.0, 1.0, 1.29633 / 10.0, 1.75068 / 10.0 / 2.0);
+    return vec4<f32>(color, 1.0);
+}
+
+/// Chain final stage at display resolution: binding 0 is the plain frame,
+/// binding 2 the last intermediate. Mixed by the N=2 fade, so fixed 1x is
+/// exactly the plain frame and fractional Fit scales fade in.
+fn super_xbr_final(in: VertexOutput) -> vec4<f32> {
+    let plain = textureSample(frame_texture, frame_sampler, in.uv * SXBR_UV_SCALE);
+    let chained = textureSample(secondary_texture, frame_sampler, in.uv * SXBR_UV_SCALE);
+    let fade = virtual_grid_n(in.uv, 2.0).fade;
+    return vec4<f32>(mix(plain.rgb, chained.rgb, fade), plain.a);
+}
+
+@fragment
+fn fs_super_xbr_final(in: VertexOutput) -> @location(0) vec4<f32> {
+    return super_xbr_final(in);
+}
+
+@fragment
+fn fs_super_xbr_final_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let c = super_xbr_final(in);
+    return vec4<f32>(srgb_to_linear(c.rgb), c.a);
 }

@@ -3930,6 +3930,11 @@ fn the_frame_shader_validates() {
         "fs_2xsai_srgb",
         "fs_super_2xsai",
         "fs_super_2xsai_srgb",
+        "fs_super_xbr_pass0",
+        "fs_super_xbr_pass1",
+        "fs_super_xbr_pass2",
+        "fs_super_xbr_final",
+        "fs_super_xbr_final_srgb",
     ] {
         assert!(
             entries.contains(&required),
@@ -3950,6 +3955,26 @@ fn test_gpu() -> (wgpu::Device, wgpu::Queue, FrameGpu) {
             .expect("a device");
     let gpu = FrameGpu::new(&device, wgpu::TextureFormat::Rgba8Unorm).expect("pipelines");
     (device, queue, gpu)
+}
+
+/// Chain (and single-pass) creation failure degrades as ADR 0053
+/// prescribes: `FrameGpu::from_shader` logs once and returns `None`, so
+/// the app keeps the plain egui frame and the saved Filter Selection is
+/// untouched. Needs a wgpu adapter, like the other GPU tests.
+#[test]
+#[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
+fn a_broken_frame_shader_degrades_to_no_gpu_resources() {
+    let instance = wgpu::Instance::default();
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("an adapter");
+    let (device, _queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            .expect("a device");
+    assert!(
+        FrameGpu::from_shader(&device, wgpu::TextureFormat::Rgba8Unorm, "not wgsl").is_none(),
+        "a rejected shader must degrade to no GPU resources (plain frame)"
+    );
 }
 
 /// Deterministic and high-frequency: every NES pixel differs.
@@ -3978,6 +4003,13 @@ fn render_filter(
     width: u32,
     height: u32,
 ) -> Vec<u8> {
+    // Chain filters first render their passes into native-size
+    // intermediates (the final pass below then samples the last one);
+    // single-pass filters have no chain and skip straight through. The
+    // frame was uploaded by the caller before this render.
+    if gpu.has_chain(filter) {
+        gpu.execute_chain(device, queue, filter);
+    }
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("video filter test target"),
         size: wgpu::Extent3d {
@@ -4012,7 +4044,7 @@ fn render_filter(
             multiview_mask: None,
         });
         pass.set_pipeline(gpu.pipeline_for(filter));
-        pass.set_bind_group(0, gpu.bind_group(), &[]);
+        pass.set_bind_group(0, gpu.bind_group_for(filter), &[]);
         pass.draw(0..3, 0..1);
     }
     let unpadded = width * 4;
@@ -4149,6 +4181,7 @@ fn video_filter_4k_timing() {
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
     for filter in VideoFilter::ALL {
+        gpu.execute_chain(&device, &queue, filter);
         let mut warmup = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = warmup.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4168,7 +4201,7 @@ fn video_filter_4k_timing() {
                 multiview_mask: None,
             });
             pass.set_pipeline(gpu.pipeline_for(filter));
-            pass.set_bind_group(0, gpu.bind_group(), &[]);
+            pass.set_bind_group(0, gpu.bind_group_for(filter), &[]);
             pass.draw(0..3, 0..1);
         }
         queue.submit([warmup.finish()]);
@@ -4179,6 +4212,9 @@ fn video_filter_4k_timing() {
         const RUNS: u32 = 5;
         let start = std::time::Instant::now();
         for _ in 0..RUNS {
+            // Chain passes are part of the filter's cost (they run at
+            // native resolution; only the final stage is at 4K).
+            gpu.execute_chain(&device, &queue, filter);
             let mut encoder =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             {
@@ -4199,7 +4235,7 @@ fn video_filter_4k_timing() {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(gpu.pipeline_for(filter));
-                pass.set_bind_group(0, gpu.bind_group(), &[]);
+                pass.set_bind_group(0, gpu.bind_group_for(filter), &[]);
                 pass.draw(0..3, 0..1);
             }
             queue.submit([encoder.finish()]);
