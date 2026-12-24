@@ -999,6 +999,87 @@ mod tests {
     }
 
     #[test]
+    fn port_b_bound_speed_buttons_never_emit_edges() {
+        use crate::input::{PlaybackSpeed, SpeedState};
+
+        // Even with the speed bindings remapped to ordinary buttons, the
+        // Port B pad's presses of them are not speed sources.
+        let mut input = InputConfig::default();
+        input.set_speed_gamepad(SpeedKind::Fast, Some(gilrs::Button::West));
+        input.set_speed_gamepad(SpeedKind::Slow, Some(gilrs::Button::North));
+        let mut speed = PadSpeed::default();
+        let mut resolver = SpeedState::default();
+
+        for pressed in [true, true, false, true] {
+            for edge in speed.observe_bound(PadPort::B, &input, |_| pressed) {
+                resolver.apply(edge);
+            }
+            assert_eq!(resolver.multiplier(), PlaybackSpeed::Normal);
+        }
+    }
+
+    #[test]
+    fn pad_pin_permutations_route_speed_only_from_the_port_a_pad() {
+        use crate::input::{PadPin, PlaybackSpeed, SpeedState};
+
+        let pads = [
+            PadUuid::new([1; 16]),
+            PadUuid::new([2; 16]),
+            PadUuid::new([3; 16]),
+        ];
+        let pin = |uuid: PadUuid| {
+            Some(PadPin {
+                uuid,
+                name: "Pad".to_owned(),
+            })
+        };
+        // (pins for A and B, the pad assignment they must produce)
+        let cases = [
+            (None, None, [Some(0), Some(1)]),
+            (pin(pads[1]), pin(pads[0]), [Some(1), Some(0)]),
+            (None, pin(pads[0]), [Some(1), Some(0)]),
+            (pin(pads[2]), pin(pads[0]), [Some(2), Some(0)]),
+        ];
+        for (pin_a, pin_b, expected) in cases {
+            let mut input = InputConfig::default();
+            input.set_pin(PadPort::A, pin_a).unwrap();
+            input.set_pin(PadPort::B, pin_b).unwrap();
+            let assignment = input.pad_assignment(&pads);
+            assert_eq!(assignment, expected);
+
+            // Every pad presses the fast trigger at once; only the pad
+            // slotted on Port A may engage the resolver. Unslotted pads
+            // are never observed by the poll at all.
+            let mut per_pad = [PadSpeed::default(); 3];
+            let mut resolver = SpeedState::default();
+            for port in PadPort::ALL {
+                let Some(index) = assignment[port.index()] else {
+                    continue;
+                };
+                for edge in per_pad[index]
+                    .observe_bound(port, &input, |button| button == gilrs::Button::LeftTrigger2)
+                {
+                    resolver.apply(edge);
+                }
+            }
+            assert_eq!(
+                resolver.multiplier(),
+                PlaybackSpeed::Fast,
+                "only the Port A pad's trigger engaged speed"
+            );
+
+            // The Port A pad lets go while the others keep holding: speed
+            // returns to 1x, so no Port B or unslotted hold was counted.
+            let a_index = assignment[PadPort::A.index()].unwrap();
+            for edge in per_pad[a_index].observe_bound(PadPort::A, &input, |_| false) {
+                resolver.apply(edge);
+            }
+            assert_eq!(resolver.multiplier(), PlaybackSpeed::Normal);
+            assert!(!resolver.any_held());
+        }
+    }
+
+    #[test]
     fn latch_press_during_rewind_is_dropped_without_toggling_at_exit() {
         let mut turbo = PadTurbo::default();
         turbo.suspend();
