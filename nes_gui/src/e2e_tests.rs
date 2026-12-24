@@ -67,6 +67,20 @@
 //! - Opening the Font window scans the host font list. Assert the
 //!   filter text and size/accept/cancel behaviour only, never the
 //!   family list contents.
+//! - Slider drags are driven by fractions of the slider node's own
+//!   rect (see [`drag_the_only_slider`]), never absolute screen
+//!   coordinates, so host font metrics cannot move the target. The
+//!   exact dragged value is not asserted (the track inset and handle
+//!   radius make it an egui implementation detail): assert that the
+//!   draft changed within the slider's bounds, then that
+//!   Accept/Cancel commit or discard exactly that captured draft.
+//! - The Audio sample-rate ComboBox is reachable by role
+//!   (`Role::ComboBox`): its selected text is the node's value, not
+//!   a label, and its opened options are labelled `N Hz`. The
+//!   stereo toggles stay pure state only because the fixture's audio
+//!   stream is closed (an open stream would be reopened through
+//!   cpal); the Audio interaction tests assert the stream stays
+//!   closed.
 
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
@@ -168,6 +182,24 @@ fn type_into_text_input(h: &mut Harness, text: &str) {
         input.type_text(text);
     }
     h.run_steps(4);
+}
+
+/// Drag the screen's only slider from `from` to `to`, each a fraction
+/// of the slider node's own rect width at its centre height. Press,
+/// move and release are separate steps so the drag lands as a real
+/// pointer drag. Only valid while exactly one slider is on screen
+/// (the Font window's size slider).
+fn drag_the_only_slider(h: &mut Harness, from: f32, to: f32) {
+    let rect = h.get_by_role(egui::accesskit::Role::Slider).rect();
+    let y = rect.center().y;
+    let start = egui::pos2(rect.min.x + rect.width() * from, y);
+    let end = egui::pos2(rect.min.x + rect.width() * to, y);
+    h.drag_at(start);
+    h.run_steps(2);
+    h.hover_at(end);
+    h.run_steps(2);
+    h.drop_at(end);
+    h.run_steps(3);
 }
 
 #[test]
@@ -794,8 +826,9 @@ fn font_window_accept_closes_it() {
 
 #[test]
 fn audio_window_opens_and_closes_via_title_bar_close() {
-    // Presence only: interacting with the Audio controls belongs to
-    // a later ticket. `run_steps` throughout — a settling `run()`
+    // Presence only here; the stereo-toggle and sample-rate
+    // interactions are covered by the Audio tests at the end of
+    // this module. `run_steps` throughout — a settling `run()`
     // panics on the unnamed sample-rate ComboBox while open (see
     // the module doc).
     let mut h = harness();
@@ -833,8 +866,9 @@ fn audio_window_opens_and_closes_via_title_bar_close() {
 
 #[test]
 fn apu_monitor_window_opens_and_closes_via_title_bar_close() {
-    // Presence only: the Freeze interaction belongs to a later
-    // ticket, and open/close via the menu checkbox is covered by
+    // Presence only here: the Freeze interaction is covered by the
+    // APU Monitor test at the end of this module, and open/close via
+    // the menu checkbox is covered by
     // `apu_monitor_checkbox_toggles_the_monitor`; this covers the
     // window's own title-bar close control.
     let mut h = harness();
@@ -1149,4 +1183,336 @@ fn rewind_window_click_capture_rebinds_a_key_reset_restores_and_close_dismisses(
         !h.state().config.is_open(),
         "the Rewind window's Close button should dismiss it after a rebind"
     );
+}
+
+#[test]
+fn font_window_size_slider_accept_persists_the_draft_and_cancel_discards_it() {
+    let mut h = harness();
+    h.run();
+    assert_eq!(
+        h.state().font.base_size(),
+        13.0,
+        "the fixture starts at the default base size"
+    );
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Font...");
+    h.run_steps(4);
+    assert!(
+        h.state().font_window.is_open(),
+        "the Font window should open"
+    );
+    assert_eq!(
+        h.state().font_window.draft().size,
+        13.0,
+        "the draft starts at the accepted size"
+    );
+    assert!(
+        h.state().font_window.draft().family.is_none(),
+        "no family is chosen in the pinned-default setup"
+    );
+
+    drag_the_only_slider(&mut h, 0.2, 0.8);
+    let dragged = h.state().font_window.draft().size;
+    assert_ne!(dragged, 13.0, "dragging the slider should move the draft");
+    assert!(
+        (8.0..=32.0).contains(&dragged),
+        "the dragged draft {dragged} should stay within the slider bounds"
+    );
+    assert_eq!(
+        h.state().font.base_size(),
+        13.0,
+        "the slider previews only: the accepted size is unchanged until Accept"
+    );
+    assert_eq!(
+        h.state()
+            .font_window
+            .preview_size(h.state().font.base_size()),
+        dragged,
+        "the preview should follow the draft while the window is open"
+    );
+
+    click_by_label(&h, "Accept");
+    h.run_steps(4);
+    assert!(
+        !h.state().font_window.is_open(),
+        "Accept should close the Font window"
+    );
+    assert_eq!(
+        h.state().font.base_size(),
+        dragged,
+        "Accept should persist exactly the dragged draft"
+    );
+
+    // Reopening starts the draft at the accepted size; dragging back
+    // down and cancelling must discard that change.
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Font...");
+    h.run_steps(4);
+    assert_eq!(
+        h.state().font_window.draft().size,
+        dragged,
+        "a reopened draft should start at the accepted size"
+    );
+
+    drag_the_only_slider(&mut h, 0.8, 0.2);
+    let redragged = h.state().font_window.draft().size;
+    assert_ne!(
+        redragged, dragged,
+        "dragging back down should move the draft away from the accepted size"
+    );
+    assert_eq!(
+        h.state().font.base_size(),
+        dragged,
+        "the accepted size is still unchanged before Cancel"
+    );
+
+    click_by_label(&h, "Cancel");
+    h.run_steps(4);
+    assert!(
+        !h.state().font_window.is_open(),
+        "Cancel should close the Font window"
+    );
+    assert_eq!(
+        h.state().font.base_size(),
+        dragged,
+        "Cancel should discard the dragged change"
+    );
+    assert_eq!(
+        h.state().font_window.draft().size,
+        dragged,
+        "Cancel should restore the draft to the accepted size"
+    );
+}
+
+#[test]
+fn audio_window_stereo_toggles_are_mutually_exclusive_without_opening_a_stream() {
+    let mut h = harness();
+    h.run();
+    assert!(
+        !h.state().audio.is_open(),
+        "the fixture has no audio stream open"
+    );
+    assert!(!h.state().audio_config.stereo_enabled());
+    assert!(!h.state().audio_config.stereo_mix_enabled());
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Audio...");
+    h.run_steps(5);
+    assert_eq!(
+        h.get_by_label_contains("Stereo Widener")
+            .accesskit_node()
+            .toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+    assert_eq!(
+        h.get_by_label_contains("Stereo APU Mix")
+            .accesskit_node()
+            .toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+
+    click_by_label_contains(&h, "Stereo Widener");
+    h.run_steps(4);
+    assert!(
+        h.state().audio_config.stereo_enabled(),
+        "the widener should turn on"
+    );
+    assert!(!h.state().audio_config.stereo_mix_enabled());
+    assert_eq!(
+        h.get_by_label_contains("Stereo Widener")
+            .accesskit_node()
+            .toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    assert!(
+        !h.state().audio.is_open(),
+        "toggling must stay pure state with no stream"
+    );
+
+    click_by_label_contains(&h, "Stereo APU Mix");
+    h.run_steps(4);
+    assert!(
+        h.state().audio_config.stereo_mix_enabled(),
+        "the mix should turn on"
+    );
+    assert!(
+        !h.state().audio_config.stereo_enabled(),
+        "turning the mix on should turn the widener off"
+    );
+    assert_eq!(
+        h.get_by_label_contains("Stereo APU Mix")
+            .accesskit_node()
+            .toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    assert!(
+        h.get_by_label_contains("Stereo Widener")
+            .accesskit_node()
+            .is_disabled(),
+        "the widener section is disabled while the mix is on"
+    );
+    assert!(
+        !h.state().audio.is_open(),
+        "toggling must stay pure state with no stream"
+    );
+
+    click_by_label_contains(&h, "Stereo APU Mix");
+    h.run_steps(4);
+    assert!(
+        !h.state().audio_config.stereo_mix_enabled(),
+        "the mix should turn back off"
+    );
+    assert!(!h.state().audio_config.stereo_enabled());
+    assert!(
+        !h.get_by_label_contains("Stereo Widener")
+            .accesskit_node()
+            .is_disabled(),
+        "turning the mix off should re-enable the widener"
+    );
+
+    click_by_label_contains(&h, "Stereo Widener");
+    h.run_steps(4);
+    assert!(
+        h.state().audio_config.stereo_enabled(),
+        "the re-enabled widener should turn on"
+    );
+    assert!(!h.state().audio.is_open());
+
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Audio...");
+    h.run_steps(5);
+    assert_eq!(
+        h.get_by_label_contains("Stereo Widener")
+            .accesskit_node()
+            .toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "the widener state should survive closing and reopening the window"
+    );
+    assert_eq!(
+        h.get_by_label_contains("Stereo APU Mix")
+            .accesskit_node()
+            .toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+    assert!(!h.state().audio.is_open());
+
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+}
+
+#[test]
+fn audio_window_sample_rate_choice_applies_without_a_stream() {
+    let mut h = harness();
+    h.run();
+    assert!(
+        !h.state().audio.is_open(),
+        "the fixture has no audio stream open"
+    );
+    assert_eq!(h.state().audio_config.sample_rate(), 48_000);
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Audio...");
+    h.run_steps(5);
+
+    let combo = h.get_by_role(egui::accesskit::Role::ComboBox);
+    assert_eq!(combo.value(), Some("48000 Hz".to_string()));
+    combo.click();
+    h.run_steps(4);
+    assert!(
+        h.query_by_label_contains("22050 Hz").is_some(),
+        "opening the combo should offer the other sample rates"
+    );
+
+    click_by_label_contains(&h, "22050 Hz");
+    h.run_steps(4);
+    assert_eq!(
+        h.state().audio_config.sample_rate(),
+        22_050,
+        "choosing an option should apply the sample rate"
+    );
+    assert_eq!(
+        h.get_by_role(egui::accesskit::Role::ComboBox).value(),
+        Some("22050 Hz".to_string()),
+        "the combo should show the chosen rate"
+    );
+    assert!(
+        !h.state().audio.is_open(),
+        "with no ROM loaded the choice is pure state: no stream is opened"
+    );
+
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+}
+
+#[test]
+fn apu_monitor_freeze_checkbox_toggles_and_closing_releases_it() {
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "APU Monitor...");
+    h.run_steps(5);
+    assert!(
+        h.state().monitor.is_open(),
+        "the APU Monitor window should open"
+    );
+    assert!(!h.state().monitor.is_frozen());
+    assert_eq!(
+        h.get_by_label_contains("Freeze").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+
+    click_by_label_contains(&h, "Freeze");
+    h.run_steps(4);
+    assert!(
+        h.state().monitor.is_frozen(),
+        "Freeze should hold the picture"
+    );
+    assert_eq!(
+        h.get_by_label_contains("Freeze").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+
+    click_by_label_contains(&h, "Freeze");
+    h.run_steps(4);
+    assert!(
+        !h.state().monitor.is_frozen(),
+        "unchecking Freeze resumes updates"
+    );
+
+    click_by_label_contains(&h, "Freeze");
+    h.run_steps(4);
+    assert!(h.state().monitor.is_frozen());
+
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+    assert!(
+        !h.state().monitor.is_open(),
+        "the title-bar close should close the monitor"
+    );
+    assert!(
+        !h.state().monitor.is_frozen(),
+        "closing the monitor releases a held freeze"
+    );
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "APU Monitor...");
+    h.run_steps(5);
+    assert!(h.state().monitor.is_open());
+    assert!(
+        !h.state().monitor.is_frozen(),
+        "a reopened monitor starts unfrozen"
+    );
+    assert_eq!(
+        h.get_by_label_contains("Freeze").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+    assert!(!h.state().monitor.is_open());
 }
