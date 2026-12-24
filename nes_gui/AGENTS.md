@@ -24,22 +24,15 @@ resume; holds from before the Pause re-press exactly once if still held.
 
 ## Save State and Load State
 
-File > Save State / Load State (also the `SaveState`/`LoadState` hotkeys,
-Ctrl-S/Ctrl-L by default, rebindable, persisted bindings winning) share one
-handler pair. Save is enabled only with a running machine (halted or paused
-included); Load also acts with no ROM loaded; both are inert in Rewind Mode.
-A GUI save file is an envelope (`rom_path` canonicalized at save time plus
-the unchanged Snapshot DTO nested as `snapshot`), written transactionally
-(temp sibling, sync, rename). Load peeks at the snapshot header, restores in
-place on a ROM-hash match without consulting the stored path, and otherwise
-builds and verifies a temporary machine from the stored ROM path — a
-missing ROM is a hard failure — swapping in only on success. A plain DTO
-file (as `nescli` writes) loads only on a hash match. A successful load
-clears the Rewind Buffer, halt and Pause (like a ROM load/reset), resets
-Turbo/held input, discards queued audio and clears the APU Monitor history;
-a switching load also behaves like a ROM load (Recent ROMs, palette, APU
-Sample Rate, stereo). Every failure leaves the machine — Pause included —
-untouched. ADR 0056 owns the full contract.
+File > Save State / Load State (also the rebindable `SaveState`/`LoadState`
+hotkeys, Ctrl-S/Ctrl-L by default) share one handler pair. Gating: Save
+only with a running machine (halted or paused included), Load also with
+no ROM loaded, both inert in Rewind Mode. Key decisions: the GUI file is an
+envelope around the Snapshot DTO, written transactionally; a load peeks
+first, restores in place on a ROM-hash match, and otherwise switches to
+the stored ROM path (hard failure if missing), swapping in only on
+success; every failure leaves the machine untouched. ADR 0056 is the
+canonical contract — see it for the full decision.
 
 ## Licensing and shader provenance
 
