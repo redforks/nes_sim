@@ -95,8 +95,9 @@ hardening (#316) and this ADR/glossary record (#317).
   (including an `ExecuteResult::ShouldReset`) and disabling rewind clear it and
   leave Rewind Mode. Opening a config window also ends the mode: it cancels
   back to the newest entry (the buffer is kept) or drops the buffer if the
-  restore fails. There is no GUI save-state load yet (out of scope for #307);
-  when one arrives it must clear the buffer the same way. (#316)
+  restore fails. A GUI save-state load (ADR 0056) exists and clears the
+  buffer on success the same way; a failed load leaves the buffer
+  untouched. (#316, #368)
 
 - **Overlay.** A compact translucent pill near the bottom of the frame shows
   the offset in seconds with one decimal (marked at the oldest entry), a

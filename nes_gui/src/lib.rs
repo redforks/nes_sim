@@ -49,7 +49,8 @@ use font::{FontConfig, FontWindow};
 use frame_gpu::{FrameCallback, FrameGpu};
 use gamepad::{ConnectedPad, Gamepads};
 use hotkeys::{
-    Hotkey, HotkeyCaptureResult, HotkeyCommand, HotkeysConfig, captured_hotkey, dispatch,
+    DispatchGates, Hotkey, HotkeyCaptureResult, HotkeyCommand, HotkeysConfig, captured_hotkey,
+    dispatch,
 };
 use idle::{IdleGuard, SystemInhibitor, should_inhibit};
 use input::{
@@ -65,10 +66,10 @@ use rewind::{RewindCommand, RewindInput};
 use rewind_settings::{MAX_DEPTH_SECONDS, MIN_DEPTH_SECONDS, RewindCaptureResult, RewindConfig};
 use routing::{HeldKeys, KeyInput};
 use session::{
-    FramePacer, GuiAudio, LoadInput, LoadState, ResetKind, StereoChoice, apply_active_palette,
-    apply_sample_rate_setting, apply_stereo_setting, end_rewind_session, leave_rewind_for_config,
-    load_ines_file, open_cpal_audio, palette_status, reset_machine_and_monitor, rom_display_name,
-    sync_apu_trace, toggle_pause,
+    FramePacer, GuiAudio, LoadInput, LoadState, ResetKind, StateLoadOutcome, StereoChoice,
+    apply_active_palette, apply_sample_rate_setting, apply_stereo_setting, end_rewind_session,
+    leave_rewind_for_config, load_ines_file, open_cpal_audio, palette_status,
+    reset_machine_and_monitor, rom_display_name, sync_apu_trace, toggle_pause,
 };
 use video_filter::{VideoFilter, VideoFilterConfig};
 use zoom::{Zoom, ZoomConfig};
@@ -888,6 +889,37 @@ impl NesGuiApp {
         self.sync_preview_font(ctx);
     }
 
+    /// The side-effects a fresh machine needs, shared by a ROM load and
+    /// a switching save-state load (the one place a switched load differs
+    /// is what the caller adds around this: Recent ROMs, plus the
+    /// texture/session identity the session seam already swapped in):
+    /// a rate-change failure from the previous game no longer explains
+    /// the status line, the Rewind Buffer starts at the configured
+    /// depth, the stream is opened (or kept, if already open) at the
+    /// configured APU Sample Rate with the configured stereo settings,
+    /// the APU Monitor tap is fresh, and the new machine starts with
+    /// the active palette.
+    fn apply_fresh_machine_side_effects(&mut self, sample_rate: u32) {
+        self.audio.clear_rate_error();
+        self.load
+            .set_rewind_depth(self.rewind_config.depth_seconds());
+        // The stereo settings decide both the device config and the
+        // width the fresh stream starts with; the machine gets the core
+        // stereo switch after construction.
+        let mode = self.audio_config.playback_mode();
+        self.audio
+            .set_stereo_width(self.audio_config.effective_width());
+        self.audio
+            .ensure_open(sample_rate, || open_cpal_audio(mode, sample_rate));
+        self.load
+            .set_stereo_mix(self.audio_config.stereo_mix_enabled());
+        // A fresh machine builds with a fresh monitor tap.
+        self.monitor.clear_history();
+        // The new machine starts with the active palette, so a choice
+        // made before the load carries over.
+        apply_active_palette(&mut self.load, &self.palette);
+    }
+
     fn load_rom(&mut self, ctx: &egui::Context, input: LoadInput) {
         let loaded = matches!(&input, LoadInput::Chosen { rom: Ok(_), .. });
         let sample_rate = self.audio_config.sample_rate();
@@ -902,28 +934,7 @@ impl NesGuiApp {
         // A failed load never opens or feeds a device; a successful one opens
         // the stream once and keeps it across later reloads and halts.
         if loaded {
-            // A fresh machine starts clean: a rate-change failure from the
-            // previous game no longer explains the status line.
-            self.audio.clear_rate_error();
-            // The fresh buffer starts at the configured depth, not the
-            // module default.
-            self.load
-                .set_rewind_depth(self.rewind_config.depth_seconds());
-            // The stereo settings decide both the device config and the
-            // width the fresh stream starts with; the machine gets the core
-            // stereo switch after construction.
-            let mode = self.audio_config.playback_mode();
-            self.audio
-                .set_stereo_width(self.audio_config.effective_width());
-            self.audio
-                .ensure_open(sample_rate, || open_cpal_audio(mode, sample_rate));
-            self.load
-                .set_stereo_mix(self.audio_config.stereo_mix_enabled());
-            // A ROM load builds a new machine with a fresh tap.
-            self.monitor.clear_history();
-            // The new machine starts with the active palette, so a choice
-            // made before the load carries over.
-            apply_active_palette(&mut self.load, &self.palette);
+            self.apply_fresh_machine_side_effects(sample_rate);
             // A load is a fresh start: the machine is replaced, so a Turbo
             // release edge has no one to reach and the whole resolver resets.
             // The pacing gap since the last frame is not replayed either.
@@ -940,6 +951,7 @@ impl NesGuiApp {
         let loaded = rom.is_ok();
         let input = LoadInput::Chosen {
             file_name: rom_display_name(path),
+            rom_path: Some(path.to_path_buf()),
             rom,
         };
         self.load_rom(ctx, input);
@@ -947,6 +959,97 @@ impl NesGuiApp {
             self.recent.record(path);
         } else {
             self.recent.remove(path);
+        }
+    }
+
+    /// Load the save state at `target` through the session seam. The
+    /// session verifies the restore (in place, or on a temporary machine
+    /// built from the envelope's stored ROM path) before anything here
+    /// is touched. On success the app layer resets exactly what a ROM
+    /// load resets (Turbo resolver, held keys, queued audio, monitor
+    /// history); the session has already cleared halt, Pause and the
+    /// Rewind Buffer. A switching load additionally behaves like a ROM
+    /// load: Recent ROMs, the configured-depth Rewind Buffer, the live
+    /// stream at the configured APU Sample Rate, the stereo settings
+    /// and the active palette all apply to the new machine. A user
+    /// Pause cleared by a successful load is finished by the per-frame
+    /// pass (`pause_suspended && !is_paused`), exactly like a ROM load;
+    /// a refused load leaves Pause (and everything else) untouched.
+    fn load_state(&mut self, ctx: &egui::Context, target: &Path) {
+        let sample_rate = self.audio_config.sample_rate();
+        let outcome = self.load.load_state_from(target, sample_rate, || {
+            ctx.load_texture(
+                "nes_frame",
+                ColorImage::filled([FRAME_WIDTH, FRAME_HEIGHT], Color32::BLACK),
+                TextureOptions::NEAREST,
+            )
+        });
+        match outcome {
+            StateLoadOutcome::LoadedSwitched(rom_path) => {
+                // Exactly the ROM-load side-effects for the fresh
+                // machine, plus Recent ROMs (the session seam already
+                // swapped in the stored ROM's identity and texture).
+                self.apply_fresh_machine_side_effects(sample_rate);
+                self.recent.record(&rom_path);
+            }
+            StateLoadOutcome::LoadedInPlace => {}
+            StateLoadOutcome::Inert | StateLoadOutcome::Refused => return,
+        }
+        self.turbo = TurboState::default();
+        self.held_keys = HeldKeys::default();
+        self.audio.discard();
+        self.monitor.clear_history();
+        // The load pause is not replayed as a catch-up burst.
+        self.pacer = FramePacer::new(Instant::now());
+    }
+
+    /// Save the running machine's state to `target` through the session
+    /// seam; no app-layer state changes on either outcome.
+    fn save_state(&mut self, target: &Path) {
+        self.load.save_state_to(target);
+    }
+
+    /// The one Save State action behind File > Save State and the
+    /// SaveState hotkey: the save dialog seeded from the loaded ROM,
+    /// then [`Self::save_state`]. Inert exactly when the menu item is
+    /// disabled; a cancelled dialog changes nothing. A running machine
+    /// whose ROM path cannot seed the dialog is a reported save
+    /// failure on the status line, never a silent no-op.
+    fn request_save_state(&mut self) {
+        if !self.load.can_save_state() {
+            return;
+        }
+        match self.load.save_dialog_seed_or_error() {
+            Ok((dir, file_name)) => {
+                let picked = rfd::FileDialog::new()
+                    .set_directory(dir)
+                    .set_file_name(file_name)
+                    .add_filter("NES Save State", &["state"])
+                    .save_file();
+                if let Some(path) = picked {
+                    self.save_state(&path);
+                }
+            }
+            Err(error) => self.load.fail_state_save(error),
+        }
+    }
+
+    /// The one Load State action behind File > Load State and the
+    /// LoadState hotkey: the pick-file dialog, then [`Self::load_state`].
+    /// Inert exactly when the menu item is disabled; cancelling changes
+    /// nothing. A successful load clears a user Pause like a ROM
+    /// load does (see [`Self::load_state`]); a failed one leaves Pause
+    /// untouched.
+    fn request_load_state(&mut self, ctx: &egui::Context) {
+        if !self.load.can_load_state() {
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new().add_filter("NES Save State", &["state"]);
+        if let Some(dir) = self.load.rom_directory() {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.load_state(ctx, &path);
         }
     }
 
@@ -1313,19 +1416,20 @@ impl NesGuiApp {
     /// is open or a capture is armed; effects reuse the menu action paths so a
     /// hotkey and a menu click cannot diverge.
     fn handle_hotkeys(&mut self, ui: &Ui) {
-        let suppressed = self.config.is_open() || self.config.capture.is_some();
-        let running = matches!(&self.load, LoadState::Running { .. });
-        let can_toggle_pause = self.load.can_toggle_pause();
+        // The session is the single source for every gate: dispatch
+        // consults these rather than re-deriving them.
+        let gates = DispatchGates {
+            suppressed: self.config.is_open() || self.config.capture.is_some(),
+            running: matches!(&self.load, LoadState::Running { .. }),
+            can_toggle_pause: self.load.can_toggle_pause(),
+            can_save_state: self.load.can_save_state(),
+            can_load_state: self.load.can_load_state(),
+        };
         let input = &self.input;
         let command = ui.input(|state| {
-            dispatch(
-                &self.hotkeys,
-                &state.events,
-                suppressed,
-                running,
-                can_toggle_pause,
-                |key| input.keyboard_owner(key).is_some(),
-            )
+            dispatch(&self.hotkeys, &state.events, gates, |key| {
+                input.keyboard_owner(key).is_some()
+            })
         });
         match command {
             Some(HotkeyCommand::Mute) => self.toggle_mute(),
@@ -1342,6 +1446,8 @@ impl NesGuiApp {
             Some(HotkeyCommand::OpenHotkeys) => self.open_config(ConfigWindow::Hotkeys),
             Some(HotkeyCommand::Exit) => self.request_exit(ui.ctx()),
             Some(HotkeyCommand::Fullscreen) => self.toggle_fullscreen(ui.ctx()),
+            Some(HotkeyCommand::SaveState) => self.request_save_state(),
+            Some(HotkeyCommand::LoadState) => self.request_load_state(ui.ctx()),
             None => {}
         }
     }
@@ -1478,6 +1584,19 @@ impl NesGuiApp {
                 if let Some(path) = chosen {
                     self.load_path(ui.ctx(), &path);
                 }
+            }
+
+            let can_save = self.load.can_save_state();
+            let hint = self.shortcut_hint(HotkeyCommand::SaveState, is_mac);
+            if command_button(ui, &t!("menu.file.save_state"), hint, can_save).clicked() {
+                self.request_save_state();
+                ui.close();
+            }
+            let can_load = self.load.can_load_state();
+            let hint = self.shortcut_hint(HotkeyCommand::LoadState, is_mac);
+            if command_button(ui, &t!("menu.file.load_state"), hint, can_load).clicked() {
+                self.request_load_state(ui.ctx());
+                ui.close();
             }
 
             let hint = self.shortcut_hint(HotkeyCommand::Exit, is_mac);

@@ -22,6 +22,18 @@ preserves Turbo state, and is refused with nothing loaded, while halted, or
 while rewinding. Buttons first pressed during the Pause queue nothing for
 resume; holds from before the Pause re-press exactly once if still held.
 
+## Save State and Load State
+
+File > Save State / Load State (also the rebindable `SaveState`/`LoadState`
+hotkeys, Ctrl-S/Ctrl-L by default) share one handler pair. Gating: Save
+only with a running machine (halted or paused included), Load also with
+no ROM loaded, both inert in Rewind Mode. Key decisions: the GUI file is an
+envelope around the Snapshot DTO, written transactionally; a load peeks
+first, restores in place on a ROM-hash match, and otherwise switches to
+the stored ROM path (hard failure if missing), swapping in only on
+success; every failure leaves the machine untouched. ADR 0056 is the
+canonical contract — see it for the full decision.
+
 ## Licensing and shader provenance
 
 `nes_gui` is GPL-3.0-or-later (`nes_gui/Cargo.toml`); the full license text is
