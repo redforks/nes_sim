@@ -54,8 +54,8 @@ use hotkeys::{
 use idle::{IdleGuard, SystemInhibitor, should_inhibit};
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadPresses,
-    PadStatus, PadUuid, TURBO_BUTTONS, TurboEdge, TurboState, captured_key, captured_pad_button,
-    gamepad_button_name, pad_status, turbo_index,
+    PadStatus, PadUuid, TURBO_BUTTONS, TurboEdge, TurboMode, TurboState, captured_key,
+    captured_pad_button, gamepad_button_name, pad_status, turbo_index,
 };
 use language::{Language, LanguageConfig};
 use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
@@ -63,7 +63,7 @@ use palette::{AttributionDialog, BuiltinPalette, PaletteSelection, PaletteState}
 use recent::RecentRoms;
 use rewind::{RewindCommand, RewindInput};
 use rewind_settings::{MAX_DEPTH_SECONDS, MIN_DEPTH_SECONDS, RewindCaptureResult, RewindConfig};
-use routing::HeldKeys;
+use routing::{HeldKeys, KeyInput};
 use session::{
     FramePacer, GuiAudio, LoadInput, LoadState, ResetKind, StereoChoice, apply_active_palette,
     apply_sample_rate_setting, apply_stereo_setting, end_rewind_session, leave_rewind_for_config,
@@ -1057,13 +1057,32 @@ impl NesGuiApp {
         ui.input(|state| state.key_down(key))
     }
 
+    /// Drain one keyboard bundle into this pass's immediate edges: normal
+    /// edges feed the resolver and Turbo edges apply in order. Every site
+    /// that settles held keys outside normal play (Rewind entry and exit,
+    /// a config opening, focus loss) drains through here so the sequence
+    /// cannot drift between them.
+    fn drain_key_input(&mut self, input: KeyInput, immediate: &mut Vec<PadEdge>) {
+        self.feed_edges(input.edges, immediate);
+        for edge in input.turbo {
+            self.apply_turbo_edge(edge, immediate);
+        }
+    }
+
     /// Enter Rewind Mode: keep every Turbo latch but re-resolve it on exit,
-    /// suspend keyboard holds, release every controller button and mute the
-    /// sink. Controller input is suppressed while the mode is active.
+    /// suspend keyboard and gamepad holds, release every controller button
+    /// and mute the sink. Controller input is suppressed while the mode is
+    /// active.
     fn begin_rewind(&mut self) {
         let mut immediate = Vec::new();
+        // `HeldKeys::suspend` never returns Turbo edges (its suspended
+        // holds stay counted in the resolver until resume), but the drain
+        // is the same one every other site uses.
         let releases = self.held_keys.suspend(&self.input);
-        self.feed_edges(releases, &mut immediate);
+        self.drain_key_input(releases, &mut immediate);
+        if let Some(gamepads) = &mut self.gamepads {
+            gamepads.suspend_turbo();
+        }
         self.turbo.pause_for_rewind();
         self.load.forward_pad_edges(immediate);
         self.load.forward_pad_edges(all_pad_releases());
@@ -1071,14 +1090,37 @@ impl NesGuiApp {
         self.audio.set_rewind_muted(true);
     }
 
-    /// Clear the Turbo latches of pads that left while Rewind Mode was
-    /// active: their releases may never arrive, so a preserved latch would
-    /// strand on.
-    fn clear_lost_pad_turbo(&mut self, edges: Vec<TurboEdge>) {
+    /// Apply one Turbo edge from either device (gamepad poll or keyboard
+    /// routing) in normal play: a Latch press toggles, a Hold
+    /// engages/disengages its source, and a pad loss clears its port.
+    /// Keyboard and gamepad sources for one slot count toward the same
+    /// engagement, so the slot stays engaged until every source lets go.
+    fn apply_turbo_edge(&mut self, edge: TurboEdge, immediate: &mut Vec<PadEdge>) {
+        match edge {
+            TurboEdge::Press(port, button) => self.turbo.toggle(port, button),
+            TurboEdge::Engage(port, button) => self.turbo.engage(port, button),
+            TurboEdge::Disengage(port, button) => self.turbo.disengage(port, button),
+            TurboEdge::Cancel(port) => immediate.extend(self.turbo.clear_port(port)),
+        }
+    }
+
+    /// Apply the Turbo edges that must land while Rewind Mode is active,
+    /// where every other edge is suppressed. Only a pad loss acts: it
+    /// clears its port's Turbo immediately (its releases may never arrive,
+    /// so a preserved latch or Hold would strand on). Press, Engage and
+    /// Disengage are dropped: gamepad polls emit none while rewinding (the
+    /// poll's own entry-pass edges are dropped here and reconciled from
+    /// the pre-poll snapshot on exit), and keyboard Holds stay suspended
+    /// in `HeldKeys` until resume — both reconcile against whether the
+    /// binding is still held at exit, phase included.
+    fn apply_turbo_edges_while_rewinding(&mut self, edges: Vec<TurboEdge>) {
         for edge in edges {
-            if let TurboEdge::Cancel(port) = edge {
-                let releases = self.turbo.clear_port(port);
-                self.load.forward_pad_edges(releases);
+            match edge {
+                TurboEdge::Cancel(port) => {
+                    let releases = self.turbo.clear_port(port);
+                    self.load.forward_pad_edges(releases);
+                }
+                TurboEdge::Press(..) | TurboEdge::Engage(..) | TurboEdge::Disengage(..) => {}
             }
         }
     }
@@ -1091,10 +1133,29 @@ impl NesGuiApp {
     fn finish_rewind(&mut self) {
         end_rewind_session(&mut self.load, &mut self.audio, &mut self.pacer);
         self.load.forward_pad_edges(all_pad_releases());
+        let mut resumed_turbo = Vec::new();
         if let Some(gamepads) = &mut self.gamepads {
-            gamepads.forget_held();
+            gamepads.forget_normal_held();
+            resumed_turbo = gamepads.resume_turbo();
         }
+        let mut immediate = Vec::new();
+        for edge in resumed_turbo {
+            self.apply_turbo_edge(edge, &mut immediate);
+        }
+        self.load.forward_pad_edges(immediate);
         self.pending_key_resume = true;
+    }
+
+    /// Choose one port's Turbo Mode (persisted by the input config) and
+    /// clear that port's Turbo state: a latch or Hold engaged under the old
+    /// mode must not carry into the new one.
+    fn set_turbo_mode(&mut self, port: PadPort, mode: TurboMode) {
+        self.input.set_turbo_mode(port, mode);
+        let releases = self.turbo.clear_port(port);
+        self.load.forward_pad_edges(releases);
+        if let Some(gamepads) = &mut self.gamepads {
+            gamepads.clear_turbo_engagement(port);
+        }
     }
 
     /// Choose a Video Palette: persist it and recolor the running machine.
@@ -1820,6 +1881,20 @@ impl NesGuiApp {
                     }
                     ui.add_space(4.0);
                     ui.label(t!("input.turbo"));
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [96.0, 20.0],
+                            egui::Label::new(t!("input.turbo_mode").to_string()),
+                        );
+                        let current = app.input.turbo_mode(port);
+                        for mode in TurboMode::ALL {
+                            if ui.selectable_label(mode == current, mode.label()).clicked()
+                                && mode != current
+                            {
+                                app.set_turbo_mode(port, mode);
+                            }
+                        }
+                    });
                     for button in TURBO_BUTTONS {
                         app.binding_row(ui, port, button, true, &pad_names);
                     }
@@ -2564,7 +2639,7 @@ impl App for NesGuiApp {
             leave_rewind_for_config(&mut self.load, &mut self.audio, &mut self.pacer);
             let mut immediate = Vec::new();
             let releases = self.held_keys.release_all(&self.input);
-            self.feed_edges(releases, &mut immediate);
+            self.drain_key_input(releases, &mut immediate);
             immediate.extend(self.turbo.clear_all());
             self.load.forward_pad_edges(immediate);
         }
@@ -2576,7 +2651,7 @@ impl App for NesGuiApp {
         {
             let mut immediate = Vec::new();
             let releases = self.held_keys.release_all(&self.input);
-            self.feed_edges(releases, &mut immediate);
+            self.drain_key_input(releases, &mut immediate);
             immediate.extend(self.turbo.clear_all());
             self.load.forward_pad_edges(immediate);
         }
@@ -2694,9 +2769,10 @@ impl App for NesGuiApp {
 
             if handled {
                 // Paused: keep polling the pad for the next command and
-                // forward nothing to the machine this pass. A pad that leaves
-                // still clears its Turbo latches: its releases may never come.
-                self.clear_lost_pad_turbo(turbo_edges);
+                // forward nothing to the machine this pass. Pad losses still
+                // apply (their releases may never come again); Turbo
+                // engagements reconcile against the still-held state on exit.
+                self.apply_turbo_edges_while_rewinding(turbo_edges);
                 ui.ctx().request_repaint();
             } else {
                 let key_input =
@@ -2706,15 +2782,9 @@ impl App for NesGuiApp {
                 self.feed_edges(pending, &mut immediate);
                 self.feed_edges(pad_edges, &mut immediate);
                 for edge in turbo_edges {
-                    match edge {
-                        TurboEdge::Press(port, button) => self.turbo.toggle(port, button),
-                        TurboEdge::Cancel(port) => immediate.extend(self.turbo.clear_port(port)),
-                    }
+                    self.apply_turbo_edge(edge, &mut immediate);
                 }
-                self.feed_edges(key_input.edges, &mut immediate);
-                for (port, button) in key_input.turbo {
-                    self.turbo.toggle(port, button);
-                }
+                self.drain_key_input(key_input, &mut immediate);
                 self.load.forward_pad_edges(immediate);
 
                 // Repaints are event- and display-driven; the pacer decides how many
@@ -2743,10 +2813,15 @@ impl App for NesGuiApp {
         if self.pending_key_resume && !self.config.is_open() && !self.load.rewind_active() {
             self.pending_key_resume = false;
             let down = ui.input(|state| state.keys_down.clone());
-            let edges = self
+            let resumed = self
                 .held_keys
                 .resume(&self.input, |key| down.contains(&key));
-            self.load.forward_pad_edges(edges);
+            // A Hold key let go during Rewind disengages here; a still-held
+            // one resumed silently and stays engaged in the resolver.
+            // Resumed normal presses feed the resolver like any re-press.
+            let mut immediate = Vec::new();
+            self.drain_key_input(resumed, &mut immediate);
+            self.load.forward_pad_edges(immediate);
         }
 
         // The status bar is drawn after stepping: a `Stop`/`Halt` result sets
@@ -2760,7 +2835,7 @@ impl App for NesGuiApp {
                     self.audio.status_text(self.load.status_text()),
                     self.palette.error(),
                 );
-                if let Some(suffix) = self.turbo.status_suffix() {
+                if let Some(suffix) = self.turbo.status_suffix(|port| self.input.turbo_mode(port)) {
                     status.push_str(&suffix);
                 }
                 ui.label(status);
