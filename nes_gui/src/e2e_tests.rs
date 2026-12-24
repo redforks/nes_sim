@@ -508,6 +508,7 @@ fn video_filter_submenu_choices_change_the_filter() {
         ("LCD grid", VideoFilter::LcdGrid),
         ("Scale2x", VideoFilter::Scale2x),
         ("Scale3x", VideoFilter::Scale3x),
+        ("Scale4x", VideoFilter::Scale4x),
         ("HQ2x", VideoFilter::Hq2x),
         ("xBR", VideoFilter::Xbr),
         ("2xSaI", VideoFilter::TwoXSai),

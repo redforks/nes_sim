@@ -19,7 +19,7 @@ pub(crate) fn is_srgb(format: wgpu::TextureFormat) -> bool {
 /// Every Video Filter pipeline: filter, pipeline label, shader entry point
 /// (without the `_srgb` suffix added for sRGB target formats). Adding a
 /// filter is one row here plus its entry point in `frame.wgsl`.
-const PIPELINES: [(VideoFilter, &str, &str); 12] = [
+const PIPELINES: [(VideoFilter, &str, &str); 13] = [
     (
         VideoFilter::Off,
         "nes frame passthrough pipeline",
@@ -54,6 +54,11 @@ const PIPELINES: [(VideoFilter, &str, &str); 12] = [
         VideoFilter::Scale3x,
         "nes frame Scale3x pipeline",
         "fs_scale3x",
+    ),
+    (
+        VideoFilter::Scale4x,
+        "nes frame Scale4x pipeline",
+        "fs_scale4x",
     ),
     (
         VideoFilter::SuperEagle,
