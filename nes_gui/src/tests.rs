@@ -3928,6 +3928,8 @@ fn the_frame_shader_validates() {
         "fs_xbr_srgb",
         "fs_2xsai",
         "fs_2xsai_srgb",
+        "fs_super_2xsai",
+        "fs_super_2xsai_srgb",
     ] {
         assert!(
             entries.contains(&required),
