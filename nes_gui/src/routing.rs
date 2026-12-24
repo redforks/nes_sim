@@ -10,7 +10,7 @@ use eframe::egui::{Event, Key};
 use nes_core::nes::controller::Button;
 
 use crate::hotkeys::HotkeyModifiers;
-use crate::input::{InputConfig, PadEdge, PadPort, TurboEdge, TurboMode};
+use crate::input::{InputConfig, PadEdge, PadPort, SpeedEdge, SpeedKind, TurboEdge, TurboMode};
 
 /// This pass's keyboard controller edges and Turbo trigger edges. Latch-mode
 /// ports report a fresh press ([`TurboEdge::Press`]); Hold-mode ports report
@@ -21,6 +21,7 @@ use crate::input::{InputConfig, PadEdge, PadPort, TurboEdge, TurboMode};
 pub(crate) struct KeyInput {
     pub(crate) edges: Vec<PadEdge>,
     pub(crate) turbo: Vec<TurboEdge>,
+    pub(crate) speed: Vec<SpeedEdge>,
 }
 
 /// One keyboard Hold Turbo engagement: the key that engaged `button` (a
@@ -39,6 +40,22 @@ impl HeldTurboKey {
     }
 }
 
+/// One keyboard Playback Speed engagement (Player 1 only). Unlike Hold
+/// Turbo, a speed engagement is never preserved across a freeze: suspend
+/// disengages it and forgets it, so a still-held key stays dead until
+/// released and pressed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeldSpeedKey {
+    key: Key,
+    kind: SpeedKind,
+}
+
+impl HeldSpeedKey {
+    fn disengage(self) -> SpeedEdge {
+        SpeedEdge::Disengage(self.kind)
+    }
+}
+
 /// Keys whose press reached the controller. Tracking them is what makes a
 /// release safe: a modified press never enters the set, so its release is
 /// dropped, while a modified release of a key held unmodified still leaves.
@@ -48,6 +65,9 @@ pub(crate) struct HeldKeys {
     /// Hold-mode Turbo engagements from real presses. Latch-mode presses
     /// are not tracked: their release emits nothing.
     turbo_held: Vec<HeldTurboKey>,
+    /// Playback Speed engagements from real presses. Not suspended: a
+    /// freeze forgets them (see [`HeldSpeedKey`]).
+    speed_held: Vec<HeldSpeedKey>,
     /// Keys released when a modal Rewind session began. They stay down
     /// physically until the player lets go, so exit re-presses the ones still
     /// down instead of waiting for a press that will never arrive.
@@ -120,6 +140,13 @@ impl HeldKeys {
                         }
                     }
                 }
+                if let Some(kind) = input.speed_keyboard_kind(*key) {
+                    let entry = HeldSpeedKey { key: *key, kind };
+                    if !self.speed_held.contains(&entry) {
+                        self.speed_held.push(entry);
+                        routed.speed.push(SpeedEdge::Engage(kind));
+                    }
+                }
             } else {
                 // Modifiers at release time do not matter: a hold began
                 // unmodified, so its release ends it. A modified press never
@@ -132,6 +159,9 @@ impl HeldKeys {
                 for entry in self.take_turbo_for_key(*key) {
                     routed.turbo.push(entry.disengage());
                 }
+                for entry in self.take_speed_for_key(*key) {
+                    routed.speed.push(entry.disengage());
+                }
             }
         }
         routed
@@ -140,7 +170,21 @@ impl HeldKeys {
     /// Whether any key is currently held by the controller, including a
     /// Hold-mode Turbo key that presses no NES button directly.
     pub(crate) fn any_held(&self) -> bool {
-        !self.held.is_empty() || !self.turbo_held.is_empty()
+        !self.held.is_empty() || !self.turbo_held.is_empty() || !self.speed_held.is_empty()
+    }
+
+    /// Remove and return every Playback Speed engagement for `key`.
+    fn take_speed_for_key(&mut self, key: Key) -> Vec<HeldSpeedKey> {
+        let mut taken = Vec::new();
+        let mut index = 0;
+        while index < self.speed_held.len() {
+            if self.speed_held[index].key == key {
+                taken.push(self.speed_held.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        taken
     }
 
     /// Remove and return every Hold engagement for `key`, from the active
@@ -169,6 +213,12 @@ impl HeldKeys {
     pub(crate) fn suspend(&mut self, input: &InputConfig) -> KeyInput {
         self.suspended = std::mem::take(&mut self.held);
         self.suspended_turbo = std::mem::take(&mut self.turbo_held);
+        // Playback Speed is never preserved across a freeze: disengage and
+        // forget, so [`Self::resume`] cannot re-engage a still-held key.
+        let speed = std::mem::take(&mut self.speed_held)
+            .into_iter()
+            .map(HeldSpeedKey::disengage)
+            .collect();
         KeyInput {
             edges: self
                 .suspended
@@ -176,6 +226,7 @@ impl HeldKeys {
                 .flat_map(|key| input.keyboard_edges(*key, false, false))
                 .collect(),
             turbo: Vec::new(),
+            speed,
         }
     }
 
@@ -219,6 +270,7 @@ impl HeldKeys {
         let suspended_turbo = std::mem::take(&mut self.suspended_turbo);
         let keys = std::mem::take(&mut self.held);
         let turbo_held = std::mem::take(&mut self.turbo_held);
+        let speed_held = std::mem::take(&mut self.speed_held);
         KeyInput {
             edges: keys
                 .into_iter()
@@ -228,6 +280,10 @@ impl HeldKeys {
                 .into_iter()
                 .chain(turbo_held)
                 .map(HeldTurboKey::disengage)
+                .collect(),
+            speed: speed_held
+                .into_iter()
+                .map(HeldSpeedKey::disengage)
                 .collect(),
         }
     }
@@ -759,6 +815,126 @@ mod tests {
         assert!(
             held.resume(&input, |_| true).turbo.is_empty(),
             "a suspended hold does not survive release_all"
+        );
+    }
+
+    fn speed_input() -> InputConfig {
+        let mut input = InputConfig::default();
+        input.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+        input.set_speed_keyboard(SpeedKind::Slow, Some(Key::W));
+        input
+    }
+
+    #[test]
+    fn a_held_keyboard_speed_key_engages_and_disengages() {
+        let input = speed_input();
+        let mut held = HeldKeys::default();
+
+        let press = held.route(&[plain(Key::Q, true)], &input, false);
+        assert_eq!(press.speed, vec![SpeedEdge::Engage(SpeedKind::Fast)]);
+        assert!(press.edges.is_empty() && press.turbo.is_empty());
+        assert!(held.any_held(), "the engaged speed key counts as held");
+
+        let repeat = held.route(
+            &[key_event(Key::Q, true, true, Modifiers::NONE)],
+            &input,
+            false,
+        );
+        assert!(repeat.speed.is_empty(), "OS repeats do not re-engage");
+        assert!(
+            held.route(&[plain(Key::Q, true)], &input, false)
+                .speed
+                .is_empty(),
+            "a duplicate press while held does not double-engage"
+        );
+
+        assert_eq!(
+            held.route(&[plain(Key::Q, false)], &input, false).speed,
+            vec![SpeedEdge::Disengage(SpeedKind::Fast)]
+        );
+        assert!(!held.any_held());
+    }
+
+    #[test]
+    fn a_modified_press_never_engages_keyboard_speed() {
+        let input = speed_input();
+        let mut held = HeldKeys::default();
+
+        assert!(
+            held.route(&[ctrl(Key::Q, true)], &input, false)
+                .speed
+                .is_empty()
+        );
+        assert!(
+            held.route(&[plain(Key::Q, false)], &input, false)
+                .speed
+                .is_empty(),
+            "the release after a modified press has no hold to end"
+        );
+
+        held.route(&[plain(Key::Q, true)], &input, false);
+        assert_eq!(
+            held.route(&[ctrl(Key::Q, false)], &input, false).speed,
+            vec![SpeedEdge::Disengage(SpeedKind::Fast)],
+            "a modified release still ends an unmodified hold"
+        );
+    }
+
+    #[test]
+    fn suspend_disengages_keyboard_speed_and_resume_never_reengages_it() {
+        let input = speed_input();
+        let mut held = HeldKeys::default();
+        held.route(&[plain(Key::Q, true)], &input, false);
+
+        let suspended = held.suspend(&input);
+        assert_eq!(
+            suspended.speed,
+            vec![SpeedEdge::Disengage(SpeedKind::Fast)],
+            "unlike Hold Turbo, speed is not preserved across a freeze"
+        );
+        assert!(!held.any_held());
+
+        let resumed = held.resume(&input, |key| key == Key::Q);
+        assert!(
+            resumed.speed.is_empty(),
+            "a still-down speed key does not re-engage on resume"
+        );
+        assert!(!held.any_held());
+        assert!(
+            held.route(&[plain(Key::Q, false)], &input, false)
+                .speed
+                .is_empty(),
+            "its release disengages nothing"
+        );
+        assert_eq!(
+            held.route(&[plain(Key::Q, true)], &input, false).speed,
+            vec![SpeedEdge::Engage(SpeedKind::Fast)],
+            "released and re-pressed, it engages again"
+        );
+    }
+
+    #[test]
+    fn release_all_disengages_keyboard_speed_and_forgets_the_key() {
+        let input = speed_input();
+        let mut held = HeldKeys::default();
+        held.route(&[plain(Key::W, true)], &input, false);
+
+        let released = held.release_all(&input);
+        assert_eq!(
+            released.speed,
+            vec![SpeedEdge::Disengage(SpeedKind::Slow)],
+            "config/focus clears end keyboard speed"
+        );
+        assert!(!held.any_held());
+        assert!(
+            held.route(&[plain(Key::W, false)], &input, false)
+                .speed
+                .is_empty()
+        );
+        assert_eq!(
+            held.route(&[plain(Key::W, true)], &input, false).speed,
+            vec![SpeedEdge::Engage(SpeedKind::Slow)],
+            "only a fresh press engages again"
         );
     }
 
