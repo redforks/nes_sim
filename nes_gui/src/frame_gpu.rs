@@ -271,11 +271,6 @@ const XBR_HYBRID_CHAIN: ChainSpec = ChainSpec {
 /// Every chain Video Filter. A filter appears here xor in [`PIPELINES`].
 const CHAINS: [&ChainSpec; 3] = [&SUPER_XBR_CHAIN, &SCALEFX_CHAIN, &XBR_HYBRID_CHAIN];
 
-/// The chain spec for one Filter Selection, if it is a chain filter.
-pub(crate) fn chain_spec_for(filter: VideoFilter) -> Option<&'static ChainSpec> {
-    CHAINS.iter().find(|spec| spec.filter == filter).copied()
-}
-
 /// The texture view a secondary source resolves to (`None`/`Frame` bind
 /// the plain frame texture: as the dummy entry passes that never sample
 /// binding 2 need, and as the original frame pass1 needs).
@@ -582,11 +577,6 @@ impl FrameGpu {
     /// The runtime resources for one chain filter, if it is a chain.
     fn chain_runtime(&self, filter: VideoFilter) -> Option<&ChainRuntime> {
         self.chains.iter().find(|chain| chain.spec.filter == filter)
-    }
-
-    /// Whether this Filter Selection runs as a multi-pass chain.
-    pub(crate) fn has_chain(&self, filter: VideoFilter) -> bool {
-        chain_spec_for(filter).is_some() && self.chain_runtime(filter).is_some()
     }
 
     /// The display-resolution pipeline for one Filter Selection: a chain

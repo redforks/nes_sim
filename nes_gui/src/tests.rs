@@ -4023,9 +4023,7 @@ fn render_filter(
     // intermediates (the final pass below then samples the last one);
     // single-pass filters have no chain and skip straight through. The
     // frame was uploaded by the caller before this render.
-    if gpu.has_chain(filter) {
-        gpu.execute_chain(device, queue, filter);
-    }
+    gpu.execute_chain(device, queue, filter);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("video filter test target"),
         size: wgpu::Extent3d {
@@ -4374,6 +4372,53 @@ fn video_filter_fades_in_at_a_fractional_scale() {
     }
 }
 
+/// The two-colour corner frame shared by the Scale3x/Scale4x/HQ3x/HQ4x
+/// corner checks: white above/left of NES pixel (10, 10), `dark` at and
+/// below/right of it, so (10, 10) is the dark centre pixel enclosed by
+/// white above and left.
+fn corner_frame(dark: [u8; 4]) -> Vec<u8> {
+    const WHITE: [u8; 4] = [240, 240, 240, 255];
+    let mut frame = Vec::with_capacity(FRAME_WIDTH * FRAME_HEIGHT * 4);
+    for y in 0..FRAME_HEIGHT {
+        for x in 0..FRAME_WIDTH {
+            let color = if x >= 10 && y >= 10 { dark } else { WHITE };
+            frame.extend_from_slice(&color);
+        }
+    }
+    frame
+}
+
+/// Render `filter` at native `scale`x over [`corner_frame`] and return
+/// the rendered pixels and their width (`256 * scale`).
+fn render_corner(filter: VideoFilter, dark: [u8; 4], scale: u32) -> (Vec<u8>, u32) {
+    let (device, queue, gpu) = test_gpu();
+    gpu.upload(&queue, &corner_frame(dark));
+    let width = FRAME_WIDTH as u32 * scale;
+    let height = FRAME_HEIGHT as u32 * scale;
+    (
+        render_filter(&device, &queue, &gpu, filter, width, height),
+        width,
+    )
+}
+
+/// Assert the `N`x`N` block of the centre cell (10, 10) -- device pixels
+/// `(10*N .. 10*N+N, 10*N .. 10*N+N)` -- equals the hand-derived
+/// `expected` block, pixel by pixel.
+fn assert_corner_block<const N: usize>(
+    rendered: &[u8],
+    width: u32,
+    expected: &[[[u8; 4]; N]; N],
+    label: &str,
+) {
+    let origin = 10 * N as u32;
+    for (row, expected_row) in expected.iter().enumerate() {
+        for (col, want) in expected_row.iter().enumerate() {
+            let got = pixel(rendered, width, origin + col as u32, origin + row as u32);
+            assert_eq!(&got, want, "{label} corner block at ({col}, {row})");
+        }
+    }
+}
+
 /// Opt-in GPU check of the Scale3x corner rule at native 3x: a two-colour
 /// corner (white above/left of (10,10), dark at and below/right of it)
 /// renders the centre cell's 3x3 block with the dark colour pulled only
@@ -4383,19 +4428,9 @@ fn video_filter_fades_in_at_a_fractional_scale() {
 #[test]
 #[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
 fn scale3x_smoothing_at_a_corner_matches_the_reference_rules() {
-    let (device, queue, gpu) = test_gpu();
     const WHITE: [u8; 4] = [240, 240, 240, 255];
     const DARK: [u8; 4] = [10, 10, 200, 255];
-    let mut frame = Vec::with_capacity(FRAME_WIDTH * FRAME_HEIGHT * 4);
-    for y in 0..FRAME_HEIGHT {
-        for x in 0..FRAME_WIDTH {
-            let color = if x >= 10 && y >= 10 { DARK } else { WHITE };
-            frame.extend_from_slice(&color);
-        }
-    }
-    gpu.upload(&queue, &frame);
-
-    let rendered = render_filter(&device, &queue, &gpu, VideoFilter::Scale3x, 768, 720);
+    let (rendered, width) = render_corner(VideoFilter::Scale3x, DARK, 3);
     // Centre cell (10, 10) is the dark pixel enclosed by white above and
     // left: its 3x3 block at device (30..33, 30..33) is
     //   W W D
@@ -4406,12 +4441,7 @@ fn scale3x_smoothing_at_a_corner_matches_the_reference_rules() {
         [WHITE, DARK, DARK],
         [DARK, DARK, DARK],
     ];
-    for (row, expected_row) in expected.iter().enumerate() {
-        for (col, want) in expected_row.iter().enumerate() {
-            let got = pixel(&rendered, 768, 30 + col as u32, 30 + row as u32);
-            assert_eq!(&got, want, "scale3x corner block at ({col}, {row})");
-        }
-    }
+    assert_corner_block(&rendered, width, &expected, "scale3x");
 }
 
 /// Opt-in GPU check of the Scale4x corner rule at native 4x: the same
@@ -4423,19 +4453,9 @@ fn scale3x_smoothing_at_a_corner_matches_the_reference_rules() {
 #[test]
 #[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
 fn scale4x_smoothing_at_a_corner_matches_epx_applied_twice() {
-    let (device, queue, gpu) = test_gpu();
     const WHITE: [u8; 4] = [240, 240, 240, 255];
     const DARK: [u8; 4] = [10, 10, 200, 255];
-    let mut frame = Vec::with_capacity(FRAME_WIDTH * FRAME_HEIGHT * 4);
-    for y in 0..FRAME_HEIGHT {
-        for x in 0..FRAME_WIDTH {
-            let color = if x >= 10 && y >= 10 { DARK } else { WHITE };
-            frame.extend_from_slice(&color);
-        }
-    }
-    gpu.upload(&queue, &frame);
-
-    let rendered = render_filter(&device, &queue, &gpu, VideoFilter::Scale4x, 1024, 960);
+    let (rendered, width) = render_corner(VideoFilter::Scale4x, DARK, 4);
     // Centre cell (10, 10): its 4x4 block at device (40..44, 40..44) is
     //   W W W D
     //   W D D D
@@ -4447,12 +4467,7 @@ fn scale4x_smoothing_at_a_corner_matches_epx_applied_twice() {
         [WHITE, DARK, DARK, DARK],
         [DARK, DARK, DARK, DARK],
     ];
-    for (row, expected_row) in expected.iter().enumerate() {
-        for (col, want) in expected_row.iter().enumerate() {
-            let got = pixel(&rendered, 1024, 40 + col as u32, 40 + row as u32);
-            assert_eq!(&got, want, "scale4x corner block at ({col}, {row})");
-        }
-    }
+    assert_corner_block(&rendered, width, &expected, "scale4x");
 }
 
 /// Opt-in GPU check of the HQ3x pattern rules at native 3x: a two-colour
@@ -4470,32 +4485,16 @@ fn scale4x_smoothing_at_a_corner_matches_epx_applied_twice() {
 #[test]
 #[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
 fn hq3x_smoothing_at_a_corner_matches_the_reference_rules() {
-    let (device, queue, gpu) = test_gpu();
-    const WHITE: [u8; 4] = [240, 240, 240, 255];
     const DARK: [u8; 4] = [16, 16, 208, 255];
     const BLEND: [u8; 4] = [128, 128, 224, 255];
-    let mut frame = Vec::with_capacity(FRAME_WIDTH * FRAME_HEIGHT * 4);
-    for y in 0..FRAME_HEIGHT {
-        for x in 0..FRAME_WIDTH {
-            let color = if x >= 10 && y >= 10 { DARK } else { WHITE };
-            frame.extend_from_slice(&color);
-        }
-    }
-    gpu.upload(&queue, &frame);
-
-    let rendered = render_filter(&device, &queue, &gpu, VideoFilter::Hq3x, 768, 720);
+    let (rendered, width) = render_corner(VideoFilter::Hq3x, DARK, 3);
     // Centre cell (10, 10) is the dark pixel enclosed by white above and
     // left: its 3x3 block at device (30..33, 30..33) is
     //   BLEND D D
     //   D     D D
     //   D     D D
     let expected = [[BLEND, DARK, DARK], [DARK, DARK, DARK], [DARK, DARK, DARK]];
-    for (row, expected_row) in expected.iter().enumerate() {
-        for (col, want) in expected_row.iter().enumerate() {
-            let got = pixel(&rendered, 768, 30 + col as u32, 30 + row as u32);
-            assert_eq!(&got, want, "hq3x corner block at ({col}, {row})");
-        }
-    }
+    assert_corner_block(&rendered, width, &expected, "hq3x");
 }
 
 /// Opt-in GPU check of the HQ4x pattern rules at native 4x: the same
@@ -4515,20 +4514,9 @@ fn hq3x_smoothing_at_a_corner_matches_the_reference_rules() {
 #[test]
 #[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
 fn hq4x_smoothing_at_a_corner_matches_the_reference_rules() {
-    let (device, queue, gpu) = test_gpu();
-    const WHITE: [u8; 4] = [240, 240, 240, 255];
     const DARK: [u8; 4] = [16, 16, 208, 255];
     const BLEND: [u8; 4] = [128, 128, 224, 255];
-    let mut frame = Vec::with_capacity(FRAME_WIDTH * FRAME_HEIGHT * 4);
-    for y in 0..FRAME_HEIGHT {
-        for x in 0..FRAME_WIDTH {
-            let color = if x >= 10 && y >= 10 { DARK } else { WHITE };
-            frame.extend_from_slice(&color);
-        }
-    }
-    gpu.upload(&queue, &frame);
-
-    let rendered = render_filter(&device, &queue, &gpu, VideoFilter::Hq4x, 1024, 960);
+    let (rendered, width) = render_corner(VideoFilter::Hq4x, DARK, 4);
     // Centre cell (10, 10) is the dark pixel enclosed by white above and
     // left: its 4x4 block at device (40..44, 40..44) is
     //   BLEND D D D
@@ -4541,12 +4529,7 @@ fn hq4x_smoothing_at_a_corner_matches_the_reference_rules() {
         [DARK, DARK, DARK, DARK],
         [DARK, DARK, DARK, DARK],
     ];
-    for (row, expected_row) in expected.iter().enumerate() {
-        for (col, want) in expected_row.iter().enumerate() {
-            let got = pixel(&rendered, 1024, 40 + col as u32, 40 + row as u32);
-            assert_eq!(&got, want, "hq4x corner block at ({col}, {row})");
-        }
-    }
+    assert_corner_block(&rendered, width, &expected, "hq4x");
 }
 
 #[test]

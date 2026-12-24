@@ -1938,9 +1938,7 @@ impl NesGuiApp {
                         // intermediates here, where the device and queue are
                         // in hand; the paint callback below only draws the
                         // final stage, which has neither.
-                        if gpu.has_chain(filter) {
-                            gpu.execute_chain(&render_state.device, &render_state.queue, filter);
-                        }
+                        gpu.execute_chain(&render_state.device, &render_state.queue, filter);
                         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
                             rect,
                             FrameCallback { filter },
