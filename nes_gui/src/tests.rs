@@ -979,7 +979,7 @@ fn a_key_released_while_paused_stays_released_on_resume() {
     let released = app
         .held_keys
         .route(&[key_event(Key::ArrowRight, false)], &app.input, false);
-    assert!(released.edges.is_empty() && released.turbo.is_empty());
+    assert!(released.edges.is_empty() && released.turbo.is_empty() && released.speed.is_empty());
 }
 
 #[test]
@@ -995,7 +995,7 @@ fn a_key_first_pressed_while_paused_stays_dead_on_resume() {
     let discarded = app
         .held_keys
         .route(&[key_event(Key::ArrowLeft, true)], &app.input, true);
-    assert!(discarded.edges.is_empty() && discarded.turbo.is_empty());
+    assert!(discarded.edges.is_empty() && discarded.turbo.is_empty() && discarded.speed.is_empty());
 
     assert!(app.toggle_pause());
     app.resume_pending_keys(|key| key == Key::ArrowRight || key == Key::ArrowLeft);
@@ -2807,6 +2807,89 @@ fn a_turbo_keyboard_cell_also_refuses_an_unmodified_hotkey_capture() {
             .map(|notice| notice.text()),
         Some("T is already bound to Controller 1 Turbo A.".to_owned())
     );
+}
+
+#[test]
+fn a_speed_keyboard_cell_also_refuses_an_unmodified_hotkey_capture() {
+    let mut input = InputConfig::default();
+    input.set_speed_keyboard(SpeedKind::Fast, Some(Key::T));
+
+    assert_eq!(
+        hotkey_capture_conflict(&input, Hotkey::new(Key::T, HotkeyModifiers::NONE), false)
+            .map(|notice| notice.text()),
+        Some("T is already bound to Controller 1 Speed Fast.".to_owned())
+    );
+}
+
+#[test]
+fn a_held_keyboard_speed_key_is_forgotten_across_a_pause() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.input.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Fast);
+
+    assert!(app.toggle_pause());
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "Pause suspends keyboard speed instead of preserving it like Turbo"
+    );
+    assert!(!app.held_keys.any_held());
+
+    assert!(app.toggle_pause());
+    app.resume_pending_keys(|key| key == Key::Q);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "a still-held speed key does not re-engage after resume"
+    );
+
+    let mut immediate = Vec::new();
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::Q, false)], &app.input, false);
+    app.drain_key_input(released, &mut immediate);
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Fast,
+        "released and pressed again, the remapped key engages"
+    );
+}
+
+#[test]
+fn remapped_keyboard_speed_keys_cancel_while_both_held() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.input.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+    app.input.set_speed_keyboard(SpeedKind::Slow, Some(Key::W));
+
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Fast);
+    press_keyboard_key(&mut app, Key::W);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "both remapped speed keys held cancel to 1x"
+    );
+
+    let mut immediate = Vec::new();
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::Q, false)], &app.input, false);
+    app.drain_key_input(released, &mut immediate);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Slow,
+        "releasing fast leaves the still-held slow key in effect"
+    );
+
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::W, false)], &app.input, false);
+    app.drain_key_input(released, &mut immediate);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Normal);
 }
 
 /// A unique settings file under the temp dir, cleaned by the caller.
