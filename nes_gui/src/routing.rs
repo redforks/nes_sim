@@ -78,6 +78,22 @@ pub(crate) struct HeldKeys {
     suspended_turbo: Vec<HeldTurboKey>,
 }
 
+/// Remove and return every entry belonging to `key`. The shared drain
+/// behind the Turbo and Playback Speed takes: one entry per source, so
+/// a release (or a clear) undoes exactly what its press engaged.
+fn take_for_key<T>(entries: &mut Vec<T>, key: Key, entry_key: impl Fn(&T) -> Key) -> Vec<T> {
+    let mut taken = Vec::new();
+    let mut index = 0;
+    while index < entries.len() {
+        if entry_key(&entries[index]) == key {
+            taken.push(entries.remove(index));
+        } else {
+            index += 1;
+        }
+    }
+    taken
+}
+
 impl HeldKeys {
     /// Route one pass of key events to controller edges and Turbo edges.
     ///
@@ -186,32 +202,16 @@ impl HeldKeys {
 
     /// Remove and return every Playback Speed engagement for `key`.
     fn take_speed_for_key(&mut self, key: Key) -> Vec<HeldSpeedKey> {
-        let mut taken = Vec::new();
-        let mut index = 0;
-        while index < self.speed_held.len() {
-            if self.speed_held[index].key == key {
-                taken.push(self.speed_held.remove(index));
-            } else {
-                index += 1;
-            }
-        }
-        taken
+        take_for_key(&mut self.speed_held, key, |entry| entry.key)
     }
 
     /// Remove and return every Hold engagement for `key`, from the active
     /// set and from a suspended (Rewind) one alike.
     fn take_turbo_for_key(&mut self, key: Key) -> Vec<HeldTurboKey> {
-        let mut taken = Vec::new();
-        for set in [&mut self.turbo_held, &mut self.suspended_turbo] {
-            let mut index = 0;
-            while index < set.len() {
-                if set[index].key == key {
-                    taken.push(set.remove(index));
-                } else {
-                    index += 1;
-                }
-            }
-        }
+        let mut taken = take_for_key(&mut self.turbo_held, key, |entry| entry.key);
+        taken.extend(take_for_key(&mut self.suspended_turbo, key, |entry| {
+            entry.key
+        }));
         taken
     }
 

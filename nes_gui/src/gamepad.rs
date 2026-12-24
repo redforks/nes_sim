@@ -178,15 +178,27 @@ impl PadTurbo {
 /// counts in the resolver. [`Self::clear_engagement`] forgets the
 /// engagement while keeping `down`, so a trigger still physically down
 /// after a clear (Pause, Rewind entry, config window, focus or pad loss)
-/// does not re-engage until it is released and pressed again.
+/// does not re-engage until it is released and pressed again. The first
+/// poll after the pad appears only seeds `down` (mirroring
+/// [`PadNormal`]'s pending-seed): a trigger already held when the pad
+/// connected or was slotted never engages until released and pressed
+/// again, so only a false-to-true transition engages.
 #[derive(Clone, Copy, Default)]
 struct PadSpeed {
     down: [bool; SpeedKind::ALL.len()],
     engaged: [bool; SpeedKind::ALL.len()],
+    seeded: bool,
 }
 
 impl PadSpeed {
     fn observe(&mut self, port: PadPort, is_down: impl Fn(SpeedKind) -> bool) -> Vec<SpeedEdge> {
+        if !self.seeded {
+            self.seeded = true;
+            for kind in SpeedKind::ALL {
+                self.down[kind.index()] = is_down(kind);
+            }
+            return Vec::new();
+        }
         let mut edges = Vec::new();
         for kind in SpeedKind::ALL {
             let index = kind.index();
@@ -919,6 +931,10 @@ mod tests {
     #[test]
     fn port_a_speed_triggers_engage_and_disengage_on_edges() {
         let mut speed = PadSpeed::default();
+        assert!(
+            speed_observed(&mut speed, PadPort::A, false, false).is_empty(),
+            "first poll seeds"
+        );
         assert_eq!(
             speed_observed(&mut speed, PadPort::A, true, false),
             vec![SpeedEdge::Engage(SpeedKind::Fast)]
@@ -949,8 +965,34 @@ mod tests {
     }
 
     #[test]
+    fn a_newly_appearing_pad_with_a_speed_trigger_held_does_not_engage_until_repressed() {
+        let mut speed = PadSpeed::default();
+        assert!(
+            speed_observed(&mut speed, PadPort::A, true, false).is_empty(),
+            "first poll seeds the held trigger without engaging"
+        );
+        assert!(
+            speed_observed(&mut speed, PadPort::A, true, false).is_empty(),
+            "still held: no engage"
+        );
+        assert!(
+            speed_observed(&mut speed, PadPort::A, false, false).is_empty(),
+            "release disengages nothing it never engaged"
+        );
+        assert_eq!(
+            speed_observed(&mut speed, PadPort::A, true, false),
+            vec![SpeedEdge::Engage(SpeedKind::Fast)],
+            "released and pressed again, the trigger engages"
+        );
+    }
+
+    #[test]
     fn a_speed_trigger_held_across_a_clear_does_not_reengage_until_repressed() {
         let mut speed = PadSpeed::default();
+        assert!(
+            speed_observed(&mut speed, PadPort::A, false, false).is_empty(),
+            "first poll seeds"
+        );
         assert_eq!(
             speed_observed(&mut speed, PadPort::A, true, false),
             vec![SpeedEdge::Engage(SpeedKind::Fast)]
@@ -1051,6 +1093,12 @@ mod tests {
             // slotted on Port A may engage the resolver. Unslotted pads
             // are never observed by the poll at all.
             let mut per_pad = [PadSpeed::default(); 3];
+            for pad in &mut per_pad {
+                assert!(
+                    pad.observe(PadPort::A, |_| false).is_empty(),
+                    "first poll seeds"
+                );
+            }
             let mut resolver = SpeedState::default();
             for port in PadPort::ALL {
                 let Some(index) = assignment[port.index()] else {

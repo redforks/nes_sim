@@ -816,12 +816,15 @@ impl LoadState {
         self.step_frame_with_capture_at_speed(audio, monitor, gain, capture_rewind, false, true);
     }
 
-    /// Step one frame at a Playback Speed: `drop_audio` feeds the sink
-    /// silence of the frame's length instead of its samples (no pitch
-    /// processing), and `present` false steps without replacing the
-    /// presented texture, so at 4x only the last stepped frame of a
-    /// repaint reaches the screen. Rewind capture is per emulated frame
-    /// either way, and the monitor still reads the raw samples.
+    /// Step one frame at a Playback Speed: `drop_audio` drops the
+    /// frame's samples instead of pushing them (no pitch processing),
+    /// returning the dropped sample count so the caller can feed the
+    /// sink one computed stretch of silence per batch (see
+    /// [`SilencePacing`] and [`Self::push_speed_silence`]). `present`
+    /// false steps without replacing the presented texture, so at 4x
+    /// only the last stepped frame of a repaint reaches the screen.
+    /// Rewind capture is per emulated frame either way, and the monitor
+    /// still reads the raw samples.
     pub(crate) fn step_frame_with_capture_at_speed(
         &mut self,
         audio: Option<&mut AudioOutput>,
@@ -830,9 +833,9 @@ impl LoadState {
         capture_rewind: bool,
         drop_audio: bool,
         present: bool,
-    ) {
+    ) -> usize {
         if self.is_halted() || self.is_paused() {
-            return;
+            return 0;
         }
 
         let result = match self {
@@ -848,63 +851,86 @@ impl LoadState {
                 // audio device is missing or muted: it never depends on the
                 // cpal stream, and it stays mono.
                 monitor.push_mixed(output.audio);
-                if let Some(audio) = audio {
-                    // The buffer's presence is the one truth about the layout:
-                    // no separate flag can disagree with it.
-                    match output.audio_stereo {
-                        Some(stereo) => {
-                            if drop_audio {
-                                push_silence(
-                                    audio,
-                                    stereo.len(),
-                                    AudioOutput::push_stereo_samples,
-                                    AudioOutput::flush_stereo_frame,
-                                );
-                            } else {
-                                push_gained(
-                                    audio,
-                                    stereo,
-                                    gain,
-                                    AudioOutput::push_stereo_samples,
-                                    AudioOutput::flush_stereo_frame,
-                                );
-                            }
-                        }
-                        None => {
-                            if drop_audio {
-                                push_silence(
-                                    audio,
-                                    output.audio.len(),
-                                    AudioOutput::push_samples,
-                                    AudioOutput::flush_frame,
-                                );
-                            } else {
-                                push_gained(
-                                    audio,
-                                    output.audio,
-                                    gain,
-                                    AudioOutput::push_samples,
-                                    AudioOutput::flush_frame,
-                                );
-                            }
+                let dropped_len = match output.audio_stereo {
+                    Some(stereo) => {
+                        if drop_audio {
+                            stereo.len()
+                        } else if let Some(audio) = audio {
+                            push_gained(
+                                audio,
+                                stereo,
+                                gain,
+                                AudioOutput::push_stereo_samples,
+                                AudioOutput::flush_stereo_frame,
+                            );
+                            0
+                        } else {
+                            0
                         }
                     }
-                }
+                    None => {
+                        if drop_audio {
+                            output.audio.len()
+                        } else if let Some(audio) = audio {
+                            push_gained(
+                                audio,
+                                output.audio,
+                                gain,
+                                AudioOutput::push_samples,
+                                AudioOutput::flush_frame,
+                            );
+                            0
+                        } else {
+                            0
+                        }
+                    }
+                };
                 if present {
                     set_frame_texture(texture, frame_rgba, output.frame);
                 }
-                Some(result)
+                Some((result, dropped_len))
             }
             Self::Empty { .. } => None,
         };
 
-        if let Some(result) = result {
+        if let Some((result, dropped_len)) = result {
             // A completed frame is the one Frame boundary; a halt or reset
             // mid-frame is not a capturable state.
             if capture_rewind && matches!(result, ExecuteResult::Continue) {
                 self.capture_rewind();
             }
             self.record_frame_result(result);
+            dropped_len
+        } else {
+            0
+        }
+    }
+
+    /// Feed `len` samples of silence for a batch of stepped frames at a
+    /// modified Playback Speed, in the machine's current audio layout.
+    /// One stretch per batch: the caller computed `len` from the batch's
+    /// dropped samples via [`SilencePacing`], so the sink receives
+    /// silence for the nominal interval the batch covered, never one
+    /// frame of silence per stepped frame.
+    pub(crate) fn push_speed_silence(&self, audio: Option<&mut AudioOutput>, len: usize) {
+        let Some(audio) = audio else { return };
+        if len == 0 {
+            return;
+        }
+        match self {
+            Self::Running { machine, .. } if machine.stereo_mix_enabled() => push_silence(
+                audio,
+                len,
+                AudioOutput::push_stereo_samples,
+                AudioOutput::flush_stereo_frame,
+            ),
+            Self::Running { .. } => push_silence(
+                audio,
+                len,
+                AudioOutput::push_samples,
+                AudioOutput::flush_frame,
+            ),
+            Self::Empty { .. } => {}
         }
     }
 
@@ -1520,6 +1546,34 @@ pub(crate) fn push_gained(
         push(audio, &scaled[..chunk.len()]);
     }
     flush(audio);
+}
+
+/// Converts samples dropped by a batch of stepped frames at a modified
+/// Playback Speed into the silence owed for the nominal interval that
+/// batch covered: a quarter of the dropped length at 4x, four times it
+/// at 1/4x. The sub-sample remainder (< the denominator) carries into
+/// the next batch, so four 4x frames feed exactly one nominal frame of
+/// silence however the batches fall; [`Self::reset`] on a speed change
+/// discards the carry with the abandoned queue.
+#[derive(Debug, Default)]
+pub(crate) struct SilencePacing {
+    remainder: usize,
+}
+
+impl SilencePacing {
+    pub(crate) fn reset(&mut self) {
+        self.remainder = 0;
+    }
+
+    /// Silence samples owed for `dropped_len` dropped stepped samples at
+    /// `speed`, carrying the fractional remainder forward.
+    pub(crate) fn take(&mut self, dropped_len: usize, speed: PlaybackSpeed) -> usize {
+        let (numerator, denominator) = speed.interval_ratio();
+        let (numerator, denominator) = (numerator as usize, denominator as usize);
+        let total = self.remainder + dropped_len * numerator;
+        self.remainder = total % denominator;
+        total / denominator
+    }
 }
 
 /// Push `len` samples of silence through the same push/flush pair
