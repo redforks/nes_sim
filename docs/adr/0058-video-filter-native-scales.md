@@ -23,7 +23,7 @@ native scale, not at 2x.
 
 - **Per-filter native scale.** Each upscaler declares a native scale N
   (`VideoFilter::native_scale` in `nes_gui`): 2 for the existing upscalers,
-  3 for Scale3x, 4 for Scale4x, and 1 for `off` and the non-upscaler
+  3 for Scale3x and HQ3x, 4 for Scale4x and HQ4x, and 1 for `off` and the non-upscaler
   effects (they have no Nx grid and never use the Nx fade).
 - **Generalized virtual grid.** The frame shader's grid is
   `virtual_grid_n(uv, N)`: the cell is `floor(pos)`, the sub-position is
@@ -79,7 +79,9 @@ environment basis as ADR 0053: AMD Ryzen 7 9700X integrated Radeon, RADV,
 Mesa 26.3.2, Vulkan; debug test profile, milliseconds per pass): `scale3x`
 4.863 ms (2026-12-24, single-filter run). `scale4x` 12.456 ms
 (2026-12-24, fresh timing-test run; three consecutive runs that day ranged
-12.456-12.840 ms). `hq3x` 8.422 ms (2026-12-24, timing-test run).
+12.456-12.840 ms). `hq3x` 8.422 ms (2026-12-24, timing-test run). `hq4x`
+9.449 ms (2026-12-24, fresh timing-test run; three consecutive runs that
+day ranged 9.448-9.524 ms).
 `super-2xsai` 13.351 ms
 (2026-12-24, fresh timing-test run; three consecutive runs that day ranged
 13.351-14.141 ms). `super-xbr` 1.908 ms (2026-12-24, fresh
