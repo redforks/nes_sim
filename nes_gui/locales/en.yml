@@ -86,6 +86,8 @@ hotkeys.command.open_input: "Input"
 hotkeys.command.open_hotkeys: "Hotkeys"
 hotkeys.command.exit: "Exit"
 hotkeys.command.fullscreen: "Fullscreen"
+hotkeys.command.save_state: "Save State"
+hotkeys.command.load_state: "Load State"
 hotkeys.conflict_controller: "%{hotkey} is already bound to Controller %{port} %{button}."
 hotkeys.conflict_command: "%{hotkey} is already bound to %{command}."
 # Font window (ticket #288).
