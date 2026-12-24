@@ -507,21 +507,50 @@ impl LoadState {
         }
     }
 
-    /// Seed for the Save State dialog: the loaded ROM's directory and its
-    /// file stem with a `.state` extension, when the ROM is known by path.
-    pub(crate) fn save_dialog_seed(&self) -> Option<(PathBuf, String)> {
+    /// Seed for the Save State dialog (the loaded ROM's directory and its
+    /// file stem with a `.state` extension), or the reason it cannot be formed.
+    /// Save State is enabled whenever a machine is running, so a missing
+    /// seed (no known ROM path, no file stem, or a non-UTF-8 stem) must
+    /// surface as a reported save failure rather than falling through
+    /// silently; no lossy fallback file name is invented.
+    pub(crate) fn save_dialog_seed_or_error(&self) -> Result<(PathBuf, String), String> {
         let Self::Running {
             rom_path: Some(path),
             ..
         } = self
         else {
-            return None;
+            return Err(match self {
+                Self::Running { .. } => "no ROM path is known for the loaded ROM".to_string(),
+                Self::Empty { .. } => "no ROM is loaded".to_string(),
+            });
         };
-        let stem = path.file_stem()?.to_str()?;
-        Some((
+        let stem = path
+            .file_stem()
+            .ok_or_else(|| {
+                format!(
+                    "the loaded ROM path {} has no file name to seed the save file name from",
+                    path.display()
+                )
+            })?
+            .to_str()
+            .ok_or_else(|| {
+                format!(
+                    "the loaded ROM file name {} is not valid UTF-8",
+                    path.display()
+                )
+            })?;
+        Ok((
             path.parent().unwrap_or(Path::new("")).to_path_buf(),
             format!("{stem}.state"),
         ))
+    }
+
+    /// Report a Save State failure that happens before a target path
+    /// exists (the dialog seed): warn through the `log` facade and put
+    /// the failure on the status line, like a failed save write.
+    pub(crate) fn fail_state_save(&mut self, error: String) {
+        log::warn!("save state failed: {error}");
+        self.set_message(StatusMessage::StateSaveFailed(error));
     }
 
     /// The directory the loaded ROM was picked from, when known. Used to
@@ -561,6 +590,7 @@ impl LoadState {
                 true
             }
             Err(error) => {
+                log::warn!("save state failed: {error}");
                 self.set_message(StatusMessage::StateSaveFailed(error));
                 false
             }
@@ -645,6 +675,7 @@ impl LoadState {
                 outcome
             }
             Err(error) => {
+                log::warn!("load state failed: {error}");
                 self.set_message(StatusMessage::StateLoadFailed(error));
                 StateLoadOutcome::Refused
             }
@@ -1606,7 +1637,7 @@ pub(crate) fn apply_stereo_setting(
 }
 
 /// Lowercase hex of a SHA-256 digest, matching the stored snapshot form.
-fn sha256_hex(bytes: &[u8; 32]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

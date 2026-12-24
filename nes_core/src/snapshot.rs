@@ -3349,42 +3349,6 @@ mod tests {
     }
 
     #[test]
-    fn peek_reads_format_version_and_rom_hash_from_a_valid_header() {
-        let file = nrom_file();
-        let mut machine = machine_for(&file);
-        machine.process_frame();
-        let save = save_state_json(&machine).unwrap();
-
-        let header = peek_snapshot_header(&save).unwrap();
-        assert_eq!(header.format_version, SAVE_FORMAT_VERSION);
-        assert_eq!(header.rom_sha256, hex_encode(&rom_sha256(&file)));
-    }
-
-    #[test]
-    fn peek_refuses_corrupt_json() {
-        let error = peek_snapshot_header("not json").unwrap_err();
-        assert!(matches!(error, SaveError::Corrupt(_)), "got {error:?}");
-    }
-
-    #[test]
-    fn peek_refuses_missing_header_fields() {
-        for text in [
-            "{}",
-            "{\"format_version\": 3}",
-            "{\"rom_sha256\": \"ab\"}",
-            "{\"format_version\": \"3\", \"rom_sha256\": \"ab\"}",
-            "{\"format_version\": 3, \"rom_sha256\": 7}",
-            "[]",
-        ] {
-            let error = peek_snapshot_header(text).unwrap_err();
-            assert!(
-                matches!(error, SaveError::Corrupt(_)),
-                "{text} should be corrupt, got {error:?}"
-            );
-        }
-    }
-
-    #[test]
     fn rom_mismatch_reports_both_hashes_and_leaves_machine_untouched() {
         let file = nrom_file();
         let other = nrom_file_alt();
@@ -3477,6 +3441,20 @@ mod tests {
                 .to_string(),
             "save state is corrupt: field rom_sha256 is missing or not a string"
         );
+        // The remaining malformed headers are corrupt too (exact text
+        // for the cases above is pinned; these pin the refusal).
+        for text in [
+            "{\"rom_sha256\": \"ab\"}",
+            "{\"format_version\": \"3\", \"rom_sha256\": \"ab\"}",
+            "{\"format_version\": 3, \"rom_sha256\": 7}",
+            "[]",
+        ] {
+            let error = peek_snapshot_header(text).unwrap_err();
+            assert!(
+                matches!(error, SaveError::Corrupt(_)),
+                "{text} should be corrupt, got {error:?}"
+            );
+        }
     }
 
     #[test]
