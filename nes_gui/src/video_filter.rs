@@ -156,13 +156,17 @@ impl VideoFilter {
         }
     }
 
-    /// Native scale N: the Nx virtual grid (or chain output) a filter is
-    /// full-strength at. Upscalers declare 2, 3 or 4; screen effects and
-    /// `off` declare 1 (no Nx grid, so they never use the Nx fade formula).
-    /// Golden renders use `max(3, N)` device pixels per NES pixel. The
-    /// golden/fade tests and the chain filters (#388-#390) consume it
-    /// in production.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Declared native scale N: the Nx virtual grid (or chain output) a
+    /// filter is full-strength at. Upscalers declare 2, 3 or 4; screen
+    /// effects and `off` declare 1 (no Nx grid, so they never use the Nx
+    /// fade formula).
+    ///
+    /// Test-only: production entry points hardcode the same N in WGSL
+    /// (`virtual_grid_n(uv, N)` for single-pass filters and the
+    /// `2.0`/`3.0` final-stage fades for chain filters), so no production
+    /// code calls this. The golden/fade tests render at `max(3, N)` /
+    /// the declared N, pinning the declaration to the hardcoded values.
+    #[cfg(test)]
     pub(crate) fn native_scale(self) -> u32 {
         match self {
             Self::Scale2x

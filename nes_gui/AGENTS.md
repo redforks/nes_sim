@@ -74,5 +74,7 @@ Before adapting any shader or weight table for a Video Filter:
   source with no explicit license is not adapted.
 - Record the source URL, commit and license in a comment near the adapted
   algorithm.
-- Check the Video Filter contract in `docs/adr/0053-video-filter.md` first; it
-  is the single home for filter behaviour and provenance policy.
+- Check the Video Filter contract in `docs/adr/0053-video-filter.md` first
+  (as amended/superseded in part by `docs/adr/0058-video-filter-native-scales.md`
+  for per-filter native scales and multi-pass chains); together they are the
+  home for filter behaviour and provenance policy.

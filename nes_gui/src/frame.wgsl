@@ -2371,7 +2371,9 @@ fn fs_xbr_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
 // (https://github.com/libretro/glsl-shaders), MIT-style license (full MIT
 // text in each reference file; GPL-3-compatible, see ADR 0053/0058).
 //
-// Preset resolution (pass0/pass0b question): the reference presets are
+// Preset resolution (pass0/pass0b question): no preset at this commit is
+// literally pass0/pass0b/pass1/pass2 (see ADR 0058's deviation note); the
+// reference presets are
 // `super-xbr-3p-smoother.glslp` (pass0 -> pass1 -> pass2 -> jinc) and
 // `super-xbr-6p.glslp` (the same three passes twice, the second round
 // starting with pass0b). `super-xbr-pass0b.glsl` is algorithmically
@@ -3019,8 +3021,17 @@ fn fs_scalefx_final_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
 // scaled coordinate (cf. Super xBR's 1.0001 above).
 //
 // Gamma decision (#390): the reference wraps its final blend in
-// GAMMA_IN (`pow(c, 2.4)`) / GAMMA_OUT (`pow(c, 1/2.2)`). That wrap is
-// stripped to identity here (only the clamp remains). The house
+// GAMMA_IN (`pow(c, 2.4)`) / GAMMA_OUT (`pow(c, 1/2.2)`), once per
+// application, and the pinned `xbr-hybrid.glslp` (`shaders = 3`, shader0
+// and shader1 both this file, shader2 the stock blit) applies it exactly
+// twice. That wrap is stripped to identity here (only the clamp remains):
+// on a flat colour one application maps `c` to `c^(2.4/2.2)`, two to
+// `c^((2.4/2.2)^2)` (approx. `c^1.19`; verified (128, 64, 200) ->
+// (112, 49, 191)), so restoring it under the house encoding -- `Rgba8Unorm`
+// intermediates and a plain gamma-encoded frame mixed by the final stage,
+// decoded once by its `_srgb` twin -- would darken every flat area and
+// make the chain output's encoding differ from the plain frame it mixes
+// with, which no other Video Filter does. See ADR 0058's proof. The house
 // pipeline keeps the frame gamma-encoded until the final `_srgb` twin
 // decodes -- as the xBR-lv3 and Super xBR cores do -- and the ReverseAA
 // math itself runs on the encoded samples in the reference, before its
