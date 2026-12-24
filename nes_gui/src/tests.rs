@@ -1203,6 +1203,54 @@ fn a_running_frame_forwards_its_samples() {
 }
 
 #[test]
+fn a_frame_at_modified_speed_feeds_silence_instead_of_its_samples() {
+    let mut state = running_state();
+    let (mut audio, sink) = audio_output();
+
+    state.step_frame_with_capture_at_speed(
+        Some(&mut audio),
+        &mut ApuMonitor::new(),
+        1.0,
+        false,
+        true,
+        true,
+    );
+
+    let chunks = sink.chunks.borrow();
+    assert!(!chunks.is_empty(), "silence still reaches the sink");
+    assert!(
+        chunks.iter().flatten().all(|sample| *sample == 0.0),
+        "at a modified speed the sink is fed silence, never the stepped samples"
+    );
+}
+
+#[test]
+fn an_unpresented_frame_steps_without_replacing_the_presented_texture() {
+    fn presented_rgba(state: &LoadState) -> Vec<u8> {
+        let LoadState::Running { frame_rgba, .. } = state else {
+            panic!("expected a running machine");
+        };
+        frame_rgba.clone()
+    }
+
+    let mut state = running_state();
+    let before = presented_rgba(&state);
+    let frames_before = emulated_frame(&state);
+
+    state.step_frame_with_capture_at_speed(None, &mut ApuMonitor::new(), 1.0, false, false, false);
+    assert_eq!(
+        emulated_frame(&state),
+        frames_before + 1,
+        "the frame still stepped"
+    );
+    assert_eq!(
+        presented_rgba(&state),
+        before,
+        "only the last stepped frame of a repaint is presented"
+    );
+}
+
+#[test]
 fn a_running_frame_forwards_its_stereo_buffer_when_the_mix_is_on() {
     let mut state = running_state();
     state.set_stereo_mix(true);
@@ -2605,6 +2653,61 @@ fn a_long_stall_resyncs_instead_of_bursting() {
     // The deadline resynced to the stall, so the next pass runs one frame.
     assert_eq!(pacer.steps(stalled), 1);
     assert!(pacer.time_until_next(stalled) <= FRAME_DURATION);
+}
+
+#[test]
+fn pacer_due_frames_scale_with_playback_speed() {
+    use crate::input::PlaybackSpeed;
+
+    let start = std::time::Instant::now();
+    // One nominal frame interval after construction: the initial deadline
+    // plus this interval are due at 1x, five quarter-intervals at 4x, and
+    // only the initial deadline at 1/4x.
+    let mut normal = FramePacer::new(start);
+    assert_eq!(
+        normal.steps_at(start + FRAME_DURATION, PlaybackSpeed::Normal),
+        2
+    );
+    let mut fast = FramePacer::new(start);
+    assert_eq!(
+        fast.steps_at(start + FRAME_DURATION, PlaybackSpeed::Fast),
+        5
+    );
+    let mut slow = FramePacer::new(start);
+    assert_eq!(
+        slow.steps_at(start + FRAME_DURATION, PlaybackSpeed::Slow),
+        1
+    );
+    // At four nominal intervals the 1/4x pacer has its second frame due.
+    assert_eq!(
+        slow.steps_at(start + FRAME_DURATION * 4, PlaybackSpeed::Slow),
+        1
+    );
+    assert_eq!(
+        slow.steps_at(start + FRAME_DURATION * 4, PlaybackSpeed::Slow),
+        0
+    );
+}
+
+#[test]
+fn pacer_catch_up_cap_and_long_lag_resync_hold_at_modified_speeds() {
+    use crate::input::PlaybackSpeed;
+
+    let start = std::time::Instant::now();
+    let stalled = start + Duration::from_secs(5);
+    // The cap bounds wall-clock burst time: three nominal intervals'
+    // worth of frames (twelve quarter-interval frames at 4x, one
+    // quadruple-interval frame at 1/4x), then the long-lag resync.
+    let mut fast = FramePacer::new(start);
+    assert_eq!(
+        fast.steps_at(stalled, PlaybackSpeed::Fast),
+        FramePacer::MAX_CATCH_UP * 4
+    );
+    assert_eq!(fast.steps_at(stalled, PlaybackSpeed::Fast), 1, "resynced");
+
+    let mut slow = FramePacer::new(start);
+    assert_eq!(slow.steps_at(stalled, PlaybackSpeed::Slow), 1);
+    assert_eq!(slow.steps_at(stalled, PlaybackSpeed::Slow), 1, "resynced");
 }
 
 #[test]

@@ -10,8 +10,8 @@ use gilrs::{Axis, EventType, GamepadId, Gilrs};
 use nes_core::nes::controller::Button;
 
 use crate::input::{
-    BUTTONS, InputConfig, PadEdge, PadPort, PadPress, PadPresses, PadUuid, TURBO_BUTTONS,
-    TurboEdge, TurboMode, changed_edges,
+    BUTTONS, InputConfig, PadEdge, PadPort, PadPress, PadPresses, PadUuid, SpeedEdge, SpeedKind,
+    TURBO_BUTTONS, TurboEdge, TurboMode, changed_edges, default_speed_gamepad,
 };
 use crate::rewind::RewindCommand;
 use crate::rewind_settings::RewindConfig;
@@ -172,6 +172,44 @@ impl PadTurbo {
     }
 }
 
+/// One pad's Playback Speed trigger state. Only the pad driving Pad Port
+/// A ever emits edges; `down` tracks the physical triggers at the last
+/// poll for every port, and `engaged` is whether this source currently
+/// counts in the resolver. [`Self::clear_engagement`] forgets the
+/// engagement while keeping `down`, so a trigger still physically down
+/// after a clear (Pause, Rewind entry, config window, focus or pad loss)
+/// does not re-engage until it is released and pressed again.
+#[derive(Clone, Copy, Default)]
+struct PadSpeed {
+    down: [bool; SpeedKind::ALL.len()],
+    engaged: [bool; SpeedKind::ALL.len()],
+}
+
+impl PadSpeed {
+    fn observe(&mut self, port: PadPort, is_down: impl Fn(SpeedKind) -> bool) -> Vec<SpeedEdge> {
+        let mut edges = Vec::new();
+        for kind in SpeedKind::ALL {
+            let index = kind.index();
+            let down = is_down(kind);
+            if port == PadPort::A {
+                if down && !self.down[index] {
+                    self.engaged[index] = true;
+                    edges.push(SpeedEdge::Engage(kind));
+                } else if !down && self.down[index] && self.engaged[index] {
+                    self.engaged[index] = false;
+                    edges.push(SpeedEdge::Disengage(kind));
+                }
+            }
+            self.down[index] = down;
+        }
+        edges
+    }
+
+    fn clear_engagement(&mut self) {
+        self.engaged = [false; SpeedKind::ALL.len()];
+    }
+}
+
 /// One pad's normal (non-Turbo) button holds across a user Pause.
 ///
 /// `suspend` snapshots the holds at Pause entry. Polls while paused keep
@@ -246,6 +284,8 @@ struct Slot {
     normal: PadNormal,
     /// Turbo trigger state for this pad's port.
     turbo: PadTurbo,
+    /// Playback Speed trigger state for this pad (emits only on Port A).
+    speed: PadSpeed,
     /// Rewind command buttons held at the last poll, indexed like
     /// [`RewindCommand::ALL`].
     rewind_held: [bool; RewindCommand::COUNT],
@@ -256,6 +296,8 @@ struct Slot {
 pub(crate) struct PadPoll {
     pub(crate) edges: Vec<PadEdge>,
     pub(crate) turbo: Vec<TurboEdge>,
+    /// Playback Speed edges (Pad Port A only).
+    pub(crate) speed: Vec<SpeedEdge>,
     /// Controller 1's Rewind command edges and held state.
     pub(crate) rewind: PadRewind,
     pub(crate) presses: PadPresses,
@@ -344,6 +386,7 @@ impl Gamepads {
     ) -> PadPoll {
         let mut edges = Vec::new();
         let mut turbo = Vec::new();
+        let mut speed = Vec::new();
         let mut rewind = PadRewind::default();
         let mut presses: PadPresses = [None; PadPort::ALL.len()];
         let mut captured: Vec<(GamepadId, gilrs::Button)> = Vec::new();
@@ -359,7 +402,7 @@ impl Gamepads {
         // Hotplug, disconnects and pin changes all land here: a pad that left
         // releases what it held, and a pinned pad takes its port even when it
         // connected later.
-        self.reconcile(input, &mut edges, &mut turbo);
+        self.reconcile(input, &mut edges, &mut turbo, &mut speed);
 
         for (id, button) in captured {
             if let Some(port) = self.port_of(id)
@@ -392,6 +435,10 @@ impl Gamepads {
                     .is_some_and(|pad_button| gamepad.is_pressed(pad_button))
             });
             turbo.extend(observed_turbo);
+            let observed_speed = slot.speed.observe(port, |kind| {
+                default_speed_gamepad(kind).is_some_and(|button| gamepad.is_pressed(button))
+            });
+            speed.extend(observed_speed);
             let observed = PadRewind::observe(port, &mut slot.rewind_held, |command| {
                 rewind_config
                     .pad_binding(command)
@@ -404,6 +451,7 @@ impl Gamepads {
         PadPoll {
             edges,
             turbo,
+            speed,
             rewind,
             presses,
         }
@@ -426,6 +474,7 @@ impl Gamepads {
         input: &InputConfig,
         edges: &mut Vec<PadEdge>,
         turbo: &mut Vec<TurboEdge>,
+        speed: &mut Vec<SpeedEdge>,
     ) {
         let connected = self.pads();
         let uuids: Vec<PadUuid> = connected.iter().map(|pad| pad.uuid).collect();
@@ -439,6 +488,9 @@ impl Gamepads {
             if let Some(slot) = self.slots[port.index()].take() {
                 release_held(port, slot, edges);
                 turbo.push(TurboEdge::Cancel(port));
+                if port == PadPort::A {
+                    speed.push(SpeedEdge::Cancel);
+                }
                 log::info!("gamepad: Controller {} released", port.number());
             }
         }
@@ -455,6 +507,7 @@ impl Gamepads {
                 id: *id,
                 normal: PadNormal::default(),
                 turbo: PadTurbo::default(),
+                speed: PadSpeed::default(),
                 rewind_held: [false; RewindCommand::COUNT],
             });
             log::info!("gamepad: {name} assigned to Controller {}", port.number());
@@ -471,6 +524,17 @@ impl Gamepads {
         self.forget_normal_held();
         for slot in self.slots.iter_mut().flatten() {
             slot.turbo.clear_engagement();
+            slot.speed.clear_engagement();
+        }
+    }
+
+    /// Forget every pad's Playback Speed engagement, keeping the physical
+    /// trigger state: the resolver was cleared elsewhere (a freeze entry
+    /// or exit), so a trigger still down must not engage until it is
+    /// released and pressed again.
+    pub(crate) fn clear_speed_engagement(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            slot.speed.clear_engagement();
         }
     }
 
@@ -824,6 +888,73 @@ mod tests {
         assert_eq!(
             state.step_frame(),
             vec![PadEdge::Release(PadPort::A, Button::A)]
+        );
+    }
+
+    fn speed_observed(
+        speed: &mut PadSpeed,
+        port: PadPort,
+        fast: bool,
+        slow: bool,
+    ) -> Vec<SpeedEdge> {
+        speed.observe(port, |kind| match kind {
+            SpeedKind::Fast => fast,
+            SpeedKind::Slow => slow,
+        })
+    }
+
+    #[test]
+    fn port_a_speed_triggers_engage_and_disengage_on_edges() {
+        let mut speed = PadSpeed::default();
+        assert_eq!(
+            speed_observed(&mut speed, PadPort::A, true, false),
+            vec![SpeedEdge::Engage(SpeedKind::Fast)]
+        );
+        assert!(
+            speed_observed(&mut speed, PadPort::A, true, false).is_empty(),
+            "still held: no repeat engage"
+        );
+        assert_eq!(
+            speed_observed(&mut speed, PadPort::A, true, true),
+            vec![SpeedEdge::Engage(SpeedKind::Slow)]
+        );
+        assert_eq!(
+            speed_observed(&mut speed, PadPort::A, false, true),
+            vec![SpeedEdge::Disengage(SpeedKind::Fast)]
+        );
+        assert_eq!(
+            speed_observed(&mut speed, PadPort::A, false, false),
+            vec![SpeedEdge::Disengage(SpeedKind::Slow)]
+        );
+    }
+
+    #[test]
+    fn port_b_speed_triggers_never_emit_edges() {
+        let mut speed = PadSpeed::default();
+        assert!(speed_observed(&mut speed, PadPort::B, true, true).is_empty());
+        assert!(speed_observed(&mut speed, PadPort::B, false, false).is_empty());
+    }
+
+    #[test]
+    fn a_speed_trigger_held_across_a_clear_does_not_reengage_until_repressed() {
+        let mut speed = PadSpeed::default();
+        assert_eq!(
+            speed_observed(&mut speed, PadPort::A, true, false),
+            vec![SpeedEdge::Engage(SpeedKind::Fast)]
+        );
+        speed.clear_engagement();
+        assert!(
+            speed_observed(&mut speed, PadPort::A, true, false).is_empty(),
+            "still physically down after clear: no fresh engage"
+        );
+        assert!(
+            speed_observed(&mut speed, PadPort::A, false, false).is_empty(),
+            "its release disengages nothing it no longer holds"
+        );
+        assert_eq!(
+            speed_observed(&mut speed, PadPort::A, true, false),
+            vec![SpeedEdge::Engage(SpeedKind::Fast)],
+            "a fresh press after release engages again"
         );
     }
 

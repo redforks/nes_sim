@@ -192,3 +192,6 @@ rewind.reset_defaults: "恢复默认"
 rewind.close: "关闭"
 rewind.notice.bound_button: "%{name} 已绑定到 %{command}。"
 rewind.notice.bound_key: "%{key} 已绑定到 %{command}。"
+
+speed.fast_suffix: " | 4x"
+speed.slow_suffix: " | 1/4x"
