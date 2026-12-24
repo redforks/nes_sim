@@ -1419,13 +1419,14 @@ impl TurboState {
         edges
     }
 
-    /// Enter Rewind Mode without dropping any Turbo driver: the mode is a
-    /// pause, not an input reset. Normal hold counts are forgotten because
-    /// every source is released for the pause and re-derived from the devices
-    /// on exit, and the resolved state restarts so the resumed machine
-    /// receives its press edges again. Latches and Holds (and their phase)
-    /// are preserved exactly.
-    pub(crate) fn pause_for_rewind(&mut self) {
+    /// Suspend for a preserving freeze (Rewind Mode or a user Pause)
+    /// without dropping any Turbo driver: the freeze is a pause, not an
+    /// input reset. Normal hold counts are forgotten because every source
+    /// is released for the freeze and re-derived from the devices on exit,
+    /// and the resolved state restarts so the resumed machine receives its
+    /// press edges again. Latches and Holds (and their phase) are preserved
+    /// exactly.
+    pub(crate) fn suspend(&mut self) {
         self.normal = [[0; TURBO_BUTTONS.len()]; PadPort::ALL.len()];
         self.resolved = [[false; TURBO_BUTTONS.len()]; PadPort::ALL.len()];
     }
@@ -2953,7 +2954,7 @@ name = "Pad A"
         turbo.toggle(PadPort::A, Button::A);
         turbo.step_frame();
 
-        turbo.pause_for_rewind();
+        turbo.suspend();
 
         assert!(turbo.any_active(), "the latch survives the rewind pause");
         assert_eq!(
@@ -2971,7 +2972,7 @@ name = "Pad A"
             vec![PadEdge::Press(PadPort::A, Button::A)]
         );
 
-        turbo.pause_for_rewind();
+        turbo.suspend();
 
         assert_eq!(
             turbo.step_frame(),
@@ -2985,7 +2986,7 @@ name = "Pad A"
         let mut turbo = TurboState::default();
         turbo.toggle(PadPort::A, Button::A);
         turbo.step_frame(); // phase 0 -> 1
-        turbo.pause_for_rewind();
+        turbo.suspend();
 
         turbo.step_frame(); // re-press at phase 1, phase -> 2
         assert!(turbo.step_frame().is_empty(), "phase 2 is still ON");
@@ -3000,7 +3001,7 @@ name = "Pad A"
     fn rewind_pause_forgets_normal_holds_so_resume_does_not_double_count() {
         let mut turbo = TurboState::default();
         turbo.press(PadPort::A, Button::A);
-        turbo.pause_for_rewind();
+        turbo.suspend();
 
         turbo.press(PadPort::A, Button::A); // the still-held pad re-presses
         assert_eq!(
@@ -3021,7 +3022,7 @@ name = "Pad A"
         let mut turbo = TurboState::default();
         turbo.toggle(PadPort::A, Button::A);
         turbo.step_frame();
-        turbo.pause_for_rewind();
+        turbo.suspend();
 
         turbo.clear_all();
 
@@ -3302,7 +3303,7 @@ name = "Pad A"
         turbo.engage(PadPort::A, Button::A);
         turbo.step_frame(); // phase 0 -> 1
 
-        turbo.pause_for_rewind();
+        turbo.suspend();
 
         assert!(turbo.any_active(), "the hold survives the rewind pause");
         assert_eq!(
@@ -3328,7 +3329,7 @@ name = "Pad A"
         let mut turbo = TurboState::default();
         turbo.engage(PadPort::A, Button::A);
         turbo.step_frame();
-        turbo.pause_for_rewind();
+        turbo.suspend();
 
         turbo.clear_all();
 

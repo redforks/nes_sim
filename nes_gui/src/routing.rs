@@ -478,6 +478,35 @@ mod tests {
     }
 
     #[test]
+    fn a_key_first_pressed_while_frozen_is_not_in_the_suspended_set() {
+        let input = InputConfig::default();
+        let mut held = HeldKeys::default();
+        held.route(&[plain(Key::Z, true)], &input, false);
+        held.suspend(&input);
+
+        // The frozen pass discards this press (suppressed routing); it
+        // never enters the suspended set a resume re-presses from.
+        assert!(
+            held.route(&[plain(Key::X, true)], &input, true)
+                .edges
+                .is_empty()
+        );
+
+        let resumed = held.resume(&input, |key| key == Key::Z || key == Key::X);
+        assert_eq!(
+            resumed.edges,
+            vec![PadEdge::Press(PadPort::A, Button::A)],
+            "only the pre-freeze hold re-presses; the during-freeze press stays dead"
+        );
+        assert!(
+            held.route(&[plain(Key::X, false)], &input, false)
+                .edges
+                .is_empty(),
+            "no release is owed for a press that never engaged"
+        );
+    }
+
+    #[test]
     fn release_all_returns_every_owed_release_and_clears_the_set() {
         let input = InputConfig::default();
         let mut held = HeldKeys::default();

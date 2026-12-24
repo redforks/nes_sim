@@ -146,6 +146,10 @@ pub(crate) enum LoadState {
         /// stop stepping and stop requesting repaints until another ROM is
         /// loaded.
         halt: Option<Halt>,
+        /// A user Pause (Control > Pause/Resume): frozen like a halt, but
+        /// resumable, runtime-only and never persisted. Resets and ROM
+        /// loads clear it.
+        paused: bool,
         /// The rolling Rewind Buffer and Rewind Mode cursor. Scoped to this
         /// machine: a new machine starts empty, and resets clear it.
         rewind: RewindBuffer,
@@ -276,12 +280,14 @@ impl LoadState {
         }
     }
 
-    /// Apply a Control-menu reset to the running machine and clear any halt,
-    /// so stepping and repaints resume. A no-op with nothing loaded.
+    /// Apply a Control-menu reset to the running machine and clear any halt
+    /// or user Pause, so stepping and repaints resume. A no-op with nothing
+    /// loaded.
     pub(crate) fn apply_reset(&mut self, kind: ResetKind) {
         let Self::Running {
             machine,
             halt,
+            paused,
             rewind,
             ..
         } = self
@@ -293,6 +299,7 @@ impl LoadState {
             ResetKind::Soft => machine.soft_reset(),
         }
         *halt = None;
+        *paused = false;
         rewind.clear();
     }
 
@@ -340,6 +347,12 @@ impl LoadState {
                 halt: Some(halt),
                 ..
             } => halt.status_text(),
+            Self::Running {
+                message: None,
+                halt: None,
+                paused: true,
+                ..
+            } => t!("status.paused").to_string(),
             Self::Running {
                 message: None,
                 halt: None,
@@ -395,6 +408,7 @@ impl LoadState {
             file_name,
             message: None,
             halt: None,
+            paused: false,
             rewind: RewindBuffer::new(DEFAULT_DEPTH_SECONDS),
         }
     }
@@ -404,11 +418,34 @@ impl LoadState {
         matches!(self, Self::Running { halt: Some(_), .. })
     }
 
+    /// Whether the user froze the machine with Pause.
+    pub(crate) fn is_paused(&self) -> bool {
+        matches!(self, Self::Running { paused: true, .. })
+    }
+
+    /// Whether the Pause/Resume item may act: a ROM is loaded and the
+    /// machine is not halted or rewinding, or it is already paused (so
+    /// the same item resumes).
+    pub(crate) fn can_toggle_pause(&self) -> bool {
+        match self {
+            Self::Running { paused: true, .. } => true,
+            Self::Running { halt, rewind, .. } => halt.is_none() && !rewind.is_active(),
+            Self::Empty { .. } => false,
+        }
+    }
+
     /// Whether the frame loop should ask for another repaint: only while a
-    /// machine is loaded and not halted. Pacing is re-armed every frame, so
-    /// an overrunning frame simply runs late (no catch-up steps).
+    /// machine is loaded and not halted or paused. Pacing is re-armed every
+    /// frame, so an overrunning frame simply runs late (no catch-up steps).
     pub(crate) fn wants_repaint(&self) -> bool {
-        matches!(self, Self::Running { halt: None, .. })
+        matches!(
+            self,
+            Self::Running {
+                halt: None,
+                paused: false,
+                ..
+            }
+        )
     }
 
     /// Press/release this pass's controller edges on the running machine,
@@ -428,9 +465,9 @@ impl LoadState {
 
     /// Step and present one frame, then record its result.
     ///
-    /// No-op while nothing is loaded or the machine is halted. A running
+    /// No-op while nothing is loaded or the machine is halted or paused. A running
     /// frame's samples go to `audio` (push, then flush the frame tail), scaled
-    /// by `gain`; empty and halted states push nothing. When the frame carries
+    /// by `gain`; empty, halted and paused states push nothing. When the frame carries
     /// the interleaved left/right buffer, that is the one pushed, folded by
     /// the sink when the device has fewer channels. The monitor always reads
     /// the raw mono samples, before gain.
@@ -455,7 +492,7 @@ impl LoadState {
         gain: f32,
         capture_rewind: bool,
     ) {
-        if self.is_halted() {
+        if self.is_halted() || self.is_paused() {
             return;
         }
 
@@ -553,7 +590,12 @@ impl LoadState {
     }
 
     /// Enter Rewind Mode at the newest entry and show its preview.
+    /// Refused while user-paused: one freeze at a time, so the player
+    /// resumes first.
     pub(crate) fn enter_rewind(&mut self) -> bool {
+        if self.is_paused() {
+            return false;
+        }
         let Self::Running { rewind, .. } = self else {
             return false;
         };
@@ -1026,6 +1068,36 @@ pub(crate) fn end_rewind_session(
     audio.set_rewind_muted(false);
     audio.discard();
     *pacer = FramePacer::new(Instant::now());
+    true
+}
+
+/// Toggle the user Pause, mirroring [`end_rewind_session`]'s session
+/// transitions.
+///
+/// Entering a pause discards queued audio at once (no temporary mute; the
+/// user's Mute setting is neither read nor written) and nothing is pushed
+/// while paused. Resuming clears the flag and re-arms the pacer, so the
+/// first resumed frame is on time and no catch-up burst follows a long
+/// pause. Returns whether the pause state changed: with nothing loaded,
+/// while halted, or during Rewind Mode nothing happens.
+pub(crate) fn toggle_pause(
+    load: &mut LoadState,
+    audio: &mut GuiAudio,
+    pacer: &mut FramePacer,
+) -> bool {
+    if !load.can_toggle_pause() {
+        return false;
+    }
+    let LoadState::Running { paused, .. } = load else {
+        return false;
+    };
+    if *paused {
+        *paused = false;
+        *pacer = FramePacer::new(Instant::now());
+    } else {
+        *paused = true;
+        audio.discard();
+    }
     true
 }
 

@@ -172,11 +172,78 @@ impl PadTurbo {
     }
 }
 
+/// One pad's normal (non-Turbo) button holds across a user Pause.
+///
+/// `suspend` snapshots the holds at Pause entry. Polls while paused keep
+/// tracking `held` against the physical pad (the caller drops their
+/// edges), and `queue_resume_after_pause` arms the selective reconcile
+/// the first poll after resume applies: a snapshot hold still down
+/// re-presses exactly once (its tracked state resets to up before the
+/// diff), while a button first pressed during the pause is seeded as
+/// held (the diff emits nothing), so mashing buttons while paused
+/// queues nothing for resume. A button released during the pause diffs
+/// to up either way and stays released. `forget` (the config-window
+/// clear point) while a suspension is owed turns the pending reconcile
+/// into a plain seed, so cleared holds are not resurrected on resume.
+#[derive(Clone, Copy, Default)]
+struct PadNormal {
+    held: [bool; 8],
+    suspended: [bool; 8],
+    suspended_active: bool,
+    resume_pending: bool,
+    seed_pending: bool,
+}
+
+impl PadNormal {
+    fn suspend(&mut self) {
+        if self.suspended_active {
+            return;
+        }
+        self.suspended = self.held;
+        self.suspended_active = true;
+    }
+
+    fn queue_resume_after_pause(&mut self) {
+        if self.suspended_active {
+            self.resume_pending = true;
+        }
+    }
+
+    fn apply_pending(&mut self, pressed: [bool; 8]) {
+        if self.seed_pending {
+            self.held = pressed;
+            self.clear_suspension();
+        } else if self.resume_pending {
+            for (index, was_suspended) in self.suspended.into_iter().enumerate() {
+                self.held[index] = if was_suspended { false } else { pressed[index] };
+            }
+            self.clear_suspension();
+        }
+    }
+
+    fn forget(&mut self) {
+        self.held = [false; 8];
+        if self.suspended_active {
+            self.seed_pending = true;
+            self.resume_pending = false;
+        } else {
+            self.clear_suspension();
+        }
+    }
+
+    fn clear_suspension(&mut self) {
+        self.suspended = [false; 8];
+        self.suspended_active = false;
+        self.resume_pending = false;
+        self.seed_pending = false;
+    }
+}
+
 /// A connected pad and the NES buttons it held at the last poll.
 #[derive(Clone, Copy)]
 struct Slot {
     id: GamepadId,
-    held: [bool; 8],
+    normal: PadNormal,
     /// Turbo trigger state for this pad's port.
     turbo: PadTurbo,
     /// Rewind command buttons held at the last poll, indexed like
@@ -317,7 +384,8 @@ impl Gamepads {
                     gamepad.value(Axis::LeftStickY),
                 ),
             );
-            edges.extend(changed_edges(port, &mut slot.held, pressed));
+            slot.normal.apply_pending(pressed);
+            edges.extend(changed_edges(port, &mut slot.normal.held, pressed));
             let observed_turbo = slot.turbo.observe(input.turbo_mode(port), port, |button| {
                 input
                     .turbo_gamepad_binding(port, button)
@@ -385,7 +453,7 @@ impl Gamepads {
             let (id, name) = (&connected[index].id, &connected[index].name);
             self.slots[port.index()] = Some(Slot {
                 id: *id,
-                held: [false; 8],
+                normal: PadNormal::default(),
                 turbo: PadTurbo::default(),
                 rewind_held: [false; RewindCommand::COUNT],
             });
@@ -410,9 +478,31 @@ impl Gamepads {
     /// leaving Turbo and Rewind held state untouched. Leaving Rewind Mode
     /// uses this plus [`Self::resume_turbo`]: the normal buttons re-press
     /// from the next poll, while a reconciled Turbo engagement survives.
+    /// A user-Pause resume does not use this (it queues the selective
+    /// [`Self::resume_normal_held_after_pause`] instead); the config clear
+    /// in [`Self::forget_held`] does, and while a Pause suspension is owed
+    /// that turns the resume into a seed so nothing resurrects.
+    /// Snapshot every pad's normal holds for a user Pause, beside
+    /// [`Self::suspend_turbo`]: resume re-presses only these, so a
+    /// button first pressed during the Pause stays dead until it is
+    /// released and pressed again.
+    pub(crate) fn suspend_normal_held(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            slot.normal.suspend();
+        }
+    }
+
+    /// Queue the selective normal-hold reconcile a user Pause resume
+    /// applies at its next poll (see `PadNormal`).
+    pub(crate) fn resume_normal_held_after_pause(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            slot.normal.queue_resume_after_pause();
+        }
+    }
+
     pub(crate) fn forget_normal_held(&mut self) {
         for slot in self.slots.iter_mut().flatten() {
-            slot.held = [false; 8];
+            slot.normal.forget();
             // Turbo `down` is kept: a trigger still down across the pause
             // must not look like a fresh press and re-latch on the next
             // poll. `rewind_held` is kept for the same reason: a still-held
@@ -454,7 +544,7 @@ impl Gamepads {
 
 /// Emit a release edge for every NES button `slot` held.
 fn release_held(port: PadPort, slot: Slot, edges: &mut Vec<PadEdge>) {
-    for (button_index, held) in slot.held.into_iter().enumerate() {
+    for (button_index, held) in slot.normal.held.into_iter().enumerate() {
         if held {
             edges.push(PadEdge::Release(port, BUTTONS[button_index]));
         }
@@ -717,7 +807,7 @@ mod tests {
         );
         assert!(turbo_observed(TurboMode::Hold, &mut turbo, true, false).is_empty());
         turbo.suspend();
-        state.pause_for_rewind();
+        state.suspend();
         // Released and re-pressed while rewinding: no edges reach the
         // resolver, so its count and phase are untouched.
         assert!(turbo_observed(TurboMode::Hold, &mut turbo, false, false).is_empty());
@@ -749,6 +839,108 @@ mod tests {
             turbo_observed(TurboMode::Latch, &mut turbo, true, false),
             vec![TurboEdge::Press(PadPort::A, Button::A)],
             "a fresh press after exit toggles normally"
+        );
+    }
+
+    fn normal_pressed(buttons: &[Button]) -> [bool; 8] {
+        let mut pressed = [false; 8];
+        for button in buttons {
+            let index = BUTTONS
+                .iter()
+                .position(|candidate| candidate == button)
+                .unwrap();
+            pressed[index] = true;
+        }
+        pressed
+    }
+
+    fn poll_normal(normal: &mut PadNormal, pressed: [bool; 8]) -> Vec<PadEdge> {
+        normal.apply_pending(pressed);
+        changed_edges(PadPort::A, &mut normal.held, pressed)
+    }
+
+    #[test]
+    fn a_pad_button_held_before_pause_re_presses_once_on_resume() {
+        let mut normal = PadNormal::default();
+        assert_eq!(
+            poll_normal(&mut normal, normal_pressed(&[Button::Right])),
+            vec![PadEdge::Press(PadPort::A, Button::Right)]
+        );
+        normal.suspend();
+        // Still held through the pause; the resume poll re-presses it once.
+        let _ = poll_normal(&mut normal, normal_pressed(&[Button::Right]));
+        normal.queue_resume_after_pause();
+        assert_eq!(
+            poll_normal(&mut normal, normal_pressed(&[Button::Right])),
+            vec![PadEdge::Press(PadPort::A, Button::Right)],
+            "a button held from before the pause re-presses exactly once"
+        );
+        assert!(
+            poll_normal(&mut normal, normal_pressed(&[Button::Right])).is_empty(),
+            "and not again while it stays down"
+        );
+    }
+
+    #[test]
+    fn a_pad_button_first_pressed_during_pause_stays_dead_on_resume() {
+        let mut normal = PadNormal::default();
+        normal.suspend();
+        // First pressed while paused and still held at resume: the
+        // during-pause polls track it, but resume must not press it.
+        let _ = poll_normal(&mut normal, normal_pressed(&[Button::A]));
+        normal.queue_resume_after_pause();
+        assert!(
+            poll_normal(&mut normal, normal_pressed(&[Button::A])).is_empty(),
+            "a during-pause first press queues nothing for resume"
+        );
+        // Its later release is the ordinary diff release, and a fresh
+        // press after that works again.
+        assert_eq!(
+            poll_normal(&mut normal, normal_pressed(&[])),
+            vec![PadEdge::Release(PadPort::A, Button::A)]
+        );
+        assert_eq!(
+            poll_normal(&mut normal, normal_pressed(&[Button::A])),
+            vec![PadEdge::Press(PadPort::A, Button::A)]
+        );
+    }
+
+    #[test]
+    fn a_pad_press_during_pause_without_an_intervening_poll_stays_dead() {
+        let mut normal = PadNormal::default();
+        normal.suspend();
+        // No poll ran while paused (a Pause requests no repaint), so the
+        // tracked held state is stale when resume is queued.
+        normal.queue_resume_after_pause();
+        assert!(
+            poll_normal(&mut normal, normal_pressed(&[Button::B])).is_empty(),
+            "the first poll after resume seeds the during-pause press instead of pressing it"
+        );
+    }
+
+    #[test]
+    fn a_pad_button_released_during_pause_stays_released_on_resume() {
+        let mut normal = PadNormal::default();
+        poll_normal(&mut normal, normal_pressed(&[Button::A]));
+        normal.suspend();
+        let _ = poll_normal(&mut normal, normal_pressed(&[]));
+        normal.queue_resume_after_pause();
+        assert!(poll_normal(&mut normal, normal_pressed(&[])).is_empty());
+    }
+
+    #[test]
+    fn a_config_clear_while_paused_is_not_resurrected_on_resume() {
+        let mut normal = PadNormal::default();
+        poll_normal(&mut normal, normal_pressed(&[Button::A]));
+        normal.suspend();
+        let _ = poll_normal(&mut normal, normal_pressed(&[Button::A]));
+        // The config window's clear point (`forget_held`) lands while the
+        // pause is still suspended.
+        normal.forget();
+        normal.queue_resume_after_pause();
+        assert!(
+            poll_normal(&mut normal, normal_pressed(&[Button::A])).is_empty(),
+            "a hold cleared while paused does not re-press when the pause later resumes"
         );
     }
 
