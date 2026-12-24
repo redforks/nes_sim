@@ -19,7 +19,7 @@ pub(crate) fn is_srgb(format: wgpu::TextureFormat) -> bool {
 /// Every Video Filter pipeline: filter, pipeline label, shader entry point
 /// (without the `_srgb` suffix added for sRGB target formats). Adding a
 /// filter is one row here plus its entry point in `frame.wgsl`.
-const PIPELINES: [(VideoFilter, &str, &str); 10] = [
+const PIPELINES: [(VideoFilter, &str, &str); 11] = [
     (
         VideoFilter::Off,
         "nes frame passthrough pipeline",
@@ -58,6 +58,11 @@ const PIPELINES: [(VideoFilter, &str, &str); 10] = [
     (VideoFilter::Hq2x, "nes frame HQ2x pipeline", "fs_hq2x"),
     (VideoFilter::Xbr, "nes frame xBR pipeline", "fs_xbr"),
     (VideoFilter::TwoXSai, "nes frame 2xSaI pipeline", "fs_2xsai"),
+    (
+        VideoFilter::SuperTwoXSai,
+        "nes frame Super 2xSaI pipeline",
+        "fs_super_2xsai",
+    ),
 ];
 
 /// The GPU resources for the NES frame, owned by egui-wgpu's callback
