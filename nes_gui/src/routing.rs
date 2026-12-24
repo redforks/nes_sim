@@ -173,6 +173,17 @@ impl HeldKeys {
         !self.held.is_empty() || !self.turbo_held.is_empty() || !self.speed_held.is_empty()
     }
 
+    /// Forget every keyboard Playback Speed engagement, returning the
+    /// disengages owed to the resolver. Used at a halt, where the
+    /// resolver clears but no later event may be trusted to deliver the
+    /// releases: the key stays dead until released and pressed again.
+    pub(crate) fn forget_speed(&mut self) -> Vec<SpeedEdge> {
+        std::mem::take(&mut self.speed_held)
+            .into_iter()
+            .map(HeldSpeedKey::disengage)
+            .collect()
+    }
+
     /// Remove and return every Playback Speed engagement for `key`.
     fn take_speed_for_key(&mut self, key: Key) -> Vec<HeldSpeedKey> {
         let mut taken = Vec::new();
@@ -935,6 +946,32 @@ mod tests {
             held.route(&[plain(Key::W, true)], &input, false).speed,
             vec![SpeedEdge::Engage(SpeedKind::Slow)],
             "only a fresh press engages again"
+        );
+    }
+
+    #[test]
+    fn forget_speed_disengages_keyboard_speed_until_repressed() {
+        let input = speed_input();
+        let mut held = HeldKeys::default();
+        held.route(&[plain(Key::Q, true)], &input, false);
+
+        assert_eq!(
+            held.forget_speed(),
+            vec![SpeedEdge::Disengage(SpeedKind::Fast)],
+            "the halt clear owes the resolver one disengage"
+        );
+        assert!(!held.any_held());
+        assert!(held.forget_speed().is_empty(), "forgetting is one-shot");
+        assert!(
+            held.route(&[plain(Key::Q, false)], &input, false)
+                .speed
+                .is_empty(),
+            "the still-held key's release disengages nothing"
+        );
+        assert_eq!(
+            held.route(&[plain(Key::Q, true)], &input, false).speed,
+            vec![SpeedEdge::Engage(SpeedKind::Fast)],
+            "released and re-pressed, it engages again"
         );
     }
 
