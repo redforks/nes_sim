@@ -469,11 +469,11 @@ The `ApplicationHandler` in `nescli/src/window_app.rs` shared by the wgpu and Wa
 _Avoid_: winit runner (ambiguous with the shared run loop), event loop (the `EventLoop` is the winit object)
 
 **Eframe Front End**:
-The `eframe::App` in `nes_gui/src/lib.rs`, entered from `nes_gui/src/main.rs`: it owns the window and main thread, draws the File menu (Load, Recent ROMs, Exit), the Control menu (Hard Reset, Soft Reset), the Config menu (Input..., Hotkeys..., Rewind..., Font..., Audio..., APU Monitor...) and the status line, translates egui key events and **Gamepad** edges through the per-port **Input Mapping** into controller edges for either **Pad Port**, steps the machine once per repaint, forwards each running frame's samples to the live audio output, uploads the 256x240 RGBA frame into a nearest-neighbour texture, and re-arms a ~16 ms repaint while running. The Config > Input... and Config > Hotkeys... windows pause emulation and suppress every controller edge while either is open; Config > Font... previews a **Font Setting**, Config > Audio... edits playback settings and Config > APU Monitor... shows the **APU Monitor** graph, all live without pausing. The native file dialog is `rfd`; the front end holds no emulation policy of its own: it forwards `nes_core`'s `ExecuteResult` (soft-reset, halt/stop) and presents frames.
+The `eframe::App` in `nes_gui/src/lib.rs`, entered from `nes_gui/src/main.rs`: it owns the window and main thread, draws the File menu (Load, Recent ROMs, Save State, Load State, Exit), the Control menu (Hard Reset, Soft Reset), the Config menu (Input..., Hotkeys..., Rewind..., Font..., Audio..., APU Monitor...) and the status line, translates egui key events and **Gamepad** edges through the per-port **Input Mapping** into controller edges for either **Pad Port**, steps the machine once per repaint, forwards each running frame's samples to the live audio output, uploads the 256x240 RGBA frame into a nearest-neighbour texture, and re-arms a ~16 ms repaint while running. The Config > Input... and Config > Hotkeys... windows pause emulation and suppress every controller edge while either is open; Config > Font... previews a **Font Setting**, Config > Audio... edits playback settings and Config > APU Monitor... shows the **APU Monitor** graph, all live without pausing. The native file dialog is `rfd`; the front end holds no emulation policy of its own: it forwards `nes_core`'s `ExecuteResult` (soft-reset, halt/stop) and presents frames.
 _Avoid_: egui runner, eframe loop
 
 **Pause**:
-A user-chosen freeze of a running machine in the **Eframe Front End**, toggled from Control > Pause/Resume: no frames step, no audio plays, and controller input is held aside until resume. Distinct from a machine Halt, from a config window pausing emulation, and from **Rewind Mode**.
+A user-chosen freeze of a running machine in the **Eframe Front End**, toggled from Control > Pause/Resume: no frames step, no audio plays, and controller input is held aside until resume. Distinct from a machine Halt, from a config window pausing emulation, and from **Rewind Mode**. A successful **Save State** load clears Pause like a ROM load or a reset does (resetting Turbo and held input with it); a failed load leaves Pause untouched (ADR 0056).
 _Avoid_: halt, stopped
 
 **Recent ROMs**:
@@ -578,9 +578,13 @@ _Avoid_: scanline 261 save point, exact dot 0, exact VBlank set dot 241.1 as the
 The end of the CPU cycle containing the VBlank set dot (PPU timing 241.2–241.4). The frame counter advances at the next 261→0 wrap, which happens inside the next `process_frame()` call, so a frame number read at the boundary is the count of completed wraps.
 _Avoid_: frame end after scanline 261
 
+**Save State**:
+The on-disk file artifact holding one **Snapshot DTO** at a frame boundary, written and read through the GUI's File > Save State / Load State actions (ADR 0056). A `nes_gui` save file is a JSON envelope — the canonicalized absolute `rom_path` of the ROM the machine was built from plus the unchanged DTO nested as `snapshot` — so a switching load can build a replacement machine from the stored ROM; a plain DTO file (as `nescli` writes) carries no path and loads in the GUI only when its hash matches the loaded ROM. Distinct from the DTO it contains, from in-memory snapshots, and from a **Rewind Entry** (one buffered moment with its preview frame, never persisted as a file).
+_Avoid_: snapshot (the DTO inside the file, or an in-memory capture), checkpoint file, slot
+
 **Snapshot DTO**:
 The versioned, serde-serialized mirror of emulator state that is written to a save file. Separate from core types, which carry no serde derives, and distinct from `CpuSnapshot`, which is the read-model for register inspection.
-_Avoid_: save state (ambiguous with the file), `CpuSnapshot`
+_Avoid_: save state (the file artifact, see **Save State**), `CpuSnapshot`
 
 **Format version**:
 The number in a snapshot that identifies its layout. It bumps on any layout change or change to a saved field's meaning. A load with a different format version is refused, not migrated.
