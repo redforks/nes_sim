@@ -1,5 +1,7 @@
 # Turbo latches and frame-quantized autofire
 
+> The rejection of hold-based turbo below is superseded by [ADR 0055](0055-hold-turbo-mode.md), which adds direct Hold (hold the Turbo binding alone; no modifier) as an opt-in per-Pad-Port Turbo Mode beside the Latch default. The rest stands.
+
 ## Context
 
 The Eframe Front End (`nes_gui`) has a per-port **Input Mapping** with a keyboard and a gamepad **Binding** for every NES button (ADR 0035), plus **Pad Pins** (ADR 0036). Players want a **Turbo** key for NES A and B on both **Pad Ports**: a toggle that makes the button fire repeatedly instead of being held.
@@ -24,7 +26,7 @@ The user's rule was explicit: the turbo state locks after the turbo button is pu
 
 ## Considered Options
 
-- **Hold a modifier (Turbo + A) instead of latching.** Rejected: the user asked for a locked toggle released by a second press, and a modifier cannot stay locked after release.
+- **Hold a modifier (Turbo + A) instead of latching.** Rejected: the user asked for a locked toggle released by a second press, and a modifier cannot stay locked after release. (Superseded in part by [ADR 0055](0055-hold-turbo-mode.md): direct hold — the Turbo binding alone, still no modifier — was later added as the opt-in Hold mode; the modifier variant itself remains rejected.)
 - **One Turbo key per port for whichever button was pressed last.** Rejected: two buttons need independent latches, and "the corresponding normal button" only makes sense per button.
 - **Wall-clock 100 ms timer.** Rejected: it desynchronizes from emulated frames, keeps firing while paused, and makes tests time-dependent. Frame counting is deterministic and pauses with the machine.
 - **Ten full ON/OFF cycles per second.** Rejected interpretation: it doubles the requested rate; ten state changes per second is the plain reading of "toggle ten times in a second".
