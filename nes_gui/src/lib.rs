@@ -1081,6 +1081,18 @@ impl NesGuiApp {
     /// and mute the sink. Controller input is suppressed while the mode is
     /// active.
     fn begin_rewind(&mut self) {
+        self.suspend_input_for_freeze();
+        self.load.release_rewind_hold();
+        self.audio.set_rewind_muted(true);
+    }
+
+    /// The input half of entering a preserving freeze (Rewind Mode or a
+    /// user Pause): suspend keyboard holds (their releases drain through
+    /// the resolver), snapshot gamepad Turbo engagements, suspend the
+    /// Turbo resolver without dropping any driver, and release every
+    /// controller button on the machine. Session deltas (the rewind
+    /// mute, the Pause snapshot) stay with the callers.
+    fn suspend_input_for_freeze(&mut self) {
         let mut immediate = Vec::new();
         // `HeldKeys::suspend` never returns Turbo edges (its suspended
         // holds stay counted in the resolver until resume), but the drain
@@ -1093,8 +1105,6 @@ impl NesGuiApp {
         self.turbo.suspend();
         self.load.forward_pad_edges(immediate);
         self.load.forward_pad_edges(all_pad_releases());
-        self.load.release_rewind_hold();
-        self.audio.set_rewind_muted(true);
     }
 
     /// Apply one Turbo edge from either device (gamepad poll or keyboard
@@ -1140,10 +1150,19 @@ impl NesGuiApp {
     /// the pad's forget-and-repoll.
     fn finish_rewind(&mut self) {
         end_rewind_session(&mut self.load, &mut self.audio, &mut self.pacer);
+        self.restore_input_after_freeze(|gamepads| gamepads.forget_normal_held());
+    }
+
+    /// The input half of leaving a preserving freeze: release everything
+    /// again (a pad may have changed while frozen), let the caller restore
+    /// each pad's normal holds its own way, reconcile suspended Turbo
+    /// engagements, and queue the suspended keyboard holds for re-press.
+    /// Session deltas (rewind unmute, Pause pacing) stay with the callers.
+    fn restore_input_after_freeze(&mut self, restore_normal: impl Fn(&mut Gamepads)) {
         self.load.forward_pad_edges(all_pad_releases());
         let mut resumed_turbo = Vec::new();
         if let Some(gamepads) = &mut self.gamepads {
-            gamepads.forget_normal_held();
+            restore_normal(gamepads);
             resumed_turbo = gamepads.resume_turbo();
         }
         let mut immediate = Vec::new();
@@ -1155,10 +1174,10 @@ impl NesGuiApp {
     }
 
     /// Toggle the user Pause through the one central path every caller
-    /// (menu now, hotkey later) must use, so input suspension cannot be
-    /// skipped or diverge: the session transition discards audio on entry
-    /// and re-arms pacing on resume, and the input freeze mirrors Rewind
-    /// Mode's begin/end. Returns whether the pause changed; a refused
+    /// (the Control menu and the `PauseResume` hotkey) must use, so input
+    /// suspension cannot be skipped or diverge: the session transition
+    /// discards audio on entry and re-arms pacing on resume, and the input
+    /// freeze mirrors Rewind Mode's begin/end. Returns whether the pause changed; a refused
     /// toggle (nothing loaded, halted, rewinding) suspends nothing.
     fn toggle_pause(&mut self) -> bool {
         let was_paused = self.load.is_paused();
@@ -1180,24 +1199,24 @@ impl NesGuiApp {
     /// audio, and nothing is pushed while paused. Controller input is
     /// suppressed while paused.
     fn begin_pause(&mut self) {
-        let mut immediate = Vec::new();
-        let releases = self.held_keys.suspend(&self.input);
-        self.drain_key_input(releases, &mut immediate);
+        // Snapshot the pad's normal holds before the freeze: only these
+        // re-press on resume, so a button first pressed during the Pause
+        // (keyboard holds are already selective via `HeldKeys::suspend`)
+        // queues nothing.
         if let Some(gamepads) = &mut self.gamepads {
-            gamepads.suspend_turbo();
+            gamepads.suspend_normal_held();
         }
-        self.turbo.suspend();
-        self.load.forward_pad_edges(immediate);
-        self.load.forward_pad_edges(all_pad_releases());
+        self.suspend_input_for_freeze();
         self.pause_suspended = true;
     }
 
     /// Leave a user Pause's input freeze exactly once, mirroring
     /// `finish_rewind` minus the rewind session: release everything again
-    /// (a pad may have changed while paused), forget the pads' tracked
-    /// normal holds so the next poll re-presses what is still physically
-    /// down exactly once, reconcile suspended Turbo engagements, and
-    /// queue the suspended keyboard holds for re-press. Pacing is re-armed
+    /// (a pad may have changed while paused), queue the selective
+    /// normal-hold reconcile the next poll applies (pre-Pause holds
+    /// re-press exactly once, first-presses made during the Pause are
+    /// seeded dead), reconcile suspended Turbo engagements, and queue
+    /// the suspended keyboard holds for re-press. Pacing is re-armed
     /// here too: the resume path already did so in the session toggle,
     /// and a reset/ROM load that cleared the pause externally did not.
     fn finish_pause(&mut self) {
@@ -1206,18 +1225,9 @@ impl NesGuiApp {
         }
         self.pause_suspended = false;
         self.pacer = FramePacer::new(Instant::now());
-        self.load.forward_pad_edges(all_pad_releases());
-        let mut resumed_turbo = Vec::new();
-        if let Some(gamepads) = &mut self.gamepads {
-            gamepads.forget_normal_held();
-            resumed_turbo = gamepads.resume_turbo();
-        }
-        let mut immediate = Vec::new();
-        for edge in resumed_turbo {
-            self.apply_turbo_edge(edge, &mut immediate);
-        }
-        self.load.forward_pad_edges(immediate);
-        self.pending_key_resume = true;
+        self.restore_input_after_freeze(|gamepads| {
+            gamepads.resume_normal_held_after_pause();
+        });
     }
 
     /// Re-press keyboard holds a freeze suspended, if one is pending:

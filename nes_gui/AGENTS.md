@@ -13,6 +13,15 @@ Keyboard and gamepad sources feed one resolver per port in
 `nes_gui/src/routing.rs` (keyboard) and `nes_gui/src/gamepad.rs` (gamepad).
 See `docs/adr/0055-hold-turbo-mode.md` for the contract.
 
+## Pause and Resume
+
+The Control menu's Pause/Resume toggle (also the `PauseResume` hotkey, F5 by
+default) freezes the machine and suspends controller input much like Rewind
+Mode, but independently of it: it is runtime-only (no persisted setting),
+preserves Turbo state, and is refused with nothing loaded, while halted, or
+while rewinding. Buttons first pressed during the Pause queue nothing for
+resume; holds from before the Pause re-press exactly once if still held.
+
 ## Licensing and shader provenance
 
 `nes_gui` is GPL-3.0-or-later (`nes_gui/Cargo.toml`); the full license text is
