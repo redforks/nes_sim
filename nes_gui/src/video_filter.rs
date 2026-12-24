@@ -33,6 +33,8 @@ pub(crate) enum VideoFilter {
     SuperEagle,
     /// HQ2x: pattern-classified 2x pixel-art smoothing.
     Hq2x,
+    /// HQ3x: pattern-classified 3x pixel-art smoothing.
+    Hq3x,
     /// xBR: edge-directed 2x pixel-art smoothing with corner detection.
     Xbr,
     /// 2xSaI: edge-directed 2x pixel-art smoothing with blended edges.
@@ -44,7 +46,7 @@ pub(crate) enum VideoFilter {
 
 impl VideoFilter {
     /// Every filter, in menu order: Off first.
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::Off,
         Self::Scanlines,
         Self::CrtLite,
@@ -53,6 +55,7 @@ impl VideoFilter {
         Self::Scale2x,
         Self::Scale3x,
         Self::Hq2x,
+        Self::Hq3x,
         Self::Xbr,
         Self::TwoXSai,
         Self::SuperTwoXSai,
@@ -71,6 +74,7 @@ impl VideoFilter {
             Self::Scale3x => "scale3x",
             Self::SuperEagle => "super-eagle",
             Self::Hq2x => "hq2x",
+            Self::Hq3x => "hq3x",
             Self::Xbr => "xbr",
             Self::TwoXSai => "2xsai",
             Self::SuperTwoXSai => "super-2xsai",
@@ -89,6 +93,7 @@ impl VideoFilter {
             Self::Scale3x => "menu.config.video_filter.scale3x",
             Self::SuperEagle => "menu.config.video_filter.super-eagle",
             Self::Hq2x => "menu.config.video_filter.hq2x",
+            Self::Hq3x => "menu.config.video_filter.hq3x",
             Self::Xbr => "menu.config.video_filter.xbr",
             Self::TwoXSai => "menu.config.video_filter.2xsai",
             Self::SuperTwoXSai => "menu.config.video_filter.super-2xsai",
@@ -108,6 +113,7 @@ impl VideoFilter {
             "scale3x" => Self::Scale3x,
             "super-eagle" => Self::SuperEagle,
             "hq2x" => Self::Hq2x,
+            "hq3x" => Self::Hq3x,
             "xbr" => Self::Xbr,
             "2xsai" => Self::TwoXSai,
             "super-2xsai" => Self::SuperTwoXSai,
@@ -133,7 +139,7 @@ impl VideoFilter {
             | Self::TwoXSai
             | Self::SuperTwoXSai
             | Self::SuperEagle => 2,
-            Self::Scale3x => 3,
+            Self::Scale3x | Self::Hq3x => 3,
             Self::Off | Self::CrtLite | Self::Scanlines | Self::CrtArcade | Self::LcdGrid => 1,
         }
     }
@@ -305,6 +311,7 @@ mod tests {
                 "scale2x",
                 "scale3x",
                 "hq2x",
+                "hq3x",
                 "xbr",
                 "2xsai",
                 "super-2xsai",
@@ -319,6 +326,7 @@ mod tests {
         // Non-upscalers declare 1 (no Nx grid); the golden scale is max(3, N).
         assert_eq!(VideoFilter::Scale2x.native_scale(), 2);
         assert_eq!(VideoFilter::Scale3x.native_scale(), 3);
+        assert_eq!(VideoFilter::Hq3x.native_scale(), 3);
         assert_eq!(VideoFilter::SuperTwoXSai.native_scale(), 2);
         assert_eq!(VideoFilter::Off.native_scale(), 1);
         assert_eq!(VideoFilter::Scanlines.native_scale(), 1);
