@@ -928,6 +928,97 @@ fn a_key_released_while_paused_stays_released_on_resume() {
 }
 
 #[test]
+fn a_key_first_pressed_while_paused_stays_dead_on_resume() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    press_keyboard_key(&mut app, Key::ArrowRight);
+    assert!(app.toggle_pause());
+
+    // A press during the freeze is discarded with the frozen pass (the
+    // `ui` handled branch never routes it), so only the pre-pause hold is
+    // suspended for resume.
+    let discarded = app
+        .held_keys
+        .route(&[key_event(Key::ArrowLeft, true)], &app.input, true);
+    assert!(discarded.edges.is_empty() && discarded.turbo.is_empty());
+
+    assert!(app.toggle_pause());
+    app.resume_pending_keys(|key| key == Key::ArrowRight || key == Key::ArrowLeft);
+    assert!(app.held_keys.any_held(), "the pre-pause hold re-presses");
+    let right_release =
+        app.held_keys
+            .route(&[key_event(Key::ArrowRight, false)], &app.input, false);
+    assert_eq!(
+        right_release.edges,
+        vec![PadEdge::Release(PadPort::A, Button::Right)]
+    );
+    assert!(
+        !app.held_keys.any_held(),
+        "the during-pause ArrowLeft press never engaged, so nothing remains held"
+    );
+    // Its real release ends nothing, and a fresh press works again.
+    let left_release = app
+        .held_keys
+        .route(&[key_event(Key::ArrowLeft, false)], &app.input, false);
+    assert!(left_release.edges.is_empty());
+    press_keyboard_key(&mut app, Key::ArrowLeft);
+    assert!(app.held_keys.any_held());
+}
+
+#[test]
+fn a_config_window_while_paused_clears_turbo_and_holds_without_resurrection() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    press_keyboard_key(&mut app, Key::ArrowRight);
+    app.turbo.toggle(PadPort::A, Button::A);
+    app.turbo.engage(PadPort::B, Button::B);
+    assert!(app.toggle_pause());
+    assert!(app.turbo.any_active(), "Pause alone preserves Turbo");
+
+    // Config-open clear points, as the `ui` pass runs them: held keys are
+    // released through the resolver, then every latch/Hold clears.
+    let mut immediate = Vec::new();
+    let releases = app.held_keys.release_all(&app.input);
+    app.drain_key_input(releases, &mut immediate);
+    immediate.extend(app.turbo.clear_all());
+    app.load.forward_pad_edges(immediate);
+    // Config-close clear points: Turbo clears again (pad `forget_held`
+    // has no pad in this harness).
+    app.load.forward_pad_edges(app.turbo.clear_all());
+
+    assert!(
+        app.load.is_paused(),
+        "closing config never clears a user Pause"
+    );
+    assert!(
+        app.pause_suspended,
+        "the pause cleanup is still owed, exactly once"
+    );
+    assert!(
+        !app.turbo.any_active(),
+        "config cleared the preserved Turbo"
+    );
+
+    assert!(app.toggle_pause());
+    assert!(
+        !app.pause_suspended,
+        "resume cleans the pause up exactly once"
+    );
+    assert!(app.pending_key_resume);
+    app.resume_pending_keys(|_| true);
+    assert!(
+        !app.held_keys.any_held(),
+        "the config-cleared keyboard hold is not resurrected"
+    );
+    assert!(
+        app.turbo.step_frame().is_empty(),
+        "config-cleared Turbo does not resurrect on resume"
+    );
+    app.finish_pause();
+    assert!(!app.pending_key_resume, "a second finish is a no-op");
+}
+
+#[test]
 fn a_pad_loss_while_paused_clears_its_port_and_other_edges_drop() {
     let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
     app.load = running_state();

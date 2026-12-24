@@ -12,7 +12,7 @@ inhibition plus a logind `"idle"` inhibitor lock, on Windows
 `SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)`, and on
 macOS an `IOPMAssertion` with `PreventUserIdleDisplaySleep` and
 `PreventUserIdleSystemSleep`. The assertion must be released whenever play
-stops (pause, config window, Rewind Mode, halt, minimize) and on app exit.
+stops (user Pause, config window, Rewind Mode, halt, minimize) and on app exit.
 
 `keepawake` 0.6.1 implements exactly these calls with RAII release. Its Linux
 backend uses zbus 5, already in the dependency tree through eframe's accesskit
@@ -31,9 +31,11 @@ already gone could panic during shutdown.
 - **One assertion, driven by one predicate.** `IdleGuard` holds at most one
   assertion and `sync(wanted)` acquires on the off-to-on transition and
   releases on the on-to-off one. The only policy is
-  `should_inhibit(running, config_open, rewind_active, minimized)`, where
-  `running` is `LoadState::wants_repaint()` (a machine is loaded and not
-  halted). There is no persisted setting: inhibition during play is always
+  `should_inhibit(running, config_open, rewind_active, minimized, paused)`,
+  where `running` is `LoadState::wants_repaint()` (a machine is loaded and
+  not halted) and `paused` is the user Pause: while paused no frames are
+  produced, so the assertion is released like for the other stop conditions
+  above. There is no persisted setting: inhibition during play is always
   wanted.
 
 - **Synced in both `ui` and `logic`.** The end of `App::ui` catches halt,
