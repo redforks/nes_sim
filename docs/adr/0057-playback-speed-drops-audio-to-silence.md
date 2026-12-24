@@ -18,15 +18,22 @@ samples must decide what to do with their pitch.
 ## Decision
 
 - **Drop stepped samples to silence while the multiplier is not 1x.** The
-  frame still steps, still captures for the Rewind Buffer and still feeds
-  the APU Monitor from the raw samples; only the live sink receives
-  silence of the stepped frame's length instead. The sink stays fed, so
-  the output stream neither underruns nor accumulates a backlog, and no
-  pitch processing of any kind is introduced. At 1x the audio path is
-  unchanged, bit-for-bit.
+  frames still step, still capture for the Rewind Buffer and still feed
+  the APU Monitor from the raw samples; only the live sink is spared the
+  samples. Once per stepped batch the sink instead receives one stretch
+  of silence sized to the nominal interval that batch covered — one
+  nominal frame's worth for four stepped frames at 4x, four frames'
+  worth for one stepped frame at 1/4x, with the fractional remainder
+  carried across batches — so the sink is fed for exactly the wall-clock
+  interval being emulated, neither faster nor slower, and no backlog of
+  silence can build up to play after the modifier is released. Engaging
+  a non-1x speed also discards audio queued at 1x before the first
+  modified batch. No pitch processing of any kind is introduced. At 1x
+  the audio path is unchanged, bit-for-bit.
 - **The speed itself stays legible:** the status line shows `| 4x` or
-  `| 1/4x` while a modifier is held, so silence paired with a fast picture
-  reads as "skipping", not as an audio fault.
+  `| 1/4x` while the *effective* multiplier is not 1x (holding both
+  bindings cancels to 1x and shows nothing), so silence paired with a
+  fast picture reads as "skipping", not as an audio fault.
 
 ## Considered Options
 
