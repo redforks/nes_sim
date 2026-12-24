@@ -940,6 +940,7 @@ impl NesGuiApp {
         let loaded = rom.is_ok();
         let input = LoadInput::Chosen {
             file_name: rom_display_name(path),
+            rom_path: Some(path.to_path_buf()),
             rom,
         };
         self.load_rom(ctx, input);
@@ -948,6 +949,30 @@ impl NesGuiApp {
         } else {
             self.recent.remove(path);
         }
+    }
+
+    /// Load the save state at `target` through the session seam. On
+    /// success the app layer resets exactly what a ROM load resets
+    /// (Turbo resolver, held keys, queued audio, monitor history); the
+    /// session has already cleared halt, Pause and the Rewind Buffer.
+    /// A user Pause cleared this way is finished by the per-frame pass
+    /// (`pause_suspended && !is_paused`), exactly like a ROM load. A
+    /// refused load resets nothing.
+    fn load_state(&mut self, target: &Path) {
+        if self.load.load_state_from(target) {
+            self.turbo = TurboState::default();
+            self.held_keys = HeldKeys::default();
+            self.audio.discard();
+            self.monitor.clear_history();
+            // The load pause is not replayed as a catch-up burst.
+            self.pacer = FramePacer::new(Instant::now());
+        }
+    }
+
+    /// Save the running machine's state to `target` through the session
+    /// seam; no app-layer state changes on either outcome.
+    fn save_state(&mut self, target: &Path) {
+        self.load.save_state_to(target);
     }
 
     /// Feed normal A/B edges to the Turbo resolver; queue every other edge to
@@ -1478,6 +1503,32 @@ impl NesGuiApp {
                 if let Some(path) = chosen {
                     self.load_path(ui.ctx(), &path);
                 }
+            }
+
+            let can_save = self.load.can_save_state();
+            if command_button(ui, &t!("menu.file.save_state"), None, can_save).clicked() {
+                if let Some((dir, file_name)) = self.load.save_dialog_seed() {
+                    let picked = rfd::FileDialog::new()
+                        .set_directory(dir)
+                        .set_file_name(file_name)
+                        .add_filter("NES Save State", &["state"])
+                        .save_file();
+                    if let Some(path) = picked {
+                        self.save_state(&path);
+                    }
+                }
+                ui.close();
+            }
+            let can_load = self.load.can_load_state();
+            if command_button(ui, &t!("menu.file.load_state"), None, can_load).clicked() {
+                let mut dialog = rfd::FileDialog::new().add_filter("NES Save State", &["state"]);
+                if let Some(dir) = self.load.rom_directory() {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(path) = dialog.pick_file() {
+                    self.load_state(&path);
+                }
+                ui.close();
             }
 
             let hint = self.shortcut_hint(HotkeyCommand::Exit, is_mac);
