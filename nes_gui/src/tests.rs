@@ -5122,3 +5122,429 @@ fn the_app_builds_from_loaded_configs_without_startup_io() {
     assert!(!app.applied_cjk);
     assert!(app.recent.is_empty());
 }
+
+// ===== PROTOTYPE (wayfinder #381, throwaway branch prototype/egui-kittest-seam) =====
+// Throwaway probe, NOT the production fixture (#375). Question, revised by the
+// #374 research: does `build_eframe` + `with_loaded` drive every menu and
+// config surface headlessly with frame-touching paths inert, and what fixture
+// shape should #375 adopt? Prints state via eprintln! (run with --nocapture).
+use egui_kittest::kittest::NodeT as _;
+use egui_kittest::kittest::Queryable as _;
+
+fn probe_harness() -> egui_kittest::Harness<'static, NesGuiApp> {
+    egui_kittest::Harness::builder()
+        .with_size(egui::Vec2::new(1200.0, 900.0))
+        .with_theme(egui::Theme::Dark)
+        .with_os(egui::os::OperatingSystem::Nix)
+        .build_eframe(|_cc| NesGuiApp::with_loaded(loaded_configs_for_test()))
+}
+
+fn probe_labels(h: &egui_kittest::Harness<'_, NesGuiApp>) -> Vec<String> {
+    h.root()
+        .children_recursive()
+        .filter_map(|n| n.accesskit_node().label())
+        .map(|l| l.to_owned())
+        .collect()
+}
+
+fn probe_unnamed(h: &egui_kittest::Harness<'_, NesGuiApp>) -> Vec<String> {
+    h.root()
+        .children_recursive()
+        .filter(|n| {
+            let node = n.accesskit_node();
+            matches!(
+                node.role(),
+                egui::accesskit::Role::Button
+                    | egui::accesskit::Role::CheckBox
+                    | egui::accesskit::Role::RadioButton
+                    | egui::accesskit::Role::TextInput
+                    | egui::accesskit::Role::Slider
+            ) && node.label().is_none_or(|l| l.is_empty())
+        })
+        .map(|n| format!("{:?} rect={:?}", n.accesskit_node().role(), n.rect()))
+        .collect()
+}
+
+fn probe_click_contains(h: &egui_kittest::Harness<'_, NesGuiApp>, label: &str) {
+    h.get_by_label_contains(label).click();
+}
+
+fn probe_open_config_menu(h: &mut egui_kittest::Harness<'_, NesGuiApp>) {
+    // Research finding: opening a second menu while one is open only closes
+    // the first, so Escape-close first when a menu might already be open.
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    probe_click_contains(h, "Config");
+    h.run_steps(3);
+}
+
+#[test]
+fn probe_menus_open_and_mute_toggles() {
+    let mut h = probe_harness();
+    eprintln!("settled-at-rest try_run ok={}", h.try_run().is_ok());
+    eprintln!("labels-at-rest={:?}", probe_labels(&h));
+    eprintln!("unnamed-at-rest={:?}", probe_unnamed(&h));
+    eprintln!(
+        "no-rom-loaded nodes={}",
+        h.query_all_by_label_contains("No ROM loaded").count()
+    );
+    assert!(h.query_all_by_label_contains("No ROM loaded").count() >= 1);
+
+    probe_click_contains(&h, "File");
+    h.run();
+    eprintln!("file-menu labels={:?}", probe_labels(&h));
+    let node = h.get_by_label_contains("Save State");
+    eprintln!(
+        "save-state disabled={}",
+        node.accesskit_node().is_disabled()
+    );
+    assert!(
+        node.accesskit_node().is_disabled(),
+        "no ROM: Save State disabled"
+    );
+    assert!(h.query_by_label_contains("Exit").is_some());
+
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    probe_click_contains(&h, "Control");
+    h.run();
+    eprintln!("control-menu labels={:?}", probe_labels(&h));
+    let pause = h.get_by_label_contains("Pause");
+    eprintln!("pause disabled={}", pause.accesskit_node().is_disabled());
+    assert!(
+        pause.accesskit_node().is_disabled(),
+        "no ROM: Pause disabled"
+    );
+    let hard = h.get_by_label_contains("Hard Reset");
+    assert!(hard.accesskit_node().is_disabled());
+
+    probe_click_contains(&h, "Mute");
+    h.run();
+    eprintln!(
+        "muted={} labels={:?}",
+        h.state().audio.is_muted(),
+        probe_labels(&h)
+    );
+    assert!(h.state().audio.is_muted());
+}
+
+#[test]
+fn probe_config_submenu_selectors_change_state() {
+    let mut h = probe_harness();
+    h.run();
+
+    // Palette builtin choice.
+    probe_open_config_menu(&mut h);
+    probe_click_contains(&h, "Palette");
+    h.run_steps(3);
+    for label in [
+        "NES Default",
+        "Digital Prime (FBX)",
+        "NES Classic (FBX)",
+        "Load Palette File...",
+    ] {
+        assert!(
+            h.query_by_label_contains(label).is_some(),
+            "missing {label}"
+        );
+    }
+    probe_click_contains(&h, "NES Classic (FBX)");
+    h.run_steps(3);
+    eprintln!("palette={:?}", h.state().palette.active());
+    assert_eq!(
+        h.state().palette.active(),
+        PaletteSelection::Builtin(BuiltinPalette::NesClassic)
+    );
+
+    // Zoom fixed choice (the \u{d7} glyph).
+    probe_open_config_menu(&mut h);
+    probe_click_contains(&h, "Zoom");
+    h.run_steps(3);
+    eprintln!("zoom labels={:?}", probe_labels(&h));
+    probe_click_contains(&h, "3\u{d7}");
+    h.run_steps(3);
+    eprintln!("zoom={:?}", h.state().zoom.zoom());
+    assert_eq!(h.state().zoom.zoom(), Zoom::Fixed(3));
+
+    // Video Filter choice.
+    probe_open_config_menu(&mut h);
+    probe_click_contains(&h, "Video Filter");
+    h.run_steps(3);
+    probe_click_contains(&h, "Scanlines");
+    h.run_steps(3);
+    eprintln!("filter={:?}", h.state().video_filter.filter());
+    assert_eq!(h.state().video_filter.filter(), VideoFilter::Scanlines);
+
+    // Fullscreen checkbox: harness drops the viewport command.
+    probe_open_config_menu(&mut h);
+    let fs = h.get_by_label_contains("Fullscreen");
+    eprintln!(
+        "fullscreen toggled-before={:?}",
+        fs.accesskit_node().toggled()
+    );
+    fs.click();
+    // Viewport commands live only in the frame that issued them; collect
+    // per-step instead of reading the last frame.
+    let mut cmds: Vec<String> = Vec::new();
+    for _ in 0..6 {
+        h.step();
+        cmds.extend(
+            h.output()
+                .viewport_output
+                .values()
+                .flat_map(|vo| vo.commands.iter())
+                .map(|c| format!("{c:?}")),
+        );
+    }
+    eprintln!("viewport commands={cmds:?}");
+    assert!(
+        cmds.iter().any(|c| c.contains("Fullscreen")),
+        "fullscreen command issued: {cmds:?}"
+    );
+    // The harness never applies Fullscreen to its input viewport, so the
+    // app still reads windowed: assertable only via output commands (above)
+    // or by injecting viewport input state. Probe prints, does not assert.
+}
+
+#[test]
+fn probe_modal_config_windows_open_and_close() {
+    // Input: opens, never settles (continuous repaint), Escape alone does
+    // not close it, Close button does.
+    let mut h = probe_harness();
+    h.run();
+    probe_open_config_menu(&mut h);
+    probe_click_contains(&h, "Input...");
+    h.run_steps(4);
+    eprintln!(
+        "input showing={} settled={} unnamed={:?}",
+        h.state().config.is_showing(ConfigWindow::Input),
+        h.try_run().is_ok(),
+        probe_unnamed(&h)
+    );
+    assert!(h.state().config.is_showing(ConfigWindow::Input));
+    // Arm a capture from an Unbound cell if one is reachable, then Escape
+    // must cancel the capture but leave the window open.
+    let cells: Vec<_> = h.query_all_by_label("Unbound").collect();
+    eprintln!("unbound cells={}", cells.len());
+    if let Some(cell) = cells.first() {
+        cell.click();
+        h.run_steps(3);
+        eprintln!(
+            "capture after cell click={:?} press-key-label={}",
+            h.state().config.capture,
+            h.query_by_label_contains("Press a key...").is_some()
+        );
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        eprintln!(
+            "capture after Escape={:?} still-showing={}",
+            h.state().config.capture,
+            h.state().config.is_showing(ConfigWindow::Input)
+        );
+    }
+    h.get_by_label("Close").click();
+    h.run_steps(4);
+    eprintln!(
+        "after Close is_open={} settled-now={}",
+        h.state().config.is_open(),
+        h.try_run().is_ok()
+    );
+    assert!(!h.state().config.is_open());
+
+    // Hotkeys: Escape closes when nothing is armed.
+    let mut h = probe_harness();
+    h.run();
+    probe_open_config_menu(&mut h);
+    probe_click_contains(&h, "Hotkeys...");
+    h.run_steps(4);
+    eprintln!(
+        "hotkeys showing={} unnamed={:?}",
+        h.state().config.is_showing(ConfigWindow::Hotkeys),
+        probe_unnamed(&h)
+    );
+    assert!(h.state().config.is_showing(ConfigWindow::Hotkeys));
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    eprintln!(
+        "hotkeys after Escape is_open={}",
+        h.state().config.is_open()
+    );
+    assert!(!h.state().config.is_open());
+
+    // Rewind settings: Close button closes.
+    let mut h = probe_harness();
+    h.run();
+    probe_open_config_menu(&mut h);
+    probe_click_contains(&h, "Rewind...");
+    h.run_steps(4);
+    eprintln!(
+        "rewind showing={} unnamed={:?} enable-label={}",
+        h.state().config.is_showing(ConfigWindow::Rewind),
+        probe_unnamed(&h),
+        h.query_by_label_contains("Enable Rewind").is_some()
+    );
+    assert!(h.state().config.is_showing(ConfigWindow::Rewind));
+    h.get_by_label("Close").click();
+    h.run_steps(4);
+    assert!(!h.state().config.is_open());
+}
+
+#[test]
+fn probe_font_audio_monitor_attribution_windows() {
+    let settings_before = crate::config::settings_path().map(|p| std::fs::read(&p).ok());
+    let mut h = probe_harness();
+    h.run();
+
+    // Font window: host font scan happens on first show; Cancel discards.
+    probe_open_config_menu(&mut h);
+    let started = std::time::Instant::now();
+    probe_click_contains(&h, "Font...");
+    h.run_steps(4);
+    let families = h.state_mut().system_fonts().families();
+    eprintln!(
+        "font open={} scan+steps={:?} families={} settled={} unnamed={:?}",
+        h.state().font_window.is_open(),
+        started.elapsed(),
+        families.len(),
+        h.try_run().is_ok(),
+        probe_unnamed(&h)
+    );
+    assert!(h.state().font_window.is_open());
+    h.get_by_label("Cancel").click();
+    h.run_steps(4);
+    eprintln!(
+        "font after Cancel open={} settled={}",
+        h.state().font_window.is_open(),
+        h.try_run().is_ok()
+    );
+    assert!(!h.state().font_window.is_open());
+
+    // Audio window: no-ROM stereo/rate changes must not open a cpal stream.
+    probe_open_config_menu(&mut h);
+    probe_click_contains(&h, "Audio...");
+    h.run_steps(4);
+    {
+        let open = h.state().audio_window_open;
+        eprintln!(
+            "audio open={open} unnamed={:?} (try_run panics: ComboBox lacks accessible name)",
+            probe_unnamed(&h)
+        );
+    }
+    assert!(h.state().audio_window_open);
+    probe_click_contains(&h, "Stereo APU Mix");
+    h.run_steps(4);
+    eprintln!(
+        "mix={} audio-open={}",
+        h.state().audio_config.stereo_mix_enabled(),
+        h.state().audio.is_open()
+    );
+    assert!(h.state().audio_config.stereo_mix_enabled());
+    assert!(
+        !h.state().audio.is_open(),
+        "no cpal stream may open with no ROM"
+    );
+    // Sample-rate combo: the rate is the combo's *value*, not its label.
+    h.get_by(|n| n.value().is_some_and(|v| v.contains("48000")))
+        .click();
+    h.run_steps(3);
+    eprintln!(
+        "rate labels={:?}",
+        probe_labels(&h)
+            .iter()
+            .filter(|l| l.contains("Hz"))
+            .collect::<Vec<_>>()
+    );
+    if h.query_by_label_contains("44100 Hz").is_some() {
+        probe_click_contains(&h, "44100 Hz");
+        h.run_steps(4);
+        eprintln!(
+            "rate={} audio-open={}",
+            h.state().audio_config.sample_rate(),
+            h.state().audio.is_open()
+        );
+        assert_eq!(h.state().audio_config.sample_rate(), 44_100);
+        assert!(!h.state().audio.is_open());
+    }
+    // Close via title-bar X: dump buttons, click the unnamed one at the
+    // window corner if exactly the probe can identify it by rect.
+    let buttons: Vec<String> = h
+        .root()
+        .children_recursive()
+        .filter(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
+        .map(|n| format!("label={:?} rect={:?}", n.accesskit_node().label(), n.rect()))
+        .collect();
+    eprintln!("audio buttons={buttons:?}");
+
+    // APU Monitor window via its Config checkbox; Freeze toggles.
+    let mut h = probe_harness();
+    h.run();
+    probe_open_config_menu(&mut h);
+    probe_click_contains(&h, "APU Monitor...");
+    h.run_steps(4);
+    eprintln!(
+        "monitor open={} settled={} no-trace={} unnamed={:?}",
+        h.state().monitor.is_open(),
+        h.try_run().is_ok(),
+        h.query_by_label_contains("No active APU trace").is_some(),
+        probe_unnamed(&h)
+    );
+    assert!(h.state().monitor.is_open());
+    probe_click_contains(&h, "Freeze");
+    h.run_steps(3);
+    eprintln!("frozen={}", h.state().monitor.is_frozen());
+    assert!(h.state().monitor.is_frozen());
+
+    // Palette attribution modal.
+    let mut h = probe_harness();
+    h.run();
+    probe_open_config_menu(&mut h);
+    probe_click_contains(&h, "Palette");
+    h.run_steps(3);
+    probe_click_contains(&h, "About Builtin Palettes...");
+    h.run_steps(4);
+    eprintln!(
+        "attribution open={} settled={} unnamed={:?}",
+        h.state().attribution.is_open(),
+        h.try_run().is_ok(),
+        probe_unnamed(&h)
+    );
+    assert!(h.state().attribution.is_open());
+    h.get_by_label("Close").click();
+    h.run_steps(4);
+    eprintln!(
+        "attribution after Close open={}",
+        h.state().attribution.is_open()
+    );
+    assert!(!h.state().attribution.is_open());
+
+    let settings_after = crate::config::settings_path().map(|p| std::fs::read(&p).ok());
+    eprintln!("settings untouched={}", settings_before == settings_after);
+    assert_eq!(
+        settings_before, settings_after,
+        "real settings.toml must not be touched"
+    );
+}
+
+#[test]
+fn probe_language_submenu_glyph_policy() {
+    // Default Panic policy dies on the Chinese native label before any
+    // click (see first probe run). With tofu allowed, opening works.
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::Vec2::new(1200.0, 900.0))
+        .with_theme(egui::Theme::Dark)
+        .with_os(egui::os::OperatingSystem::Nix)
+        .allow_missing_glyphs()
+        .build_eframe(|_cc| NesGuiApp::with_loaded(loaded_configs_for_test()));
+    h.run();
+    probe_open_config_menu(&mut h);
+    probe_click_contains(&h, "Language");
+    h.run_steps(3);
+    eprintln!("language labels={:?}", probe_labels(&h));
+    assert!(h.query_by_label_contains("English").is_some());
+    // Clicking the already-selected English changes nothing and never
+    // moves the process-global locale.
+    probe_click_contains(&h, "English");
+    h.run_steps(3);
+    assert_eq!(h.state().language, Language::English);
+    eprintln!("locale after English click={:?}", &*rust_i18n::locale());
+}

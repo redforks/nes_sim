@@ -27,3 +27,7 @@ sys-locale = { workspace = true }
 [dev-dependencies]
 # WGSL parse and validation in unit tests, the same validator wgpu uses.
 naga = { version = "30", features = ["wgsl-in"] }
+# PROTOTYPE (wayfinder #381, throwaway branch prototype/egui-kittest-seam):
+# drives the real NesGuiApp headlessly. The production fixture (#375) should
+# declare this in [workspace.dependencies] instead.
+egui_kittest = { version = "0.38.1", features = ["eframe"] }
