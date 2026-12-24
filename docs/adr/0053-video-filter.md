@@ -1,5 +1,7 @@
 # Video Filter
 
+> The single-pass decision and the canonical-2x virtual grid are superseded by [ADR 0058](0058-video-filter-native-scales.md). The rest stands.
+
 ## Context
 
 `nes_gui` has two independent presentation choices already: the Video Palette
