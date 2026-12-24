@@ -55,6 +55,15 @@
 //!   name, so a settling `run()` panics in the accessibility check
 //!   while that window is open. Drive Audio with `run_steps` (or an
 //!   accessibility-check-off variant), never `run()`.
+//! - The Input window is taller than the fixture's 900px screen:
+//!   its Close button lands below the fold and a real pointer click
+//!   there never reaches egui. Input-window tests use
+//!   [`harness_tall`] (1200x1400) so the real click lands.
+//! - egui's title-bar close button is labelled `Close window`, not
+//!   `Close`: the Audio and APU Monitor windows have no Close button
+//!   in their body, so that label is their close control. The modal
+//!   config windows (Input/Hotkeys/Rewind) close via their body
+//!   `Close` button, and Font via `Accept`/`Cancel`.
 //! - Opening the Font window scans the host font list. Assert the
 //!   filter text and size/accept/cancel behaviour only, never the
 //!   family list contents.
@@ -86,10 +95,22 @@ fn harness_allowing_missing_glyphs() -> Harness {
     build_harness(true)
 }
 
+/// Like [`harness`], but with a taller screen (1200x1400): the
+/// Input window's content is taller than the default 900px-tall
+/// fixture screen, putting its Close button below the fold where a
+/// real pointer click cannot reach it (see the module doc).
+fn harness_tall() -> Harness {
+    build_harness_with_size(egui::Vec2::new(1200.0, 1400.0), false)
+}
+
 fn build_harness(allow_missing_glyphs: bool) -> Harness {
+    build_harness_with_size(egui::Vec2::new(1200.0, 900.0), allow_missing_glyphs)
+}
+
+fn build_harness_with_size(size: egui::Vec2, allow_missing_glyphs: bool) -> Harness {
     rust_i18n::set_locale(Language::English.tag());
     let builder = egui_kittest::Harness::builder()
-        .with_size(egui::Vec2::new(1200.0, 900.0))
+        .with_size(size)
         .with_theme(egui::Theme::Dark)
         .with_os(egui::os::OperatingSystem::Nix);
     let builder = if allow_missing_glyphs {
@@ -587,5 +608,257 @@ fn apu_monitor_checkbox_toggles_the_monitor() {
     assert!(
         !h.state().monitor.is_open(),
         "unchecking APU Monitor should close the monitor"
+    );
+}
+
+#[test]
+fn input_window_opens_shows_bindings_and_closes_via_close_button() {
+    let mut h = harness_tall();
+    h.run();
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Input...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Input),
+        "Input... should open the Input window"
+    );
+    assert!(
+        h.query_by_label_contains("Controller 1").is_some(),
+        "the Input window should show the first controller's bindings"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(
+        !h.state().config.is_open(),
+        "the Input window's Close button should close it"
+    );
+}
+
+#[test]
+fn input_window_suppresses_hotkeys_until_it_closes() {
+    let mut h = harness_tall();
+    h.run();
+    assert!(!h.state().audio.is_muted(), "audio starts unmuted");
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Input...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Input),
+        "the Input window should be open before probing suppression"
+    );
+
+    // M is the default unmodified Mute hotkey and is not owned by a
+    // controller binding. While the modal Input window is open,
+    // hotkeys are suppressed, so it must not mute.
+    h.key_press(egui::Key::M);
+    h.run_steps(3);
+    assert!(
+        !h.state().audio.is_muted(),
+        "the Mute hotkey must be suppressed while the Input window is open"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(!h.state().config.is_open(), "the Input window should close");
+
+    // Positive control: after closing, the same key press mutes.
+    h.key_press(egui::Key::M);
+    h.run_steps(3);
+    assert!(
+        h.state().audio.is_muted(),
+        "the Mute hotkey should work again once the Input window closes"
+    );
+}
+
+#[test]
+fn hotkeys_window_opens_shows_commands_and_closes_via_close_button() {
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Hotkeys...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Hotkeys),
+        "Hotkeys... should open the Hotkeys window"
+    );
+    assert!(
+        h.query_by_label_contains("Pause/Resume").is_some(),
+        "the Hotkeys window should list its commands"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(
+        !h.state().config.is_open(),
+        "the Hotkeys window's Close button should close it"
+    );
+}
+
+#[test]
+fn hotkeys_window_suppresses_hotkeys_until_it_closes() {
+    let mut h = harness();
+    h.run();
+    assert!(!h.state().audio.is_muted(), "audio starts unmuted");
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Hotkeys...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Hotkeys),
+        "the Hotkeys window should be open before probing suppression"
+    );
+
+    // Same Mute probe as the Input window: suppressed while the
+    // modal Hotkeys window is open, live again after it closes.
+    h.key_press(egui::Key::M);
+    h.run_steps(3);
+    assert!(
+        !h.state().audio.is_muted(),
+        "the Mute hotkey must be suppressed while the Hotkeys window is open"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(
+        !h.state().config.is_open(),
+        "the Hotkeys window should close"
+    );
+
+    h.key_press(egui::Key::M);
+    h.run_steps(3);
+    assert!(
+        h.state().audio.is_muted(),
+        "the Mute hotkey should work again once the Hotkeys window closes"
+    );
+}
+
+#[test]
+fn rewind_window_opens_and_closes_via_close_button() {
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Rewind...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Rewind),
+        "Rewind... should open the Rewind window"
+    );
+    assert!(
+        h.query_by_label_contains("Enable Rewind").is_some(),
+        "the Rewind window should show its enable control"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(
+        !h.state().config.is_open(),
+        "the Rewind window's Close button should close it"
+    );
+}
+
+#[test]
+fn font_window_accept_closes_it() {
+    // The Cancel path is covered by
+    // `typing_into_a_text_input_reaches_the_app`; this covers the
+    // other close control. Only open state is asserted, never the
+    // scanned family list (see the module doc).
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Font...");
+    h.run_steps(4);
+    assert!(
+        h.state().font_window.is_open(),
+        "Font... should open the Font window"
+    );
+    assert!(
+        h.query_by_label_contains("Family").is_some(),
+        "the Font window should show its family filter"
+    );
+
+    click_by_label(&h, "Accept");
+    h.run_steps(4);
+    assert!(
+        !h.state().font_window.is_open(),
+        "the Font window's Accept button should close it"
+    );
+}
+
+#[test]
+fn audio_window_opens_and_closes_via_title_bar_close() {
+    // Presence only: interacting with the Audio controls belongs to
+    // a later ticket. `run_steps` throughout — a settling `run()`
+    // panics on the unnamed sample-rate ComboBox while open (see
+    // the module doc).
+    let mut h = harness();
+    h.run();
+    assert!(
+        !h.state().audio_window_open,
+        "the Audio window starts closed"
+    );
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Audio...");
+    h.run_steps(5);
+    assert!(
+        h.state().audio_window_open,
+        "Audio... should open the Audio window"
+    );
+    assert!(
+        h.query_by_label_contains("Sample Rate").is_some(),
+        "the Audio window should show its sample-rate control"
+    );
+    assert!(
+        h.query_by_label_contains("Stereo APU Mix").is_some(),
+        "the Audio window should show its stereo controls"
+    );
+
+    // The Audio window has no Close button in its body; egui's
+    // title-bar close button is labelled `Close window`.
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+    assert!(
+        !h.state().audio_window_open,
+        "the Audio window's title-bar close button should close it"
+    );
+}
+
+#[test]
+fn apu_monitor_window_opens_and_closes_via_title_bar_close() {
+    // Presence only: the Freeze interaction belongs to a later
+    // ticket, and open/close via the menu checkbox is covered by
+    // `apu_monitor_checkbox_toggles_the_monitor`; this covers the
+    // window's own title-bar close control.
+    let mut h = harness();
+    h.run();
+    assert!(!h.state().monitor.is_open(), "the monitor starts closed");
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "APU Monitor...");
+    h.run_steps(5);
+    assert!(
+        h.state().monitor.is_open(),
+        "checking APU Monitor should open the monitor window"
+    );
+    assert!(
+        h.query_by_label_contains("Freeze").is_some(),
+        "the APU Monitor window should show its Freeze control"
+    );
+    assert!(
+        h.query_all_by_label_contains("No active APU trace").count() >= 1,
+        "with no ROM loaded the monitor should show its empty state"
+    );
+
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+    assert!(
+        !h.state().monitor.is_open(),
+        "the APU Monitor window's title-bar close button should close it"
     );
 }
