@@ -18,6 +18,17 @@ pub(crate) struct RecentRoms {
     store: Option<PathBuf>,
 }
 
+impl Default for RecentRoms {
+    /// An empty, in-memory-only list: the default behind [`Self::load`]
+    /// when no list was saved.
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            store: None,
+        }
+    }
+}
+
 impl RecentRoms {
     /// Load the persisted list from the app config dir.
     ///
