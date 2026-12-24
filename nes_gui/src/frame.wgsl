@@ -1,6 +1,6 @@
 // Frame presentation into the callback's viewport: a passthrough blit, plus
 // the Video Filter catalog (scanlines, CRT-lite, CRT-arcade, LCD grid and the
-// pixel-art upscalers: Scale2x, Scale3x, HQ2x, xBR, 2xSaI, Super 2xSaI
+// pixel-art upscalers: Scale2x, Scale3x, Scale4x, HQ2x, xBR, 2xSaI, Super 2xSaI
 // and Super Eagle).
 //
 // The frame texture holds gamma-encoded bytes (egui textures and the NES RGBA
@@ -241,27 +241,32 @@ fn fs_lcd_grid_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
 ///   E1 (top-right)    = F if B == F else E
 ///   E2 (bottom-left)  = D if D == H else E
 ///   E3 (bottom-right) = F if H == F else E
-/// and all four are E otherwise. `grid.sub` picks one of them; it never
-/// interpolates fractional positions.
+/// and all four are E otherwise. `sub` picks one of them; it never
+/// interpolates fractional positions. `scale2x` is this evaluation on
+/// the 2x virtual grid; Scale4x reuses it as its first EPX stage.
 ///
 /// Adapted from libretro/RetroArch `gfx/video_filters/scale2x.c` and
 /// `epx.c` at commit 6a1cd6a33ed1a1a3707e7231d3cc7bf10b1e29d6
 /// (https://github.com/libretro/RetroArch), GPL-3.0. Algorithm by Andrea
 /// Mazzoleni, http://scale2x.sourceforge.net/.
-fn scale2x(grid: VirtualGrid) -> vec3<f32> {
-    let e = nes_texel(grid.cell);
-    let b = nes_texel(grid.cell + vec2<f32>(0.0, -1.0));
-    let d = nes_texel(grid.cell + vec2<f32>(-1.0, 0.0));
-    let f = nes_texel(grid.cell + vec2<f32>(1.0, 0.0));
-    let h = nes_texel(grid.cell + vec2<f32>(0.0, 1.0));
+fn epx_at(cell: vec2<f32>, sub: vec2<f32>) -> vec3<f32> {
+    let e = nes_texel(cell);
+    let b = nes_texel(cell + vec2<f32>(0.0, -1.0));
+    let d = nes_texel(cell + vec2<f32>(-1.0, 0.0));
+    let f = nes_texel(cell + vec2<f32>(1.0, 0.0));
+    let h = nes_texel(cell + vec2<f32>(0.0, 1.0));
     let diagonal = any(b != h) && any(d != f);
     let top_left = select(e, d, diagonal && all(d == b));
     let top_right = select(e, f, diagonal && all(b == f));
     let bottom_left = select(e, d, diagonal && all(d == h));
     let bottom_right = select(e, f, diagonal && all(h == f));
-    let top = select(top_right, top_left, grid.sub.x == 0.0);
-    let bottom = select(bottom_right, bottom_left, grid.sub.x == 0.0);
-    return select(bottom, top, grid.sub.y == 0.0);
+    let top = select(top_right, top_left, sub.x == 0.0);
+    let bottom = select(bottom_right, bottom_left, sub.x == 0.0);
+    return select(bottom, top, sub.y == 0.0);
+}
+
+fn scale2x(grid: VirtualGrid) -> vec3<f32> {
+    return epx_at(grid.cell, grid.sub);
 }
 
 @fragment
@@ -363,6 +368,63 @@ fn fs_scale3x_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     let nearest = textureSample(frame_texture, frame_sampler, in.uv);
     let grid = virtual_grid_n(in.uv, 3.0);
     return vec4<f32>(srgb_to_linear(mix(nearest.rgb, scale3x(grid), grid.fade)), nearest.a);
+}
+
+// ---- Scale4x ----
+
+/// Scale4x on the 4x virtual grid: EPX (Scale2x) applied twice, as two
+/// fused EPX stages in this one shader with no intermediate texture.
+/// Stage 1 is `epx_at`: each source pixel becomes a 2x2 block. Stage 2
+/// applies the same EPX rules on that 2x image: for a 4x output whose
+/// stage-2 cell is `cell * 2 + sub / 2` (per axis, `sub` 0..3) and whose
+/// stage-2 sub-position is `sub % 2`, its B/D/E/F/H neighbours are stage-1
+/// pixels (`scale4x_stage1_at`), each clamped into the 512x480 stage-1
+/// image exactly as a clamp-to-edge intermediate texture would clamp
+/// them, so the fused result is applying EPX twice.
+///
+/// Adapted from libretro/RetroArch `gfx/video_filters/epx.c` at commit
+/// 6a1cd6a33ed1a1a3707e7231d3cc7bf10b1e29d6
+/// (https://github.com/libretro/RetroArch), GPL-3.0-or-later. Algorithm by
+/// Andrea Mazzoleni, http://scale2x.sourceforge.net/. Scale4x is EPX
+/// applied twice (#382): no separate upstream scale4x source is needed.
+fn scale4x_stage1_at(c2: vec2<f32>) -> vec3<f32> {
+    let clamped = clamp(c2, vec2<f32>(0.0), vec2<f32>(511.0, 479.0));
+    let cell = floor(clamped * 0.5);
+    let sub = clamped - cell * 2.0;
+    return epx_at(cell, sub);
+}
+
+fn scale4x(grid: VirtualGrid) -> vec3<f32> {
+    let half = floor(grid.sub * 0.5);
+    let s2cell = grid.cell * 2.0 + half;
+    let s2sub = grid.sub - half * 2.0;
+    let e = scale4x_stage1_at(s2cell);
+    let b = scale4x_stage1_at(s2cell + vec2<f32>(0.0, -1.0));
+    let d = scale4x_stage1_at(s2cell + vec2<f32>(-1.0, 0.0));
+    let f = scale4x_stage1_at(s2cell + vec2<f32>(1.0, 0.0));
+    let h = scale4x_stage1_at(s2cell + vec2<f32>(0.0, 1.0));
+    let diagonal = any(b != h) && any(d != f);
+    let top_left = select(e, d, diagonal && all(d == b));
+    let top_right = select(e, f, diagonal && all(b == f));
+    let bottom_left = select(e, d, diagonal && all(d == h));
+    let bottom_right = select(e, f, diagonal && all(h == f));
+    let top = select(top_right, top_left, s2sub.x == 0.0);
+    let bottom = select(bottom_right, bottom_left, s2sub.x == 0.0);
+    return select(bottom, top, s2sub.y == 0.0);
+}
+
+@fragment
+fn fs_scale4x(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid_n(in.uv, 4.0);
+    return vec4<f32>(mix(nearest.rgb, scale4x(grid), grid.fade), nearest.a);
+}
+
+@fragment
+fn fs_scale4x_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid_n(in.uv, 4.0);
+    return vec4<f32>(srgb_to_linear(mix(nearest.rgb, scale4x(grid), grid.fade)), nearest.a);
 }
 
 // ---- Super Eagle ----
