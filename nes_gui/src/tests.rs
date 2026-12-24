@@ -830,7 +830,7 @@ fn a_pad_loss_while_rewinding_clears_its_port_and_other_edges_drop() {
     app.turbo.engage(PadPort::B, Button::B);
     assert_eq!(app.turbo.step_frame().len(), 2, "both slots resolved on");
 
-    app.apply_turbo_edges_while_rewinding(vec![
+    app.apply_turbo_edges_while_frozen(vec![
         TurboEdge::Engage(PadPort::A, Button::B),
         TurboEdge::Press(PadPort::A, Button::B),
         TurboEdge::Disengage(PadPort::B, Button::B),
@@ -841,6 +841,158 @@ fn a_pad_loss_while_rewinding_clears_its_port_and_other_edges_drop() {
     // next step), the dropped Engage/Press never engaged P1 B, and the
     // Disengage landed only as part of the Cancel clear.
     assert!(app.turbo.step_frame().is_empty());
+}
+
+fn key_event(key: Key, pressed: bool) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+/// Press a keyboard hold through the app's normal-play path: route it,
+/// drain it into the resolver and forward it to the machine.
+fn press_keyboard_key(app: &mut NesGuiApp, key: Key) {
+    let routed = app
+        .held_keys
+        .route(&[key_event(key, true)], &app.input, false);
+    let mut immediate = Vec::new();
+    app.drain_key_input(routed, &mut immediate);
+    app.load.forward_pad_edges(immediate);
+}
+
+#[test]
+fn pausing_suspends_holds_and_resume_re_presses_them_with_turbo_preserved() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    press_keyboard_key(&mut app, Key::ArrowRight);
+    app.turbo.toggle(PadPort::A, Button::A);
+    app.turbo.engage(PadPort::B, Button::B);
+    assert!(app.held_keys.any_held());
+
+    assert!(app.toggle_pause());
+
+    assert!(app.load.is_paused());
+    assert!(!app.held_keys.any_held(), "the hold is suspended, not held");
+    assert!(app.turbo.any_active(), "Latch and Hold survive the pause");
+
+    assert!(app.toggle_pause());
+
+    assert!(!app.load.is_paused());
+    assert!(app.pending_key_resume);
+    app.resume_pending_keys(|key| key == Key::ArrowRight);
+    assert!(
+        app.held_keys.any_held(),
+        "still-held key re-presses on resume"
+    );
+    assert_eq!(
+        app.turbo.step_frame(),
+        vec![
+            PadEdge::Press(PadPort::A, Button::A),
+            PadEdge::Press(PadPort::B, Button::B),
+        ],
+        "preserved Turbo resolves again after resume"
+    );
+
+    // The re-press registered exactly one hold: its release reaches the
+    // controller once and leaves nothing held.
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::ArrowRight, false)], &app.input, false);
+    assert_eq!(
+        released.edges,
+        vec![PadEdge::Release(PadPort::A, Button::Right)]
+    );
+    assert!(!app.held_keys.any_held());
+}
+
+#[test]
+fn a_key_released_while_paused_stays_released_on_resume() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    press_keyboard_key(&mut app, Key::ArrowRight);
+    assert!(app.toggle_pause());
+
+    assert!(app.toggle_pause());
+    // The key went up during the pause, so resume forgets it: no re-press,
+    // and the late release event has nothing to end.
+    app.resume_pending_keys(|_| false);
+    assert!(!app.held_keys.any_held());
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::ArrowRight, false)], &app.input, false);
+    assert!(released.edges.is_empty() && released.turbo.is_empty());
+}
+
+#[test]
+fn a_pad_loss_while_paused_clears_its_port_and_other_edges_drop() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.turbo.toggle(PadPort::A, Button::A);
+    app.turbo.engage(PadPort::B, Button::B);
+    assert!(app.toggle_pause());
+
+    app.apply_turbo_edges_while_frozen(vec![
+        TurboEdge::Press(PadPort::A, Button::B),
+        TurboEdge::Engage(PadPort::A, Button::B),
+        TurboEdge::Disengage(PadPort::B, Button::B),
+        TurboEdge::Cancel(PadPort::B),
+    ]);
+
+    assert_eq!(
+        app.turbo.step_frame(),
+        vec![PadEdge::Press(PadPort::A, Button::A)],
+        "P2 cleared by the loss, P1 latch preserved, dropped edges never landed"
+    );
+}
+
+#[test]
+fn pausing_during_rewind_is_refused_and_leaves_input_alone() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    run_frames(&mut app.load, 120);
+    assert!(app.load.enter_rewind());
+    press_keyboard_key(&mut app, Key::ArrowRight);
+    app.turbo.toggle(PadPort::A, Button::A);
+
+    assert!(!app.toggle_pause(), "no second freeze inside Rewind Mode");
+
+    assert!(!app.load.is_paused());
+    assert!(app.load.rewind_active());
+    assert!(!app.pause_suspended, "a refused toggle suspends nothing");
+    assert!(app.held_keys.any_held());
+    assert!(app.turbo.any_active());
+}
+
+#[test]
+fn a_reset_while_paused_restores_suspended_input_exactly_once() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    press_keyboard_key(&mut app, Key::ArrowRight);
+    app.turbo.toggle(PadPort::A, Button::A);
+    assert!(app.toggle_pause());
+
+    // The reset clears the pause flag at the session seam (ticket 361);
+    // the app-level finish the next pass runs restores the input.
+    reset_machine_and_monitor(&mut app.load, &mut app.monitor, ResetKind::Hard);
+    assert!(!app.load.is_paused());
+    assert!(app.pause_suspended);
+
+    app.finish_pause();
+    assert!(!app.pause_suspended);
+    assert!(app.pending_key_resume);
+    app.resume_pending_keys(|key| key == Key::ArrowRight);
+    assert!(app.held_keys.any_held());
+    assert!(
+        app.turbo.any_active(),
+        "the latch survives reset-while-paused"
+    );
+
+    app.finish_pause();
+    assert!(!app.pending_key_resume, "a second finish is a no-op");
 }
 
 #[test]
@@ -2132,6 +2284,47 @@ fn pause_is_unavailable_without_a_rom_while_halted_and_while_rewinding() {
     assert!(rewinding.rewind_active());
 
     assert_eq!(sink.discarded.get(), 0, "no refused toggle discards audio");
+}
+
+#[test]
+fn rewind_entry_is_refused_while_paused() {
+    let mut state = running_state();
+    run_frames(&mut state, 120);
+    let (output, _sink) = audio_output();
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+    let mut pacer = FramePacer::new(Instant::now());
+    assert!(toggle_pause(&mut state, &mut audio, &mut pacer));
+
+    assert!(!state.enter_rewind(), "one freeze at a time");
+    assert!(!state.rewind_active());
+    assert!(state.is_paused());
+
+    assert!(toggle_pause(&mut state, &mut audio, &mut pacer));
+    assert!(state.enter_rewind(), "resuming first re-opens Rewind entry");
+}
+
+#[test]
+fn a_config_window_opening_while_paused_leaves_the_pause() {
+    let mut state = running_state();
+    run_frames(&mut state, 12);
+    let frame = emulated_frame(&state);
+    let (output, _sink) = audio_output();
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+    let mut pacer = FramePacer::new(Instant::now());
+    assert!(toggle_pause(&mut state, &mut audio, &mut pacer));
+
+    // The config-opening session transition the UI runs: it ends a Rewind
+    // session if one is active and must not touch the user pause.
+    let _ = leave_rewind_for_config(&mut state, &mut audio, &mut pacer);
+
+    assert!(
+        state.is_paused(),
+        "closing config never resumes a user pause"
+    );
+    state.step_frame(audio.output_mut(), &mut ApuMonitor::new(), 1.0);
+    assert_eq!(emulated_frame(&state), frame, "still frozen");
 }
 
 #[test]

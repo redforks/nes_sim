@@ -590,7 +590,12 @@ impl LoadState {
     }
 
     /// Enter Rewind Mode at the newest entry and show its preview.
+    /// Refused while user-paused: one freeze at a time, so the player
+    /// resumes first.
     pub(crate) fn enter_rewind(&mut self) -> bool {
+        if self.is_paused() {
+            return false;
+        }
         let Self::Running { rewind, .. } = self else {
             return false;
         };
