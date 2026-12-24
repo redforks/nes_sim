@@ -99,6 +99,46 @@ pub fn rom_sha256(rom: &INesFile) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// The header fields a caller needs before deciding whether a save
+/// belongs to a ROM: the format version and the hex `rom_sha256`.
+/// Returned as the stored text, not decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotHeader {
+    pub format_version: u32,
+    pub rom_sha256: String,
+}
+
+/// Read only the header of snapshot `text`, without deserializing or
+/// validating the rest and without mutating anything. Corrupt JSON,
+/// a non-object document, or a missing or mistyped header field is
+/// [`SaveError::Corrupt`]; whether the version is supported and the
+/// hash is well-formed stays the loader's call.
+pub fn peek_snapshot_header(text: &str) -> Result<SnapshotHeader, SaveError> {
+    let raw: Value =
+        serde_json::from_str(text).map_err(|error| SaveError::Corrupt(error.to_string()))?;
+    let object = raw
+        .as_object()
+        .ok_or_else(|| SaveError::Corrupt("snapshot is not a JSON object".to_string()))?;
+    let format_version = object
+        .get("format_version")
+        .and_then(Value::as_u64)
+        .and_then(|version| u32::try_from(version).ok())
+        .ok_or_else(|| {
+            SaveError::Corrupt("field format_version is missing or not a u32".to_string())
+        })?;
+    let rom_sha256 = object
+        .get("rom_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            SaveError::Corrupt("field rom_sha256 is missing or not a string".to_string())
+        })?
+        .to_string();
+    Ok(SnapshotHeader {
+        format_version,
+        rom_sha256,
+    })
+}
+
 /// Save/load failure. `Display` texts are exactly the spec (#184) texts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveError {
@@ -3309,6 +3349,42 @@ mod tests {
     }
 
     #[test]
+    fn peek_reads_format_version_and_rom_hash_from_a_valid_header() {
+        let file = nrom_file();
+        let mut machine = machine_for(&file);
+        machine.process_frame();
+        let save = save_state_json(&machine).unwrap();
+
+        let header = peek_snapshot_header(&save).unwrap();
+        assert_eq!(header.format_version, SAVE_FORMAT_VERSION);
+        assert_eq!(header.rom_sha256, hex_encode(&rom_sha256(&file)));
+    }
+
+    #[test]
+    fn peek_refuses_corrupt_json() {
+        let error = peek_snapshot_header("not json").unwrap_err();
+        assert!(matches!(error, SaveError::Corrupt(_)), "got {error:?}");
+    }
+
+    #[test]
+    fn peek_refuses_missing_header_fields() {
+        for text in [
+            "{}",
+            "{\"format_version\": 3}",
+            "{\"rom_sha256\": \"ab\"}",
+            "{\"format_version\": \"3\", \"rom_sha256\": \"ab\"}",
+            "{\"format_version\": 3, \"rom_sha256\": 7}",
+            "[]",
+        ] {
+            let error = peek_snapshot_header(text).unwrap_err();
+            assert!(
+                matches!(error, SaveError::Corrupt(_)),
+                "{text} should be corrupt, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn rom_mismatch_reports_both_hashes_and_leaves_machine_untouched() {
         let file = nrom_file();
         let other = nrom_file_alt();
@@ -3367,6 +3443,40 @@ mod tests {
             "save state mapper NRom does not match ROM mapper MMC1"
         );
         assert_eq!(fingerprint(&mmc1_machine), before);
+    }
+
+    #[test]
+    fn peek_reads_the_version_and_hash_of_a_saved_snapshot() {
+        let file = nrom_file();
+        let mut machine = machine_for(&file);
+        machine.process_frame();
+        let save = save_state_json(&machine).unwrap();
+
+        let header = peek_snapshot_header(&save).unwrap();
+        assert_eq!(header.format_version, SAVE_FORMAT_VERSION);
+        let expected: String = rom_sha256(&file)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(header.rom_sha256, expected);
+    }
+
+    #[test]
+    fn peek_refuses_corrupt_json_and_missing_fields() {
+        assert_eq!(
+            peek_snapshot_header("not json").unwrap_err().to_string(),
+            "save state is corrupt: expected ident at line 1 column 2"
+        );
+        assert_eq!(
+            peek_snapshot_header("{}").unwrap_err().to_string(),
+            "save state is corrupt: field format_version is missing or not a u32"
+        );
+        assert_eq!(
+            peek_snapshot_header(r#"{"format_version": 3}"#)
+                .unwrap_err()
+                .to_string(),
+            "save state is corrupt: field rom_sha256 is missing or not a string"
+        );
     }
 
     #[test]
