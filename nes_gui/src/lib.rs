@@ -42,7 +42,7 @@ use eframe::egui::{
 };
 use eframe::egui_wgpu;
 use nes_audio::{MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
-use nes_core::{nes::apu::ApuTraceChannel, nes::controller::Button, snapshot::load_state_json};
+use nes_core::{nes::apu::ApuTraceChannel, snapshot::load_state_json};
 
 use audio::{AudioConfig, OFFERED_SAMPLE_RATES};
 use font::{FontConfig, FontWindow};
@@ -55,8 +55,9 @@ use hotkeys::{
 use idle::{IdleGuard, SystemInhibitor, should_inhibit};
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadPresses,
-    PadStatus, PadUuid, PlaybackSpeed, SpeedEdge, SpeedState, TURBO_BUTTONS, TurboEdge, TurboMode,
-    TurboState, captured_key, captured_pad_button, gamepad_button_name, pad_status, turbo_index,
+    PadStatus, PadUuid, PlaybackSpeed, SpeedEdge, SpeedKind, SpeedState, TURBO_BUTTONS, TurboEdge,
+    TurboMode, TurboState, captured_key, captured_pad_button, gamepad_button_name, pad_status,
+    turbo_index,
 };
 use language::{Language, LanguageConfig};
 use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
@@ -509,14 +510,14 @@ impl Notice {
             Self::KeyBoundToController { name, target } => t!(
                 "input.notice.bound_to_controller",
                 name = name,
-                port = target.port.number(),
+                port = target.port().number(),
                 button = target.label()
             )
             .into_owned(),
             Self::HotkeyBoundToController { hotkey, target } => t!(
                 "hotkeys.conflict_controller",
                 hotkey = hotkey,
-                port = target.port.number(),
+                port = target.port().number(),
                 button = target.label()
             )
             .to_string(),
@@ -1188,6 +1189,9 @@ impl NesGuiApp {
         self.feed_edges(input.edges, immediate);
         for edge in input.turbo {
             self.apply_turbo_edge(edge, immediate);
+        }
+        for edge in input.speed {
+            self.apply_speed_edge(edge);
         }
     }
 
@@ -2154,7 +2158,7 @@ impl NesGuiApp {
                     }
                     app.pin_selector(ui, port, &connected_pads);
                     for button in BUTTONS {
-                        app.binding_row(ui, port, button, false, &pad_names);
+                        app.binding_row(ui, BindingTarget::new(port, button), &pad_names);
                     }
                     ui.add_space(4.0);
                     ui.label(t!("input.turbo"));
@@ -2173,7 +2177,14 @@ impl NesGuiApp {
                         }
                     });
                     for button in TURBO_BUTTONS {
-                        app.binding_row(ui, port, button, true, &pad_names);
+                        app.binding_row(ui, BindingTarget::turbo(port, button), &pad_names);
+                    }
+                    if port == PadPort::A {
+                        ui.add_space(4.0);
+                        ui.label(t!("input.speed"));
+                        for kind in SpeedKind::ALL {
+                            app.binding_row(ui, BindingTarget::speed(kind), &pad_names);
+                        }
                     }
                     ui.separator();
                 }
@@ -2731,16 +2742,9 @@ impl NesGuiApp {
     fn binding_row(
         &mut self,
         ui: &mut Ui,
-        port: PadPort,
-        button: Button,
-        turbo: bool,
+        target: BindingTarget,
         pad_names: &[Option<String>; PadPort::ALL.len()],
     ) {
-        let target = if turbo {
-            BindingTarget::turbo(port, button)
-        } else {
-            BindingTarget::new(port, button)
-        };
         ui.horizontal(|ui| {
             ui.add_sized([64.0, 20.0], egui::Label::new(target.label()));
             self.binding_cell(ui, target, BindingKind::Keyboard, pad_names);
@@ -2763,24 +2767,33 @@ impl NesGuiApp {
         pad_names: &[Option<String>; PadPort::ALL.len()],
     ) {
         let armed = self.config.capture == Some(CaptureRequest::Input(Capture { target, kind }));
-        let has_pad = pad_names[target.port.index()].is_some();
-        let bound = match (kind, target.turbo) {
-            (BindingKind::Keyboard, false) => self
+        let has_pad = pad_names[target.port().index()].is_some();
+        let bound = match (kind, target) {
+            (BindingKind::Keyboard, BindingTarget::Normal { port, button }) => self
                 .input
-                .keyboard_binding(target.port, target.button)
+                .keyboard_binding(port, button)
                 .map(|key| key.name().to_owned()),
-            (BindingKind::Keyboard, true) => self
+            (BindingKind::Keyboard, BindingTarget::Turbo { port, button }) => self
                 .input
-                .turbo_keyboard_binding(target.port, target.button)
+                .turbo_keyboard_binding(port, button)
                 .map(|key| key.name().to_owned()),
-            (BindingKind::Gamepad, false) => self
+            (BindingKind::Keyboard, BindingTarget::Speed(speed_kind)) => self
                 .input
-                .gamepad_binding(target.port, target.button)
+                .speed_keyboard_binding(speed_kind)
+                .map(|key| key.name().to_owned()),
+            (BindingKind::Gamepad, BindingTarget::Normal { port, button }) => self
+                .input
+                .gamepad_binding(port, button)
                 .and_then(gamepad_button_name)
                 .map(str::to_owned),
-            (BindingKind::Gamepad, true) => self
+            (BindingKind::Gamepad, BindingTarget::Turbo { port, button }) => self
                 .input
-                .turbo_gamepad_binding(target.port, target.button)
+                .turbo_gamepad_binding(port, button)
+                .and_then(gamepad_button_name)
+                .map(str::to_owned),
+            (BindingKind::Gamepad, BindingTarget::Speed(speed_kind)) => self
+                .input
+                .speed_gamepad_binding(speed_kind)
                 .and_then(gamepad_button_name)
                 .map(str::to_owned),
         };
@@ -2797,18 +2810,24 @@ impl NesGuiApp {
             self.capture_notice = None;
         }
         if ui.small_button(t!("input.clear")).clicked() {
-            match (kind, target.turbo) {
-                (BindingKind::Keyboard, false) => {
-                    self.input.clear_keyboard(target.port, target.button)
+            match (kind, target) {
+                (BindingKind::Keyboard, BindingTarget::Normal { port, button }) => {
+                    self.input.clear_keyboard(port, button)
                 }
-                (BindingKind::Keyboard, true) => {
-                    self.input.clear_turbo_keyboard(target.port, target.button)
+                (BindingKind::Keyboard, BindingTarget::Turbo { port, button }) => {
+                    self.input.clear_turbo_keyboard(port, button)
                 }
-                (BindingKind::Gamepad, false) => {
-                    self.input.clear_gamepad(target.port, target.button)
+                (BindingKind::Keyboard, BindingTarget::Speed(speed_kind)) => {
+                    self.input.clear_speed_keyboard(speed_kind)
                 }
-                (BindingKind::Gamepad, true) => {
-                    self.input.clear_turbo_gamepad(target.port, target.button)
+                (BindingKind::Gamepad, BindingTarget::Normal { port, button }) => {
+                    self.input.clear_gamepad(port, button)
+                }
+                (BindingKind::Gamepad, BindingTarget::Turbo { port, button }) => {
+                    self.input.clear_turbo_gamepad(port, button)
+                }
+                (BindingKind::Gamepad, BindingTarget::Speed(speed_kind)) => {
+                    self.input.clear_speed_gamepad(speed_kind)
                 }
             }
             if armed {
@@ -2831,8 +2850,9 @@ fn controller_capture_conflict(hotkeys: &HotkeysConfig, key: egui::Key) -> Optio
 }
 
 /// Why a hotkey capture is refused: an unmodified hotkey would collide with a
-/// controller Binding (normal or Turbo, either port). A modified hotkey is
-/// reserved for hotkeys and may share the base key.
+/// controller Binding (normal or Turbo on either port, or Player 1
+/// Playback Speed). A modified hotkey is reserved for hotkeys and may
+/// share the base key.
 fn hotkey_capture_conflict(input: &InputConfig, hotkey: Hotkey, is_mac: bool) -> Option<Notice> {
     if hotkey.modifiers.is_modified() {
         return None;

@@ -11,7 +11,7 @@ use nes_core::nes::controller::Button;
 
 use crate::input::{
     BUTTONS, InputConfig, PadEdge, PadPort, PadPress, PadPresses, PadUuid, SpeedEdge, SpeedKind,
-    TURBO_BUTTONS, TurboEdge, TurboMode, changed_edges, default_speed_gamepad,
+    TURBO_BUTTONS, TurboEdge, TurboMode, changed_edges,
 };
 use crate::rewind::RewindCommand;
 use crate::rewind_settings::RewindConfig;
@@ -207,6 +207,19 @@ impl PadSpeed {
 
     fn clear_engagement(&mut self) {
         self.engaged = [false; SpeedKind::ALL.len()];
+    }
+
+    /// Observe the configured bindings: a kind is down when its bound
+    /// pad button (if any) is pressed.
+    fn observe_bound(
+        &mut self,
+        port: PadPort,
+        input: &InputConfig,
+        is_pressed: impl Fn(gilrs::Button) -> bool,
+    ) -> Vec<SpeedEdge> {
+        self.observe(port, |kind| {
+            input.speed_gamepad_binding(kind).is_some_and(&is_pressed)
+        })
     }
 }
 
@@ -435,9 +448,9 @@ impl Gamepads {
                     .is_some_and(|pad_button| gamepad.is_pressed(pad_button))
             });
             turbo.extend(observed_turbo);
-            let observed_speed = slot.speed.observe(port, |kind| {
-                default_speed_gamepad(kind).is_some_and(|button| gamepad.is_pressed(button))
-            });
+            let observed_speed = slot
+                .speed
+                .observe_bound(port, input, |button| gamepad.is_pressed(button));
             speed.extend(observed_speed);
             let observed = PadRewind::observe(port, &mut slot.rewind_held, |command| {
                 rewind_config
@@ -955,6 +968,33 @@ mod tests {
             speed_observed(&mut speed, PadPort::A, true, false),
             vec![SpeedEdge::Engage(SpeedKind::Fast)],
             "a fresh press after release engages again"
+        );
+    }
+
+    #[test]
+    fn a_remapped_gamepad_speed_binding_drives_pad_speed() {
+        let mut input = InputConfig::default();
+        input.set_speed_gamepad(SpeedKind::Fast, Some(gilrs::Button::West));
+        let mut speed = PadSpeed::default();
+
+        // The default trigger no longer engages once remapped away.
+        assert!(
+            speed
+                .observe_bound(PadPort::A, &input, |button| {
+                    button == gilrs::Button::LeftTrigger2
+                })
+                .is_empty()
+        );
+        assert_eq!(
+            speed.observe_bound(PadPort::A, &input, |button| {
+                button == gilrs::Button::West
+            }),
+            vec![SpeedEdge::Engage(SpeedKind::Fast)],
+            "the remapped button engages the same resolver edge"
+        );
+        assert_eq!(
+            speed.observe_bound(PadPort::A, &input, |_| false),
+            vec![SpeedEdge::Disengage(SpeedKind::Fast)]
         );
     }
 
