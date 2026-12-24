@@ -55,8 +55,8 @@ use hotkeys::{
 use idle::{IdleGuard, SystemInhibitor, should_inhibit};
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadPresses,
-    PadStatus, PadUuid, TURBO_BUTTONS, TurboEdge, TurboMode, TurboState, captured_key,
-    captured_pad_button, gamepad_button_name, pad_status, turbo_index,
+    PadStatus, PadUuid, PlaybackSpeed, SpeedEdge, SpeedState, TURBO_BUTTONS, TurboEdge, TurboMode,
+    TurboState, captured_key, captured_pad_button, gamepad_button_name, pad_status, turbo_index,
 };
 use language::{Language, LanguageConfig};
 use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
@@ -658,6 +658,9 @@ pub struct NesGuiApp {
     windowed_size: WindowedSize,
     /// Latched Turbo A/B state and the combined A/B resolver.
     turbo: TurboState,
+    /// Momentary Playback Speed resolver (Pad Port A holds only); host
+    /// presentation state, never persisted or saved.
+    speed: SpeedState,
     /// Keys whose press reached the controller; a release only reaches it
     /// for one of these.
     held_keys: HeldKeys,
@@ -782,6 +785,7 @@ impl NesGuiApp {
             pending_zoom_resize,
             windowed_size: WindowedSize::default(),
             turbo: TurboState::default(),
+            speed: SpeedState::default(),
             held_keys: HeldKeys::default(),
             pending_key_resume: false,
             pause_suspended: false,
@@ -939,6 +943,10 @@ impl NesGuiApp {
             // release edge has no one to reach and the whole resolver resets.
             // The pacing gap since the last frame is not replayed either.
             self.turbo = TurboState::default();
+            self.speed = SpeedState::default();
+            if let Some(gamepads) = &mut self.gamepads {
+                gamepads.clear_speed_engagement();
+            }
             self.held_keys = HeldKeys::default();
             self.pacer = FramePacer::new(Instant::now());
         }
@@ -996,6 +1004,10 @@ impl NesGuiApp {
             StateLoadOutcome::Inert | StateLoadOutcome::Refused => return,
         }
         self.turbo = TurboState::default();
+        self.speed = SpeedState::default();
+        if let Some(gamepads) = &mut self.gamepads {
+            gamepads.clear_speed_engagement();
+        }
         self.held_keys = HeldKeys::default();
         self.audio.discard();
         self.monitor.clear_history();
@@ -1204,8 +1216,13 @@ impl NesGuiApp {
         self.drain_key_input(releases, &mut immediate);
         if let Some(gamepads) = &mut self.gamepads {
             gamepads.suspend_turbo();
+            // Playback Speed is not preserved across a freeze: it clears
+            // at entry (and again at exit), so a still-held trigger
+            // never re-engages until released and pressed again.
+            gamepads.clear_speed_engagement();
         }
         self.turbo.suspend();
+        self.speed.clear();
         self.load.forward_pad_edges(immediate);
         self.load.forward_pad_edges(all_pad_releases());
     }
@@ -1221,6 +1238,23 @@ impl NesGuiApp {
             TurboEdge::Engage(port, button) => self.turbo.engage(port, button),
             TurboEdge::Disengage(port, button) => self.turbo.disengage(port, button),
             TurboEdge::Cancel(port) => immediate.extend(self.turbo.clear_port(port)),
+        }
+    }
+
+    /// Apply one Playback Speed edge in normal play.
+    fn apply_speed_edge(&mut self, edge: SpeedEdge) {
+        self.speed.apply(edge);
+    }
+
+    /// Apply the Playback Speed edges that must land while a preserving
+    /// freeze is active: only a Pad Port A pad loss acts, clearing the
+    /// resolver (already cleared at entry); engage/disengage edges are
+    /// dropped and the device engagement is forgotten again at exit.
+    fn apply_speed_edges_while_frozen(&mut self, edges: Vec<SpeedEdge>) {
+        for edge in edges {
+            if matches!(edge, SpeedEdge::Cancel) {
+                self.speed.clear();
+            }
         }
     }
 
@@ -1267,7 +1301,12 @@ impl NesGuiApp {
         if let Some(gamepads) = &mut self.gamepads {
             restore_normal(gamepads);
             resumed_turbo = gamepads.resume_turbo();
+            // Unlike Turbo, Playback Speed never resumes across a freeze:
+            // forget the device engagement so a still-held trigger stays
+            // dead until released and pressed again.
+            gamepads.clear_speed_engagement();
         }
+        self.speed.clear();
         let mut immediate = Vec::new();
         for edge in resumed_turbo {
             self.apply_turbo_edge(edge, &mut immediate);
@@ -2886,18 +2925,25 @@ impl App for NesGuiApp {
             let releases = self.held_keys.release_all(&self.input);
             self.drain_key_input(releases, &mut immediate);
             immediate.extend(self.turbo.clear_all());
+            self.speed.clear();
             self.load.forward_pad_edges(immediate);
         }
 
         // A window that lost focus may never deliver the key/pad releases
         // behind a hold or latch; drop them rather than fire unseen.
         if !ui.ctx().input(|state| state.focused)
-            && (self.turbo.any_active() || self.held_keys.any_held())
+            && (self.turbo.any_active()
+                || self.held_keys.any_held()
+                || self.speed.multiplier().is_modified())
         {
             let mut immediate = Vec::new();
             let releases = self.held_keys.release_all(&self.input);
             self.drain_key_input(releases, &mut immediate);
             immediate.extend(self.turbo.clear_all());
+            self.speed.clear();
+            if let Some(gamepads) = &mut self.gamepads {
+                gamepads.clear_speed_engagement();
+            }
             self.load.forward_pad_edges(immediate);
         }
 
@@ -2909,6 +2955,7 @@ impl App for NesGuiApp {
         let capturing_pad = self.config.capture.is_some_and(CaptureRequest::wants_pad);
         let mut pad_edges = Vec::new();
         let mut turbo_edges = Vec::new();
+        let mut speed_edges = Vec::new();
         let mut pad_rewind = gamepad::PadRewind::default();
         if (self.config.is_open() || matches!(self.load, LoadState::Running { .. }))
             && let Some(gamepads) = &mut self.gamepads
@@ -2916,6 +2963,7 @@ impl App for NesGuiApp {
             let poll = gamepads.poll(&self.input, &self.rewind_config, capturing_pad);
             pad_edges = poll.edges;
             turbo_edges = poll.turbo;
+            speed_edges = poll.speed;
             pad_rewind = poll.rewind;
             if capturing_pad {
                 self.handle_gamepad_capture(poll.presses);
@@ -2949,6 +2997,7 @@ impl App for NesGuiApp {
                     self.load.forward_pad_edges(releases);
                 }
             }
+            self.apply_speed_edges_while_frozen(speed_edges);
             // Continuous repaint keeps a gamepad/key capture responsive.
             ui.ctx().request_repaint();
         } else {
@@ -2964,6 +3013,7 @@ impl App for NesGuiApp {
                 }
                 let releases = self.turbo.clear_all();
                 self.load.forward_pad_edges(releases);
+                self.speed.clear();
             }
 
             // Rewind Mode is modal over Controller 1's pad and the modal
@@ -3027,6 +3077,7 @@ impl App for NesGuiApp {
                 // pad loss is picked up on the next event-driven pass,
                 // while Rewind keeps polling for its modal commands.
                 self.apply_turbo_edges_while_frozen(turbo_edges);
+                self.apply_speed_edges_while_frozen(speed_edges);
                 if was_rewinding {
                     ui.ctx().request_repaint();
                 }
@@ -3040,6 +3091,9 @@ impl App for NesGuiApp {
                 for edge in turbo_edges {
                     self.apply_turbo_edge(edge, &mut immediate);
                 }
+                for edge in speed_edges {
+                    self.apply_speed_edge(edge);
+                }
                 self.drain_key_input(key_input, &mut immediate);
                 self.load.forward_pad_edges(immediate);
 
@@ -3047,18 +3101,28 @@ impl App for NesGuiApp {
                 // emulated frames are actually due so audio production matches the
                 // device consuming it. Turbo resolves per frame, never per repaint.
                 let now = Instant::now();
-                for _ in 0..self.pacer.steps(now) {
+                let speed = self.speed.multiplier();
+                let due = self.pacer.steps_at(now, speed);
+                for index in 0..due {
                     self.load.forward_pad_edges(self.turbo.step_frame());
-                    self.load.step_frame_with_capture(
+                    // At 4x only the last stepped frame of the repaint is
+                    // presented; at any modified speed the stepped samples
+                    // are dropped for silence. Rewind capture stays per
+                    // emulated frame.
+                    let present = speed != PlaybackSpeed::Fast || index + 1 == due;
+                    self.load.step_frame_with_capture_at_speed(
                         self.audio.output_mut(),
                         &mut self.monitor,
                         self.audio_config.gain(),
                         self.rewind_config.enabled(),
+                        speed.is_modified(),
+                        present,
                     );
                 }
                 if self.load.is_halted() {
                     let releases = self.turbo.clear_all();
                     self.load.forward_pad_edges(releases);
+                    self.speed.clear();
                 }
             }
         }
@@ -3088,6 +3152,9 @@ impl App for NesGuiApp {
                     self.palette.error(),
                 );
                 if let Some(suffix) = self.turbo.status_suffix(|port| self.input.turbo_mode(port)) {
+                    status.push_str(&suffix);
+                }
+                if let Some(suffix) = self.speed.status_suffix() {
                     status.push_str(&suffix);
                 }
                 ui.label(status);
