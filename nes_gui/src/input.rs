@@ -267,12 +267,17 @@ pub(crate) enum PadEdge {
     Release(PadPort, Button),
 }
 
-/// A Turbo trigger edge from a gamepad, or a port losing its pad.
+/// A Turbo trigger edge from a gamepad or the keyboard, or a port losing
+/// its pad.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurboEdge {
-    /// A fresh Turbo A/B trigger press.
+    /// A fresh Turbo A/B trigger press (Latch mode).
     Press(PadPort, Button),
-    /// The pad left this port: clear its Turbo latches.
+    /// A Hold binding went down (Hold mode).
+    Engage(PadPort, Button),
+    /// A Hold binding let go (Hold mode).
+    Disengage(PadPort, Button),
+    /// The pad left this port: clear its Turbo latches and Holds.
     Cancel(PadPort),
 }
 
@@ -347,6 +352,55 @@ pub(crate) struct PadPin {
     pub(crate) name: String,
 }
 
+/// One Pad Port's Turbo Mode: how its Turbo A/B bindings drive autofire.
+/// Latch (the default) toggles on a fresh press; Hold runs only while a
+/// Turbo binding is physically held.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum TurboMode {
+    /// A fresh Turbo press toggles autofire until pressed again or the
+    /// corresponding normal A/B input clears it.
+    #[default]
+    Latch,
+    /// Autofire runs only while a Turbo binding is held.
+    Hold,
+}
+
+impl TurboMode {
+    pub(crate) const ALL: [Self; 2] = [Self::Latch, Self::Hold];
+
+    /// The persisted word for this mode.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Latch => "latch",
+            Self::Hold => "hold",
+        }
+    }
+
+    /// Parse a persisted mode word; unknown words load as Latch.
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.name() == name)
+    }
+
+    /// The Turbo edge a binding going down reports in this mode: a Latch
+    /// press toggles, a Hold press engages. Both device front ends (the
+    /// keyboard router and the gamepad poll) translate through here, so a
+    /// Turbo binding means the same thing from either device.
+    pub(crate) fn down_edge(self, port: PadPort, button: Button) -> TurboEdge {
+        match self {
+            Self::Latch => TurboEdge::Press(port, button),
+            Self::Hold => TurboEdge::Engage(port, button),
+        }
+    }
+
+    /// The Input window label for this mode.
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::Latch => t!("input.turbo_mode.latch").into_owned(),
+            Self::Hold => t!("input.turbo_mode.hold").into_owned(),
+        }
+    }
+}
+
 /// One Turbo cell's host bindings: an optional keyboard key and gamepad
 /// button that latch the same NES button.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -366,6 +420,8 @@ pub(crate) struct PortProfile {
     pub(crate) gamepad: [Option<gilrs::Button>; 8],
     /// Turbo A/B triggers: optional keyboard key and gamepad button each.
     pub(crate) turbo: [TurboBinding; 2],
+    /// How this port's Turbo bindings drive autofire.
+    pub(crate) turbo_mode: TurboMode,
     /// Pad Pin: the gamepad reserved for this port, if any.
     pub(crate) pin: Option<PadPin>,
 }
@@ -376,6 +432,7 @@ impl Default for PortProfile {
             keyboard: [None; 8],
             gamepad: default_gamepad_slots(),
             turbo: default_turbo_slots(),
+            turbo_mode: TurboMode::default(),
             pin: None,
         }
     }
@@ -853,6 +910,18 @@ impl InputConfig {
         self.set_turbo_gamepad(port, button, None);
     }
 
+    /// This port's Turbo Mode.
+    pub(crate) fn turbo_mode(&self, port: PadPort) -> TurboMode {
+        self.ports[port.index()].turbo_mode
+    }
+
+    /// Choose one port's Turbo Mode and persist it. The other port keeps
+    /// its own mode.
+    pub(crate) fn set_turbo_mode(&mut self, port: PadPort, mode: TurboMode) {
+        self.ports[port.index()].turbo_mode = mode;
+        self.save();
+    }
+
     /// Restore the documented defaults for both ports and persist them.
     pub(crate) fn reset_defaults(&mut self) {
         self.ports = Self::default().ports;
@@ -1027,6 +1096,9 @@ struct PersistedPort {
     gamepad: Option<PersistedButtons>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turbo: Option<PersistedTurbo>,
+    /// Absent loads as Latch, the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turbo_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pin: Option<PersistedPin>,
 }
@@ -1036,6 +1108,7 @@ impl PersistedPort {
         self.keyboard.is_none()
             && self.gamepad.is_none()
             && self.turbo.is_none()
+            && self.turbo_mode.is_none()
             && self.pin.is_none()
     }
 
@@ -1055,6 +1128,11 @@ impl PersistedPort {
                 .turbo
                 .map(PersistedTurbo::into_slots)
                 .unwrap_or(default.turbo),
+            turbo_mode: self
+                .turbo_mode
+                .as_deref()
+                .and_then(TurboMode::from_name)
+                .unwrap_or_default(),
             pin: self.pin.and_then(PersistedPin::into_pin),
         }
     }
@@ -1148,6 +1226,14 @@ fn persisted_port(
         persisted.turbo = Some(turbo);
     }
 
+    // Only a non-default mode is written; an absent mode loads as Latch,
+    // and switching back records a removal so no stale word survives.
+    if profile.turbo_mode == TurboMode::Hold {
+        persisted.turbo_mode = Some(profile.turbo_mode.name().to_owned());
+    } else {
+        removals.push(vec![port, "turbo_mode"]);
+    }
+
     match &profile.pin {
         Some(pin) => persisted.pin = Some(PersistedPin::from_pin(pin)),
         None => {
@@ -1159,23 +1245,35 @@ fn persisted_port(
     (!persisted.is_empty()).then_some(persisted)
 }
 
-/// One Turbo latch's runtime state: whether it is latched and where it is
-/// in the six-frame on/off phase.
+/// One Turbo slot's runtime state: whether its Latch is toggled on, how
+/// many Hold sources currently engage it, and where it is in the six-frame
+/// phase. Latch and Hold are independent drivers of the same autofire: the
+/// slot is active while either one is, and `is_active` is that combined
+/// question — callers that need only the latch (the status suffix) read
+/// `latch` directly.
 #[derive(Debug, Clone, Copy, Default)]
-struct TurboLatch {
-    active: bool,
+struct TurboSlot {
+    latch: bool,
+    hold_sources: u8,
     phase: u8,
 }
 
-/// The runtime Turbo latches and the combined A/B state resolved each frame.
+impl TurboSlot {
+    fn is_active(&self) -> bool {
+        self.latch || self.hold_sources > 0
+    }
+}
+
+/// The runtime Turbo state and the combined A/B state resolved each frame.
 ///
 /// Normal presses are counted rather than stored as one flag: a keyboard and
 /// a gamepad can hold the same NES button, and the shared controller bit must
-/// stay set until every source lets go. Turbo contributes one more source,
-/// so `resolved = normal > 0 OR turbo phase ON`.
+/// stay set until every source lets go. Turbo contributes more sources (a
+/// latch and any engaged Hold sources), so
+/// `resolved = normal > 0 OR turbo phase ON` while either driver is active.
 #[derive(Debug)]
 pub(crate) struct TurboState {
-    latches: [[TurboLatch; 2]; PadPort::ALL.len()],
+    slots: [[TurboSlot; 2]; PadPort::ALL.len()],
     normal: [[u8; 2]; PadPort::ALL.len()],
     resolved: [[bool; 2]; PadPort::ALL.len()],
 }
@@ -1183,7 +1281,7 @@ pub(crate) struct TurboState {
 impl Default for TurboState {
     fn default() -> Self {
         Self {
-            latches: [[TurboLatch::default(); 2]; PadPort::ALL.len()],
+            slots: [[TurboSlot::default(); 2]; PadPort::ALL.len()],
             normal: [[0; 2]; PadPort::ALL.len()],
             resolved: [[false; 2]; PadPort::ALL.len()],
         }
@@ -1196,14 +1294,20 @@ impl TurboState {
     const ON_FRAMES: u8 = 3;
     const PERIOD_FRAMES: u8 = 6;
 
-    /// A normal A/B press: counts the source and clears that Turbo latch.
+    /// A normal A/B press: counts the source and clears that slot's latch.
+    /// An engaged Hold is not cancelled: the normal hold simply ORs into
+    /// the resolver, masking the autofire phase while it lasts.
     pub(crate) fn press(&mut self, port: PadPort, button: Button) {
         let Some(button_slot) = turbo_index(button) else {
             return;
         };
         let port_slot = port.index();
         self.normal[port_slot][button_slot] = self.normal[port_slot][button_slot].saturating_add(1);
-        self.latches[port_slot][button_slot] = TurboLatch::default();
+        let slot = &mut self.slots[port_slot][button_slot];
+        slot.latch = false;
+        if !slot.is_active() {
+            slot.phase = 0;
+        }
     }
 
     /// A normal A/B release: one source lets go.
@@ -1216,7 +1320,8 @@ impl TurboState {
     }
 
     /// A fresh Turbo trigger press: toggles the latch unless the normal
-    /// button is held. A new latch starts in the ON phase.
+    /// button is held or a Hold is engaged. A new latch starts in the ON
+    /// phase.
     pub(crate) fn toggle(&mut self, port: PadPort, button: Button) {
         let Some(button_slot) = turbo_index(button) else {
             return;
@@ -1225,9 +1330,38 @@ impl TurboState {
         if self.normal[port_slot][button_slot] > 0 {
             return;
         }
-        let latch = &mut self.latches[port_slot][button_slot];
-        latch.active = !latch.active;
-        latch.phase = 0;
+        let slot = &mut self.slots[port_slot][button_slot];
+        if slot.hold_sources > 0 {
+            return;
+        }
+        slot.latch = !slot.latch;
+        slot.phase = 0;
+    }
+
+    /// One Hold source engages: the first engagement of an inactive slot
+    /// starts the autofire in its ON phase; a source joining an active
+    /// slot does not restart the phase. Unlike a latch toggle, engaging
+    /// while the normal button is held is allowed (the phase is masked
+    /// until the normal press lets go).
+    pub(crate) fn engage(&mut self, port: PadPort, button: Button) {
+        let Some(button_slot) = turbo_index(button) else {
+            return;
+        };
+        let slot = &mut self.slots[port.index()][button_slot];
+        if !slot.is_active() {
+            slot.phase = 0;
+        }
+        slot.hold_sources = slot.hold_sources.saturating_add(1);
+    }
+
+    /// One Hold source lets go. The slot's autofire ends only when every
+    /// Hold source has released and no latch is active.
+    pub(crate) fn disengage(&mut self, port: PadPort, button: Button) {
+        let Some(button_slot) = turbo_index(button) else {
+            return;
+        };
+        let slot = &mut self.slots[port.index()][button_slot];
+        slot.hold_sources = slot.hold_sources.saturating_sub(1);
     }
 
     /// Advance one emulated frame and return the A/B edges the combined
@@ -1237,8 +1371,8 @@ impl TurboState {
         for port in PadPort::ALL {
             for (button_slot, button) in TURBO_BUTTONS.into_iter().enumerate() {
                 let port_slot = port.index();
-                let latch = &mut self.latches[port_slot][button_slot];
-                let turbo_on = latch.active && latch.phase < Self::ON_FRAMES;
+                let slot = &mut self.slots[port_slot][button_slot];
+                let turbo_on = slot.is_active() && slot.phase < Self::ON_FRAMES;
                 let resolved = self.normal[port_slot][button_slot] > 0 || turbo_on;
                 if resolved != self.resolved[port_slot][button_slot] {
                     self.resolved[port_slot][button_slot] = resolved;
@@ -1248,21 +1382,23 @@ impl TurboState {
                         PadEdge::Release(port, button)
                     });
                 }
-                if latch.active {
-                    latch.phase = (latch.phase + 1) % Self::PERIOD_FRAMES;
+                if slot.is_active() {
+                    slot.phase = (slot.phase + 1) % Self::PERIOD_FRAMES;
                 }
             }
         }
         edges
     }
 
-    /// Clear every latch, keeping a button held by normal input held, and
+    /// Clear every latch and Hold, keeping a button held by normal input
+    /// held, and
     /// return the releases the clear itself needs.
     pub(crate) fn clear_all(&mut self) -> Vec<PadEdge> {
         self.clear(PadPort::ALL)
     }
 
-    /// Clear one port's latches (its pad left) and return needed releases.
+    /// Clear one port's latches and Holds (its pad left, or its Turbo Mode
+    /// changed) and return needed releases.
     pub(crate) fn clear_port(&mut self, port: PadPort) -> Vec<PadEdge> {
         self.clear([port])
     }
@@ -1272,7 +1408,7 @@ impl TurboState {
         for port in ports {
             for (button_slot, button) in TURBO_BUTTONS.into_iter().enumerate() {
                 let port_slot = port.index();
-                self.latches[port_slot][button_slot] = TurboLatch::default();
+                self.slots[port_slot][button_slot] = TurboSlot::default();
                 if self.resolved[port_slot][button_slot] && self.normal[port_slot][button_slot] == 0
                 {
                     self.resolved[port_slot][button_slot] = false;
@@ -1283,28 +1419,37 @@ impl TurboState {
         edges
     }
 
-    /// Enter Rewind Mode without dropping the latches: the mode is a pause,
-    /// not an input reset. Normal hold counts are forgotten because every
-    /// source is released for the pause and re-derived from the devices on
-    /// exit, and the resolved state restarts so the resumed machine receives
-    /// its press edges again. Latches keep their phase.
+    /// Enter Rewind Mode without dropping any Turbo driver: the mode is a
+    /// pause, not an input reset. Normal hold counts are forgotten because
+    /// every source is released for the pause and re-derived from the devices
+    /// on exit, and the resolved state restarts so the resumed machine
+    /// receives its press edges again. Latches and Holds (and their phase)
+    /// are preserved exactly.
     pub(crate) fn pause_for_rewind(&mut self) {
         self.normal = [[0; TURBO_BUTTONS.len()]; PadPort::ALL.len()];
         self.resolved = [[false; TURBO_BUTTONS.len()]; PadPort::ALL.len()];
     }
 
-    /// Whether any latch is active.
+    /// Whether any latch or Hold is active.
     pub(crate) fn any_active(&self) -> bool {
-        self.latches.iter().flatten().any(|latch| latch.active)
+        self.slots.iter().flatten().any(TurboSlot::is_active)
     }
 
-    /// The status-bar suffix while any latch is active, in port then A/B
-    /// order: ` | Turbo: P1 A, P2 B`.
-    pub(crate) fn status_suffix(&self) -> Option<String> {
+    /// The status-bar suffix while any Latch-mode latch is active, in port
+    /// then A/B order: ` | Turbo: P1 A, P2 B`. A Hold-mode port never
+    /// appears here, whatever its slots hold: Hold engagement is state the
+    /// player is physically holding right now, so the bar stays uncluttered.
+    pub(crate) fn status_suffix(
+        &self,
+        turbo_mode: impl Fn(PadPort) -> TurboMode,
+    ) -> Option<String> {
         let mut parts = Vec::new();
         for port in PadPort::ALL {
+            if turbo_mode(port) != TurboMode::Latch {
+                continue;
+            }
             for (button_slot, button) in TURBO_BUTTONS.into_iter().enumerate() {
-                if self.latches[port.index()][button_slot].active {
+                if self.slots[port.index()][button_slot].latch {
                     parts.push(t!(
                         "turbo.button",
                         port = port.number(),
@@ -2551,6 +2696,66 @@ name = "Pad A"
     }
 
     #[test]
+    fn turbo_mode_defaults_to_latch_and_an_absent_mode_loads_as_latch() {
+        let store = write_store("turbo_mode_absent", "[input.port1.keyboard]\na = \"Z\"\n");
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.turbo_mode(PadPort::A), TurboMode::Latch);
+        assert_eq!(config.turbo_mode(PadPort::B), TurboMode::Latch);
+        assert_eq!(
+            InputConfig::default().turbo_mode(PadPort::A),
+            TurboMode::Latch
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn turbo_modes_round_trip_per_port_through_the_store() {
+        let store = temp_store("turbo_mode_roundtrip");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        config.set_turbo_mode(PadPort::A, TurboMode::Hold);
+
+        let reloaded = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(reloaded, config);
+        assert_eq!(reloaded.turbo_mode(PadPort::A), TurboMode::Hold);
+        assert_eq!(
+            reloaded.turbo_mode(PadPort::B),
+            TurboMode::Latch,
+            "each Pad Port's mode is independent"
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn switching_a_turbo_mode_back_to_latch_round_trips() {
+        let store = temp_store("turbo_mode_back_to_latch");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        config.set_turbo_mode(PadPort::B, TurboMode::Hold);
+        config.set_turbo_mode(PadPort::B, TurboMode::Latch);
+
+        let reloaded = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(reloaded.turbo_mode(PadPort::B), TurboMode::Latch);
+        assert_eq!(reloaded, config);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn an_unknown_turbo_mode_loads_as_latch() {
+        let store = write_store(
+            "turbo_mode_unknown",
+            "[input.port1]\nturbo_mode = \"bogus\"\n",
+        );
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.turbo_mode(PadPort::A), TurboMode::Latch);
+        cleanup(&store);
+    }
+
+    #[test]
     fn turbo_bindings_share_the_normal_conflict_namespace() {
         let mut config = InputConfig::default();
         let normal_a = BindingTarget::new(PadPort::A, Button::A);
@@ -2628,7 +2833,10 @@ name = "Pad A"
         let mut turbo = TurboState::default();
         turbo.toggle(PadPort::A, Button::A);
 
-        assert_eq!(turbo.status_suffix().as_deref(), Some(" | Turbo: P1 A"));
+        assert_eq!(
+            turbo.status_suffix(|_| TurboMode::Latch).as_deref(),
+            Some(" | Turbo: P1 A")
+        );
         assert_eq!(
             turbo.step_frame(),
             vec![PadEdge::Press(PadPort::A, Button::A)]
@@ -2648,7 +2856,7 @@ name = "Pad A"
         );
 
         turbo.toggle(PadPort::A, Button::A);
-        assert_eq!(turbo.status_suffix(), None);
+        assert_eq!(turbo.status_suffix(|_| TurboMode::Latch), None);
         assert_eq!(
             turbo.step_frame(),
             vec![PadEdge::Release(PadPort::A, Button::A)]
@@ -2666,7 +2874,11 @@ name = "Pad A"
 
         turbo.press(PadPort::A, Button::A);
 
-        assert_eq!(turbo.status_suffix(), None, "the latch is released");
+        assert_eq!(
+            turbo.status_suffix(|_| TurboMode::Latch),
+            None,
+            "the latch is released"
+        );
         assert!(
             turbo.step_frame().is_empty(),
             "the normal press keeps the button held"
@@ -2690,7 +2902,7 @@ name = "Pad A"
 
         turbo.toggle(PadPort::A, Button::A);
 
-        assert_eq!(turbo.status_suffix(), None);
+        assert_eq!(turbo.status_suffix(|_| TurboMode::Latch), None);
         turbo.release(PadPort::A, Button::A);
         assert_eq!(
             turbo.step_frame(),
@@ -2744,7 +2956,10 @@ name = "Pad A"
         turbo.pause_for_rewind();
 
         assert!(turbo.any_active(), "the latch survives the rewind pause");
-        assert_eq!(turbo.status_suffix().as_deref(), Some(" | Turbo: P1 A"));
+        assert_eq!(
+            turbo.status_suffix(|_| TurboMode::Latch).as_deref(),
+            Some(" | Turbo: P1 A")
+        );
     }
 
     #[test]
@@ -2843,8 +3058,299 @@ name = "Pad A"
         turbo.toggle(PadPort::A, Button::A);
 
         assert_eq!(
-            turbo.status_suffix().as_deref(),
+            turbo.status_suffix(|_| TurboMode::Latch).as_deref(),
             Some(" | Turbo: P1 A, P1 B, P2 B")
+        );
+    }
+
+    #[test]
+    fn status_suffix_shows_only_latch_mode_ports() {
+        let mut turbo = TurboState::default();
+        turbo.toggle(PadPort::A, Button::A);
+        turbo.toggle(PadPort::B, Button::B);
+
+        assert_eq!(
+            turbo.status_suffix(|_| TurboMode::Latch).as_deref(),
+            Some(" | Turbo: P1 A, P2 B")
+        );
+        assert_eq!(
+            turbo
+                .status_suffix(|port| {
+                    if port == PadPort::A {
+                        TurboMode::Hold
+                    } else {
+                        TurboMode::Latch
+                    }
+                })
+                .as_deref(),
+            Some(" | Turbo: P2 B"),
+            "a Hold-mode port never shows the suffix, even with a latch-shaped state"
+        );
+        assert_eq!(turbo.status_suffix(|_| TurboMode::Hold), None);
+    }
+
+    #[test]
+    fn a_hold_engagement_autofires_without_a_normal_press_until_released() {
+        let mut turbo = TurboState::default();
+        turbo.engage(PadPort::A, Button::A);
+
+        assert_eq!(
+            turbo.status_suffix(|_| TurboMode::Hold),
+            None,
+            "Hold shows no status suffix"
+        );
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)],
+            "a fresh engagement starts in the ON phase"
+        );
+        assert!(turbo.step_frame().is_empty(), "second ON frame");
+        assert!(turbo.step_frame().is_empty(), "third ON frame");
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)]
+        );
+        assert!(turbo.step_frame().is_empty(), "second OFF frame");
+        assert!(turbo.step_frame().is_empty(), "third OFF frame");
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)],
+            "the six-frame period repeats while held"
+        );
+
+        turbo.disengage(PadPort::A, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)],
+            "releasing the binding exits turbo"
+        );
+        assert!(!turbo.any_active());
+        assert!(turbo.step_frame().is_empty());
+    }
+
+    #[test]
+    fn a_normal_press_does_not_cancel_a_hold_and_ors_with_it() {
+        let mut turbo = TurboState::default();
+        turbo.engage(PadPort::A, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)]
+        );
+
+        turbo.press(PadPort::A, Button::A);
+
+        assert!(turbo.step_frame().is_empty(), "second ON frame");
+        assert!(turbo.step_frame().is_empty(), "third ON frame");
+        assert!(
+            turbo.step_frame().is_empty(),
+            "the OFF phase cannot release a physically held normal button"
+        );
+        turbo.release(PadPort::A, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)],
+            "releasing normal input in the OFF phase drops the button"
+        );
+        assert!(turbo.step_frame().is_empty(), "last OFF frame");
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)],
+            "the hold persisted through the normal press and autofires again"
+        );
+    }
+
+    #[test]
+    fn a_hold_engaged_while_normal_is_held_masks_the_phase_until_release() {
+        let mut turbo = TurboState::default();
+        turbo.press(PadPort::A, Button::B);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::B)]
+        );
+
+        turbo.engage(PadPort::A, Button::B);
+
+        assert!(turbo.step_frame().is_empty(), "first ON frame, masked");
+        assert!(turbo.step_frame().is_empty(), "second ON frame, masked");
+        assert!(turbo.step_frame().is_empty(), "third ON frame, masked");
+        assert!(
+            turbo.step_frame().is_empty(),
+            "the OFF phase stays masked by the normal hold"
+        );
+        turbo.release(PadPort::A, Button::B);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::B)],
+            "releasing normal input in the OFF phase drops the button"
+        );
+        assert!(turbo.step_frame().is_empty(), "last OFF frame");
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::B)],
+            "the next ON phase shows once the period wraps"
+        );
+    }
+
+    #[test]
+    fn re_engaging_a_hold_restarts_the_on_phase() {
+        let mut turbo = TurboState::default();
+        turbo.engage(PadPort::A, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)]
+        );
+        assert!(turbo.step_frame().is_empty(), "second ON frame");
+
+        turbo.disengage(PadPort::A, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)]
+        );
+        turbo.engage(PadPort::A, Button::A);
+
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)],
+            "a re-press autofires at once"
+        );
+        assert!(turbo.step_frame().is_empty(), "second ON frame");
+        assert!(turbo.step_frame().is_empty(), "third ON frame");
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)],
+            "the restarted phase runs a full ON window"
+        );
+    }
+
+    #[test]
+    fn a_second_hold_source_joins_without_restarting_the_phase() {
+        let mut turbo = TurboState::default();
+        turbo.engage(PadPort::A, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)],
+            "first ON frame at phase 0"
+        );
+
+        turbo.engage(PadPort::A, Button::A);
+
+        assert!(turbo.step_frame().is_empty(), "phase 1");
+        assert!(turbo.step_frame().is_empty(), "phase 2");
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)],
+            "phase 3 ends the ON window; a restart would have stayed ON"
+        );
+
+        turbo.disengage(PadPort::A, Button::A);
+        assert!(turbo.step_frame().is_empty(), "one source still holds");
+        assert!(turbo.step_frame().is_empty(), "last OFF frame");
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)],
+            "the remaining source keeps autofiring"
+        );
+
+        turbo.disengage(PadPort::A, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)],
+            "releasing every source exits turbo"
+        );
+        turbo.disengage(PadPort::A, Button::A);
+        assert!(
+            turbo.step_frame().is_empty(),
+            "an extra release is harmless"
+        );
+    }
+
+    #[test]
+    fn hold_a_and_b_are_independent_and_clear_points_end_a_hold() {
+        let mut turbo = TurboState::default();
+        turbo.engage(PadPort::A, Button::A);
+        turbo.engage(PadPort::A, Button::B);
+        turbo.engage(PadPort::B, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![
+                PadEdge::Press(PadPort::A, Button::A),
+                PadEdge::Press(PadPort::A, Button::B),
+                PadEdge::Press(PadPort::B, Button::A),
+            ]
+        );
+
+        assert_eq!(
+            turbo.clear_port(PadPort::A),
+            vec![
+                PadEdge::Release(PadPort::A, Button::A),
+                PadEdge::Release(PadPort::A, Button::B),
+            ],
+            "clearing one port ends only its holds"
+        );
+        assert!(turbo.any_active(), "the other port's hold survives");
+        assert_eq!(
+            turbo.clear_all(),
+            vec![PadEdge::Release(PadPort::B, Button::A)]
+        );
+        assert!(!turbo.any_active());
+        assert!(turbo.step_frame().is_empty());
+    }
+
+    #[test]
+    fn rewind_pause_preserves_a_hold_and_its_phase() {
+        let mut turbo = TurboState::default();
+        turbo.engage(PadPort::A, Button::A);
+        turbo.step_frame(); // phase 0 -> 1
+
+        turbo.pause_for_rewind();
+
+        assert!(turbo.any_active(), "the hold survives the rewind pause");
+        assert_eq!(
+            turbo.status_suffix(|_| TurboMode::Hold),
+            None,
+            "still no Hold suffix"
+        );
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)],
+            "the resumed machine receives the press edge again"
+        );
+        assert!(turbo.step_frame().is_empty(), "phase 2 is still ON");
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)],
+            "phase 3 ends the ON window; the phase was preserved"
+        );
+    }
+
+    #[test]
+    fn clearing_after_a_rewind_pause_still_drops_a_preserved_hold() {
+        let mut turbo = TurboState::default();
+        turbo.engage(PadPort::A, Button::A);
+        turbo.step_frame();
+        turbo.pause_for_rewind();
+
+        turbo.clear_all();
+
+        assert!(!turbo.any_active());
+        assert!(turbo.step_frame().is_empty());
+    }
+
+    #[test]
+    fn a_latch_toggle_while_a_hold_is_active_is_ignored() {
+        let mut turbo = TurboState::default();
+        turbo.engage(PadPort::A, Button::A);
+        turbo.toggle(PadPort::A, Button::A);
+
+        assert_eq!(
+            turbo.status_suffix(|_| TurboMode::Hold),
+            None,
+            "no latch was taken"
+        );
+        turbo.disengage(PadPort::A, Button::A);
+        assert!(
+            turbo.step_frame().is_empty(),
+            "no latch survives the release"
         );
     }
 
@@ -2855,7 +3361,7 @@ name = "Pad A"
         turbo.toggle(PadPort::A, Button::Up);
         turbo.press(PadPort::A, Button::Up);
 
-        assert_eq!(turbo.status_suffix(), None);
+        assert_eq!(turbo.status_suffix(|_| TurboMode::Latch), None);
         assert!(turbo.step_frame().is_empty());
     }
 }

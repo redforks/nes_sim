@@ -2,15 +2,16 @@
 //! Pad Pins and held-state diffing.
 //!
 //! All mapping policy lives in [`crate::input`]; this module only turns live
-//! pad state into that module's inputs and forwards the edges it emits. It has
-//! no unit tests: gilrs needs hardware, and the assignment policy it calls is
-//! tested purely.
+//! pad state into that module's inputs and forwards the edges it emits. gilrs
+//! itself needs hardware, but the pure per-poll edge derivation (`PadRewind`,
+//! `PadTurbo`) is unit-tested.
 
 use gilrs::{Axis, EventType, GamepadId, Gilrs};
+use nes_core::nes::controller::Button;
 
 use crate::input::{
     BUTTONS, InputConfig, PadEdge, PadPort, PadPress, PadPresses, PadUuid, TURBO_BUTTONS,
-    TurboEdge, changed_edges,
+    TurboEdge, TurboMode, changed_edges,
 };
 use crate::rewind::RewindCommand;
 use crate::rewind_settings::RewindConfig;
@@ -56,13 +57,128 @@ impl PadRewind {
     }
 }
 
+/// One pad's Turbo trigger state, and the edges a poll derives from it:
+/// a Latch reports only the rising edge (a toggle), while a Hold engages
+/// on the way down and disengages on the way up.
+///
+/// `down` is the physical trigger state at the last poll; `engaged` is
+/// whether this gamepad source currently counts in the resolver. The two
+/// differ across a pause whose clear dropped the resolver's count while
+/// the trigger stayed down: the next poll reports nothing (no rising
+/// edge), and the eventual release disengages only if this source engaged.
+/// While Rewind Mode owns input ([`Self::suspend`]), `observe` only tracks
+/// `down` and emits nothing — the resolver keeps the suspended engagement
+/// and phase, exactly as a still-held keyboard Hold does — and
+/// [`Self::resume`] reconciles the suspended snapshot against the
+/// trigger's physical state at exit, so a release-and-repress during
+/// Rewind resumes engaged and a press made only during Rewind never
+/// engages.
+#[derive(Clone, Copy, Default)]
+struct PadTurbo {
+    /// Triggers physically down at the last poll, indexed like
+    /// [`TURBO_BUTTONS`].
+    down: [bool; 2],
+    /// This source currently engages its slot in the resolver (Hold only).
+    engaged: [bool; 2],
+    /// The engagements suspended for Rewind Mode, as of the start of the
+    /// poll that entered it: a press or release arriving in that same poll
+    /// is a during-Rewind change, reconciled by `resume`, not an entry
+    /// state the resolver already holds.
+    suspended: [bool; 2],
+    /// Engagements as of the most recent poll's start; `suspend` reads it.
+    engaged_at_poll_start: [bool; 2],
+    /// Rewind Mode owns input: polls track `down` but emit no edges.
+    rewinding: bool,
+}
+
+impl PadTurbo {
+    /// Fold this poll's trigger state into edge(s) for the resolver.
+    fn observe(
+        &mut self,
+        mode: TurboMode,
+        port: PadPort,
+        is_trigger_down: impl Fn(Button) -> bool,
+    ) -> Vec<TurboEdge> {
+        self.engaged_at_poll_start = self.engaged;
+        let mut edges = Vec::new();
+        for (index, button) in TURBO_BUTTONS.into_iter().enumerate() {
+            let down = is_trigger_down(button);
+            if !self.rewinding {
+                let edge = match (mode, self.down[index], down) {
+                    (_, false, true) => {
+                        if mode == TurboMode::Hold {
+                            self.engaged[index] = true;
+                        }
+                        Some(mode.down_edge(port, button))
+                    }
+                    (TurboMode::Hold, true, false) if self.engaged[index] => {
+                        self.engaged[index] = false;
+                        Some(TurboEdge::Disengage(port, button))
+                    }
+                    _ => None,
+                };
+                if let Some(edge) = edge {
+                    edges.push(edge);
+                }
+            }
+            self.down[index] = down;
+        }
+        edges
+    }
+
+    /// Enter Rewind Mode: snapshot the engagements the resolver holds
+    /// (as of this poll's start; see the `suspended` field) and go quiet.
+    /// A second suspend while already rewinding keeps the first snapshot.
+    fn suspend(&mut self) {
+        if self.rewinding {
+            return;
+        }
+        self.suspended = self.engaged_at_poll_start;
+        self.rewinding = true;
+    }
+
+    /// Leave Rewind Mode: a suspended engagement whose trigger is down
+    /// again resumes silently (the resolver never dropped it, phase
+    /// included, however often it was released and re-pressed meanwhile);
+    /// one whose trigger is up disengages here. A trigger pressed only
+    /// during Rewind was never suspended, so it neither engages now nor
+    /// disengages on its later release.
+    fn resume(&mut self, port: PadPort) -> Vec<TurboEdge> {
+        if !self.rewinding {
+            return Vec::new();
+        }
+        let mut edges = Vec::new();
+        for (index, button) in TURBO_BUTTONS.into_iter().enumerate() {
+            self.engaged[index] = self.suspended[index] && self.down[index];
+            if self.suspended[index] && !self.down[index] {
+                edges.push(TurboEdge::Disengage(port, button));
+            }
+        }
+        self.suspended = [false; 2];
+        self.rewinding = false;
+        edges
+    }
+
+    /// Forget every engagement without emitting edges, keeping the
+    /// physical `down` state: the resolver was cleared elsewhere (a
+    /// config pause), so a trigger still down must not engage until it
+    /// is released and pressed again, and its release must not disengage
+    /// a count it no longer holds.
+    fn clear_engagement(&mut self) {
+        self.engaged = [false; 2];
+        self.suspended = [false; 2];
+        self.engaged_at_poll_start = [false; 2];
+        self.rewinding = false;
+    }
+}
+
 /// A connected pad and the NES buttons it held at the last poll.
 #[derive(Clone, Copy)]
 struct Slot {
     id: GamepadId,
     held: [bool; 8],
-    /// Turbo triggers held at the last poll, indexed like [`TURBO_BUTTONS`].
-    turbo_held: [bool; 2],
+    /// Turbo trigger state for this pad's port.
+    turbo: PadTurbo,
     /// Rewind command buttons held at the last poll, indexed like
     /// [`RewindCommand::ALL`].
     rewind_held: [bool; RewindCommand::COUNT],
@@ -202,15 +318,12 @@ impl Gamepads {
                 ),
             );
             edges.extend(changed_edges(port, &mut slot.held, pressed));
-            for (index, button) in TURBO_BUTTONS.into_iter().enumerate() {
-                let turbo_pressed = input
+            let observed_turbo = slot.turbo.observe(input.turbo_mode(port), port, |button| {
+                input
                     .turbo_gamepad_binding(port, button)
-                    .is_some_and(|pad_button| gamepad.is_pressed(pad_button));
-                if turbo_pressed && !slot.turbo_held[index] {
-                    turbo.push(TurboEdge::Press(port, button));
-                }
-                slot.turbo_held[index] = turbo_pressed;
-            }
+                    .is_some_and(|pad_button| gamepad.is_pressed(pad_button))
+            });
+            turbo.extend(observed_turbo);
             let observed = PadRewind::observe(port, &mut slot.rewind_held, |command| {
                 rewind_config
                     .pad_binding(command)
@@ -273,24 +386,69 @@ impl Gamepads {
             self.slots[port.index()] = Some(Slot {
                 id: *id,
                 held: [false; 8],
-                turbo_held: [false; 2],
+                turbo: PadTurbo::default(),
                 rewind_held: [false; RewindCommand::COUNT],
             });
             log::info!("gamepad: {name} assigned to Controller {}", port.number());
         }
     }
 
-    /// Mark every held button as up without emitting edges. Called after the
-    /// suppressed releases are replayed on window close, so the next poll
-    /// re-presses whatever is still physically held.
+    /// Mark every held button as up without emitting edges, and forget
+    /// every Turbo engagement. Called on window close after the resolver
+    /// was cleared, so the next poll re-presses whatever is still
+    /// physically held but no Turbo trigger engages until it is released
+    /// and pressed again. The physical Turbo `down` state is kept, so a
+    /// trigger still down does not look like a fresh press.
     pub(crate) fn forget_held(&mut self) {
+        self.forget_normal_held();
+        for slot in self.slots.iter_mut().flatten() {
+            slot.turbo.clear_engagement();
+        }
+    }
+
+    /// Mark every held (normal) button as up without emitting edges,
+    /// leaving Turbo and Rewind held state untouched. Leaving Rewind Mode
+    /// uses this plus [`Self::resume_turbo`]: the normal buttons re-press
+    /// from the next poll, while a reconciled Turbo engagement survives.
+    pub(crate) fn forget_normal_held(&mut self) {
         for slot in self.slots.iter_mut().flatten() {
             slot.held = [false; 8];
-            // `turbo_held` is kept: a trigger still down across the pause must
-            // not look like a fresh press and re-latch on the next poll.
-            // `rewind_held` is kept for the same reason: a still-held Y must
-            // not re-enter Rewind Mode right after a commit.
+            // Turbo `down` is kept: a trigger still down across the pause
+            // must not look like a fresh press and re-latch on the next
+            // poll. `rewind_held` is kept for the same reason: a still-held
+            // Y must not re-enter Rewind Mode right after a commit.
         }
+    }
+
+    /// Snapshot every pad's Turbo engagements for Rewind Mode. Called as
+    /// Rewind Mode is entered; polls then track trigger state silently
+    /// until [`Self::resume_turbo`].
+    pub(crate) fn suspend_turbo(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            slot.turbo.suspend();
+        }
+    }
+
+    /// Forget one port's gamepad Turbo engagements (its mode just changed
+    /// and the resolver cleared the port), keeping the physical down
+    /// state so a still-down trigger is not a fresh press in the new mode.
+    pub(crate) fn clear_turbo_engagement(&mut self, port: PadPort) {
+        if let Some(slot) = &mut self.slots[port.index()] {
+            slot.turbo.clear_engagement();
+        }
+    }
+
+    /// Reconcile every pad's suspended Turbo engagements against the
+    /// triggers' physical state at Rewind exit, returning the Disengage
+    /// edges owed (a still-held trigger resumes silently).
+    pub(crate) fn resume_turbo(&mut self) -> Vec<TurboEdge> {
+        let mut edges = Vec::new();
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(slot) = slot {
+                edges.extend(slot.turbo.resume(PadPort::ALL[index]));
+            }
+        }
+        edges
     }
 }
 
@@ -360,6 +518,238 @@ mod tests {
 
         assert_eq!(commit.pressed, Some(RewindCommand::Commit));
         assert!(!commit.held, "only Rewind repeats while held");
+    }
+
+    fn turbo_observed(
+        mode: TurboMode,
+        turbo: &mut PadTurbo,
+        a_down: bool,
+        b_down: bool,
+    ) -> Vec<TurboEdge> {
+        turbo.observe(mode, PadPort::A, |button| match button {
+            Button::A => a_down,
+            Button::B => b_down,
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn latch_mode_reports_only_the_rising_edge() {
+        let mut turbo = PadTurbo::default();
+
+        assert_eq!(
+            turbo_observed(TurboMode::Latch, &mut turbo, true, false),
+            vec![TurboEdge::Press(PadPort::A, Button::A)]
+        );
+        assert!(
+            turbo_observed(TurboMode::Latch, &mut turbo, true, false).is_empty(),
+            "still held: no second toggle"
+        );
+        assert!(
+            turbo_observed(TurboMode::Latch, &mut turbo, false, false).is_empty(),
+            "releasing a latch trigger emits nothing"
+        );
+        assert_eq!(
+            turbo_observed(TurboMode::Latch, &mut turbo, true, false),
+            vec![TurboEdge::Press(PadPort::A, Button::A)],
+            "the next press toggles again"
+        );
+    }
+
+    #[test]
+    fn hold_mode_engages_on_press_and_disengages_on_release() {
+        let mut turbo = PadTurbo::default();
+
+        assert_eq!(
+            turbo_observed(TurboMode::Hold, &mut turbo, true, false),
+            vec![TurboEdge::Engage(PadPort::A, Button::A)]
+        );
+        assert!(
+            turbo_observed(TurboMode::Hold, &mut turbo, true, false).is_empty(),
+            "still held: no second engagement"
+        );
+        assert_eq!(
+            turbo_observed(TurboMode::Hold, &mut turbo, false, false),
+            vec![TurboEdge::Disengage(PadPort::A, Button::A)]
+        );
+        assert!(
+            turbo_observed(TurboMode::Hold, &mut turbo, false, false).is_empty(),
+            "already up: no repeated disengagement"
+        );
+    }
+
+    #[test]
+    fn hold_a_and_b_edges_are_independent() {
+        let mut turbo = PadTurbo::default();
+
+        assert_eq!(
+            turbo_observed(TurboMode::Hold, &mut turbo, true, true),
+            vec![
+                TurboEdge::Engage(PadPort::A, Button::A),
+                TurboEdge::Engage(PadPort::A, Button::B),
+            ]
+        );
+        assert_eq!(
+            turbo_observed(TurboMode::Hold, &mut turbo, true, false),
+            vec![TurboEdge::Disengage(PadPort::A, Button::B)],
+            "letting go of B leaves A's hold running"
+        );
+    }
+
+    #[test]
+    fn a_trigger_held_across_a_pause_emits_nothing_on_the_next_poll() {
+        // `forget_held` keeps the physical `down` state (and drops the
+        // engagement), so a trigger still physically down after the pause
+        // is "still held", never a fresh edge — and its later release
+        // disengages nothing, because the cleared source never engaged.
+        let mut turbo = PadTurbo {
+            down: [true, true],
+            ..PadTurbo::default()
+        };
+
+        assert!(turbo_observed(TurboMode::Latch, &mut turbo, true, true).is_empty());
+        assert!(turbo_observed(TurboMode::Hold, &mut turbo, true, true).is_empty());
+        assert!(turbo_observed(TurboMode::Hold, &mut turbo, false, false).is_empty());
+    }
+
+    #[test]
+    fn a_hold_continuously_held_across_rewind_resumes_silently() {
+        let mut turbo = PadTurbo::default();
+        assert_eq!(
+            turbo_observed(TurboMode::Hold, &mut turbo, true, false),
+            vec![TurboEdge::Engage(PadPort::A, Button::A)]
+        );
+        // A further held poll: the entry snapshot reads engaged as of the
+        // entry poll's start, by when this hold is already engaged.
+        assert!(turbo_observed(TurboMode::Hold, &mut turbo, true, false).is_empty());
+        turbo.suspend();
+        assert!(turbo_observed(TurboMode::Hold, &mut turbo, true, false).is_empty());
+        assert!(
+            turbo.resume(PadPort::A).is_empty(),
+            "still held: no new edge"
+        );
+        assert_eq!(
+            turbo_observed(TurboMode::Hold, &mut turbo, false, false),
+            vec![TurboEdge::Disengage(PadPort::A, Button::A)],
+            "the release after Rewind disengages the resumed hold exactly once"
+        );
+    }
+
+    #[test]
+    fn a_hold_released_and_repressed_during_rewind_resumes_engaged() {
+        let mut turbo = PadTurbo::default();
+        turbo_observed(TurboMode::Hold, &mut turbo, true, false);
+        turbo_observed(TurboMode::Hold, &mut turbo, true, false);
+        turbo.suspend();
+        assert!(turbo_observed(TurboMode::Hold, &mut turbo, false, false).is_empty());
+        assert!(turbo_observed(TurboMode::Hold, &mut turbo, true, false).is_empty());
+        assert!(
+            turbo.resume(PadPort::A).is_empty(),
+            "down at exit: silent resume"
+        );
+        assert_eq!(
+            turbo_observed(TurboMode::Hold, &mut turbo, false, false),
+            vec![TurboEdge::Disengage(PadPort::A, Button::A)]
+        );
+    }
+
+    #[test]
+    fn a_hold_released_during_rewind_disengages_at_exit() {
+        let mut turbo = PadTurbo::default();
+        turbo_observed(TurboMode::Hold, &mut turbo, true, false);
+        turbo_observed(TurboMode::Hold, &mut turbo, true, false);
+        turbo.suspend();
+        assert!(turbo_observed(TurboMode::Hold, &mut turbo, false, false).is_empty());
+        assert_eq!(
+            turbo.resume(PadPort::A),
+            vec![TurboEdge::Disengage(PadPort::A, Button::A)]
+        );
+        assert!(turbo_observed(TurboMode::Hold, &mut turbo, false, false).is_empty());
+    }
+
+    #[test]
+    fn a_press_during_rewind_only_never_engages() {
+        let mut turbo = PadTurbo::default();
+        turbo.suspend();
+        assert!(turbo_observed(TurboMode::Hold, &mut turbo, true, false).is_empty());
+        assert!(
+            turbo.resume(PadPort::A).is_empty(),
+            "not held at entry: no engage"
+        );
+        assert!(turbo_observed(TurboMode::Hold, &mut turbo, true, false).is_empty());
+        assert!(
+            turbo_observed(TurboMode::Hold, &mut turbo, false, false).is_empty(),
+            "its release must not disengage a count it never held"
+        );
+    }
+
+    #[test]
+    fn a_press_in_the_entry_poll_is_a_during_rewind_press() {
+        // The poll that enters Rewind already folded the press (its edge is
+        // dropped by the caller); the snapshot is as of that poll's start,
+        // so the trigger must not engage at exit — the keyboard parity.
+        let mut turbo = PadTurbo::default();
+        assert_eq!(
+            turbo_observed(TurboMode::Hold, &mut turbo, true, false),
+            vec![TurboEdge::Engage(PadPort::A, Button::A)]
+        );
+        turbo.suspend();
+        assert!(turbo_observed(TurboMode::Hold, &mut turbo, true, false).is_empty());
+        assert!(turbo.resume(PadPort::A).is_empty());
+        assert!(turbo_observed(TurboMode::Hold, &mut turbo, false, false).is_empty());
+    }
+
+    #[test]
+    fn a_released_and_repressed_hold_keeps_its_resolver_phase_across_rewind() {
+        use crate::input::TurboState;
+
+        let mut turbo = PadTurbo::default();
+        let mut state = TurboState::default();
+        for edge in turbo_observed(TurboMode::Hold, &mut turbo, true, false) {
+            match edge {
+                TurboEdge::Engage(port, button) => state.engage(port, button),
+                other => panic!("unexpected edge {other:?}"),
+            }
+        }
+        assert_eq!(
+            state.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)]
+        );
+        assert!(turbo_observed(TurboMode::Hold, &mut turbo, true, false).is_empty());
+        turbo.suspend();
+        state.pause_for_rewind();
+        // Released and re-pressed while rewinding: no edges reach the
+        // resolver, so its count and phase are untouched.
+        assert!(turbo_observed(TurboMode::Hold, &mut turbo, false, false).is_empty());
+        assert!(turbo_observed(TurboMode::Hold, &mut turbo, true, false).is_empty());
+        assert!(turbo.resume(PadPort::A).is_empty());
+        // The phase survived at 1 (ON): the first stepped frame re-presses
+        // from the reset resolved flag, and the autofire then releases at
+        // phase 3 exactly as if Rewind had never intervened.
+        assert_eq!(
+            state.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)]
+        );
+        assert!(state.step_frame().is_empty());
+        assert_eq!(
+            state.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)]
+        );
+    }
+
+    #[test]
+    fn latch_press_during_rewind_is_dropped_without_toggling_at_exit() {
+        let mut turbo = PadTurbo::default();
+        turbo.suspend();
+        assert!(turbo_observed(TurboMode::Latch, &mut turbo, true, false).is_empty());
+        assert!(turbo.resume(PadPort::A).is_empty());
+        assert!(turbo_observed(TurboMode::Latch, &mut turbo, true, false).is_empty());
+        assert!(turbo_observed(TurboMode::Latch, &mut turbo, false, false).is_empty());
+        assert_eq!(
+            turbo_observed(TurboMode::Latch, &mut turbo, true, false),
+            vec![TurboEdge::Press(PadPort::A, Button::A)],
+            "a fresh press after exit toggles normally"
+        );
     }
 
     #[test]
