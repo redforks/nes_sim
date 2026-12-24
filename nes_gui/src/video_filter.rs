@@ -1,7 +1,8 @@
 //! Video Filter selection for the GUI, persisted as `[video] filter` in the
 //! shared `settings.toml`.
 //!
-//! One named filter at a time, never a chain. An unknown saved id falls back
+//! One named filter at a time (a multi-pass chain filter is still one
+//! named filter; see ADR 0058). An unknown saved id falls back
 //! to `off` without rewriting the file, so a hand edit survives.
 
 use std::path::PathBuf;
@@ -33,8 +34,11 @@ pub(crate) enum VideoFilter {
     SuperEagle,
     /// HQ2x: pattern-classified 2x pixel-art smoothing.
     Hq2x,
-    /// xBR: edge-directed 2x pixel-art smoothing with corner detection.
+    /// xBR-lv3: edge-directed 2x pixel-art smoothing with corner detection.
+    /// Persisted id `xbr` (unchanged); display label is "xBR-lv3".
     Xbr,
+    /// Super xBR: Hyllian's multi-pass edge-directed 2x smoothing.
+    SuperXbr,
     /// 2xSaI: edge-directed 2x pixel-art smoothing with blended edges.
     TwoXSai,
     /// Super 2xSaI: edge-directed 2x pixel-art smoothing with blended
@@ -44,7 +48,7 @@ pub(crate) enum VideoFilter {
 
 impl VideoFilter {
     /// Every filter, in menu order: Off first.
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::Off,
         Self::Scanlines,
         Self::CrtLite,
@@ -54,6 +58,7 @@ impl VideoFilter {
         Self::Scale3x,
         Self::Hq2x,
         Self::Xbr,
+        Self::SuperXbr,
         Self::TwoXSai,
         Self::SuperTwoXSai,
         Self::SuperEagle,
@@ -72,6 +77,7 @@ impl VideoFilter {
             Self::SuperEagle => "super-eagle",
             Self::Hq2x => "hq2x",
             Self::Xbr => "xbr",
+            Self::SuperXbr => "super-xbr",
             Self::TwoXSai => "2xsai",
             Self::SuperTwoXSai => "super-2xsai",
         }
@@ -90,6 +96,7 @@ impl VideoFilter {
             Self::SuperEagle => "menu.config.video_filter.super-eagle",
             Self::Hq2x => "menu.config.video_filter.hq2x",
             Self::Xbr => "menu.config.video_filter.xbr",
+            Self::SuperXbr => "menu.config.video_filter.super-xbr",
             Self::TwoXSai => "menu.config.video_filter.2xsai",
             Self::SuperTwoXSai => "menu.config.video_filter.super-2xsai",
         }
@@ -109,6 +116,7 @@ impl VideoFilter {
             "super-eagle" => Self::SuperEagle,
             "hq2x" => Self::Hq2x,
             "xbr" => Self::Xbr,
+            "super-xbr" => Self::SuperXbr,
             "2xsai" => Self::TwoXSai,
             "super-2xsai" => Self::SuperTwoXSai,
             other => {
@@ -130,6 +138,7 @@ impl VideoFilter {
             Self::Scale2x
             | Self::Hq2x
             | Self::Xbr
+            | Self::SuperXbr
             | Self::TwoXSai
             | Self::SuperTwoXSai
             | Self::SuperEagle => 2,
@@ -306,6 +315,7 @@ mod tests {
                 "scale3x",
                 "hq2x",
                 "xbr",
+                "super-xbr",
                 "2xsai",
                 "super-2xsai",
                 "super-eagle",
@@ -319,6 +329,7 @@ mod tests {
         // Non-upscalers declare 1 (no Nx grid); the golden scale is max(3, N).
         assert_eq!(VideoFilter::Scale2x.native_scale(), 2);
         assert_eq!(VideoFilter::Scale3x.native_scale(), 3);
+        assert_eq!(VideoFilter::SuperXbr.native_scale(), 2);
         assert_eq!(VideoFilter::SuperTwoXSai.native_scale(), 2);
         assert_eq!(VideoFilter::Off.native_scale(), 1);
         assert_eq!(VideoFilter::Scanlines.native_scale(), 1);

@@ -58,6 +58,21 @@ in this GPL-3.0-or-later crate (ADR 0053's license gate). The glsl-shaders
 file's unversioned "GNU-GPL" header is recorded here and in the shader
 comment as a caveat: we do not rely on it alone.
 
+## Super xBR provenance and license basis
+
+The Super xBR passes in `frame.wgsl` are adapted from
+libretro/glsl-shaders `xbr/shaders/super-xbr/super-xbr-pass0.glsl`,
+`super-xbr-pass1.glsl` and `super-xbr-pass2.glsl` (Hyllian, 2015) at
+commit `69d34290a8bb300764b7fcf4171c820874c6e09a`
+(<https://github.com/libretro/glsl-shaders>), MIT-style license (the
+full MIT text is in each reference file; GPL-3-compatible under ADR
+0053's gate). The chain is the reference `super-xbr-3p-smoother`
+preset (pass0, pass1, pass2) minus its final jinc pass: the jinc
+variant (`custom-jinc2-sharper.glsl`) is GPL-2.0-or-later and is
+omitted, the display-resolution final stage taking its place (ticket
+#388). `super-xbr-pass0b.glsl`, which starts the second round of the
+6p preset, is algorithmically identical to pass0.
+
 ## Measured 4K pass timing
 
 Recorded, not asserted (same opt-in `video_filter_4k_timing` test and
@@ -65,6 +80,9 @@ environment basis as ADR 0053: AMD Ryzen 7 9700X integrated Radeon, RADV,
 Mesa 26.3.2, Vulkan; debug test profile, milliseconds per pass): `scale3x`
 4.863 ms (2026-12-24, single-filter run). `super-2xsai` 13.351 ms
 (2026-12-24, fresh timing-test run; three consecutive runs that day ranged
-13.351-14.141 ms). For scale only, the same run
+13.351-14.141 ms). `super-xbr` 1.908 ms (2026-12-24, fresh
+timing-test run; a repeat measured 1.845 ms. The timing loop
+includes its native-resolution chain passes, only the final stage
+runs at 4K). For scale only, the same run
 measured `scale2x` 2.997 ms and `xbr` 16.338 ms, consistent with ADR 0053's
 recorded values on this machine.
