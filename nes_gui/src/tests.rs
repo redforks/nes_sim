@@ -7,7 +7,7 @@ use crate::audio::PlaybackMode;
 use crate::frame_gpu::is_srgb;
 use crate::hotkeys::HotkeyModifiers;
 use crate::palette::PaletteError;
-use crate::session::{NesGuiMachine, RateChangeError, push_gained};
+use crate::session::{NesGuiMachine, RateChangeError, push_gained, sha256_hex};
 use eframe::egui::{Color32, ColorImage, Context, Key, TextureHandle, TextureOptions};
 use eframe::wgpu;
 use nes_audio::{AudioOutput, LiveAudio};
@@ -363,10 +363,6 @@ fn temp_save_dir(tag: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-fn hex_of(bytes: &[u8; 32]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Records emitted audio chunks through shared state, so a test can
@@ -3679,15 +3675,49 @@ fn save_dialog_seed_uses_the_rom_directory_and_stem_state_name() {
     let state = running_state_at(&rom_path);
 
     assert_eq!(
-        state.save_dialog_seed(),
+        state.save_dialog_seed_or_error().ok(),
         Some((dir.clone(), "my game.state".to_string()))
     );
     assert!(state.can_save_state());
     assert!(state.can_load_state());
-    assert_eq!(LoadState::empty().save_dialog_seed(), None);
+    assert_eq!(LoadState::empty().save_dialog_seed_or_error().ok(), None);
     assert!(!LoadState::empty().can_save_state());
     assert!(LoadState::empty().can_load_state());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_missing_save_dialog_seed_is_a_reported_save_failure_not_silence() {
+    // Running, but the ROM was loaded without a known path: the menu and
+    // hotkey are enabled, so the seed failure must reach the status line.
+    let mut no_path = running_state();
+    assert!(no_path.can_save_state());
+    assert_eq!(no_path.save_dialog_seed_or_error().ok(), None);
+    let error = no_path.save_dialog_seed_or_error().unwrap_err();
+    assert!(!error.is_empty(), "the seed failure names its cause");
+    no_path.fail_state_save(error);
+    assert!(
+        no_path.status_text().starts_with("Save state failed:"),
+        "seed failure surfaces on the status line, got: {}",
+        no_path.status_text()
+    );
+
+    // A ROM path with no file stem cannot seed `<stem>.state` either.
+    let no_stem = running_state_at(std::path::Path::new(".."));
+    assert!(no_stem.can_save_state());
+    assert_eq!(no_stem.save_dialog_seed_or_error().ok(), None);
+    assert!(no_stem.save_dialog_seed_or_error().is_err());
+
+    // A non-UTF-8 stem is refused rather than lossily mangled.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut stem = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+        stem.push(".nes");
+        let non_utf8 = running_state_at(&std::path::PathBuf::from(stem));
+        assert_eq!(non_utf8.save_dialog_seed_or_error().ok(), None);
+        assert!(non_utf8.save_dialog_seed_or_error().is_err());
+    }
 }
 
 #[test]
@@ -3715,7 +3745,7 @@ fn a_save_writes_an_envelope_with_the_canonical_rom_path_and_a_round_tripping_sn
     assert_eq!(snapshot["format_version"], 3);
     assert_eq!(
         snapshot["rom_sha256"],
-        hex_of(&nes_core::snapshot::rom_sha256(&test_ines()))
+        sha256_hex(&nes_core::snapshot::rom_sha256(&test_ines()))
     );
     // The nested DTO is the unchanged core snapshot: it restores cleanly.
     let mut fresh = running_state_at(&rom_path);

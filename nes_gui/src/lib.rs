@@ -49,7 +49,8 @@ use font::{FontConfig, FontWindow};
 use frame_gpu::{FrameCallback, FrameGpu};
 use gamepad::{ConnectedPad, Gamepads};
 use hotkeys::{
-    Hotkey, HotkeyCaptureResult, HotkeyCommand, HotkeysConfig, captured_hotkey, dispatch,
+    DispatchGates, Hotkey, HotkeyCaptureResult, HotkeyCommand, HotkeysConfig, captured_hotkey,
+    dispatch,
 };
 use idle::{IdleGuard, SystemInhibitor, should_inhibit};
 use input::{
@@ -888,6 +889,37 @@ impl NesGuiApp {
         self.sync_preview_font(ctx);
     }
 
+    /// The side-effects a fresh machine needs, shared by a ROM load and
+    /// a switching save-state load (the one place a switched load differs
+    /// is what the caller adds around this: Recent ROMs, plus the
+    /// texture/session identity the session seam already swapped in):
+    /// a rate-change failure from the previous game no longer explains
+    /// the status line, the Rewind Buffer starts at the configured
+    /// depth, the stream is opened (or kept, if already open) at the
+    /// configured APU Sample Rate with the configured stereo settings,
+    /// the APU Monitor tap is fresh, and the new machine starts with
+    /// the active palette.
+    fn apply_fresh_machine_side_effects(&mut self, sample_rate: u32) {
+        self.audio.clear_rate_error();
+        self.load
+            .set_rewind_depth(self.rewind_config.depth_seconds());
+        // The stereo settings decide both the device config and the
+        // width the fresh stream starts with; the machine gets the core
+        // stereo switch after construction.
+        let mode = self.audio_config.playback_mode();
+        self.audio
+            .set_stereo_width(self.audio_config.effective_width());
+        self.audio
+            .ensure_open(sample_rate, || open_cpal_audio(mode, sample_rate));
+        self.load
+            .set_stereo_mix(self.audio_config.stereo_mix_enabled());
+        // A fresh machine builds with a fresh monitor tap.
+        self.monitor.clear_history();
+        // The new machine starts with the active palette, so a choice
+        // made before the load carries over.
+        apply_active_palette(&mut self.load, &self.palette);
+    }
+
     fn load_rom(&mut self, ctx: &egui::Context, input: LoadInput) {
         let loaded = matches!(&input, LoadInput::Chosen { rom: Ok(_), .. });
         let sample_rate = self.audio_config.sample_rate();
@@ -902,28 +934,7 @@ impl NesGuiApp {
         // A failed load never opens or feeds a device; a successful one opens
         // the stream once and keeps it across later reloads and halts.
         if loaded {
-            // A fresh machine starts clean: a rate-change failure from the
-            // previous game no longer explains the status line.
-            self.audio.clear_rate_error();
-            // The fresh buffer starts at the configured depth, not the
-            // module default.
-            self.load
-                .set_rewind_depth(self.rewind_config.depth_seconds());
-            // The stereo settings decide both the device config and the
-            // width the fresh stream starts with; the machine gets the core
-            // stereo switch after construction.
-            let mode = self.audio_config.playback_mode();
-            self.audio
-                .set_stereo_width(self.audio_config.effective_width());
-            self.audio
-                .ensure_open(sample_rate, || open_cpal_audio(mode, sample_rate));
-            self.load
-                .set_stereo_mix(self.audio_config.stereo_mix_enabled());
-            // A ROM load builds a new machine with a fresh tap.
-            self.monitor.clear_history();
-            // The new machine starts with the active palette, so a choice
-            // made before the load carries over.
-            apply_active_palette(&mut self.load, &self.palette);
+            self.apply_fresh_machine_side_effects(sample_rate);
             // A load is a fresh start: the machine is replaced, so a Turbo
             // release edge has no one to reach and the whole resolver resets.
             // The pacing gap since the last frame is not replayed either.
@@ -975,25 +986,10 @@ impl NesGuiApp {
         });
         match outcome {
             StateLoadOutcome::LoadedSwitched(rom_path) => {
-                // A fresh machine starts clean, like a ROM load: a
-                // rate-change failure from the previous game no longer
-                // explains the status line, and the new buffer starts at
-                // the configured depth.
-                self.audio.clear_rate_error();
-                self.load
-                    .set_rewind_depth(self.rewind_config.depth_seconds());
-                // The stereo settings decide both the device config and
-                // the width the stream starts with; the machine gets the
-                // core stereo switch after construction. A stream already
-                // open at this rate is kept, as on a ROM load.
-                let mode = self.audio_config.playback_mode();
-                self.audio
-                    .set_stereo_width(self.audio_config.effective_width());
-                self.audio
-                    .ensure_open(sample_rate, || open_cpal_audio(mode, sample_rate));
-                self.load
-                    .set_stereo_mix(self.audio_config.stereo_mix_enabled());
-                apply_active_palette(&mut self.load, &self.palette);
+                // Exactly the ROM-load side-effects for the fresh
+                // machine, plus Recent ROMs (the session seam already
+                // swapped in the stored ROM's identity and texture).
+                self.apply_fresh_machine_side_effects(sample_rate);
                 self.recent.record(&rom_path);
             }
             StateLoadOutcome::LoadedInPlace => {}
@@ -1016,20 +1012,25 @@ impl NesGuiApp {
     /// The one Save State action behind File > Save State and the
     /// SaveState hotkey: the save dialog seeded from the loaded ROM,
     /// then [`Self::save_state`]. Inert exactly when the menu item is
-    /// disabled; a cancelled dialog changes nothing.
+    /// disabled; a cancelled dialog changes nothing. A running machine
+    /// whose ROM path cannot seed the dialog is a reported save
+    /// failure on the status line, never a silent no-op.
     fn request_save_state(&mut self) {
         if !self.load.can_save_state() {
             return;
         }
-        if let Some((dir, file_name)) = self.load.save_dialog_seed() {
-            let picked = rfd::FileDialog::new()
-                .set_directory(dir)
-                .set_file_name(file_name)
-                .add_filter("NES Save State", &["state"])
-                .save_file();
-            if let Some(path) = picked {
-                self.save_state(&path);
+        match self.load.save_dialog_seed_or_error() {
+            Ok((dir, file_name)) => {
+                let picked = rfd::FileDialog::new()
+                    .set_directory(dir)
+                    .set_file_name(file_name)
+                    .add_filter("NES Save State", &["state"])
+                    .save_file();
+                if let Some(path) = picked {
+                    self.save_state(&path);
+                }
             }
+            Err(error) => self.load.fail_state_save(error),
         }
     }
 
@@ -1415,21 +1416,20 @@ impl NesGuiApp {
     /// is open or a capture is armed; effects reuse the menu action paths so a
     /// hotkey and a menu click cannot diverge.
     fn handle_hotkeys(&mut self, ui: &Ui) {
-        let suppressed = self.config.is_open() || self.config.capture.is_some();
-        let running = matches!(&self.load, LoadState::Running { .. });
-        let can_toggle_pause = self.load.can_toggle_pause();
-        let rewind_active = self.load.rewind_active();
+        // The session is the single source for every gate: dispatch
+        // consults these rather than re-deriving them.
+        let gates = DispatchGates {
+            suppressed: self.config.is_open() || self.config.capture.is_some(),
+            running: matches!(&self.load, LoadState::Running { .. }),
+            can_toggle_pause: self.load.can_toggle_pause(),
+            can_save_state: self.load.can_save_state(),
+            can_load_state: self.load.can_load_state(),
+        };
         let input = &self.input;
         let command = ui.input(|state| {
-            dispatch(
-                &self.hotkeys,
-                &state.events,
-                suppressed,
-                running,
-                can_toggle_pause,
-                rewind_active,
-                |key| input.keyboard_owner(key).is_some(),
-            )
+            dispatch(&self.hotkeys, &state.events, gates, |key| {
+                input.keyboard_owner(key).is_some()
+            })
         });
         match command {
             Some(HotkeyCommand::Mute) => self.toggle_mute(),

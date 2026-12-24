@@ -239,19 +239,34 @@ fn is_modifier_key(key: Key) -> bool {
 /// first non-repeat press bound to a command decides. A reset with no running
 /// machine is unavailable, exactly like its disabled menu item; PauseResume
 /// is unavailable exactly like its menu item (`can_toggle_pause`); SaveState
-/// requires a running machine and both save-state commands are inert during
-/// Rewind Mode, while LoadState fires with no ROM loaded; every other
+/// and LoadState consult the caller's session-derived `can_save_state` /
+/// `can_load_state` (the `LoadState` policy, also behind the File items)
+/// and never re-derive running/Rewind-Mode combinations here; every other
 /// command works with or without a ROM.
+/// The availability gates one hotkey pass consults, computed by the
+/// caller from the session (which owns the save/load policy) so
+/// dispatch never re-derives them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DispatchGates {
+    /// A config window is open or a capture is armed: nothing fires.
+    pub(crate) suppressed: bool,
+    /// A machine is running (gates the resets, like their menu items).
+    pub(crate) running: bool,
+    /// PauseResume may act (`LoadState::can_toggle_pause`).
+    pub(crate) can_toggle_pause: bool,
+    /// SaveState may act (`LoadState::can_save_state`).
+    pub(crate) can_save_state: bool,
+    /// LoadState may act (`LoadState::can_load_state`).
+    pub(crate) can_load_state: bool,
+}
+
 pub(crate) fn dispatch(
     config: &HotkeysConfig,
     events: &[eframe::egui::Event],
-    suppressed: bool,
-    running: bool,
-    can_toggle_pause: bool,
-    rewind_active: bool,
+    gates: DispatchGates,
     controller_owns: impl Fn(Key) -> bool,
 ) -> Option<HotkeyCommand> {
-    if suppressed {
+    if gates.suppressed {
         return None;
     }
     events.iter().find_map(|event| {
@@ -272,10 +287,10 @@ pub(crate) fn dispatch(
             return None;
         }
         match config.command(pressed)? {
-            HotkeyCommand::HardReset | HotkeyCommand::SoftReset if !running => None,
-            HotkeyCommand::PauseResume if !can_toggle_pause => None,
-            HotkeyCommand::SaveState if !running || rewind_active => None,
-            HotkeyCommand::LoadState if rewind_active => None,
+            HotkeyCommand::HardReset | HotkeyCommand::SoftReset if !gates.running => None,
+            HotkeyCommand::PauseResume if !gates.can_toggle_pause => None,
+            HotkeyCommand::SaveState if !gates.can_save_state => None,
+            HotkeyCommand::LoadState if !gates.can_load_state => None,
             command => Some(command),
         }
     })
@@ -1556,15 +1571,48 @@ gain = 0.5
         let ctrl_q = key_event(Key::Q, HotkeyModifiers::CTRL, false);
 
         assert_eq!(
-            dispatch(&config, &[ctrl_i], false, false, false, false, |_| false),
+            dispatch(
+                &config,
+                &[ctrl_i],
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
+                |_| { false }
+            ),
             Some(HotkeyCommand::OpenInput)
         );
         assert_eq!(
-            dispatch(&config, &[ctrl_k], false, false, false, false, |_| false),
+            dispatch(
+                &config,
+                &[ctrl_k],
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
+                |_| { false }
+            ),
             Some(HotkeyCommand::OpenHotkeys)
         );
         assert_eq!(
-            dispatch(&config, &[ctrl_q], false, false, false, false, |_| false),
+            dispatch(
+                &config,
+                &[ctrl_q],
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
+                |_| { false }
+            ),
             Some(HotkeyCommand::Exit)
         );
     }
@@ -1578,10 +1626,13 @@ gain = 0.5
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                false,
-                false,
-                false,
-                false,
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
                 |_| false
             ),
             Some(HotkeyCommand::Mute)
@@ -1594,7 +1645,18 @@ gain = 0.5
         let repeat = key_event(Key::M, HotkeyModifiers::NONE, true);
 
         assert_eq!(
-            dispatch(&config, &[repeat], false, false, false, false, |_| false),
+            dispatch(
+                &config,
+                &[repeat],
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
+                |_| { false }
+            ),
             None
         );
     }
@@ -1608,10 +1670,13 @@ gain = 0.5
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                true,
-                false,
-                false,
-                false,
+                DispatchGates {
+                    suppressed: true,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
                 |_| false
             ),
             None
@@ -1631,9 +1696,18 @@ gain = 0.5
         );
 
         assert_eq!(
-            dispatch(&config, &[ctrl_shift_h], false, true, false, false, |_| {
-                false
-            }),
+            dispatch(
+                &config,
+                &[ctrl_shift_h],
+                DispatchGates {
+                    suppressed: false,
+                    running: true,
+                    can_toggle_pause: false,
+                    can_save_state: true,
+                    can_load_state: true
+                },
+                |_| { false }
+            ),
             None,
             "Ctrl+Shift+H must not fire the Ctrl+H hard reset"
         );
@@ -1649,10 +1723,13 @@ gain = 0.5
             dispatch(
                 &config,
                 &[repeat, press],
-                false,
-                false,
-                false,
-                false,
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
                 |_| false
             ),
             Some(HotkeyCommand::Mute),
@@ -1667,12 +1744,34 @@ gain = 0.5
         let ctrl_q = key_event(Key::Q, HotkeyModifiers::CTRL, false);
 
         assert_eq!(
-            dispatch(&config, &[ctrl_m], false, false, false, false, |_| false),
+            dispatch(
+                &config,
+                &[ctrl_m],
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
+                |_| { false }
+            ),
             None,
             "Ctrl+M matches no default hotkey"
         );
         assert_eq!(
-            dispatch(&config, &[ctrl_q], false, false, false, false, |_| false),
+            dispatch(
+                &config,
+                &[ctrl_q],
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
+                |_| { false }
+            ),
             Some(HotkeyCommand::Exit)
         );
     }
@@ -1690,7 +1789,18 @@ gain = 0.5
         );
 
         assert_eq!(
-            dispatch(&config, &[shift_m], false, false, false, false, |_| false),
+            dispatch(
+                &config,
+                &[shift_m],
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
+                |_| false
+            ),
             None,
             "Shift+M must not fire the unmodified Mute"
         );
@@ -1705,10 +1815,13 @@ gain = 0.5
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                false,
-                false,
-                false,
-                false,
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
                 |_| false
             ),
             Some(HotkeyCommand::Mute)
@@ -1731,12 +1844,34 @@ gain = 0.5
         let owns_s = |key: Key| key == Key::S;
 
         assert_eq!(
-            dispatch(&config, &[plain_s], false, false, false, false, owns_s),
+            dispatch(
+                &config,
+                &[plain_s],
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
+                owns_s
+            ),
             None,
             "the controller wins an unmodified key"
         );
         assert_eq!(
-            dispatch(&config, &[ctrl_s], false, false, false, false, owns_s),
+            dispatch(
+                &config,
+                &[ctrl_s],
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
+                owns_s
+            ),
             Some(HotkeyCommand::Exit),
             "a modified key bypasses the controller"
         );
@@ -1751,17 +1886,31 @@ gain = 0.5
             dispatch(
                 &config,
                 std::slice::from_ref(&ctrl_h),
-                false,
-                false,
-                false,
-                false,
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
                 |_| { false }
             ),
             None,
             "no running machine, no reset"
         );
         assert_eq!(
-            dispatch(&config, &[ctrl_h], false, true, false, false, |_| false),
+            dispatch(
+                &config,
+                &[ctrl_h],
+                DispatchGates {
+                    suppressed: false,
+                    running: true,
+                    can_toggle_pause: false,
+                    can_save_state: true,
+                    can_load_state: true
+                },
+                |_| { false }
+            ),
             Some(HotkeyCommand::HardReset)
         );
     }
@@ -1818,10 +1967,13 @@ gain = 0.5
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                false,
-                true,
-                true,
-                false,
+                DispatchGates {
+                    suppressed: false,
+                    running: true,
+                    can_toggle_pause: true,
+                    can_save_state: true,
+                    can_load_state: true
+                },
                 |_| false
             ),
             Some(HotkeyCommand::PauseResume),
@@ -1831,10 +1983,13 @@ gain = 0.5
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                false,
-                true,
-                false,
-                false,
+                DispatchGates {
+                    suppressed: false,
+                    running: true,
+                    can_toggle_pause: false,
+                    can_save_state: true,
+                    can_load_state: true
+                },
                 |_| false
             ),
             None,
@@ -1844,10 +1999,13 @@ gain = 0.5
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                false,
-                false,
-                false,
-                false,
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
                 |_| false
             ),
             None,
@@ -1857,24 +2015,42 @@ gain = 0.5
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                true,
-                true,
-                true,
-                false,
+                DispatchGates {
+                    suppressed: true,
+                    running: true,
+                    can_toggle_pause: true,
+                    can_save_state: true,
+                    can_load_state: true
+                },
                 |_| false
             ),
             None,
             "suppressed while a config window is open or a capture is armed"
         );
         assert_eq!(
-            dispatch(&config, &[repeat], false, true, true, false, |_| false),
+            dispatch(
+                &config,
+                &[repeat],
+                DispatchGates {
+                    suppressed: false,
+                    running: true,
+                    can_toggle_pause: true,
+                    can_save_state: true,
+                    can_load_state: true
+                },
+                |_| false
+            ),
             None,
             "key repeats never fire"
         );
     }
 
     #[test]
-    fn save_state_hotkey_requires_a_running_machine_and_is_inert_while_rewinding() {
+    fn save_state_hotkey_consults_the_session_can_save_gate() {
+        // `LoadState::can_save_state` is the single source (running and
+        // not rewinding, as the File item computes it); dispatch must not
+        // re-derive it from `running`, so it fires exactly when the
+        // caller reports the gate open and never otherwise.
         let config = HotkeysConfig::default();
         let press = key_event(Key::S, HotkeyModifiers::CTRL, false);
         let repeat = key_event(Key::S, HotkeyModifiers::CTRL, true);
@@ -1883,55 +2059,88 @@ gain = 0.5
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                false,
-                true,
-                false,
-                false,
-                |_| { false }
+                DispatchGates {
+                    suppressed: false,
+                    running: true,
+                    can_toggle_pause: false,
+                    can_save_state: true,
+                    can_load_state: true
+                },
+                |_| false
             ),
             Some(HotkeyCommand::SaveState),
-            "Ctrl-S saves a running machine (halted or paused included: running only gates it)"
+            "Ctrl-S fires when the session reports save available"
         );
         assert_eq!(
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                false,
-                false,
-                false,
-                false,
+                DispatchGates {
+                    suppressed: false,
+                    running: true,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
                 |_| false
             ),
             None,
-            "no running machine, no save - like the disabled File item"
+            "running but gate closed (e.g. Rewind Mode): no save, like the disabled File item"
         );
         assert_eq!(
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                false,
-                true,
-                false,
-                true,
-                |_| { false }
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
+                |_| false
             ),
             None,
-            "inert during Rewind Mode"
+            "no running machine: the session reports the gate closed"
         );
         assert_eq!(
-            dispatch(&config, &[repeat], false, true, false, false, |_| false),
+            dispatch(
+                &config,
+                &[repeat],
+                DispatchGates {
+                    suppressed: false,
+                    running: true,
+                    can_toggle_pause: false,
+                    can_save_state: true,
+                    can_load_state: true
+                },
+                |_| { false }
+            ),
             None,
             "OS key repeats never fire"
         );
         assert_eq!(
-            dispatch(&config, &[press], true, true, false, false, |_| false),
+            dispatch(
+                &config,
+                &[press],
+                DispatchGates {
+                    suppressed: true,
+                    running: true,
+                    can_toggle_pause: false,
+                    can_save_state: true,
+                    can_load_state: true
+                },
+                |_| false
+            ),
             None,
             "suppressed while a config window is open or a capture is armed"
         );
     }
 
     #[test]
-    fn load_state_hotkey_fires_with_no_rom_and_is_inert_while_rewinding() {
+    fn load_state_hotkey_consults_the_session_can_load_gate() {
+        // `LoadState::can_load_state` includes the no-ROM case; dispatch
+        // fires exactly when the caller reports it open.
         let config = HotkeysConfig::default();
         let press = key_event(Key::L, HotkeyModifiers::CTRL, false);
         let repeat = key_event(Key::L, HotkeyModifiers::CTRL, true);
@@ -1940,24 +2149,30 @@ gain = 0.5
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                false,
-                false,
-                false,
-                false,
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
                 |_| false
             ),
             Some(HotkeyCommand::LoadState),
-            "Load State fires with no ROM loaded"
+            "Load State fires with no ROM loaded (session gate open)"
         );
         assert_eq!(
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                false,
-                true,
-                false,
-                false,
-                |_| { false }
+                DispatchGates {
+                    suppressed: false,
+                    running: true,
+                    can_toggle_pause: false,
+                    can_save_state: true,
+                    can_load_state: true
+                },
+                |_| false
             ),
             Some(HotkeyCommand::LoadState),
             "and with a running machine"
@@ -1966,35 +2181,63 @@ gain = 0.5
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                false,
-                true,
-                false,
-                true,
-                |_| { false }
+                DispatchGates {
+                    suppressed: false,
+                    running: true,
+                    can_toggle_pause: false,
+                    can_save_state: true,
+                    can_load_state: false
+                },
+                |_| false
             ),
             None,
-            "inert during Rewind Mode"
+            "gate closed (e.g. Rewind Mode): inert even with a machine running"
         );
         assert_eq!(
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                false,
-                false,
-                false,
-                true,
-                |_| { false }
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: false
+                },
+                |_| false
             ),
             None,
-            "inert while rewinding even with no machine reported running"
+            "gate closed with no machine reported running"
         );
         assert_eq!(
-            dispatch(&config, &[repeat], false, false, false, false, |_| false),
+            dispatch(
+                &config,
+                &[repeat],
+                DispatchGates {
+                    suppressed: false,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
+                |_| { false }
+            ),
             None,
             "OS key repeats never fire"
         );
         assert_eq!(
-            dispatch(&config, &[press], true, false, false, false, |_| false),
+            dispatch(
+                &config,
+                &[press],
+                DispatchGates {
+                    suppressed: true,
+                    running: false,
+                    can_toggle_pause: false,
+                    can_save_state: false,
+                    can_load_state: true
+                },
+                |_| { false }
+            ),
             None,
             "suppressed while a config window is open or a capture is armed"
         );
@@ -2010,10 +2253,13 @@ gain = 0.5
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                false,
-                true,
-                true,
-                false,
+                DispatchGates {
+                    suppressed: false,
+                    running: true,
+                    can_toggle_pause: true,
+                    can_save_state: true,
+                    can_load_state: true
+                },
                 owns_f5
             ),
             None,
@@ -2023,10 +2269,13 @@ gain = 0.5
             dispatch(
                 &config,
                 std::slice::from_ref(&press),
-                false,
-                true,
-                true,
-                false,
+                DispatchGates {
+                    suppressed: false,
+                    running: true,
+                    can_toggle_pause: true,
+                    can_save_state: true,
+                    can_load_state: true
+                },
                 |_| false
             ),
             Some(HotkeyCommand::PauseResume)
@@ -2040,7 +2289,18 @@ gain = 0.5
         );
         let ctrl_press = key_event(Key::F5, HotkeyModifiers::CTRL, false);
         assert_eq!(
-            dispatch(&config, &[ctrl_press], false, true, true, false, owns_f5),
+            dispatch(
+                &config,
+                &[ctrl_press],
+                DispatchGates {
+                    suppressed: false,
+                    running: true,
+                    can_toggle_pause: true,
+                    can_save_state: true,
+                    can_load_state: true
+                },
+                owns_f5
+            ),
             Some(HotkeyCommand::PauseResume)
         );
     }
