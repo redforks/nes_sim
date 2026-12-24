@@ -2892,6 +2892,187 @@ fn remapped_keyboard_speed_keys_cancel_while_both_held() {
     assert_eq!(app.speed.multiplier(), PlaybackSpeed::Normal);
 }
 
+#[test]
+fn keyboard_repeats_never_change_the_multiplier() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.input.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Fast);
+
+    for _ in 0..3 {
+        let repeat = egui::Event::Key {
+            key: Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let routed = app.held_keys.route(&[repeat], &app.input, false);
+        assert!(routed.speed.is_empty(), "an OS repeat engages nothing");
+        let mut immediate = Vec::new();
+        app.drain_key_input(routed, &mut immediate);
+        assert_eq!(
+            app.speed.multiplier(),
+            PlaybackSpeed::Fast,
+            "repeats do not stack or drop the held speed"
+        );
+    }
+
+    let mut immediate = Vec::new();
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::Q, false)], &app.input, false);
+    app.drain_key_input(released, &mut immediate);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "one release ends the one real press, however many repeats fell between"
+    );
+}
+
+#[test]
+fn port_b_keyboard_sources_never_change_playback_speed() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.input.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+    app.input.set_keyboard(PadPort::B, Button::A, Some(Key::K));
+    app.input
+        .set_turbo_keyboard(PadPort::B, Button::A, Some(Key::J));
+
+    let routed = app
+        .held_keys
+        .route(&[key_event(Key::K, true)], &app.input, false);
+    assert_eq!(
+        routed.edges,
+        vec![PadEdge::Press(PadPort::B, Button::A)],
+        "the key drives Port B normally"
+    );
+    assert!(routed.speed.is_empty(), "Port B keys are not speed sources");
+    let mut immediate = Vec::new();
+    app.drain_key_input(routed, &mut immediate);
+    press_keyboard_key(&mut app, Key::J);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "neither Port B normal nor Port B Turbo keys touch speed"
+    );
+}
+
+#[test]
+fn entering_rewind_clears_keyboard_speed_until_repressed() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.input.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Fast);
+
+    app.begin_rewind();
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "Rewind entry suspends speed instead of preserving it like Turbo"
+    );
+    assert!(!app.speed.any_held());
+
+    app.finish_rewind();
+    app.resume_pending_keys(|key| key == Key::Q);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "a still-held speed key does not re-engage after Rewind exit"
+    );
+
+    let mut immediate = Vec::new();
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::Q, false)], &app.input, false);
+    app.drain_key_input(released, &mut immediate);
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Fast,
+        "released and pressed again, the key engages"
+    );
+}
+
+#[test]
+fn a_halt_clears_keyboard_speed_until_repressed() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.input.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Fast);
+
+    app.load.record_frame_result(ExecuteResult::Halt);
+    assert!(app.load.is_halted());
+    app.clear_speed_on_halt();
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "a halt clears any held speed"
+    );
+    assert!(!app.held_keys.any_held());
+
+    let mut immediate = Vec::new();
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::Q, false)], &app.input, false);
+    app.drain_key_input(released, &mut immediate);
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Fast,
+        "released and pressed again, the key engages"
+    );
+}
+
+#[test]
+fn with_no_speed_binding_held_the_1x_paths_are_unchanged() {
+    // Resolver and suffix: nothing held is exactly 1x with no suffix.
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Normal);
+    assert_eq!(app.speed.status_suffix(), None);
+    assert!(!app.speed.any_held());
+
+    // Pacing: one nominal interval yields the nominal two due frames
+    // (the construction deadline plus one interval), as at 1x before.
+    let start = std::time::Instant::now();
+    let mut pacer = FramePacer::new(start);
+    assert_eq!(
+        pacer.steps_at(start + FRAME_DURATION, app.speed.multiplier()),
+        2
+    );
+
+    // Turbo at 1x: a latch press still autofires on the next step.
+    app.turbo.toggle(PadPort::A, Button::A);
+    assert_eq!(
+        app.turbo.step_frame(),
+        vec![PadEdge::Press(PadPort::A, Button::A)]
+    );
+
+    // Audio and Rewind recording at 1x: real samples reach the sink and
+    // the buffer captures one entry per twelve emulated frames.
+    let mut state = running_state();
+    let (mut audio, sink) = audio_output();
+    let mut monitor = ApuMonitor::new();
+    state.step_frame_with_capture_at_speed(Some(&mut audio), &mut monitor, 1.0, true, false, true);
+    assert!(
+        !sink.chunks.borrow().is_empty(),
+        "at 1x the frame's samples reach the sink"
+    );
+    for _ in 0..11 {
+        state.step_frame_with_capture_at_speed(None, &mut monitor, 1.0, true, false, true);
+    }
+    assert_eq!(emulated_frame(&state), 12);
+    assert_eq!(
+        buffered_entries(&state),
+        1,
+        "one Rewind entry after twelve frames at 1x"
+    );
+}
+
 /// A unique settings file under the temp dir, cleaned by the caller.
 fn temp_settings(tag: &str) -> std::path::PathBuf {
     std::env::temp_dir()
