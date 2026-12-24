@@ -513,8 +513,12 @@ The one global `nes_gui` UI text size and optional system font family, persisted
 _Avoid_: font scale, zoom (that would imply scaling the image too)
 
 **Turbo**:
-A latched autofire toggle for NES A or B on one **Pad Port**: a fresh press of that port's Turbo A/B binding latches it, and the latch alternates the button on and off; pressing it again, or the corresponding normal A/B input, clears it. The **Input Mapping** persists the bindings (gamepad defaults are the left and right triggers, keyboard unbound) and resolves the combined state per emulated frame. See ADR 0037 for the rate, phase and lifecycle. A **Rewind Mode** session preserves the latches; a config window, pad loss, focus loss, halt or ROM load still clear them.
-_Avoid_: autofire (acceptable in prose, not in code), rapid fire, hold-to-repeat (a turbo latch toggles, it does not require holding)
+Autofire for NES A or B on one **Pad Port** under that port's **Turbo Mode**, alternating the button on and off through the same per-frame resolver in both modes. A **Rewind Mode** session preserves Turbo state; a config window, pad loss, focus loss, halt or ROM load still clear it.
+_Avoid_: rapid fire, toggle (ambiguous without naming the mode)
+
+**Turbo Mode**:
+The per-**Pad Port** choice, defaulting to Latch, governing both keyboard and gamepad Turbo **Bindings** on that port. Latch: a fresh Turbo press toggles autofire until pressed again or the corresponding normal A/B input clears it. Hold: autofire runs only while a Turbo A/B Binding is physically held, and releasing it exits turbo. The **Input Mapping** persists the mode and the bindings (gamepad defaults are the left and right triggers, keyboard unbound).
+_Avoid_: gamepad turbo mode (the mode governs keyboard bindings too)
 
 **Pacing**:
 One driver decision per frame: whether to throttle plus the frame deadline (`Pacing { throttle, deadline }`). The driver decides; the front end applies it: the windowless loop sleeps with `spin_sleep` until the deadline, the winit loop sets `ControlFlow::WaitUntil(deadline)` or `ControlFlow::Poll`. The video sink never changes pacing: interactive always throttles, movie playback throttles unless `--no-throttle` or `--output`.
