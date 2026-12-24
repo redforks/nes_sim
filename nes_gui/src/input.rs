@@ -1468,6 +1468,130 @@ impl TurboState {
     }
 }
 
+/// Which Playback Speed a held binding asks for: fast (4x) or slow (1/4x).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpeedKind {
+    Fast,
+    Slow,
+}
+
+impl SpeedKind {
+    pub(crate) const ALL: [Self; 2] = [Self::Fast, Self::Slow];
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Fast => 0,
+            Self::Slow => 1,
+        }
+    }
+}
+
+/// The effective Playback Speed multiplier for a pass: the momentary hold
+/// of Player 1's speed bindings, never latched and never persisted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PlaybackSpeed {
+    /// No speed binding held (or both held): nominal rate.
+    #[default]
+    Normal,
+    /// Only the fast binding held: 4x.
+    Fast,
+    /// Only the slow binding held: 1/4x.
+    Slow,
+}
+
+impl PlaybackSpeed {
+    pub(crate) fn is_modified(self) -> bool {
+        !matches!(self, Self::Normal)
+    }
+
+    /// `(numerator, denominator)` scaling the nominal frame interval:
+    /// 4x quarters the interval, 1/4x quadruples it.
+    pub(crate) fn interval_ratio(self) -> (u32, u32) {
+        match self {
+            Self::Normal => (1, 1),
+            Self::Fast => (1, 4),
+            Self::Slow => (4, 1),
+        }
+    }
+}
+
+/// A Playback Speed edge from a device, or the Pad Port A pad leaving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpeedEdge {
+    Engage(SpeedKind),
+    Disengage(SpeedKind),
+    /// The pad driving Pad Port A left: clear every held speed source.
+    Cancel,
+}
+
+/// Code-only speed defaults for this slice: Port A gamepad triggers, no
+/// keyboard key. Remapping/persistence arrive with the Config > Input
+/// rows; until then these are the one source of truth both devices read.
+pub(crate) fn default_speed_gamepad(kind: SpeedKind) -> Option<gilrs::Button> {
+    Some(match kind {
+        SpeedKind::Fast => gilrs::Button::LeftTrigger2,
+        SpeedKind::Slow => gilrs::Button::RightTrigger2,
+    })
+}
+
+/// Pure Playback Speed resolver, mirroring [`TurboState`]'s Hold shape:
+/// per-kind source counts, fast-only = 4x, slow-only = 1/4x, both or
+/// neither = 1x. Only Player 1 (Pad Port A) sources ever engage it;
+/// callers scope first.
+#[derive(Debug, Default)]
+pub(crate) struct SpeedState {
+    sources: [u8; SpeedKind::ALL.len()],
+}
+
+impl SpeedState {
+    pub(crate) fn engage(&mut self, kind: SpeedKind) {
+        let slot = &mut self.sources[kind.index()];
+        *slot = slot.saturating_add(1);
+    }
+
+    pub(crate) fn disengage(&mut self, kind: SpeedKind) {
+        let slot = &mut self.sources[kind.index()];
+        *slot = slot.saturating_sub(1);
+    }
+
+    /// Forget every held source (Pause, Rewind Mode, config windows, pad
+    /// or focus loss, halt, ROM load). A trigger still physically down
+    /// does not re-engage until released and pressed again: the device
+    /// front ends forget their engagement too, so no new edge arrives.
+    pub(crate) fn clear(&mut self) {
+        self.sources = [0; SpeedKind::ALL.len()];
+    }
+
+    pub(crate) fn apply(&mut self, edge: SpeedEdge) {
+        match edge {
+            SpeedEdge::Engage(kind) => self.engage(kind),
+            SpeedEdge::Disengage(kind) => self.disengage(kind),
+            SpeedEdge::Cancel => self.clear(),
+        }
+    }
+
+    pub(crate) fn multiplier(&self) -> PlaybackSpeed {
+        match (
+            self.sources[SpeedKind::Fast.index()] > 0,
+            self.sources[SpeedKind::Slow.index()] > 0,
+        ) {
+            (true, false) => PlaybackSpeed::Fast,
+            (false, true) => PlaybackSpeed::Slow,
+            _ => PlaybackSpeed::Normal,
+        }
+    }
+
+    /// The status-bar suffix while a multiplier is in effect, mirroring
+    /// the Turbo suffix: ` | 4x` or ` | 1/4x`, else nothing.
+    pub(crate) fn status_suffix(&self) -> Option<String> {
+        match self.multiplier() {
+            PlaybackSpeed::Normal => None,
+            PlaybackSpeed::Fast => Some(t!("speed.fast_suffix").to_string()),
+            PlaybackSpeed::Slow => Some(t!("speed.slow_suffix").to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3088,6 +3212,85 @@ name = "Pad A"
             "a Hold-mode port never shows the suffix, even with a latch-shaped state"
         );
         assert_eq!(turbo.status_suffix(|_| TurboMode::Hold), None);
+    }
+
+    #[test]
+    fn speed_resolver_is_normal_until_a_binding_is_held_then_follows_the_hold() {
+        let mut speed = SpeedState::default();
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Normal);
+        assert_eq!(speed.status_suffix(), None);
+
+        speed.engage(SpeedKind::Fast);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Fast);
+        assert_eq!(speed.status_suffix().as_deref(), Some(" | 4x"));
+
+        speed.disengage(SpeedKind::Fast);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Normal);
+        assert_eq!(speed.status_suffix(), None);
+
+        speed.engage(SpeedKind::Slow);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Slow);
+        assert_eq!(speed.status_suffix().as_deref(), Some(" | 1/4x"));
+
+        speed.disengage(SpeedKind::Slow);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Normal);
+    }
+
+    #[test]
+    fn speed_resolver_both_held_cancels_and_releasing_one_applies_the_other() {
+        let mut speed = SpeedState::default();
+        speed.engage(SpeedKind::Fast);
+        speed.engage(SpeedKind::Slow);
+        assert_eq!(
+            speed.multiplier(),
+            PlaybackSpeed::Normal,
+            "both held cancels"
+        );
+        assert_eq!(speed.status_suffix(), None);
+
+        speed.disengage(SpeedKind::Fast);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Slow);
+
+        speed.engage(SpeedKind::Fast);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Normal);
+        speed.disengage(SpeedKind::Slow);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Fast);
+    }
+
+    #[test]
+    fn speed_resolver_counts_sources_and_clear_forgets_every_hold() {
+        let mut speed = SpeedState::default();
+        // Two sources (e.g. gamepad + keyboard in a later slice) engage fast;
+        // one letting go must not drop the other.
+        speed.engage(SpeedKind::Fast);
+        speed.engage(SpeedKind::Fast);
+        speed.disengage(SpeedKind::Fast);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Fast);
+
+        speed.clear();
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Normal);
+        speed.disengage(SpeedKind::Fast);
+        assert_eq!(
+            speed.multiplier(),
+            PlaybackSpeed::Normal,
+            "a stale release after clear must not underflow or re-engage"
+        );
+        speed.engage(SpeedKind::Slow);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Slow);
+    }
+
+    #[test]
+    fn speed_defaults_are_port_a_gamepad_triggers() {
+        assert_eq!(
+            default_speed_gamepad(SpeedKind::Fast),
+            Some(gilrs::Button::LeftTrigger2)
+        );
+        assert_eq!(
+            default_speed_gamepad(SpeedKind::Slow),
+            Some(gilrs::Button::RightTrigger2)
+        );
+        // Keyboard speed bindings are unbound by default: no keyboard
+        // source exists in this slice, so nothing engages from a key.
     }
 
     #[test]

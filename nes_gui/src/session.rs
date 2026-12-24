@@ -22,7 +22,7 @@ use nes_core::{
 use rust_i18n::t;
 
 use crate::audio::{AudioConfig, PlaybackMode};
-use crate::input::{PadEdge, PadPort};
+use crate::input::{PadEdge, PadPort, PlaybackSpeed};
 use crate::monitor::ApuMonitor;
 use crate::palette::{PaletteError, PaletteState};
 use crate::rewind::{
@@ -52,11 +52,27 @@ impl FramePacer {
         Self { next: now }
     }
 
-    /// Advance the deadline to `now` and return how many frames are due.
+    /// Advance the deadline to `now` and return how many frames are due
+    /// at the nominal rate. [`Self::steps_at`] with `Normal` is exactly
+    /// this path, interval and cap included. Production stepping goes
+    /// through `steps_at`; this nominal-rate form is the test seam.
+    #[cfg(test)]
     pub(crate) fn steps(&mut self, now: Instant) -> u32 {
+        self.steps_at(now, PlaybackSpeed::Normal)
+    }
+
+    /// Advance the deadline to `now` and return how many frames are due
+    /// at `speed`: the frame interval scales (a quarter at 4x, four times
+    /// at 1/4x), while the catch-up cap keeps bounding the same nominal
+    /// wall-clock burst (three nominal intervals' worth of frames) and a
+    /// long lag still resyncs instead of replaying the gap.
+    pub(crate) fn steps_at(&mut self, now: Instant, speed: PlaybackSpeed) -> u32 {
+        let (numerator, denominator) = speed.interval_ratio();
+        let interval = FRAME_DURATION * numerator / denominator;
+        let max_steps = (Self::MAX_CATCH_UP * denominator / numerator).max(1);
         let mut steps = 0;
-        while now >= self.next && steps < Self::MAX_CATCH_UP {
-            self.next += FRAME_DURATION;
+        while now >= self.next && steps < max_steps {
+            self.next += interval;
             steps += 1;
         }
         if now.saturating_duration_since(self.next) > Self::MAX_LAG {
@@ -789,12 +805,31 @@ impl LoadState {
     /// boundary. The live loop passes the rewind setting; the plain
     /// [`Self::step_frame`] keeps the pure frame tests free of that
     /// bookkeeping.
+    #[cfg(test)]
     pub(crate) fn step_frame_with_capture(
         &mut self,
         audio: Option<&mut AudioOutput>,
         monitor: &mut ApuMonitor,
         gain: f32,
         capture_rewind: bool,
+    ) {
+        self.step_frame_with_capture_at_speed(audio, monitor, gain, capture_rewind, false, true);
+    }
+
+    /// Step one frame at a Playback Speed: `drop_audio` feeds the sink
+    /// silence of the frame's length instead of its samples (no pitch
+    /// processing), and `present` false steps without replacing the
+    /// presented texture, so at 4x only the last stepped frame of a
+    /// repaint reaches the screen. Rewind capture is per emulated frame
+    /// either way, and the monitor still reads the raw samples.
+    pub(crate) fn step_frame_with_capture_at_speed(
+        &mut self,
+        audio: Option<&mut AudioOutput>,
+        monitor: &mut ApuMonitor,
+        gain: f32,
+        capture_rewind: bool,
+        drop_audio: bool,
+        present: bool,
     ) {
         if self.is_halted() || self.is_paused() {
             return;
@@ -817,23 +852,47 @@ impl LoadState {
                     // The buffer's presence is the one truth about the layout:
                     // no separate flag can disagree with it.
                     match output.audio_stereo {
-                        Some(stereo) => push_gained(
-                            audio,
-                            stereo,
-                            gain,
-                            AudioOutput::push_stereo_samples,
-                            AudioOutput::flush_stereo_frame,
-                        ),
-                        None => push_gained(
-                            audio,
-                            output.audio,
-                            gain,
-                            AudioOutput::push_samples,
-                            AudioOutput::flush_frame,
-                        ),
+                        Some(stereo) => {
+                            if drop_audio {
+                                push_silence(
+                                    audio,
+                                    stereo.len(),
+                                    AudioOutput::push_stereo_samples,
+                                    AudioOutput::flush_stereo_frame,
+                                );
+                            } else {
+                                push_gained(
+                                    audio,
+                                    stereo,
+                                    gain,
+                                    AudioOutput::push_stereo_samples,
+                                    AudioOutput::flush_stereo_frame,
+                                );
+                            }
+                        }
+                        None => {
+                            if drop_audio {
+                                push_silence(
+                                    audio,
+                                    output.audio.len(),
+                                    AudioOutput::push_samples,
+                                    AudioOutput::flush_frame,
+                                );
+                            } else {
+                                push_gained(
+                                    audio,
+                                    output.audio,
+                                    gain,
+                                    AudioOutput::push_samples,
+                                    AudioOutput::flush_frame,
+                                );
+                            }
+                        }
                     }
                 }
-                set_frame_texture(texture, frame_rgba, output.frame);
+                if present {
+                    set_frame_texture(texture, frame_rgba, output.frame);
+                }
                 Some(result)
             }
             Self::Empty { .. } => None,
@@ -1459,6 +1518,25 @@ pub(crate) fn push_gained(
             *out = crate::audio::apply_gain(sample, gain);
         }
         push(audio, &scaled[..chunk.len()]);
+    }
+    flush(audio);
+}
+
+/// Push `len` samples of silence through the same push/flush pair
+/// [`push_gained`] uses, so a modified-speed frame feeds the sink the
+/// same cadence of chunks it would have fed real samples.
+pub(crate) fn push_silence(
+    audio: &mut AudioOutput,
+    len: usize,
+    push: impl Fn(&mut AudioOutput, &[f32]),
+    flush: impl Fn(&mut AudioOutput),
+) {
+    let silence = [0.0f32; GAIN_CHUNK];
+    let mut remaining = len;
+    while remaining > 0 {
+        let chunk = GAIN_CHUNK.min(remaining);
+        push(audio, &silence[..chunk]);
+        remaining -= chunk;
     }
     flush(audio);
 }

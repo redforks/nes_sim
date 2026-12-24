@@ -192,3 +192,6 @@ rewind.reset_defaults: "Reset Defaults"
 rewind.close: "Close"
 rewind.notice.bound_button: "%{name} is already bound to %{command}."
 rewind.notice.bound_key: "%{key} is already bound to %{command}."
+
+speed.fast_suffix: " | 4x"
+speed.slow_suffix: " | 1/4x"
