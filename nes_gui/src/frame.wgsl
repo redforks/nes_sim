@@ -1,6 +1,6 @@
 // Frame presentation into the callback's viewport: a passthrough blit, plus
 // the Video Filter catalog (scanlines, CRT-lite, CRT-arcade, LCD grid and the
-// five pixel-art upscalers: Scale2x, HQ2x, xBR, 2xSaI and Super Eagle).
+// pixel-art upscalers: Scale2x, Scale3x, HQ2x, xBR, 2xSaI and Super Eagle).
 //
 // The frame texture holds gamma-encoded bytes (egui textures and the NES RGBA
 // frame are both `Rgba8Unorm`), so the non-sRGB path copies them verbatim and
@@ -60,32 +60,41 @@ fn nes_px_size(uv: vec2<f32>) -> vec2<f32> {
     return max(vec2<f32>(1.0) / fwidth(uv * FRAME_PX), vec2<f32>(0.0001));
 }
 
-// ---- Shared 2x virtual grid for the pixel-art upscalers ----
+// ---- Shared Nx virtual grid for the pixel-art upscalers ----
 
-/// The canonical 2x virtual grid for one fragment, shared by every upscaler.
+/// The Nx virtual grid for one fragment, shared by every upscaler.
 ///
-/// An upscaler is evaluated as if the NES frame had been doubled to 512x480:
-/// each source pixel becomes a 2x2 block whose four outputs may differ. At
-/// display scales above 2x the chosen 2x output is simply magnified by the
-/// same nearest lookup, so one grid serves every scale.
+/// An upscaler is evaluated as if the NES frame had been scaled to
+/// (256*N)x(240*N): each source pixel becomes an NxN block whose outputs
+/// may differ. At display scales above N the chosen output is simply
+/// magnified by the same nearest lookup, so one grid serves every scale.
+/// N=2 is the canonical 2x grid the original upscalers use.
 struct VirtualGrid {
     /// The NES source pixel under this fragment.
     cell: vec2<f32>,
-    /// Which 2x2 output pixel inside `cell`: each axis is 0 or 1.
+    /// Which NxN output pixel inside `cell`: each axis is 0 to N-1.
     sub: vec2<f32>,
-    /// Upscaler weight: 0 at one device pixel per NES pixel, 1 at two or
+    /// Upscaler weight: 0 at one device pixel per NES pixel, 1 at N or
     /// more. It fades the algorithm in as NES pixels grow, so a fixed 1x
     /// window shows exactly the nearest frame and a fractional Fit scale
     /// blends between the two instead of shimmering.
     fade: f32,
 };
 
-fn virtual_grid(uv: vec2<f32>) -> VirtualGrid {
+fn virtual_grid_n(uv: vec2<f32>, n: f32) -> VirtualGrid {
     let pos = uv * FRAME_PX;
     let size = nes_px_size(uv);
     let cell = floor(pos);
-    let sub = floor(pos * 2.0) - cell * 2.0;
-    return VirtualGrid(cell, sub, clamp(min(size.x, size.y) - 1.0, 0.0, 1.0));
+    let sub = floor(pos * n) - cell * n;
+    let fade = clamp((min(size.x, size.y) - 1.0) / (n - 1.0), 0.0, 1.0);
+    return VirtualGrid(cell, sub, fade);
+}
+
+/// The canonical 2x virtual grid. For N=2 the fade formula above is
+/// identical to `clamp(min(size) - 1, 0, 1)` and `pos * 2.0` is unchanged,
+/// so every existing 2x filter renders exactly as before.
+fn virtual_grid(uv: vec2<f32>) -> VirtualGrid {
+    return virtual_grid_n(uv, 2.0);
 }
 
 /// Nearest NES texel, addressed by integer NES-pixel coordinates. The sampler
@@ -266,6 +275,93 @@ fn fs_scale2x_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     let nearest = textureSample(frame_texture, frame_sampler, in.uv);
     let grid = virtual_grid(in.uv);
     return vec4<f32>(srgb_to_linear(mix(nearest.rgb, scale2x(grid), grid.fade)), nearest.a);
+}
+
+// ---- Scale3x ----
+
+/// Scale3x on the 3x virtual grid: the 3x form of the Scale2x/EPX rules.
+/// For each source pixel E with diagonal neighbours A/G (left column),
+/// B/H (middle column) and C/I (right column), and edge neighbours D (left)
+/// and F (right), when B != H and D != F the nine 3x3 outputs are
+///   E0 (top-left)     = B if D == B else E
+///   E1 (top-mid)      = B if (D == B and E != C) or (B == F and E != A) else E
+///   E2 (top-right)    = B if B == F else E
+///   E3 (mid-left)     = D if (D == B and E != G) or (H == D and E != A) else E
+///   E4 (centre)       = E
+///   E5 (mid-right)    = F if (B == F and E != I) or (H == F and E != C) else E
+///   E6 (bottom-left)  = H if H == D else E
+///   E7 (bottom-mid)   = H if (H == D and E != I) or (H == F and E != G) else E
+///   E8 (bottom-right) = H if H == F else E
+/// and all nine are E otherwise. `grid.sub` (each axis 0, 1 or 2) picks one
+/// of them; it never interpolates fractional positions.
+///
+/// Adapted from libretro/glsl-shaders `scalenx/shaders/scale3x.glsl` at
+/// commit 69d34290a8bb300764b7fcf4171c820874c6e09a
+/// (https://github.com/libretro/glsl-shaders), Andrea Mazzoleni (header:
+/// "License: GNU-GPL", no version numeral), as also expressed by the EPX
+/// rules in libretro/RetroArch `gfx/video_filters/epx.c` and `scale2x.c` at
+/// commit 6a1cd6a33ed1a1a3707e7231d3cc7bf10b1e29d6
+/// (https://github.com/libretro/RetroArch), GPL-3.0-or-later. The RetroArch
+/// GPL-3.0-or-later expression is the GPL-3-compatible basis for this
+/// adaptation in this GPL-3.0-or-later crate (see ADR 0058).
+fn scale3x(grid: VirtualGrid) -> vec3<f32> {
+    let a = nes_texel(grid.cell + vec2<f32>(-1.0, -1.0));
+    let b = nes_texel(grid.cell + vec2<f32>(0.0, -1.0));
+    let c = nes_texel(grid.cell + vec2<f32>(1.0, -1.0));
+    let d = nes_texel(grid.cell + vec2<f32>(-1.0, 0.0));
+    let e = nes_texel(grid.cell);
+    let f = nes_texel(grid.cell + vec2<f32>(1.0, 0.0));
+    let g = nes_texel(grid.cell + vec2<f32>(-1.0, 1.0));
+    let h = nes_texel(grid.cell + vec2<f32>(0.0, 1.0));
+    let i = nes_texel(grid.cell + vec2<f32>(1.0, 1.0));
+    let diagonal = any(b != h) && any(d != f);
+    let e0 = select(e, b, diagonal && all(b == d));
+    let e1 = select(
+        e,
+        b,
+        diagonal
+            && ((all(b == d) && any(e != c)) || (all(b == f) && any(e != a))),
+    );
+    let e2 = select(e, b, diagonal && all(b == f));
+    let e3 = select(
+        e,
+        d,
+        diagonal
+            && ((all(b == d) && any(e != g)) || (all(h == d) && any(e != a))),
+    );
+    let e5 = select(
+        e,
+        f,
+        diagonal
+            && ((all(b == f) && any(e != i)) || (all(h == f) && any(e != c))),
+    );
+    let e6 = select(e, h, diagonal && all(h == d));
+    let e7 = select(
+        e,
+        h,
+        diagonal
+            && ((all(h == d) && any(e != i)) || (all(h == f) && any(e != g))),
+    );
+    let e8 = select(e, h, diagonal && all(h == f));
+    let top = select(select(e2, e1, grid.sub.x == 1.0), e0, grid.sub.x == 0.0);
+    let middle = select(select(e5, e, grid.sub.x == 1.0), e3, grid.sub.x == 0.0);
+    let bottom = select(select(e8, e7, grid.sub.x == 1.0), e6, grid.sub.x == 0.0);
+    let picked = select(select(bottom, middle, grid.sub.y == 1.0), top, grid.sub.y == 0.0);
+    return select(e, picked, diagonal);
+}
+
+@fragment
+fn fs_scale3x(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid_n(in.uv, 3.0);
+    return vec4<f32>(mix(nearest.rgb, scale3x(grid), grid.fade), nearest.a);
+}
+
+@fragment
+fn fs_scale3x_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid_n(in.uv, 3.0);
+    return vec4<f32>(srgb_to_linear(mix(nearest.rgb, scale3x(grid), grid.fade)), nearest.a);
 }
 
 // ---- Super Eagle ----

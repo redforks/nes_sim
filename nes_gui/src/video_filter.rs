@@ -26,6 +26,8 @@ pub(crate) enum VideoFilter {
     LcdGrid,
     /// Scale2x/EPX: edge-directed 2x pixel-art smoothing.
     Scale2x,
+    /// Scale3x: edge-directed 3x pixel-art smoothing.
+    Scale3x,
     /// Super Eagle: edge-directed 2x pixel-art smoothing with diagonal
     /// interpolation.
     SuperEagle,
@@ -39,13 +41,14 @@ pub(crate) enum VideoFilter {
 
 impl VideoFilter {
     /// Every filter, in menu order: Off first.
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Off,
         Self::Scanlines,
         Self::CrtLite,
         Self::CrtArcade,
         Self::LcdGrid,
         Self::Scale2x,
+        Self::Scale3x,
         Self::Hq2x,
         Self::Xbr,
         Self::TwoXSai,
@@ -61,6 +64,7 @@ impl VideoFilter {
             Self::CrtArcade => "crt-arcade",
             Self::LcdGrid => "lcd-grid",
             Self::Scale2x => "scale2x",
+            Self::Scale3x => "scale3x",
             Self::SuperEagle => "super-eagle",
             Self::Hq2x => "hq2x",
             Self::Xbr => "xbr",
@@ -77,6 +81,7 @@ impl VideoFilter {
             Self::CrtArcade => "menu.config.video_filter.crt-arcade",
             Self::LcdGrid => "menu.config.video_filter.lcd-grid",
             Self::Scale2x => "menu.config.video_filter.scale2x",
+            Self::Scale3x => "menu.config.video_filter.scale3x",
             Self::SuperEagle => "menu.config.video_filter.super-eagle",
             Self::Hq2x => "menu.config.video_filter.hq2x",
             Self::Xbr => "menu.config.video_filter.xbr",
@@ -94,6 +99,7 @@ impl VideoFilter {
             "crt-arcade" => Self::CrtArcade,
             "lcd-grid" => Self::LcdGrid,
             "scale2x" => Self::Scale2x,
+            "scale3x" => Self::Scale3x,
             "super-eagle" => Self::SuperEagle,
             "hq2x" => Self::Hq2x,
             "xbr" => Self::Xbr,
@@ -102,6 +108,21 @@ impl VideoFilter {
                 log::debug!("unknown [video] filter {other:?}; using off");
                 Self::Off
             }
+        }
+    }
+
+    /// Native scale N: the Nx virtual grid (or chain output) a filter is
+    /// full-strength at. Upscalers declare 2, 3 or 4; screen effects and
+    /// `off` declare 1 (no Nx grid, so they never use the Nx fade formula).
+    /// Golden renders use `max(3, N)` device pixels per NES pixel. The
+    /// golden/fade tests consume it today; the stage-2 chain tickets
+    /// (#388-#390) consume it in production.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn native_scale(self) -> u32 {
+        match self {
+            Self::Scale2x | Self::Hq2x | Self::Xbr | Self::TwoXSai | Self::SuperEagle => 2,
+            Self::Scale3x => 3,
+            Self::Off | Self::CrtLite | Self::Scanlines | Self::CrtArcade | Self::LcdGrid => 1,
         }
     }
 }
@@ -270,12 +291,23 @@ mod tests {
                 "crt-arcade",
                 "lcd-grid",
                 "scale2x",
+                "scale3x",
                 "hq2x",
                 "xbr",
                 "2xsai",
                 "super-eagle",
             ]
         );
+    }
+
+    #[test]
+    fn upscalers_declare_their_native_scale() {
+        // Native scale N: the grid/fade scale at which the filter is full.
+        // Non-upscalers declare 1 (no Nx grid); the golden scale is max(3, N).
+        assert_eq!(VideoFilter::Scale2x.native_scale(), 2);
+        assert_eq!(VideoFilter::Scale3x.native_scale(), 3);
+        assert_eq!(VideoFilter::Off.native_scale(), 1);
+        assert_eq!(VideoFilter::Scanlines.native_scale(), 1);
     }
 
     #[test]
