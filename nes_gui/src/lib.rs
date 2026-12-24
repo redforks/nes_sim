@@ -660,9 +660,14 @@ pub struct NesGuiApp {
     /// Keys whose press reached the controller; a release only reaches it
     /// for one of these.
     held_keys: HeldKeys,
-    /// A Rewind session released held keys: re-press the ones still down on
-    /// the next pass that is not paused.
+    /// A Rewind session or a user Pause released held keys: re-press the
+    /// ones still down on the next pass that is not paused.
     pending_key_resume: bool,
+    /// A user Pause suspended keyboard/gamepad holds and Turbo, mirroring
+    /// the rewind mute's session marker: exactly-once cleanup for
+    /// `finish_pause`, including when a reset or ROM load cleared the
+    /// pause flag at the session seam without restoring input.
+    pause_suspended: bool,
     /// Physical pads on the two controller ports; `None` when gilrs cannot
     /// initialize, which leaves keyboard input working.
     gamepads: Option<Gamepads>,
@@ -778,6 +783,7 @@ impl NesGuiApp {
             turbo: TurboState::default(),
             held_keys: HeldKeys::default(),
             pending_key_resume: false,
+            pause_suspended: false,
             gamepads,
             gamepad_error,
             menu_bar_rect: None,
@@ -1084,7 +1090,7 @@ impl NesGuiApp {
         if let Some(gamepads) = &mut self.gamepads {
             gamepads.suspend_turbo();
         }
-        self.turbo.pause_for_rewind();
+        self.turbo.suspend();
         self.load.forward_pad_edges(immediate);
         self.load.forward_pad_edges(all_pad_releases());
         self.load.release_rewind_hold();
@@ -1105,16 +1111,17 @@ impl NesGuiApp {
         }
     }
 
-    /// Apply the Turbo edges that must land while Rewind Mode is active,
-    /// where every other edge is suppressed. Only a pad loss acts: it
-    /// clears its port's Turbo immediately (its releases may never arrive,
-    /// so a preserved latch or Hold would strand on). Press, Engage and
-    /// Disengage are dropped: gamepad polls emit none while rewinding (the
-    /// poll's own entry-pass edges are dropped here and reconciled from
-    /// the pre-poll snapshot on exit), and keyboard Holds stay suspended
-    /// in `HeldKeys` until resume — both reconcile against whether the
-    /// binding is still held at exit, phase included.
-    fn apply_turbo_edges_while_rewinding(&mut self, edges: Vec<TurboEdge>) {
+    /// Apply the Turbo edges that must land while a preserving freeze
+    /// (Rewind Mode or a user Pause) is active, where every other edge is
+    /// suppressed. Only a pad loss acts: it clears its port's Turbo
+    /// immediately (its releases may never arrive, so a preserved latch or
+    /// Hold would strand on). Press, Engage and Disengage are dropped:
+    /// gamepad polls emit none while suspended (the poll's own entry-pass
+    /// edges are dropped here and reconciled from the pre-poll snapshot on
+    /// exit), and keyboard Holds stay suspended in `HeldKeys` until
+    /// resume — both reconcile against whether the binding is still held
+    /// at exit, phase included.
+    fn apply_turbo_edges_while_frozen(&mut self, edges: Vec<TurboEdge>) {
         for edge in edges {
             match edge {
                 TurboEdge::Cancel(port) => {
@@ -1145,6 +1152,88 @@ impl NesGuiApp {
         }
         self.load.forward_pad_edges(immediate);
         self.pending_key_resume = true;
+    }
+
+    /// Toggle the user Pause through the one central path every caller
+    /// (menu now, hotkey later) must use, so input suspension cannot be
+    /// skipped or diverge: the session transition discards audio on entry
+    /// and re-arms pacing on resume, and the input freeze mirrors Rewind
+    /// Mode's begin/end. Returns whether the pause changed; a refused
+    /// toggle (nothing loaded, halted, rewinding) suspends nothing.
+    fn toggle_pause(&mut self) -> bool {
+        let was_paused = self.load.is_paused();
+        if !toggle_pause(&mut self.load, &mut self.audio, &mut self.pacer) {
+            return false;
+        }
+        if was_paused {
+            self.finish_pause();
+        } else {
+            self.begin_pause();
+        }
+        true
+    }
+
+    /// Enter a user Pause: suspend keyboard and gamepad holds, preserve
+    /// every Turbo latch and Hold engagement but re-resolve it on resume,
+    /// and release every controller button on the machine. No temporary
+    /// mute (unlike Rewind): the session toggle already discarded queued
+    /// audio, and nothing is pushed while paused. Controller input is
+    /// suppressed while paused.
+    fn begin_pause(&mut self) {
+        let mut immediate = Vec::new();
+        let releases = self.held_keys.suspend(&self.input);
+        self.drain_key_input(releases, &mut immediate);
+        if let Some(gamepads) = &mut self.gamepads {
+            gamepads.suspend_turbo();
+        }
+        self.turbo.suspend();
+        self.load.forward_pad_edges(immediate);
+        self.load.forward_pad_edges(all_pad_releases());
+        self.pause_suspended = true;
+    }
+
+    /// Leave a user Pause's input freeze exactly once, mirroring
+    /// `finish_rewind` minus the rewind session: release everything again
+    /// (a pad may have changed while paused), forget the pads' tracked
+    /// normal holds so the next poll re-presses what is still physically
+    /// down exactly once, reconcile suspended Turbo engagements, and
+    /// queue the suspended keyboard holds for re-press. Pacing is re-armed
+    /// here too: the resume path already did so in the session toggle,
+    /// and a reset/ROM load that cleared the pause externally did not.
+    fn finish_pause(&mut self) {
+        if !self.pause_suspended {
+            return;
+        }
+        self.pause_suspended = false;
+        self.pacer = FramePacer::new(Instant::now());
+        self.load.forward_pad_edges(all_pad_releases());
+        let mut resumed_turbo = Vec::new();
+        if let Some(gamepads) = &mut self.gamepads {
+            gamepads.forget_normal_held();
+            resumed_turbo = gamepads.resume_turbo();
+        }
+        let mut immediate = Vec::new();
+        for edge in resumed_turbo {
+            self.apply_turbo_edge(edge, &mut immediate);
+        }
+        self.load.forward_pad_edges(immediate);
+        self.pending_key_resume = true;
+    }
+
+    /// Re-press keyboard holds a freeze suspended, if one is pending:
+    /// still-down keys press again, let-go keys stay released, and a
+    /// let-go Hold disengages while a still-held one resumes silently
+    /// (the resolver never dropped it). The caller owns the gate — no
+    /// config window, no Rewind Mode, no user Pause.
+    fn resume_pending_keys(&mut self, is_down: impl Fn(egui::Key) -> bool) {
+        if !self.pending_key_resume {
+            return;
+        }
+        self.pending_key_resume = false;
+        let resumed = self.held_keys.resume(&self.input, is_down);
+        let mut immediate = Vec::new();
+        self.drain_key_input(resumed, &mut immediate);
+        self.load.forward_pad_edges(immediate);
     }
 
     /// Choose one port's Turbo Mode (persisted by the input config) and
@@ -1385,7 +1474,7 @@ impl NesGuiApp {
                 t!("menu.control.pause").to_string()
             };
             if command_button(ui, &pause_label, None, self.load.can_toggle_pause()).clicked() {
-                toggle_pause(&mut self.load, &mut self.audio, &mut self.pacer);
+                self.toggle_pause();
                 ui.close();
             }
             let muted = self.audio.is_muted();
@@ -2639,6 +2728,13 @@ impl App for NesGuiApp {
             self.finish_rewind();
         }
 
+        // A reset or a successful ROM load clears a user pause at the
+        // session seam; restore the suspended input it left behind, so
+        // no hold or Turbo engagement strands in its suspended state.
+        if self.pause_suspended && !self.load.is_paused() {
+            self.finish_pause();
+        }
+
         // Opening a config window clears every Turbo latch and ends every
         // keyboard hold: the releases are trusted now because no later event
         // will deliver them while the window swallows input. Feed them through
@@ -2750,7 +2846,12 @@ impl App for NesGuiApp {
                 key_command,
                 rewind_held,
             );
-            let mut handled = was_rewinding;
+            // A user Pause is a second freeze beside Rewind Mode (never
+            // both at once): its pass is handled the same way, suppressing
+            // every controller edge. Rewind entry refused itself above
+            // via `enter_rewind`, so no RWD routing reaches the machine.
+            let paused = self.load.is_paused();
+            let mut handled = was_rewinding || paused;
             if was_rewinding {
                 match rewinding.command {
                     Some(RewindCommand::Rewind) => {
@@ -2778,12 +2879,18 @@ impl App for NesGuiApp {
             }
 
             if handled {
-                // Paused: keep polling the pad for the next command and
-                // forward nothing to the machine this pass. Pad losses still
-                // apply (their releases may never come again); Turbo
-                // engagements reconcile against the still-held state on exit.
-                self.apply_turbo_edges_while_rewinding(turbo_edges);
-                ui.ctx().request_repaint();
+                // Frozen (Rewind Mode or user Pause): keep polling the pad
+                // and forward nothing to the machine this pass. Pad losses
+                // still apply (their releases may never come again); Turbo
+                // engagements reconcile against the still-held state on
+                // exit. A user Pause requests no repaint here — paused is
+                // treated exactly like halted (no periodic repaint), so a
+                // pad loss is picked up on the next event-driven pass,
+                // while Rewind keeps polling for its modal commands.
+                self.apply_turbo_edges_while_frozen(turbo_edges);
+                if was_rewinding {
+                    ui.ctx().request_repaint();
+                }
             } else {
                 let key_input =
                     ui.input(|state| self.held_keys.route(&state.events, &self.input, false));
@@ -2817,21 +2924,17 @@ impl App for NesGuiApp {
             }
         }
 
-        // A Rewind session released held keys. Once the mode and any config
-        // pause are over, re-press the ones still physically down so they work
-        // again without a new press, mirroring the pad's re-poll.
-        if self.pending_key_resume && !self.config.is_open() && !self.load.rewind_active() {
-            self.pending_key_resume = false;
+        // A freeze (Rewind Mode or user Pause) released held keys. Once
+        // every freeze and any config pause are over, re-press the ones
+        // still physically down so they work again without a new press,
+        // mirroring the pad's re-poll.
+        if self.pending_key_resume
+            && !self.config.is_open()
+            && !self.load.rewind_active()
+            && !self.load.is_paused()
+        {
             let down = ui.input(|state| state.keys_down.clone());
-            let resumed = self
-                .held_keys
-                .resume(&self.input, |key| down.contains(&key));
-            // A Hold key let go during Rewind disengages here; a still-held
-            // one resumed silently and stays engaged in the resolver.
-            // Resumed normal presses feed the resolver like any re-press.
-            let mut immediate = Vec::new();
-            self.drain_key_input(resumed, &mut immediate);
-            self.load.forward_pad_edges(immediate);
+            self.resume_pending_keys(|key| down.contains(&key));
         }
 
         // The status bar is drawn after stepping: a `Stop`/`Halt` result sets
