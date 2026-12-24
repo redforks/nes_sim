@@ -1013,6 +1013,45 @@ impl NesGuiApp {
         self.load.save_state_to(target);
     }
 
+    /// The one Save State action behind File > Save State and the
+    /// SaveState hotkey: the save dialog seeded from the loaded ROM,
+    /// then [`Self::save_state`]. Inert exactly when the menu item is
+    /// disabled; a cancelled dialog changes nothing.
+    fn request_save_state(&mut self) {
+        if !self.load.can_save_state() {
+            return;
+        }
+        if let Some((dir, file_name)) = self.load.save_dialog_seed() {
+            let picked = rfd::FileDialog::new()
+                .set_directory(dir)
+                .set_file_name(file_name)
+                .add_filter("NES Save State", &["state"])
+                .save_file();
+            if let Some(path) = picked {
+                self.save_state(&path);
+            }
+        }
+    }
+
+    /// The one Load State action behind File > Load State and the
+    /// LoadState hotkey: the pick-file dialog, then [`Self::load_state`].
+    /// Inert exactly when the menu item is disabled; cancelling changes
+    /// nothing. A successful load clears a user Pause like a ROM
+    /// load does (see [`Self::load_state`]); a failed one leaves Pause
+    /// untouched.
+    fn request_load_state(&mut self, ctx: &egui::Context) {
+        if !self.load.can_load_state() {
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new().add_filter("NES Save State", &["state"]);
+        if let Some(dir) = self.load.rom_directory() {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.load_state(ctx, &path);
+        }
+    }
+
     /// Feed normal A/B edges to the Turbo resolver; queue every other edge to
     /// forward unchanged.
     fn feed_edges(
@@ -1379,6 +1418,7 @@ impl NesGuiApp {
         let suppressed = self.config.is_open() || self.config.capture.is_some();
         let running = matches!(&self.load, LoadState::Running { .. });
         let can_toggle_pause = self.load.can_toggle_pause();
+        let rewind_active = self.load.rewind_active();
         let input = &self.input;
         let command = ui.input(|state| {
             dispatch(
@@ -1387,6 +1427,7 @@ impl NesGuiApp {
                 suppressed,
                 running,
                 can_toggle_pause,
+                rewind_active,
                 |key| input.keyboard_owner(key).is_some(),
             )
         });
@@ -1405,6 +1446,8 @@ impl NesGuiApp {
             Some(HotkeyCommand::OpenHotkeys) => self.open_config(ConfigWindow::Hotkeys),
             Some(HotkeyCommand::Exit) => self.request_exit(ui.ctx()),
             Some(HotkeyCommand::Fullscreen) => self.toggle_fullscreen(ui.ctx()),
+            Some(HotkeyCommand::SaveState) => self.request_save_state(),
+            Some(HotkeyCommand::LoadState) => self.request_load_state(ui.ctx()),
             None => {}
         }
     }
@@ -1544,28 +1587,15 @@ impl NesGuiApp {
             }
 
             let can_save = self.load.can_save_state();
-            if command_button(ui, &t!("menu.file.save_state"), None, can_save).clicked() {
-                if let Some((dir, file_name)) = self.load.save_dialog_seed() {
-                    let picked = rfd::FileDialog::new()
-                        .set_directory(dir)
-                        .set_file_name(file_name)
-                        .add_filter("NES Save State", &["state"])
-                        .save_file();
-                    if let Some(path) = picked {
-                        self.save_state(&path);
-                    }
-                }
+            let hint = self.shortcut_hint(HotkeyCommand::SaveState, is_mac);
+            if command_button(ui, &t!("menu.file.save_state"), hint, can_save).clicked() {
+                self.request_save_state();
                 ui.close();
             }
             let can_load = self.load.can_load_state();
-            if command_button(ui, &t!("menu.file.load_state"), None, can_load).clicked() {
-                let mut dialog = rfd::FileDialog::new().add_filter("NES Save State", &["state"]);
-                if let Some(dir) = self.load.rom_directory() {
-                    dialog = dialog.set_directory(dir);
-                }
-                if let Some(path) = dialog.pick_file() {
-                    self.load_state(ui.ctx(), &path);
-                }
+            let hint = self.shortcut_hint(HotkeyCommand::LoadState, is_mac);
+            if command_button(ui, &t!("menu.file.load_state"), hint, can_load).clicked() {
+                self.request_load_state(ui.ctx());
                 ui.close();
             }
 

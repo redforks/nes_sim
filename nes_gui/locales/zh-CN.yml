@@ -86,6 +86,8 @@ hotkeys.command.open_input: "输入"
 hotkeys.command.open_hotkeys: "快捷键"
 hotkeys.command.exit: "退出"
 hotkeys.command.fullscreen: "全屏"
+hotkeys.command.save_state: "存储状态"
+hotkeys.command.load_state: "读取状态"
 hotkeys.conflict_controller: "%{hotkey} 已绑定到手柄 %{port} 的 %{button}。"
 hotkeys.conflict_command: "%{hotkey} 已绑定到 %{command}。"
 # 字体窗口（ticket #288）。
