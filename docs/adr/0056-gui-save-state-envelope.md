@@ -105,7 +105,10 @@ frame-bench fixtures share.
   shared core format behind `nescli`, Rewind Entries and the frame-bench
   fixtures; a GUI-only path field there would change its version and break
   every other consumer for a GUI-only concern. The envelope keeps the DTO
-  byte-for-byte the same document.
+  semantically unchanged — no field or format-version change. (Saving
+  parses the DTO text into a JSON value and pretty-prints the envelope,
+  and loading re-serializes the nested DTO compactly, so the bytes differ
+  even though the document does not.)
 - **Re-pick or search for a missing ROM.** Rejected: searching sibling,
   Recent ROMs or picker-provided files for a hash match, or prompting to
   re-pick, hides which file was actually loaded. The stored path is the
