@@ -1,6 +1,7 @@
 // Frame presentation into the callback's viewport: a passthrough blit, plus
 // the Video Filter catalog (scanlines, CRT-lite, CRT-arcade, LCD grid and the
-// pixel-art upscalers: Scale2x, Scale3x, HQ2x, xBR, 2xSaI and Super Eagle).
+// pixel-art upscalers: Scale2x, Scale3x, HQ2x, xBR, 2xSaI, Super 2xSaI
+// and Super Eagle).
 //
 // The frame texture holds gamma-encoded bytes (egui textures and the NES RGBA
 // frame are both `Rgba8Unorm`), so the non-sRGB path copies them verbatim and
@@ -683,6 +684,159 @@ fn fs_2xsai_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     let nearest = textureSample(frame_texture, frame_sampler, in.uv);
     let grid = virtual_grid(in.uv);
     return vec4<f32>(srgb_to_linear(mix(nearest.rgb, twoxsai(grid), grid.fade)), nearest.a);
+}
+
+// ---- Super 2xSaI ----
+
+/// Equality of two precomputed RGB565 keys (see `sai_key`): computing each
+/// colour's key once keeps Super 2xSaI's many comparisons off the colour
+/// path, as Super Eagle's packed keys do.
+fn sai_keys_eq(a: vec3<u32>, b: vec3<u32>) -> bool {
+    return all(a == b);
+}
+
+fn sai_keys_ne(a: vec3<u32>, b: vec3<u32>) -> bool {
+    return !sai_keys_eq(a, b);
+}
+
+/// `sai_result` on precomputed keys.
+fn sai_result_keys(a: vec3<u32>, b: vec3<u32>, c: vec3<u32>, d: vec3<u32>) -> i32 {
+    let first = select(0, 1, sai_keys_ne(a, c) || sai_keys_ne(a, d));
+    let second = select(0, 1, sai_keys_ne(b, c) || sai_keys_ne(b, d));
+    return first - second;
+}
+
+/// Super 2xSaI on the 2x virtual grid: the Super variant beside 2xSaI, with
+/// blended diagonals chosen by a tie-break vote over the wider
+/// neighbourhood. Equality and blends reuse the RGB565 helpers above;
+/// `interpolate`/`interpolate2` become the float two-/four-pixel averages,
+/// as for 2xSaI and Super Eagle.
+///
+/// Adapted from libretro/RetroArch `gfx/video_filters/super2xsai.c` at
+/// commit 6a1cd6a33ed1a1a3707e7231d3cc7bf10b1e29d6
+/// (https://github.com/libretro/RetroArch), GPL-3.0-or-later. Copyright
+/// (C) 2010-2014 Hans-Kristian Arntzen and Daniel De Matteis.
+///
+/// Neighbourhood map (color5 is the source pixel under the fragment):
+///   B0 B1 B2 B3
+///   4  5  6 S2
+///   1  2  3 S1
+///   A0 A1 A2 A3
+/// The four outputs are product1a (top-left), product1b (top-right),
+/// product2a (bottom-left) and product2b (bottom-right); `grid.sub` picks one.
+fn super_2xsai(grid: VirtualGrid) -> vec3<f32> {
+    let cell = grid.cell;
+    let cB0 = nes_texel(cell + vec2<f32>(-1.0, -1.0));
+    let cB1 = nes_texel(cell + vec2<f32>(0.0, -1.0));
+    let cB2 = nes_texel(cell + vec2<f32>(1.0, -1.0));
+    let cB3 = nes_texel(cell + vec2<f32>(2.0, -1.0));
+    let c4 = nes_texel(cell + vec2<f32>(-1.0, 0.0));
+    let c5 = nes_texel(cell);
+    let c6 = nes_texel(cell + vec2<f32>(1.0, 0.0));
+    let cS2 = nes_texel(cell + vec2<f32>(2.0, 0.0));
+    let c1 = nes_texel(cell + vec2<f32>(-1.0, 1.0));
+    let c2 = nes_texel(cell + vec2<f32>(0.0, 1.0));
+    let c3 = nes_texel(cell + vec2<f32>(1.0, 1.0));
+    let cS1 = nes_texel(cell + vec2<f32>(2.0, 1.0));
+    let cA0 = nes_texel(cell + vec2<f32>(-1.0, 2.0));
+    let cA1 = nes_texel(cell + vec2<f32>(0.0, 2.0));
+    let cA2 = nes_texel(cell + vec2<f32>(1.0, 2.0));
+    let cA3 = nes_texel(cell + vec2<f32>(2.0, 2.0));
+
+    let kB0 = sai_key(cB0);
+    let kB1 = sai_key(cB1);
+    let kB2 = sai_key(cB2);
+    let kB3 = sai_key(cB3);
+    let k4 = sai_key(c4);
+    let k5 = sai_key(c5);
+    let k6 = sai_key(c6);
+    let kS2 = sai_key(cS2);
+    let k1 = sai_key(c1);
+    let k2 = sai_key(c2);
+    let k3 = sai_key(c3);
+    let kS1 = sai_key(cS1);
+    let kA0 = sai_key(cA0);
+    let kA1 = sai_key(cA1);
+    let kA2 = sai_key(cA2);
+    let kA3 = sai_key(cA3);
+
+    var p1a: vec3<f32>;
+    var p1b: vec3<f32>;
+    var p2a: vec3<f32>;
+    var p2b: vec3<f32>;
+
+    if sai_keys_eq(k2, k6) && sai_keys_ne(k5, k3) {
+        p1b = c2;
+        p2b = c2;
+    } else if sai_keys_eq(k5, k3) && sai_keys_ne(k2, k6) {
+        p1b = c5;
+        p2b = c5;
+    } else if sai_keys_eq(k5, k3) && sai_keys_eq(k2, k6) {
+        var r = 0;
+        r += sai_result_keys(k6, k5, k1, kA1);
+        r += sai_result_keys(k6, k5, k4, kB1);
+        r += sai_result_keys(k6, k5, kA2, kS1);
+        r += sai_result_keys(k6, k5, kB2, kS2);
+        if r > 0 {
+            p1b = c6;
+            p2b = c6;
+        } else if r < 0 {
+            p1b = c5;
+            p2b = c5;
+        } else {
+            p1b = sai_blend1(c5, c6);
+            p2b = sai_blend1(c5, c6);
+        }
+    } else {
+        if sai_keys_eq(k6, k3) && sai_keys_eq(k3, kA1) && sai_keys_ne(k2, kA2) && sai_keys_ne(k3, kA0) {
+            p2b = sai_blend2(c3, c3, c3, c2);
+        } else if (sai_keys_eq(k5, k2) && sai_keys_eq(k2, kA2)) && (sai_keys_ne(kA1, k3) && sai_keys_ne(k2, kA3)) {
+            p2b = sai_blend2(c2, c2, c2, c3);
+        } else {
+            p2b = sai_blend1(c2, c3);
+        }
+        if sai_keys_eq(k6, k3) && sai_keys_eq(k6, kB1) && sai_keys_ne(k5, kB2) && sai_keys_ne(k6, kB0) {
+            p1b = sai_blend2(c6, c6, c6, c5);
+        } else if sai_keys_eq(k5, k2) && sai_keys_eq(k5, kB2) && sai_keys_ne(kB1, k6) && sai_keys_ne(k5, kB3) {
+            p1b = sai_blend2(c6, c5, c5, c5);
+        } else {
+            p1b = sai_blend1(c5, c6);
+        }
+    }
+
+    if sai_keys_eq(k5, k3) && sai_keys_ne(k2, k6) && sai_keys_eq(k4, k5) && sai_keys_ne(k5, kA2) {
+        p2a = sai_blend1(c2, c5);
+    } else if sai_keys_eq(k5, k1) && sai_keys_eq(k6, k5) && sai_keys_ne(k4, k2) && sai_keys_ne(k5, kA0) {
+        p2a = sai_blend1(c2, c5);
+    } else {
+        p2a = c2;
+    }
+
+    if sai_keys_eq(k2, k6) && sai_keys_ne(k5, k3) && sai_keys_eq(k1, k2) && sai_keys_ne(k2, kB2) {
+        p1a = sai_blend1(c2, c5);
+    } else if sai_keys_eq(k4, k2) && sai_keys_eq(k3, k2) && sai_keys_ne(k1, k5) && sai_keys_ne(k2, kB0) {
+        p1a = sai_blend1(c2, c5);
+    } else {
+        p1a = c5;
+    }
+
+    let top = select(p1b, p1a, grid.sub.x == 0.0);
+    let bottom = select(p2b, p2a, grid.sub.x == 0.0);
+    return select(bottom, top, grid.sub.y == 0.0);
+}
+
+@fragment
+fn fs_super_2xsai(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(mix(nearest.rgb, super_2xsai(grid), grid.fade), nearest.a);
+}
+
+@fragment
+fn fs_super_2xsai_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let nearest = textureSample(frame_texture, frame_sampler, in.uv);
+    let grid = virtual_grid(in.uv);
+    return vec4<f32>(srgb_to_linear(mix(nearest.rgb, super_2xsai(grid), grid.fade)), nearest.a);
 }
 
 // ---- HQ2x ----

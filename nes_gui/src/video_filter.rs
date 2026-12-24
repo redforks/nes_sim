@@ -37,11 +37,14 @@ pub(crate) enum VideoFilter {
     Xbr,
     /// 2xSaI: edge-directed 2x pixel-art smoothing with blended edges.
     TwoXSai,
+    /// Super 2xSaI: edge-directed 2x pixel-art smoothing with blended
+    /// diagonals.
+    SuperTwoXSai,
 }
 
 impl VideoFilter {
     /// Every filter, in menu order: Off first.
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Off,
         Self::Scanlines,
         Self::CrtLite,
@@ -52,6 +55,7 @@ impl VideoFilter {
         Self::Hq2x,
         Self::Xbr,
         Self::TwoXSai,
+        Self::SuperTwoXSai,
         Self::SuperEagle,
     ];
 
@@ -69,6 +73,7 @@ impl VideoFilter {
             Self::Hq2x => "hq2x",
             Self::Xbr => "xbr",
             Self::TwoXSai => "2xsai",
+            Self::SuperTwoXSai => "super-2xsai",
         }
     }
 
@@ -86,6 +91,7 @@ impl VideoFilter {
             Self::Hq2x => "menu.config.video_filter.hq2x",
             Self::Xbr => "menu.config.video_filter.xbr",
             Self::TwoXSai => "menu.config.video_filter.2xsai",
+            Self::SuperTwoXSai => "menu.config.video_filter.super-2xsai",
         }
     }
 
@@ -104,6 +110,7 @@ impl VideoFilter {
             "hq2x" => Self::Hq2x,
             "xbr" => Self::Xbr,
             "2xsai" => Self::TwoXSai,
+            "super-2xsai" => Self::SuperTwoXSai,
             other => {
                 log::debug!("unknown [video] filter {other:?}; using off");
                 Self::Off
@@ -120,7 +127,12 @@ impl VideoFilter {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn native_scale(self) -> u32 {
         match self {
-            Self::Scale2x | Self::Hq2x | Self::Xbr | Self::TwoXSai | Self::SuperEagle => 2,
+            Self::Scale2x
+            | Self::Hq2x
+            | Self::Xbr
+            | Self::TwoXSai
+            | Self::SuperTwoXSai
+            | Self::SuperEagle => 2,
             Self::Scale3x => 3,
             Self::Off | Self::CrtLite | Self::Scanlines | Self::CrtArcade | Self::LcdGrid => 1,
         }
@@ -295,6 +307,7 @@ mod tests {
                 "hq2x",
                 "xbr",
                 "2xsai",
+                "super-2xsai",
                 "super-eagle",
             ]
         );
@@ -306,6 +319,7 @@ mod tests {
         // Non-upscalers declare 1 (no Nx grid); the golden scale is max(3, N).
         assert_eq!(VideoFilter::Scale2x.native_scale(), 2);
         assert_eq!(VideoFilter::Scale3x.native_scale(), 3);
+        assert_eq!(VideoFilter::SuperTwoXSai.native_scale(), 2);
         assert_eq!(VideoFilter::Off.native_scale(), 1);
         assert_eq!(VideoFilter::Scanlines.native_scale(), 1);
     }
