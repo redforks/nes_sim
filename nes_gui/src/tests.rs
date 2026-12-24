@@ -801,6 +801,49 @@ fn an_audio_reason_does_not_overlay_in_fullscreen() {
 }
 
 #[test]
+fn the_app_status_suffix_shows_latch_turbo_and_never_hold_turbo() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.set_turbo_mode(PadPort::A, TurboMode::Latch);
+    app.set_turbo_mode(PadPort::B, TurboMode::Hold);
+    app.turbo.toggle(PadPort::A, Button::A);
+    // Latch-shaped state on the Hold port, plus a real Hold engagement:
+    // neither may surface, because the suffix reads the app's own modes.
+    app.turbo.toggle(PadPort::B, Button::B);
+    app.turbo.engage(PadPort::B, Button::B);
+
+    assert_eq!(
+        app.turbo.status_suffix(|port| app.input.turbo_mode(port)),
+        Some(" | Turbo: P1 A".to_string())
+    );
+    app.turbo.toggle(PadPort::A, Button::A);
+    assert_eq!(
+        app.turbo.status_suffix(|port| app.input.turbo_mode(port)),
+        None,
+        "Hold alone never earns the suffix"
+    );
+}
+
+#[test]
+fn a_pad_loss_while_rewinding_clears_its_port_and_other_edges_drop() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.turbo.toggle(PadPort::A, Button::A);
+    app.turbo.engage(PadPort::B, Button::B);
+    assert_eq!(app.turbo.step_frame().len(), 2, "both slots resolved on");
+
+    app.apply_turbo_edges_while_rewinding(vec![
+        TurboEdge::Engage(PadPort::A, Button::B),
+        TurboEdge::Press(PadPort::A, Button::B),
+        TurboEdge::Disengage(PadPort::B, Button::B),
+        TurboEdge::Cancel(PadPort::B),
+    ]);
+
+    // P2's Hold is gone at once (a still-engaged B would re-press on the
+    // next step), the dropped Engage/Press never engaged P1 B, and the
+    // Disengage landed only as part of the Cancel clear.
+    assert!(app.turbo.step_frame().is_empty());
+}
+
+#[test]
 fn a_turbo_suffix_does_not_overlay_in_fullscreen() {
     let mut turbo = TurboState::default();
     turbo.toggle(PadPort::A, Button::A);
