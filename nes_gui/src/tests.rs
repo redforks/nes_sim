@@ -3928,6 +3928,8 @@ fn the_frame_shader_validates() {
         "fs_hq2x_srgb",
         "fs_hq3x",
         "fs_hq3x_srgb",
+        "fs_hq4x",
+        "fs_hq4x_srgb",
         "fs_xbr",
         "fs_xbr_srgb",
         "fs_2xsai",
@@ -4482,6 +4484,57 @@ fn hq3x_smoothing_at_a_corner_matches_the_reference_rules() {
         for (col, want) in expected_row.iter().enumerate() {
             let got = pixel(&rendered, 768, 30 + col as u32, 30 + row as u32);
             assert_eq!(&got, want, "hq3x corner block at ({col}, {row})");
+        }
+    }
+}
+
+/// Opt-in GPU check of the HQ4x pattern rules at native 4x: the same
+/// two-colour corner as HQ3x above puts the dark centre pixel (10, 10) in
+/// pattern 47 (NW/N/NE/W/SW differ from the dark centre, E/S/SE do not;
+/// 1+2+4+8+32). The reference case 47 is, in row-major output order:
+/// `if Diff(w4,w2) { PIXEL00_0 } else { PIXEL00_20 }`, `PIXEL01_0`,
+/// `PIXEL02_32`, `PIXEL03_82`, `PIXEL10_0`, `PIXEL11_0`, `PIXEL12_32`,
+/// `PIXEL13_82`, `PIXEL20_31`, `PIXEL21_31`, `PIXEL22_70`, `PIXEL23_60`,
+/// `PIXEL30_81`, `PIXEL31_81`, `PIXEL32_60`, `PIXEL33_20`. Here both
+/// whites make the Diff test false, so output 00 is
+/// PIXEL00_20 = Interp2(E, w2, w4) = (2E+W+W)/4, and every other macro
+/// interpolates only between dark pixels (E with E-side neighbours w6/w8,
+/// or the plain centre), so it resolves to the dark centre. Expected
+/// pixels are that hand-derived 4x4, not a re-render. Both colours are
+/// multiples of 16 per channel so every blend above is exact.
+#[test]
+#[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
+fn hq4x_smoothing_at_a_corner_matches_the_reference_rules() {
+    let (device, queue, gpu) = test_gpu();
+    const WHITE: [u8; 4] = [240, 240, 240, 255];
+    const DARK: [u8; 4] = [16, 16, 208, 255];
+    const BLEND: [u8; 4] = [128, 128, 224, 255];
+    let mut frame = Vec::with_capacity(FRAME_WIDTH * FRAME_HEIGHT * 4);
+    for y in 0..FRAME_HEIGHT {
+        for x in 0..FRAME_WIDTH {
+            let color = if x >= 10 && y >= 10 { DARK } else { WHITE };
+            frame.extend_from_slice(&color);
+        }
+    }
+    gpu.upload(&queue, &frame);
+
+    let rendered = render_filter(&device, &queue, &gpu, VideoFilter::Hq4x, 1024, 960);
+    // Centre cell (10, 10) is the dark pixel enclosed by white above and
+    // left: its 4x4 block at device (40..44, 40..44) is
+    //   BLEND D D D
+    //   D     D D D
+    //   D     D D D
+    //   D     D D D
+    let expected = [
+        [BLEND, DARK, DARK, DARK],
+        [DARK, DARK, DARK, DARK],
+        [DARK, DARK, DARK, DARK],
+        [DARK, DARK, DARK, DARK],
+    ];
+    for (row, expected_row) in expected.iter().enumerate() {
+        for (col, want) in expected_row.iter().enumerate() {
+            let got = pixel(&rendered, 1024, 40 + col as u32, 40 + row as u32);
+            assert_eq!(&got, want, "hq4x corner block at ({col}, {row})");
         }
     }
 }
