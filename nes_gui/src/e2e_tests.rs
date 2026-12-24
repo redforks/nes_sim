@@ -509,6 +509,7 @@ fn video_filter_submenu_choices_change_the_filter() {
         ("Scale2x", VideoFilter::Scale2x),
         ("Scale3x", VideoFilter::Scale3x),
         ("HQ2x", VideoFilter::Hq2x),
+        ("HQ3x", VideoFilter::Hq3x),
         ("xBR", VideoFilter::Xbr),
         ("2xSaI", VideoFilter::TwoXSai),
         ("Super 2xSaI", VideoFilter::SuperTwoXSai),
