@@ -107,9 +107,16 @@ pub(crate) enum SecondarySource {
 /// its native size.
 pub(crate) struct ChainPassSpec {
     pub(crate) label: &'static str,
-    /// Shader entry point, used verbatim: intermediates are `Rgba8Unorm`,
-    /// so chain passes never get an `_srgb` twin.
+    /// Shader entry point, used verbatim: chain passes never get an
+    /// `_srgb` twin (their intermediate textures are never sRGB formats).
     pub(crate) entry_point: &'static str,
+    /// Format of this pass's intermediate texture (and its pipeline's
+    /// render target). Additive field for #389 ScaleFX (merger note:
+    /// #390 may touch this struct too): Super xBR passes are all
+    /// `Rgba8Unorm` (the pre-#389 hardcoded behaviour); ScaleFX passes
+    /// 0-1 are `Rgba16Float` per its reference preset's
+    /// `float_framebuffer` flags, passes 2-3 `Rgba8Unorm`.
+    pub(crate) format: wgpu::TextureFormat,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) primary: PassSource,
@@ -142,6 +149,7 @@ const SUPER_XBR_CHAIN: ChainSpec = ChainSpec {
         ChainPassSpec {
             label: "nes frame Super xBR pass0 pipeline",
             entry_point: "fs_super_xbr_pass0",
+            format: wgpu::TextureFormat::Rgba8Unorm,
             width: FRAME_WIDTH as u32,
             height: FRAME_HEIGHT as u32,
             primary: PassSource::Frame,
@@ -150,6 +158,7 @@ const SUPER_XBR_CHAIN: ChainSpec = ChainSpec {
         ChainPassSpec {
             label: "nes frame Super xBR pass1 pipeline",
             entry_point: "fs_super_xbr_pass1",
+            format: wgpu::TextureFormat::Rgba8Unorm,
             width: FRAME_WIDTH as u32 * 2,
             height: FRAME_HEIGHT as u32 * 2,
             primary: PassSource::Previous,
@@ -158,6 +167,7 @@ const SUPER_XBR_CHAIN: ChainSpec = ChainSpec {
         ChainPassSpec {
             label: "nes frame Super xBR pass2 pipeline",
             entry_point: "fs_super_xbr_pass2",
+            format: wgpu::TextureFormat::Rgba8Unorm,
             width: FRAME_WIDTH as u32 * 2,
             height: FRAME_HEIGHT as u32 * 2,
             primary: PassSource::Previous,
@@ -169,8 +179,64 @@ const SUPER_XBR_CHAIN: ChainSpec = ChainSpec {
     final_secondary: SecondarySource::Pass(2),
 };
 
+/// ScaleFX chain (spec #382, ticket #389): the reference preset's
+/// five passes with the fifth (3x output) as the display-resolution
+/// final stage. Passes 0-3 run at the native 256x240 intermediate
+/// size (only the final stage expands, to display resolution):
+/// pass0 (frame -> float metrics), pass1 (metrics -> float corner
+/// strengths), pass2 (strengths primary + pass0 metrics secondary ->
+/// packed corner/edge/orientation flags), pass3 (flags -> subpixel
+/// tags), then the final stage (pass3 tags as secondary; the frame
+/// primary supplies the neighbour colours the tags select, per the
+/// reference `PassPrev5Texture` = original frame). Pass formats:
+/// float, float, unorm, unorm (see `ChainPassSpec::format`).
+const SCALEFX_CHAIN: ChainSpec = ChainSpec {
+    filter: VideoFilter::ScaleFx,
+    passes: &[
+        ChainPassSpec {
+            label: "nes frame ScaleFX pass0 pipeline",
+            entry_point: "fs_scalefx_pass0",
+            format: wgpu::TextureFormat::Rgba16Float,
+            width: FRAME_WIDTH as u32,
+            height: FRAME_HEIGHT as u32,
+            primary: PassSource::Frame,
+            secondary: SecondarySource::None,
+        },
+        ChainPassSpec {
+            label: "nes frame ScaleFX pass1 pipeline",
+            entry_point: "fs_scalefx_pass1",
+            format: wgpu::TextureFormat::Rgba16Float,
+            width: FRAME_WIDTH as u32,
+            height: FRAME_HEIGHT as u32,
+            primary: PassSource::Previous,
+            secondary: SecondarySource::None,
+        },
+        ChainPassSpec {
+            label: "nes frame ScaleFX pass2 pipeline",
+            entry_point: "fs_scalefx_pass2",
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: FRAME_WIDTH as u32,
+            height: FRAME_HEIGHT as u32,
+            primary: PassSource::Previous,
+            secondary: SecondarySource::Pass(0),
+        },
+        ChainPassSpec {
+            label: "nes frame ScaleFX pass3 pipeline",
+            entry_point: "fs_scalefx_pass3",
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: FRAME_WIDTH as u32,
+            height: FRAME_HEIGHT as u32,
+            primary: PassSource::Previous,
+            secondary: SecondarySource::None,
+        },
+    ],
+    final_label: "nes frame ScaleFX final pipeline",
+    final_entry_point: "fs_scalefx_final",
+    final_secondary: SecondarySource::Pass(3),
+};
+
 /// Every chain Video Filter. A filter appears here xor in [`PIPELINES`].
-const CHAINS: [&ChainSpec; 1] = [&SUPER_XBR_CHAIN];
+const CHAINS: [&ChainSpec; 2] = [&SUPER_XBR_CHAIN, &SCALEFX_CHAIN];
 
 /// The chain spec for one Filter Selection, if it is a chain filter.
 pub(crate) fn chain_spec_for(filter: VideoFilter) -> Option<&'static ChainSpec> {
@@ -323,9 +389,9 @@ impl FrameGpu {
         // Chain resources share the same error scope (and thus the same
         // log-once plain-frame fallback in `Self::new`'s caller) as the
         // single-pass pipelines. The chain layout adds binding 2, the
-        // secondary texture; chain passes render to `Rgba8Unorm`
-        // intermediates so they never need `_srgb` twins, while the
-        // final stage renders to the window target format.
+        // secondary texture; chain passes render to their spec'd
+        // intermediate formats (never sRGB) so they never need `_srgb`
+        // twins, while the final stage renders to the window target.
         let chain_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("nes frame chain bind group layout"),
@@ -402,7 +468,7 @@ impl FrameGpu {
                             mip_level_count: 1,
                             sample_count: 1,
                             dimension: wgpu::TextureDimension::D2,
-                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            format: pass.format,
                             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                                 | wgpu::TextureUsages::TEXTURE_BINDING,
                             view_formats: &[],
@@ -421,7 +487,7 @@ impl FrameGpu {
                             device,
                             &shader,
                             &chain_pipeline_layout,
-                            wgpu::TextureFormat::Rgba8Unorm,
+                            pass.format,
                             pass.label,
                             pass.entry_point,
                         )
