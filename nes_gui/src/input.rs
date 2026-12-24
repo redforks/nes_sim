@@ -267,7 +267,8 @@ pub(crate) enum PadEdge {
     Release(PadPort, Button),
 }
 
-/// A Turbo trigger edge from a gamepad, or a port losing its pad.
+/// A Turbo trigger edge from a gamepad or the keyboard, or a port losing
+/// its pad.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurboEdge {
     /// A fresh Turbo A/B trigger press (Latch mode).
@@ -1421,12 +1422,19 @@ impl TurboState {
         self.latches.iter().flatten().any(TurboLatch::is_active)
     }
 
-    /// The status-bar suffix while any latch is active, in port then A/B
-    /// order: ` | Turbo: P1 A, P2 B`. Hold engagement never appears here:
-    /// it is state the player is physically holding right now.
-    pub(crate) fn status_suffix(&self) -> Option<String> {
+    /// The status-bar suffix while any Latch-mode latch is active, in port
+    /// then A/B order: ` | Turbo: P1 A, P2 B`. A Hold-mode port never
+    /// appears here, whatever its slots hold: Hold engagement is state the
+    /// player is physically holding right now, so the bar stays uncluttered.
+    pub(crate) fn status_suffix(
+        &self,
+        turbo_mode: impl Fn(PadPort) -> TurboMode,
+    ) -> Option<String> {
         let mut parts = Vec::new();
         for port in PadPort::ALL {
+            if turbo_mode(port) != TurboMode::Latch {
+                continue;
+            }
             for (button_slot, button) in TURBO_BUTTONS.into_iter().enumerate() {
                 if self.latches[port.index()][button_slot].active {
                     parts.push(t!(
@@ -2812,7 +2820,10 @@ name = "Pad A"
         let mut turbo = TurboState::default();
         turbo.toggle(PadPort::A, Button::A);
 
-        assert_eq!(turbo.status_suffix().as_deref(), Some(" | Turbo: P1 A"));
+        assert_eq!(
+            turbo.status_suffix(|_| TurboMode::Latch).as_deref(),
+            Some(" | Turbo: P1 A")
+        );
         assert_eq!(
             turbo.step_frame(),
             vec![PadEdge::Press(PadPort::A, Button::A)]
@@ -2832,7 +2843,7 @@ name = "Pad A"
         );
 
         turbo.toggle(PadPort::A, Button::A);
-        assert_eq!(turbo.status_suffix(), None);
+        assert_eq!(turbo.status_suffix(|_| TurboMode::Latch), None);
         assert_eq!(
             turbo.step_frame(),
             vec![PadEdge::Release(PadPort::A, Button::A)]
@@ -2850,7 +2861,11 @@ name = "Pad A"
 
         turbo.press(PadPort::A, Button::A);
 
-        assert_eq!(turbo.status_suffix(), None, "the latch is released");
+        assert_eq!(
+            turbo.status_suffix(|_| TurboMode::Latch),
+            None,
+            "the latch is released"
+        );
         assert!(
             turbo.step_frame().is_empty(),
             "the normal press keeps the button held"
@@ -2874,7 +2889,7 @@ name = "Pad A"
 
         turbo.toggle(PadPort::A, Button::A);
 
-        assert_eq!(turbo.status_suffix(), None);
+        assert_eq!(turbo.status_suffix(|_| TurboMode::Latch), None);
         turbo.release(PadPort::A, Button::A);
         assert_eq!(
             turbo.step_frame(),
@@ -2928,7 +2943,10 @@ name = "Pad A"
         turbo.pause_for_rewind();
 
         assert!(turbo.any_active(), "the latch survives the rewind pause");
-        assert_eq!(turbo.status_suffix().as_deref(), Some(" | Turbo: P1 A"));
+        assert_eq!(
+            turbo.status_suffix(|_| TurboMode::Latch).as_deref(),
+            Some(" | Turbo: P1 A")
+        );
     }
 
     #[test]
@@ -3027,9 +3045,35 @@ name = "Pad A"
         turbo.toggle(PadPort::A, Button::A);
 
         assert_eq!(
-            turbo.status_suffix().as_deref(),
+            turbo.status_suffix(|_| TurboMode::Latch).as_deref(),
             Some(" | Turbo: P1 A, P1 B, P2 B")
         );
+    }
+
+    #[test]
+    fn status_suffix_shows_only_latch_mode_ports() {
+        let mut turbo = TurboState::default();
+        turbo.toggle(PadPort::A, Button::A);
+        turbo.toggle(PadPort::B, Button::B);
+
+        assert_eq!(
+            turbo.status_suffix(|_| TurboMode::Latch).as_deref(),
+            Some(" | Turbo: P1 A, P2 B")
+        );
+        assert_eq!(
+            turbo
+                .status_suffix(|port| {
+                    if port == PadPort::A {
+                        TurboMode::Hold
+                    } else {
+                        TurboMode::Latch
+                    }
+                })
+                .as_deref(),
+            Some(" | Turbo: P2 B"),
+            "a Hold-mode port never shows the suffix, even with a latch-shaped state"
+        );
+        assert_eq!(turbo.status_suffix(|_| TurboMode::Hold), None);
     }
 
     #[test]
@@ -3037,7 +3081,11 @@ name = "Pad A"
         let mut turbo = TurboState::default();
         turbo.engage(PadPort::A, Button::A);
 
-        assert_eq!(turbo.status_suffix(), None, "Hold shows no status suffix");
+        assert_eq!(
+            turbo.status_suffix(|_| TurboMode::Hold),
+            None,
+            "Hold shows no status suffix"
+        );
         assert_eq!(
             turbo.step_frame(),
             vec![PadEdge::Press(PadPort::A, Button::A)],
@@ -3244,7 +3292,11 @@ name = "Pad A"
         turbo.pause_for_rewind();
 
         assert!(turbo.any_active(), "the hold survives the rewind pause");
-        assert_eq!(turbo.status_suffix(), None, "still no Hold suffix");
+        assert_eq!(
+            turbo.status_suffix(|_| TurboMode::Hold),
+            None,
+            "still no Hold suffix"
+        );
         assert_eq!(
             turbo.step_frame(),
             vec![PadEdge::Press(PadPort::A, Button::A)],
@@ -3277,7 +3329,11 @@ name = "Pad A"
         turbo.engage(PadPort::A, Button::A);
         turbo.toggle(PadPort::A, Button::A);
 
-        assert_eq!(turbo.status_suffix(), None, "no latch was taken");
+        assert_eq!(
+            turbo.status_suffix(|_| TurboMode::Hold),
+            None,
+            "no latch was taken"
+        );
         turbo.disengage(PadPort::A, Button::A);
         assert!(
             turbo.step_frame().is_empty(),
@@ -3292,7 +3348,7 @@ name = "Pad A"
         turbo.toggle(PadPort::A, Button::Up);
         turbo.press(PadPort::A, Button::Up);
 
-        assert_eq!(turbo.status_suffix(), None);
+        assert_eq!(turbo.status_suffix(|_| TurboMode::Latch), None);
         assert!(turbo.step_frame().is_empty());
     }
 }

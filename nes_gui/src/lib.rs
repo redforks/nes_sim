@@ -1063,7 +1063,10 @@ impl NesGuiApp {
     fn begin_rewind(&mut self) {
         let mut immediate = Vec::new();
         let releases = self.held_keys.suspend(&self.input);
-        self.feed_edges(releases, &mut immediate);
+        self.feed_edges(releases.edges, &mut immediate);
+        for edge in releases.turbo {
+            self.apply_turbo_edge(edge, &mut immediate);
+        }
         self.turbo.pause_for_rewind();
         self.load.forward_pad_edges(immediate);
         self.load.forward_pad_edges(all_pad_releases());
@@ -1079,6 +1082,20 @@ impl NesGuiApp {
     /// Engagements are dropped like every other press: the trigger's held
     /// state is kept across the exit re-poll, so a still-held trigger does
     /// not engage until it is released and pressed again.
+    /// Apply one Turbo edge from either device (gamepad poll or keyboard
+    /// routing) in normal play: a Latch press toggles, a Hold
+    /// engages/disengages its source, and a pad loss clears its port.
+    /// Keyboard and gamepad sources for one slot count toward the same
+    /// engagement, so the slot stays engaged until every source lets go.
+    fn apply_turbo_edge(&mut self, edge: TurboEdge, immediate: &mut Vec<PadEdge>) {
+        match edge {
+            TurboEdge::Press(port, button) => self.turbo.toggle(port, button),
+            TurboEdge::Engage(port, button) => self.turbo.engage(port, button),
+            TurboEdge::Disengage(port, button) => self.turbo.disengage(port, button),
+            TurboEdge::Cancel(port) => immediate.extend(self.turbo.clear_port(port)),
+        }
+    }
+
     fn apply_turbo_edges_while_rewinding(&mut self, edges: Vec<TurboEdge>) {
         for edge in edges {
             match edge {
@@ -2596,7 +2613,10 @@ impl App for NesGuiApp {
             leave_rewind_for_config(&mut self.load, &mut self.audio, &mut self.pacer);
             let mut immediate = Vec::new();
             let releases = self.held_keys.release_all(&self.input);
-            self.feed_edges(releases, &mut immediate);
+            self.feed_edges(releases.edges, &mut immediate);
+            for edge in releases.turbo {
+                self.apply_turbo_edge(edge, &mut immediate);
+            }
             immediate.extend(self.turbo.clear_all());
             self.load.forward_pad_edges(immediate);
         }
@@ -2608,7 +2628,10 @@ impl App for NesGuiApp {
         {
             let mut immediate = Vec::new();
             let releases = self.held_keys.release_all(&self.input);
-            self.feed_edges(releases, &mut immediate);
+            self.feed_edges(releases.edges, &mut immediate);
+            for edge in releases.turbo {
+                self.apply_turbo_edge(edge, &mut immediate);
+            }
             immediate.extend(self.turbo.clear_all());
             self.load.forward_pad_edges(immediate);
         }
@@ -2738,16 +2761,11 @@ impl App for NesGuiApp {
                 self.feed_edges(pending, &mut immediate);
                 self.feed_edges(pad_edges, &mut immediate);
                 for edge in turbo_edges {
-                    match edge {
-                        TurboEdge::Press(port, button) => self.turbo.toggle(port, button),
-                        TurboEdge::Engage(port, button) => self.turbo.engage(port, button),
-                        TurboEdge::Disengage(port, button) => self.turbo.disengage(port, button),
-                        TurboEdge::Cancel(port) => immediate.extend(self.turbo.clear_port(port)),
-                    }
+                    self.apply_turbo_edge(edge, &mut immediate);
                 }
                 self.feed_edges(key_input.edges, &mut immediate);
-                for (port, button) in key_input.turbo {
-                    self.turbo.toggle(port, button);
+                for edge in key_input.turbo {
+                    self.apply_turbo_edge(edge, &mut immediate);
                 }
                 self.load.forward_pad_edges(immediate);
 
@@ -2777,10 +2795,17 @@ impl App for NesGuiApp {
         if self.pending_key_resume && !self.config.is_open() && !self.load.rewind_active() {
             self.pending_key_resume = false;
             let down = ui.input(|state| state.keys_down.clone());
-            let edges = self
+            let resumed = self
                 .held_keys
                 .resume(&self.input, |key| down.contains(&key));
-            self.load.forward_pad_edges(edges);
+            self.load.forward_pad_edges(resumed.edges);
+            // A Hold key let go during Rewind disengages here; a still-held
+            // one resumed silently and stays engaged in the resolver.
+            let mut immediate = Vec::new();
+            for edge in resumed.turbo {
+                self.apply_turbo_edge(edge, &mut immediate);
+            }
+            self.load.forward_pad_edges(immediate);
         }
 
         // The status bar is drawn after stepping: a `Stop`/`Halt` result sets
@@ -2794,7 +2819,7 @@ impl App for NesGuiApp {
                     self.audio.status_text(self.load.status_text()),
                     self.palette.error(),
                 );
-                if let Some(suffix) = self.turbo.status_suffix() {
+                if let Some(suffix) = self.turbo.status_suffix(|port| self.input.turbo_mode(port)) {
                     status.push_str(&suffix);
                 }
                 ui.label(status);
