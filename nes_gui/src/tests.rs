@@ -3939,6 +3939,10 @@ fn the_frame_shader_validates() {
         "fs_super_xbr_pass2",
         "fs_super_xbr_final",
         "fs_super_xbr_final_srgb",
+        "fs_xbr_hybrid_pass0",
+        "fs_xbr_hybrid_pass1",
+        "fs_xbr_hybrid_final",
+        "fs_xbr_hybrid_final_srgb",
     ] {
         assert!(
             entries.contains(&required),

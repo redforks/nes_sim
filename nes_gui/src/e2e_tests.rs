@@ -513,6 +513,7 @@ fn video_filter_submenu_choices_change_the_filter() {
         ("HQ3x", VideoFilter::Hq3x),
         ("xBR-lv3", VideoFilter::Xbr),
         ("Super xBR", VideoFilter::SuperXbr),
+        ("xBR-Hybrid", VideoFilter::XbrHybrid),
         ("2xSaI", VideoFilter::TwoXSai),
         ("Super 2xSaI", VideoFilter::SuperTwoXSai),
         ("Super Eagle", VideoFilter::SuperEagle),

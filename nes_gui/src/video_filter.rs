@@ -43,6 +43,8 @@ pub(crate) enum VideoFilter {
     Xbr,
     /// Super xBR: Hyllian's multi-pass edge-directed 2x smoothing.
     SuperXbr,
+    /// xBR-Hybrid: multi-pass xBR smoothing combined with Reverse-AA.
+    XbrHybrid,
     /// 2xSaI: edge-directed 2x pixel-art smoothing with blended edges.
     TwoXSai,
     /// Super 2xSaI: edge-directed 2x pixel-art smoothing with blended
@@ -52,7 +54,7 @@ pub(crate) enum VideoFilter {
 
 impl VideoFilter {
     /// Every filter, in menu order: Off first.
-    pub(crate) const ALL: [Self; 15] = [
+    pub(crate) const ALL: [Self; 16] = [
         Self::Off,
         Self::Scanlines,
         Self::CrtLite,
@@ -65,6 +67,7 @@ impl VideoFilter {
         Self::Hq3x,
         Self::Xbr,
         Self::SuperXbr,
+        Self::XbrHybrid,
         Self::TwoXSai,
         Self::SuperTwoXSai,
         Self::SuperEagle,
@@ -86,6 +89,7 @@ impl VideoFilter {
             Self::Hq3x => "hq3x",
             Self::Xbr => "xbr",
             Self::SuperXbr => "super-xbr",
+            Self::XbrHybrid => "xbr-hybrid",
             Self::TwoXSai => "2xsai",
             Self::SuperTwoXSai => "super-2xsai",
         }
@@ -107,6 +111,7 @@ impl VideoFilter {
             Self::Hq3x => "menu.config.video_filter.hq3x",
             Self::Xbr => "menu.config.video_filter.xbr",
             Self::SuperXbr => "menu.config.video_filter.super-xbr",
+            Self::XbrHybrid => "menu.config.video_filter.xbr-hybrid",
             Self::TwoXSai => "menu.config.video_filter.2xsai",
             Self::SuperTwoXSai => "menu.config.video_filter.super-2xsai",
         }
@@ -129,6 +134,7 @@ impl VideoFilter {
             "hq3x" => Self::Hq3x,
             "xbr" => Self::Xbr,
             "super-xbr" => Self::SuperXbr,
+            "xbr-hybrid" => Self::XbrHybrid,
             "2xsai" => Self::TwoXSai,
             "super-2xsai" => Self::SuperTwoXSai,
             other => {
@@ -151,6 +157,7 @@ impl VideoFilter {
             | Self::Hq2x
             | Self::Xbr
             | Self::SuperXbr
+            | Self::XbrHybrid
             | Self::TwoXSai
             | Self::SuperTwoXSai
             | Self::SuperEagle => 2,
@@ -331,6 +338,7 @@ mod tests {
                 "hq3x",
                 "xbr",
                 "super-xbr",
+                "xbr-hybrid",
                 "2xsai",
                 "super-2xsai",
                 "super-eagle",
@@ -347,6 +355,7 @@ mod tests {
         assert_eq!(VideoFilter::Scale4x.native_scale(), 4);
         assert_eq!(VideoFilter::Hq3x.native_scale(), 3);
         assert_eq!(VideoFilter::SuperXbr.native_scale(), 2);
+        assert_eq!(VideoFilter::XbrHybrid.native_scale(), 2);
         assert_eq!(VideoFilter::SuperTwoXSai.native_scale(), 2);
         assert_eq!(VideoFilter::Off.native_scale(), 1);
         assert_eq!(VideoFilter::Scanlines.native_scale(), 1);
