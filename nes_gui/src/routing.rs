@@ -10,13 +10,17 @@ use eframe::egui::{Event, Key};
 use nes_core::nes::controller::Button;
 
 use crate::hotkeys::HotkeyModifiers;
-use crate::input::{InputConfig, PadEdge, PadPort};
+use crate::input::{InputConfig, PadEdge, PadPort, TurboEdge, TurboMode};
 
-/// This pass's keyboard controller edges and Turbo trigger presses.
+/// This pass's keyboard controller edges and Turbo trigger edges. Latch-mode
+/// ports report a fresh press ([`TurboEdge::Press`]); Hold-mode ports report
+/// [`TurboEdge::Engage`] on the way down and [`TurboEdge::Disengage`] on the
+/// way up, mirroring the gamepad poll so the two sources OR together in the
+/// resolver.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct KeyInput {
     pub(crate) edges: Vec<PadEdge>,
-    pub(crate) turbo: Vec<(PadPort, Button)>,
+    pub(crate) turbo: Vec<TurboEdge>,
 }
 
 /// Keys whose press reached the controller. Tracking them is what makes a
@@ -25,14 +29,22 @@ pub(crate) struct KeyInput {
 #[derive(Debug, Default)]
 pub(crate) struct HeldKeys {
     held: std::collections::BTreeSet<Key>,
+    /// Hold-mode Turbo engagements from real presses: one entry per source,
+    /// so a release (or a clear) disengages exactly what its press engaged.
+    /// Latch-mode presses are not tracked: their release emits nothing.
+    turbo_held: Vec<(Key, PadPort, Button)>,
     /// Keys released when a modal Rewind session began. They stay down
     /// physically until the player lets go, so exit re-presses the ones still
     /// down instead of waiting for a press that will never arrive.
     suspended: std::collections::BTreeSet<Key>,
+    /// Hold-mode Turbo engagements suspended for Rewind Mode, mirroring
+    /// [`Self::suspended`]: the resolver keeps their count and phase, so a
+    /// still-down key resumes silently and a let-go key disengages on resume.
+    suspended_turbo: Vec<(Key, PadPort, Button)>,
 }
 
 impl HeldKeys {
-    /// Route one pass of key events to controller edges and Turbo toggles.
+    /// Route one pass of key events to controller edges and Turbo edges.
     ///
     /// `suppressed` (a config window is open) yields nothing and leaves the
     /// held set untouched, so closing the window can still release it.
@@ -72,65 +84,132 @@ impl HeldKeys {
                 }
                 routed.edges.extend(edges);
                 for port in PadPort::ALL {
-                    if let Some(button) = input.turbo_keyboard_button(port, *key) {
-                        routed.turbo.push((port, button));
+                    let Some(button) = input.turbo_keyboard_button(port, *key) else {
+                        continue;
+                    };
+                    match input.turbo_mode(port) {
+                        TurboMode::Latch => routed.turbo.push(TurboEdge::Press(port, button)),
+                        TurboMode::Hold => {
+                            let entry = (*key, port, button);
+                            if !self.turbo_held.contains(&entry)
+                                && !self.suspended_turbo.contains(&entry)
+                            {
+                                self.turbo_held.push(entry);
+                                routed.turbo.push(TurboEdge::Engage(port, button));
+                            }
+                        }
                     }
                 }
-            } else if self.held.remove(key) {
-                routed
-                    .edges
-                    .extend(input.keyboard_edges(*key, false, false));
+            } else {
+                // Modifiers at release time do not matter: a hold began
+                // unmodified, so its release ends it. A modified press never
+                // entered either set, so its release ends nothing.
+                if self.held.remove(key) {
+                    routed
+                        .edges
+                        .extend(input.keyboard_edges(*key, false, false));
+                }
+                for entry in self.take_turbo_for_key(*key) {
+                    routed.turbo.push(TurboEdge::Disengage(entry.1, entry.2));
+                }
             }
         }
         routed
     }
 
-    /// Whether any key is currently held by the controller.
+    /// Whether any key is currently held by the controller, including a
+    /// Hold-mode Turbo key that presses no NES button directly.
     pub(crate) fn any_held(&self) -> bool {
-        !self.held.is_empty()
+        !self.held.is_empty() || !self.turbo_held.is_empty()
+    }
+
+    /// Remove and return every Hold engagement for `key`, from the active
+    /// set and from a suspended (Rewind) one alike.
+    fn take_turbo_for_key(&mut self, key: Key) -> Vec<(Key, PadPort, Button)> {
+        let mut taken = Vec::new();
+        for set in [&mut self.turbo_held, &mut self.suspended_turbo] {
+            let mut index = 0;
+            while index < set.len() {
+                if set[index].0 == key {
+                    taken.push(set.remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        taken
     }
 
     /// Release every held key for a modal pause (Rewind Mode) and remember
     /// them: their physical releases may never be routed while the mode owns
-    /// input.
-    pub(crate) fn suspend(&mut self, input: &InputConfig) -> Vec<PadEdge> {
+    /// input. Hold-mode Turbo engagements are preserved, not disengaged:
+    /// the resolver keeps their count and phase across the pause (like a
+    /// still-held gamepad trigger), and [`Self::resume`] sorts out which are
+    /// still down.
+    pub(crate) fn suspend(&mut self, input: &InputConfig) -> KeyInput {
         self.suspended = std::mem::take(&mut self.held);
-        self.suspended
-            .iter()
-            .flat_map(|key| input.keyboard_edges(*key, false, false))
-            .collect()
+        self.suspended_turbo = std::mem::take(&mut self.turbo_held);
+        KeyInput {
+            edges: self
+                .suspended
+                .iter()
+                .flat_map(|key| input.keyboard_edges(*key, false, false))
+                .collect(),
+            turbo: Vec::new(),
+        }
     }
 
     /// Re-press every suspended key that is still physically down, forgetting
     /// the rest. Called when the modal pause ends, so a key held across it
-    /// works again without a new press.
+    /// works again without a new press. A still-down Hold engagement resumes
+    /// silently (the resolver never dropped it, so a fresh engagement would
+    /// double-count it); one that was let go disengages here, so no button
+    /// strands on.
     pub(crate) fn resume(
         &mut self,
         input: &InputConfig,
         is_down: impl Fn(Key) -> bool,
-    ) -> Vec<PadEdge> {
+    ) -> KeyInput {
         let suspended = std::mem::take(&mut self.suspended);
-        suspended
-            .into_iter()
-            .filter(|key| is_down(*key))
-            .flat_map(|key| {
-                self.held.insert(key);
-                input.keyboard_edges(key, true, false)
-            })
-            .collect()
+        let suspended_turbo = std::mem::take(&mut self.suspended_turbo);
+        let mut resumed = KeyInput::default();
+        for key in suspended.into_iter().filter(|key| is_down(*key)) {
+            self.held.insert(key);
+            resumed.edges.extend(input.keyboard_edges(key, true, false));
+        }
+        for entry in suspended_turbo {
+            if is_down(entry.0) {
+                self.turbo_held.push(entry);
+            } else {
+                resumed.turbo.push(TurboEdge::Disengage(entry.1, entry.2));
+            }
+        }
+        resumed
     }
 
-    /// Every release still owed to the controller, clearing the held set.
+    /// Every release still owed to the controller, clearing the held sets.
     /// Used when the config window opens or focus is lost, where the real
-    /// release may never arrive.
-    pub(crate) fn release_all(&mut self, input: &InputConfig) -> Vec<PadEdge> {
+    /// release may never arrive. A key still physically held across such a
+    /// pause engages nothing on close: only a fresh press, after its
+    /// release, engages again.
+    pub(crate) fn release_all(&mut self, input: &InputConfig) -> KeyInput {
         // A suspended hold is forgotten too: the pause that calls this (a
         // config window) swallows the releases that would end it.
         self.suspended.clear();
+        let suspended_turbo = std::mem::take(&mut self.suspended_turbo);
         let keys = std::mem::take(&mut self.held);
-        keys.into_iter()
-            .flat_map(|key| input.keyboard_edges(key, false, false))
-            .collect()
+        let turbo_held = std::mem::take(&mut self.turbo_held);
+        KeyInput {
+            edges: keys
+                .into_iter()
+                .flat_map(|key| input.keyboard_edges(key, false, false))
+                .collect(),
+            turbo: suspended_turbo
+                .into_iter()
+                .chain(turbo_held)
+                .map(|entry| TurboEdge::Disengage(entry.1, entry.2))
+                .collect(),
+        }
     }
 }
 
@@ -290,7 +369,18 @@ mod tests {
         );
         assert_eq!(
             held.route(&[plain(Key::T, true)], &input, false).turbo,
-            vec![(PadPort::A, Button::A)]
+            vec![TurboEdge::Press(PadPort::A, Button::A)]
+        );
+        assert!(
+            held.route(&[plain(Key::T, false)], &input, false)
+                .turbo
+                .is_empty(),
+            "releasing a latch trigger emits nothing"
+        );
+        assert_eq!(
+            held.route(&[plain(Key::T, true)], &input, false).turbo,
+            vec![TurboEdge::Press(PadPort::A, Button::A)],
+            "the next latch press toggles again"
         );
     }
 
@@ -317,13 +407,13 @@ mod tests {
         held.route(&[plain(Key::Z, true)], &input, false);
 
         assert_eq!(
-            held.suspend(&input),
+            held.suspend(&input).edges,
             vec![PadEdge::Release(PadPort::A, Button::A)]
         );
         assert!(!held.any_held(), "the modal pause keeps no hold");
 
         assert_eq!(
-            held.resume(&input, |key| key == Key::Z),
+            held.resume(&input, |key| key == Key::Z).edges,
             vec![PadEdge::Press(PadPort::A, Button::A)],
             "a still-down key works again without a new press"
         );
@@ -341,7 +431,7 @@ mod tests {
         held.route(&[plain(Key::Z, true)], &input, false);
         held.suspend(&input);
 
-        assert!(held.resume(&input, |_| false).is_empty());
+        assert!(held.resume(&input, |_| false).edges.is_empty());
         assert!(
             held.route(&[plain(Key::Z, false)], &input, false)
                 .edges
@@ -357,9 +447,12 @@ mod tests {
         held.route(&[plain(Key::Z, true)], &input, false);
         held.suspend(&input);
 
-        assert!(held.release_all(&input).is_empty(), "already released");
         assert!(
-            held.resume(&input, |_| true).is_empty(),
+            held.release_all(&input).edges.is_empty(),
+            "already released"
+        );
+        assert!(
+            held.resume(&input, |_| true).edges.is_empty(),
             "a suspended hold does not survive the config pause"
         );
     }
@@ -370,7 +463,7 @@ mod tests {
         let mut held = HeldKeys::default();
         held.route(&[plain(Key::Z, true), plain(Key::X, true)], &input, false);
 
-        let mut releases = held.release_all(&input);
+        let mut releases = held.release_all(&input).edges;
         releases.sort_by_key(|edge| format!("{edge:?}"));
 
         assert_eq!(
@@ -380,6 +473,301 @@ mod tests {
                 PadEdge::Release(PadPort::A, Button::B),
             ]
         );
-        assert!(held.release_all(&input).is_empty(), "clearing is one-shot");
+        assert!(
+            held.release_all(&input).edges.is_empty(),
+            "clearing is one-shot"
+        );
+    }
+
+    fn hold_input() -> InputConfig {
+        let mut input = InputConfig::default();
+        input.set_turbo_mode(PadPort::A, TurboMode::Hold);
+        input.set_turbo_keyboard(PadPort::A, Button::A, Some(Key::T));
+        input
+    }
+
+    #[test]
+    fn a_hold_keyboard_turbo_engages_on_press_and_disengages_on_release() {
+        let input = hold_input();
+        let mut held = HeldKeys::default();
+
+        let press = held.route(&[plain(Key::T, true)], &input, false);
+        assert_eq!(
+            press.turbo,
+            vec![TurboEdge::Engage(PadPort::A, Button::A)],
+            "holding the turbo key engages with no normal press needed"
+        );
+        assert!(
+            press.edges.is_empty(),
+            "a turbo-only key presses no NES button directly"
+        );
+        assert!(held.any_held(), "the engaged hold counts as held");
+
+        let release = held.route(&[plain(Key::T, false)], &input, false);
+        assert_eq!(
+            release.turbo,
+            vec![TurboEdge::Disengage(PadPort::A, Button::A)],
+            "releasing the key exits turbo"
+        );
+        assert!(!held.any_held());
+    }
+
+    #[test]
+    fn repeats_do_not_re_engage_a_keyboard_hold() {
+        let input = hold_input();
+        let mut held = HeldKeys::default();
+        held.route(&[plain(Key::T, true)], &input, false);
+
+        let repeat = held.route(
+            &[key_event(Key::T, true, true, Modifiers::NONE)],
+            &input,
+            false,
+        );
+        assert!(
+            repeat.turbo.is_empty(),
+            "OS repeats do not restart the phase"
+        );
+        assert!(
+            held.route(&[plain(Key::T, true)], &input, false)
+                .turbo
+                .is_empty(),
+            "a duplicate press while already held does not double-engage"
+        );
+        assert_eq!(
+            held.route(&[plain(Key::T, false)], &input, false).turbo,
+            vec![TurboEdge::Disengage(PadPort::A, Button::A)],
+            "one release ends the one engagement"
+        );
+    }
+
+    #[test]
+    fn a_modified_press_never_engages_a_hold_and_its_release_never_disengages() {
+        let input = hold_input();
+        let mut held = HeldKeys::default();
+
+        assert!(
+            held.route(&[ctrl(Key::T, true)], &input, false)
+                .turbo
+                .is_empty()
+        );
+        assert!(
+            held.route(&[plain(Key::T, false)], &input, false)
+                .turbo
+                .is_empty(),
+            "the release after a modified press has no hold to end"
+        );
+
+        held.route(&[plain(Key::T, true)], &input, false);
+        assert_eq!(
+            held.route(&[ctrl(Key::T, false)], &input, false).turbo,
+            vec![TurboEdge::Disengage(PadPort::A, Button::A)],
+            "a modified release still ends an unmodified hold"
+        );
+    }
+
+    #[test]
+    fn each_ports_mode_governs_its_own_keyboard_turbo_bindings() {
+        let mut input = InputConfig::default();
+        input.set_turbo_mode(PadPort::A, TurboMode::Hold);
+        input.set_turbo_keyboard(PadPort::A, Button::A, Some(Key::T));
+        input.set_turbo_keyboard(PadPort::B, Button::B, Some(Key::Y));
+        let mut held = HeldKeys::default();
+
+        assert_eq!(
+            held.route(&[plain(Key::T, true)], &input, false).turbo,
+            vec![TurboEdge::Engage(PadPort::A, Button::A)],
+            "port 1 is Hold"
+        );
+        assert_eq!(
+            held.route(&[plain(Key::Y, true)], &input, false).turbo,
+            vec![TurboEdge::Press(PadPort::B, Button::B)],
+            "port 2 stays Latch"
+        );
+        assert_eq!(
+            held.route(&[plain(Key::T, false)], &input, false).turbo,
+            vec![TurboEdge::Disengage(PadPort::A, Button::A)]
+        );
+        assert!(
+            held.route(&[plain(Key::Y, false)], &input, false)
+                .turbo
+                .is_empty(),
+            "port 2's latch release emits nothing"
+        );
+    }
+
+    #[test]
+    fn release_all_disengages_a_keyboard_hold_and_forgets_the_key() {
+        let input = hold_input();
+        let mut held = HeldKeys::default();
+        held.route(&[plain(Key::T, true)], &input, false);
+
+        let released = held.release_all(&input);
+        assert_eq!(
+            released.turbo,
+            vec![TurboEdge::Disengage(PadPort::A, Button::A)],
+            "config/focus clears end Hold turbo"
+        );
+        assert!(released.edges.is_empty());
+        assert!(!held.any_held());
+
+        assert!(
+            held.route(&[plain(Key::T, false)], &input, false)
+                .turbo
+                .is_empty(),
+            "a release after the clear has nothing to end"
+        );
+        assert_eq!(
+            held.route(&[plain(Key::T, true)], &input, false).turbo,
+            vec![TurboEdge::Engage(PadPort::A, Button::A)],
+            "only a fresh press engages again"
+        );
+    }
+
+    #[test]
+    fn a_press_during_suppression_does_not_engage_until_repressed() {
+        let input = hold_input();
+        let mut held = HeldKeys::default();
+
+        assert!(
+            held.route(&[plain(Key::T, true)], &input, true)
+                .turbo
+                .is_empty(),
+            "a key pressed while suppressed (config pause) engages nothing"
+        );
+        assert!(
+            held.route(&[plain(Key::T, false)], &input, false)
+                .turbo
+                .is_empty(),
+            "still held across the pause does not engage on close; its release is a no-op"
+        );
+        assert_eq!(
+            held.route(&[plain(Key::T, true)], &input, false).turbo,
+            vec![TurboEdge::Engage(PadPort::A, Button::A)],
+            "released and re-pressed after the pause engages"
+        );
+    }
+
+    #[test]
+    fn suspend_and_resume_preserve_a_still_held_keyboard_hold() {
+        let input = hold_input();
+        let mut held = HeldKeys::default();
+        held.route(&[plain(Key::T, true)], &input, false);
+
+        let suspended = held.suspend(&input);
+        assert!(
+            suspended.turbo.is_empty() && suspended.edges.is_empty(),
+            "suspend preserves the hold (no disengage, no normal release for a turbo-only key)"
+        );
+        assert!(!held.any_held(), "the modal pause keeps no active hold");
+
+        let resumed = held.resume(&input, |key| key == Key::T);
+        assert!(
+            resumed.turbo.is_empty() && resumed.edges.is_empty(),
+            "a still-down key resumes silently: the resolver kept its engagement"
+        );
+        assert!(held.any_held());
+
+        assert_eq!(
+            held.route(&[plain(Key::T, false)], &input, false).turbo,
+            vec![TurboEdge::Disengage(PadPort::A, Button::A)],
+            "its later real release disengages exactly once"
+        );
+    }
+
+    #[test]
+    fn resume_disengages_a_keyboard_hold_no_longer_down() {
+        let input = hold_input();
+        let mut held = HeldKeys::default();
+        held.route(&[plain(Key::T, true)], &input, false);
+        held.suspend(&input);
+
+        let resumed = held.resume(&input, |_| false);
+        assert_eq!(
+            resumed.turbo,
+            vec![TurboEdge::Disengage(PadPort::A, Button::A)],
+            "a key let go during Rewind disengages on resume, leaving nothing stuck"
+        );
+        assert!(
+            held.route(&[plain(Key::T, false)], &input, false)
+                .turbo
+                .is_empty(),
+            "no second disengage is owed"
+        );
+    }
+
+    #[test]
+    fn release_all_disengages_a_suspended_keyboard_hold() {
+        let input = hold_input();
+        let mut held = HeldKeys::default();
+        held.route(&[plain(Key::T, true)], &input, false);
+        held.suspend(&input);
+
+        assert_eq!(
+            held.release_all(&input).turbo,
+            vec![TurboEdge::Disengage(PadPort::A, Button::A)],
+            "the config pause that follows a rewind suspend still ends the hold"
+        );
+        assert!(
+            held.resume(&input, |_| true).turbo.is_empty(),
+            "a suspended hold does not survive release_all"
+        );
+    }
+
+    #[test]
+    fn a_keyboard_and_gamepad_hold_or_together_without_restarting_the_phase() {
+        use crate::input::TurboState;
+
+        let input = hold_input();
+        let mut held = HeldKeys::default();
+        let mut turbo = TurboState::default();
+        let apply = |turbo: &mut TurboState, edges: &[TurboEdge]| {
+            for edge in edges {
+                match *edge {
+                    TurboEdge::Engage(port, button) => turbo.engage(port, button),
+                    TurboEdge::Disengage(port, button) => turbo.disengage(port, button),
+                    TurboEdge::Press(port, button) => turbo.toggle(port, button),
+                    TurboEdge::Cancel(_) => {}
+                }
+            }
+        };
+
+        let press = held.route(&[plain(Key::T, true)], &input, false);
+        apply(&mut turbo, &press.turbo);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)],
+            "keyboard engagement starts the ON phase"
+        );
+
+        turbo.engage(PadPort::A, Button::A); // the gamepad source joins
+        assert!(turbo.step_frame().is_empty(), "phase 1");
+        assert!(turbo.step_frame().is_empty(), "phase 2");
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)],
+            "phase 3 ends ON: the second source did not restart the phase"
+        );
+
+        let release = held.route(&[plain(Key::T, false)], &input, false);
+        apply(&mut turbo, &release.turbo);
+        assert!(
+            turbo.any_active(),
+            "the gamepad source still holds the slot"
+        );
+        assert!(turbo.step_frame().is_empty(), "phase 4");
+        assert!(turbo.step_frame().is_empty(), "phase 5");
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::A, Button::A)],
+            "autofire continues on the remaining source"
+        );
+
+        turbo.disengage(PadPort::A, Button::A); // the gamepad source lets go
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Release(PadPort::A, Button::A)],
+            "both sources released exits turbo"
+        );
+        assert!(!turbo.any_active());
     }
 }
