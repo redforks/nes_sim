@@ -1150,14 +1150,20 @@ impl PersistedButtons {
     }
 }
 
-/// One Playback Speed cell's optional trigger names (Player 1 only).
+/// One persisted controller-binding cell's optional trigger names,
+/// shared by the Turbo A/B cells and the Playback Speed fast/slow
+/// cells: the stored shape is identical, only the owning tables'
+/// keys differ.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PersistedSpeedCell {
+struct PersistedBindingCell {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     keyboard: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gamepad: Option<String>,
 }
+
+/// One Playback Speed cell's optional trigger names (Player 1 only).
+type PersistedSpeedCell = PersistedBindingCell;
 
 /// Player 1's Playback Speed fast/slow cells. An empty cell is omitted.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1193,13 +1199,7 @@ impl PersistedSpeed {
 }
 
 /// One Turbo cell's optional keyboard and gamepad trigger names.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct PersistedTurboCell {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    keyboard: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    gamepad: Option<String>,
-}
+type PersistedTurboCell = PersistedBindingCell;
 
 /// The Turbo A/B cells of one port. An empty cell is omitted.
 #[derive(Debug, Default, Serialize, Deserialize)]

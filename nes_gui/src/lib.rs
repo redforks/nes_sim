@@ -67,9 +67,9 @@ use rewind::{RewindCommand, RewindInput};
 use rewind_settings::{MAX_DEPTH_SECONDS, MIN_DEPTH_SECONDS, RewindCaptureResult, RewindConfig};
 use routing::{HeldKeys, KeyInput};
 use session::{
-    FramePacer, GuiAudio, LoadInput, LoadState, ResetKind, StateLoadOutcome, StereoChoice,
-    apply_active_palette, apply_sample_rate_setting, apply_stereo_setting, end_rewind_session,
-    leave_rewind_for_config, load_ines_file, open_cpal_audio, palette_status,
+    FramePacer, GuiAudio, LoadInput, LoadState, ResetKind, SilencePacing, StateLoadOutcome,
+    StereoChoice, apply_active_palette, apply_sample_rate_setting, apply_stereo_setting,
+    end_rewind_session, leave_rewind_for_config, load_ines_file, open_cpal_audio, palette_status,
     reset_machine_and_monitor, rom_display_name, sync_apu_trace, toggle_pause,
 };
 use video_filter::{VideoFilter, VideoFilterConfig};
@@ -662,6 +662,12 @@ pub struct NesGuiApp {
     /// Momentary Playback Speed resolver (Pad Port A holds only); host
     /// presentation state, never persisted or saved.
     speed: SpeedState,
+    /// Fractional carry converting dropped stepped samples at a modified
+    /// speed into per-interval silence (see [`SilencePacing`]).
+    silence_pacing: SilencePacing,
+    /// The speed the last stepped batch ran at, so engaging a modified
+    /// speed discards queued 1x audio exactly once at the transition.
+    last_stepped_speed: PlaybackSpeed,
     /// Keys whose press reached the controller; a release only reaches it
     /// for one of these.
     held_keys: HeldKeys,
@@ -787,6 +793,8 @@ impl NesGuiApp {
             windowed_size: WindowedSize::default(),
             turbo: TurboState::default(),
             speed: SpeedState::default(),
+            silence_pacing: SilencePacing::default(),
+            last_stepped_speed: PlaybackSpeed::Normal,
             held_keys: HeldKeys::default(),
             pending_key_resume: false,
             pause_suspended: false,
@@ -944,10 +952,7 @@ impl NesGuiApp {
             // release edge has no one to reach and the whole resolver resets.
             // The pacing gap since the last frame is not replayed either.
             self.turbo = TurboState::default();
-            self.speed = SpeedState::default();
-            if let Some(gamepads) = &mut self.gamepads {
-                gamepads.clear_speed_engagement();
-            }
+            self.clear_speed();
             self.held_keys = HeldKeys::default();
             self.pacer = FramePacer::new(Instant::now());
         }
@@ -1005,10 +1010,7 @@ impl NesGuiApp {
             StateLoadOutcome::Inert | StateLoadOutcome::Refused => return,
         }
         self.turbo = TurboState::default();
-        self.speed = SpeedState::default();
-        if let Some(gamepads) = &mut self.gamepads {
-            gamepads.clear_speed_engagement();
-        }
+        self.clear_speed();
         self.held_keys = HeldKeys::default();
         self.audio.discard();
         self.monitor.clear_history();
@@ -1190,9 +1192,7 @@ impl NesGuiApp {
         for edge in input.turbo {
             self.apply_turbo_edge(edge, immediate);
         }
-        for edge in input.speed {
-            self.apply_speed_edge(edge);
-        }
+        self.apply_speed_edges(input.speed);
     }
 
     /// Enter Rewind Mode: keep every Turbo latch but re-resolve it on exit,
@@ -1220,13 +1220,12 @@ impl NesGuiApp {
         self.drain_key_input(releases, &mut immediate);
         if let Some(gamepads) = &mut self.gamepads {
             gamepads.suspend_turbo();
-            // Playback Speed is not preserved across a freeze: it clears
-            // at entry (and again at exit), so a still-held trigger
-            // never re-engages until released and pressed again.
-            gamepads.clear_speed_engagement();
         }
         self.turbo.suspend();
-        self.speed.clear();
+        // Playback Speed is not preserved across a freeze: it clears at
+        // entry (and again at exit), so a still-held trigger never
+        // re-engages until released and pressed again.
+        self.clear_speed();
         self.load.forward_pad_edges(immediate);
         self.load.forward_pad_edges(all_pad_releases());
     }
@@ -1251,18 +1250,82 @@ impl NesGuiApp {
     /// clears (a reset or a load) must not engage until it is released
     /// and pressed again.
     fn clear_speed_on_halt(&mut self) {
-        for edge in self.held_keys.forget_speed() {
-            self.apply_speed_edge(edge);
-        }
+        self.clear_speed();
+    }
+
+    /// Clear Playback Speed everywhere it is held: the resolver, the
+    /// keyboard engagements (forgotten, so a key still physically down
+    /// stays dead until released and pressed again; its later release
+    /// emits no Disengage that could cancel a pad engagement), the
+    /// gamepad engagements, and the silence pacing of the last stepped
+    /// batch. The one clear every suspension site shares (ROM and
+    /// save-state load, freeze entry and exit, config open and close,
+    /// focus loss, pad loss, halt), so no source can strand a count.
+    fn clear_speed(&mut self) {
+        let _ = self.held_keys.forget_speed();
         if let Some(gamepads) = &mut self.gamepads {
             gamepads.clear_speed_engagement();
         }
         self.speed.clear();
+        self.silence_pacing.reset();
+        self.last_stepped_speed = PlaybackSpeed::Normal;
     }
 
-    /// Apply one Playback Speed edge in normal play.
-    fn apply_speed_edge(&mut self, edge: SpeedEdge) {
-        self.speed.apply(edge);
+    /// Apply Playback Speed edges in normal play. A pad loss
+    /// ([`SpeedEdge::Cancel`]) clears speed at the one central clear, so
+    /// the keyboard holds it was cancelling cannot strand counts that a
+    /// later release would spend against a re-engaged speed.
+    fn apply_speed_edges(&mut self, edges: impl IntoIterator<Item = SpeedEdge>) {
+        for edge in edges {
+            match edge {
+                SpeedEdge::Cancel => self.clear_speed(),
+                other => self.speed.apply(other),
+            }
+        }
+    }
+
+    /// Step `due` frames at `speed`, Turbo-resolved per stepped frame.
+    ///
+    /// At a modified speed the stepped samples are dropped and the sink
+    /// receives one stretch of silence per batch, sized by
+    /// [`SilencePacing`] to the nominal interval the batch covered —
+    /// never one frame of silence per stepped frame. Engaging a
+    /// modified speed from 1x discards the queued 1x audio first, so no
+    /// pre-engage backlog plays through the silence; releasing to 1x
+    /// resumes normal sample pushes with no backlog to drain. At 4x only
+    /// the last stepped frame of the batch is presented; Rewind capture
+    /// stays per emulated frame.
+    fn step_frames(&mut self, due: u32, speed: PlaybackSpeed) {
+        if speed != self.last_stepped_speed {
+            if speed.is_modified() && !self.last_stepped_speed.is_modified() {
+                self.audio.discard();
+            }
+            self.silence_pacing.reset();
+            self.last_stepped_speed = speed;
+        }
+        let mut dropped_len = 0;
+        for index in 0..due {
+            self.load.forward_pad_edges(self.turbo.step_frame());
+            let present = speed != PlaybackSpeed::Fast || index + 1 == due;
+            dropped_len += self.load.step_frame_with_capture_at_speed(
+                self.audio.output_mut(),
+                &mut self.monitor,
+                self.audio_config.gain(),
+                self.rewind_config.enabled(),
+                speed.is_modified(),
+                present,
+            );
+        }
+        if speed.is_modified() {
+            let silence_len = self.silence_pacing.take(dropped_len, speed);
+            self.load
+                .push_speed_silence(self.audio.output_mut(), silence_len);
+        }
+        if self.load.is_halted() {
+            let releases = self.turbo.clear_all();
+            self.load.forward_pad_edges(releases);
+            self.clear_speed_on_halt();
+        }
     }
 
     /// Apply the Playback Speed edges that must land while a preserving
@@ -1272,7 +1335,7 @@ impl NesGuiApp {
     fn apply_speed_edges_while_frozen(&mut self, edges: Vec<SpeedEdge>) {
         for edge in edges {
             if matches!(edge, SpeedEdge::Cancel) {
-                self.speed.clear();
+                self.clear_speed();
             }
         }
     }
@@ -1320,12 +1383,11 @@ impl NesGuiApp {
         if let Some(gamepads) = &mut self.gamepads {
             restore_normal(gamepads);
             resumed_turbo = gamepads.resume_turbo();
-            // Unlike Turbo, Playback Speed never resumes across a freeze:
-            // forget the device engagement so a still-held trigger stays
-            // dead until released and pressed again.
-            gamepads.clear_speed_engagement();
         }
-        self.speed.clear();
+        // Unlike Turbo, Playback Speed never resumes across a freeze:
+        // forget the device engagement so a still-held trigger stays
+        // dead until released and pressed again.
+        self.clear_speed();
         let mut immediate = Vec::new();
         for edge in resumed_turbo {
             self.apply_turbo_edge(edge, &mut immediate);
@@ -2960,10 +3022,7 @@ impl App for NesGuiApp {
             let releases = self.held_keys.release_all(&self.input);
             self.drain_key_input(releases, &mut immediate);
             immediate.extend(self.turbo.clear_all());
-            self.speed.clear();
-            if let Some(gamepads) = &mut self.gamepads {
-                gamepads.clear_speed_engagement();
-            }
+            self.clear_speed();
             self.load.forward_pad_edges(immediate);
         }
 
@@ -2976,10 +3035,7 @@ impl App for NesGuiApp {
             let releases = self.held_keys.release_all(&self.input);
             self.drain_key_input(releases, &mut immediate);
             immediate.extend(self.turbo.clear_all());
-            self.speed.clear();
-            if let Some(gamepads) = &mut self.gamepads {
-                gamepads.clear_speed_engagement();
-            }
+            self.clear_speed();
             self.load.forward_pad_edges(immediate);
         }
 
@@ -3049,7 +3105,7 @@ impl App for NesGuiApp {
                 }
                 let releases = self.turbo.clear_all();
                 self.load.forward_pad_edges(releases);
-                self.speed.clear();
+                self.clear_speed();
             }
 
             // Rewind Mode is modal over Controller 1's pad and the modal
@@ -3127,9 +3183,7 @@ impl App for NesGuiApp {
                 for edge in turbo_edges {
                     self.apply_turbo_edge(edge, &mut immediate);
                 }
-                for edge in speed_edges {
-                    self.apply_speed_edge(edge);
-                }
+                self.apply_speed_edges(speed_edges);
                 self.drain_key_input(key_input, &mut immediate);
                 self.load.forward_pad_edges(immediate);
 
@@ -3139,27 +3193,7 @@ impl App for NesGuiApp {
                 let now = Instant::now();
                 let speed = self.speed.multiplier();
                 let due = self.pacer.steps_at(now, speed);
-                for index in 0..due {
-                    self.load.forward_pad_edges(self.turbo.step_frame());
-                    // At 4x only the last stepped frame of the repaint is
-                    // presented; at any modified speed the stepped samples
-                    // are dropped for silence. Rewind capture stays per
-                    // emulated frame.
-                    let present = speed != PlaybackSpeed::Fast || index + 1 == due;
-                    self.load.step_frame_with_capture_at_speed(
-                        self.audio.output_mut(),
-                        &mut self.monitor,
-                        self.audio_config.gain(),
-                        self.rewind_config.enabled(),
-                        speed.is_modified(),
-                        present,
-                    );
-                }
-                if self.load.is_halted() {
-                    let releases = self.turbo.clear_all();
-                    self.load.forward_pad_edges(releases);
-                    self.clear_speed_on_halt();
-                }
+                self.step_frames(due, speed);
             }
         }
 
