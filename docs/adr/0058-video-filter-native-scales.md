@@ -72,6 +72,26 @@ omitted, the display-resolution final stage taking its place (ticket
 #388). `super-xbr-pass0b.glsl`, which starts the second round of the
 6p preset, is algorithmically identical to pass0.
 
+## ScaleFX provenance and license basis
+
+The ScaleFX passes in `frame.wgsl` are adapted from
+libretro/glsl-shaders `scalefx/shaders/scalefx-pass0.glsl` through
+`scalefx-pass4.glsl` (Sp00kyFox, 2016/2017) at commit
+`69d34290a8bb300764b7fcf4171c820874c6e09a`
+(<https://github.com/libretro/glsl-shaders>), MIT-style license (the
+full MIT text is in each reference file; GPL-3-compatible under ADR
+0053's gate). The chain is the reference `scalefx` preset: pass0
+(edge-distance metrics), pass1 (corner strengths; parameters
+`SFX_CLR` 0.5 and `SFX_SAA` 1.0 at their defaults), pass2 (junction
+resolution, reading pass1 strengths and pass0 metrics), pass3
+(subpixel tags; `SFX_SCN` 1.0), and pass4 as the display-resolution
+final stage (3x subpixel selection over the original frame, mixed
+by the native-scale fade). Passes 0-3 run at the native 256x240
+size with `Rgba16Float` intermediates for pass0/pass1 outputs (the
+preset's float framebuffers) and `Rgba8Unorm` for pass2/pass3; the
+hybrid pass4 (Reverse-AA) is a separate preset and is not used
+(ticket #389).
+
 ## Measured 4K pass timing
 
 Recorded, not asserted (same opt-in `video_filter_4k_timing` test and
@@ -85,6 +105,9 @@ Mesa 26.3.2, Vulkan; debug test profile, milliseconds per pass): `scale3x`
 13.351-14.141 ms). `super-xbr` 1.908 ms (2026-12-24, fresh
 timing-test run; a repeat measured 1.845 ms. The timing loop
 includes its native-resolution chain passes, only the final stage
-runs at 4K). For scale only, the same run
+runs at 4K). `scalefx` 3.822 ms (2026-12-24, fresh
+timing-test run; a repeat measured 3.814 ms. The timing loop
+includes its four native-resolution chain passes, only the final
+stage runs at 4K). For scale only, the same run
 measured `scale2x` 2.997 ms and `xbr` 16.338 ms, consistent with ADR 0053's
 recorded values on this machine.
