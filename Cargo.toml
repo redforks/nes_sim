@@ -101,6 +101,11 @@ fontdb = "0.24"
 rust-i18n = { version = "4.2.4", features = ["log-miss-tr"] }
 # OS locale detection for the GUI's first run; BCP 47 tags on every platform.
 sys-locale = "0.3.2"
+# Headless widget-driving tests for nes_gui (dev-dependency there only).
+# Version-locked to the workspace egui/eframe 0.38.1 above; the `eframe`
+# feature (declared in nes_gui) supplies the synthetic-frame harness.
+# Keep `snapshot`/`wgpu`/`video` off: no screenshots or GPU rendering.
+egui_kittest = { version = "0.38.1", default-features = false, features = ["eframe"] }
 
 # Local path dependencies (for reference)
 nes_core = { path = "nes_core" }

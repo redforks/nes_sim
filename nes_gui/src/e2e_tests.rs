@@ -1,0 +1,1518 @@
+//! Headless widget-driving e2e tests for [`NesGuiApp`]: the production
+//! harness fixture for the `nes_gui` GUI e2e suite.
+//!
+//! The fixture builds the real app with
+//! `egui_kittest::Harness::build_eframe` over
+//! `NesGuiApp::with_loaded(loaded_configs_for_test())`. The harness
+//! fabricates a synthetic `eframe::Frame` (no window, no GPU render
+//! state), so `ui`'s `&mut eframe::Frame` needs no production seam, and
+//! `with_loaded` keeps the whole test path off the filesystem, the
+//! user's real `settings.toml`, gilrs gamepads, cpal audio, `rfd`
+//! dialogs and the OS locale. There is deliberately no new public API:
+//! this module is `#[cfg(test)]` and in-crate, beside `tests.rs`.
+//!
+//! Determinism pins, all in [`harness`]: viewport size, theme and OS
+//! (shortcut-label rendering differs by OS), plus English — the loaded
+//! configs pin `Language::English` and every config is a default whose
+//! settings store path is `None`, so saves are in-memory no-ops.
+//!
+//! Helpers take `&Harness` for queries and clicks (they only queue
+//! events or read the accessibility tree); only stepping needs
+//! `&mut Harness`.
+//!
+//! Hazards the coverage tickets must respect (found by the research
+//! and prototype tickets; this module is their canonical record):
+//! - Settle with `run()` only when nothing modal is open. The modal
+//!   config windows (Input, Hotkeys, Rewind) request a repaint every
+//!   pass and never settle — drive them with `run_steps`. After the
+//!   window closes, settling works again.
+//! - Menu items carrying a shortcut hint expose it in their accessible
+//!   label (`Save State Ctrl+S`), so match menu items with the
+//!   `_contains` helpers. The exact-label helper is for hint-free
+//!   labels such as `Close` and `Cancel`.
+//! - The no-ROM status text appears as two accessibility nodes; assert
+//!   it with `query_all_by_label_contains`, never `get`.
+//! - Clicking a second menu title while a menu is open only closes
+//!   the first menu. Always switch menus through [`open_menu`], which
+//!   escapes first.
+//! - The harness drops the `Fullscreen` viewport command instead of
+//!   applying it, so `is_fullscreen` stays false; the command is only
+//!   visible in the issuing frame's `output()` viewport commands and
+//!   must be collected per step.
+//! - The Language submenu's Chinese native label panics under the
+//!   harness's default missing-glyph policy on hosts without CJK
+//!   fonts. Tests that open it need the `allow_missing_glyphs()`
+//!   harness variant ([`harness_allowing_missing_glyphs`]), and must
+//!   not switch the process-global locale in the parallel suite:
+//!   selecting Simplified Chinese would rename every label under
+//!   concurrently running tests, so the Language test only presents
+//!   the choices and clicks the already-selected English.
+//! - The muted Control menu renders a `✔` checkmark in the Mute
+//!   item's label, which wants the same glyph-tolerant variant on
+//!   hosts whose fonts lack that glyph; reopening Control while
+//!   muted therefore uses [`harness_allowing_missing_glyphs`] too.
+//! - The Audio window's sample-rate `ComboBox` has no accessible
+//!   name, so a settling `run()` panics in the accessibility check
+//!   while that window is open. Drive Audio with `run_steps` (or an
+//!   accessibility-check-off variant), never `run()`.
+//! - The Input window is taller than the fixture's 900px screen:
+//!   its Close button lands below the fold and a real pointer click
+//!   there never reaches egui. Input-window tests use
+//!   [`harness_tall`] (1200x1400) so the real click lands.
+//! - egui's title-bar close button is labelled `Close window`, not
+//!   `Close`: the Audio and APU Monitor windows have no Close button
+//!   in their body, so that label is their close control. The modal
+//!   config windows (Input/Hotkeys/Rewind) close via their body
+//!   `Close` button, and Font via `Accept`/`Cancel`.
+//! - Opening the Font window scans the host font list. Assert the
+//!   filter text and size/accept/cancel behaviour only, never the
+//!   family list contents.
+//! - Slider drags are driven by fractions of the slider node's own
+//!   rect (see [`drag_the_only_slider`]), never absolute screen
+//!   coordinates, so host font metrics cannot move the target. The
+//!   exact dragged value is not asserted (the track inset and handle
+//!   radius make it an egui implementation detail): assert that the
+//!   draft changed within the slider's bounds, then that
+//!   Accept/Cancel commit or discard exactly that captured draft.
+//! - The Audio sample-rate ComboBox is reachable by role
+//!   (`Role::ComboBox`): its selected text is the node's value, not
+//!   a label, and its opened options are labelled `N Hz`. The
+//!   stereo toggles stay pure state only because the fixture's audio
+//!   stream is closed (an open stream would be reopened through
+//!   cpal); the Audio interaction tests assert the stream stays
+//!   closed.
+
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
+
+use super::*;
+use crate::hotkeys::HotkeyModifiers;
+use crate::test_support::loaded_configs_for_test;
+use nes_core::nes::controller::Button;
+
+/// The harness driving the real app, as returned by [`harness`].
+type Harness = egui_kittest::Harness<'static, NesGuiApp>;
+
+/// A harness around a fresh, ROM-less `NesGuiApp` built from in-memory
+/// configs, with size, theme and OS pinned for determinism.
+///
+/// `with_loaded` does not apply the language to the i18n global (only
+/// `NesGuiApp::new` does), so pin the global locale to English here:
+/// the loaded configs already pin the app's language, and every
+/// label query in this suite is the English catalog text.
+fn harness() -> Harness {
+    build_harness(false)
+}
+
+/// Like [`harness`], but tolerates missing glyphs (tofu) instead of
+/// panicking on them. For tests that deliberately render a label
+/// whose glyphs the host fonts may lack: the Language submenu's
+/// Chinese native label and the muted Mute item's checkmark.
+fn harness_allowing_missing_glyphs() -> Harness {
+    build_harness(true)
+}
+
+/// Like [`harness`], but with a taller screen (1200x1400): the
+/// Input window's content is taller than the default 900px-tall
+/// fixture screen, putting its Close button below the fold where a
+/// real pointer click cannot reach it (see the module doc).
+fn harness_tall() -> Harness {
+    build_harness_with_size(egui::Vec2::new(1200.0, 1400.0), false)
+}
+
+fn build_harness(allow_missing_glyphs: bool) -> Harness {
+    build_harness_with_size(egui::Vec2::new(1200.0, 900.0), allow_missing_glyphs)
+}
+
+fn build_harness_with_size(size: egui::Vec2, allow_missing_glyphs: bool) -> Harness {
+    rust_i18n::set_locale(Language::English.tag());
+    let builder = egui_kittest::Harness::builder()
+        .with_size(size)
+        .with_theme(egui::Theme::Dark)
+        .with_os(egui::os::OperatingSystem::Nix);
+    let builder = if allow_missing_glyphs {
+        builder.allow_missing_glyphs()
+    } else {
+        builder
+    };
+    builder.build_eframe(|_cc| NesGuiApp::with_loaded(loaded_configs_for_test()))
+}
+
+/// Click the widget whose accessible label is exactly `label`.
+/// For hint-free labels (`Close`, `Cancel`); menu items with a
+/// shortcut hint need [`click_by_label_contains`].
+fn click_by_label(h: &Harness, label: &str) {
+    h.get_by_label(label).click();
+}
+
+/// Click the widget whose accessible label contains `label`. The
+/// default for menu items, whose labels carry their shortcut hint.
+fn click_by_label_contains(h: &Harness, label: &str) {
+    h.get_by_label_contains(label).click();
+}
+
+/// Open a top-level menu by title, closing any menu already open
+/// first: clicking a second title while one is open only closes the
+/// first, so escape the open menu, step, then click the title.
+fn open_menu(h: &mut Harness, label: &str) {
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    click_by_label_contains(h, label);
+    h.run_steps(3);
+}
+
+/// Open the Config menu and then one of its submenus by title,
+/// stepping rather than settling: submenu clicks are driven the
+/// same way the probe drove them, and no modal window is involved.
+fn open_config_submenu(h: &mut Harness, title: &str) {
+    open_menu(h, "Config");
+    click_by_label_contains(h, title);
+    h.run_steps(3);
+}
+
+/// Click the text input and type `text` into it (panics unless
+/// exactly one text input is on screen). The Font window's filter
+/// is the suite's first — and currently only — text input; it has a
+/// hint but no accessible label, so this finds it by role rather
+/// than by label. The click and the text queue together, in order,
+/// and land over the following steps.
+fn type_into_text_input(h: &mut Harness, text: &str) {
+    {
+        let input = h.get_by_role(egui::accesskit::Role::TextInput);
+        input.click();
+        input.type_text(text);
+    }
+    h.run_steps(4);
+}
+
+/// Drag the screen's only slider from `from` to `to`, each a fraction
+/// of the slider node's own rect width at its centre height. Press,
+/// move and release are separate steps so the drag lands as a real
+/// pointer drag. Only valid while exactly one slider is on screen
+/// (the Font window's size slider).
+fn drag_the_only_slider(h: &mut Harness, from: f32, to: f32) {
+    let rect = h.get_by_role(egui::accesskit::Role::Slider).rect();
+    let y = rect.center().y;
+    let start = egui::pos2(rect.min.x + rect.width() * from, y);
+    let end = egui::pos2(rect.min.x + rect.width() * to, y);
+    h.drag_at(start);
+    h.run_steps(2);
+    h.hover_at(end);
+    h.run_steps(2);
+    h.drop_at(end);
+    h.run_steps(3);
+}
+
+#[test]
+fn the_menu_bar_renders_and_a_menu_opens() {
+    let mut h = harness();
+    h.run();
+
+    for label in ["File", "Control", "Config"] {
+        assert!(
+            h.query_by_label_contains(label).is_some(),
+            "the menu bar should render {label} before any interaction"
+        );
+    }
+    // One `get` would panic: the status text is two nodes.
+    assert!(
+        h.query_all_by_label_contains("No ROM loaded").count() >= 1,
+        "the no-ROM status text should render at rest"
+    );
+
+    click_by_label_contains(&h, "File");
+    h.run();
+    assert!(
+        h.query_by_label_contains("Exit").is_some(),
+        "opening File should show its items through real widgets"
+    );
+    assert!(
+        h.get_by_label_contains("Save State")
+            .accesskit_node()
+            .is_disabled(),
+        "Save State must stay disabled with no ROM loaded"
+    );
+}
+
+#[test]
+fn opening_a_second_menu_closes_the_first() {
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "File");
+    assert!(
+        h.query_by_label_contains("Exit").is_some(),
+        "File should be open before switching"
+    );
+
+    open_menu(&mut h, "Config");
+    assert!(
+        h.query_by_label_contains("Exit").is_none(),
+        "switching menus must close File before opening Config"
+    );
+    assert!(
+        h.query_by_label_contains("Fullscreen").is_some(),
+        "Config should be open after switching"
+    );
+}
+
+#[test]
+fn typing_into_a_text_input_reaches_the_app() {
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Font...");
+    h.run_steps(4);
+    assert!(
+        h.state().font_window.is_open(),
+        "the Font window should open from its menu item"
+    );
+
+    // Only the resulting filter text is asserted: the window scans
+    // the host font list on first show, which must stay out of the
+    // assertions.
+    type_into_text_input(&mut h, "Mono");
+    assert_eq!(
+        h.state().font_filter,
+        "Mono",
+        "typed text should reach the Font window's filter through the widget"
+    );
+
+    click_by_label(&h, "Cancel");
+    h.run_steps(4);
+    assert!(
+        !h.state().font_window.is_open(),
+        "Cancel should close the Font window"
+    );
+}
+
+#[test]
+fn file_menu_items_are_present_and_gated_without_a_rom() {
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "File");
+    // `Load` is the exact label; a contains query would also match
+    // `Load State`. It stays enabled: picking a ROM is how a load
+    // starts, so it is never clicked here (it opens an `rfd` dialog).
+    assert!(
+        !h.get_by_label("Load").accesskit_node().is_disabled(),
+        "Load should be enabled with no ROM loaded"
+    );
+    for label in ["Save State", "Load State", "Exit"] {
+        assert!(
+            h.query_by_label_contains(label).is_some(),
+            "the File menu should show {label}"
+        );
+    }
+    // Save needs a running machine, so it is disabled here; Load
+    // State is enabled even with no ROM (loading switches to the
+    // save's ROM). Neither is clicked: both open `rfd` dialogs.
+    assert!(
+        h.get_by_label_contains("Save State")
+            .accesskit_node()
+            .is_disabled(),
+        "Save State must stay disabled with no ROM loaded"
+    );
+    assert!(
+        !h.get_by_label_contains("Load State")
+            .accesskit_node()
+            .is_disabled(),
+        "Load State should be enabled with no ROM loaded (asserted, never clicked)"
+    );
+    assert!(
+        !h.get_by_label_contains("Exit")
+            .accesskit_node()
+            .is_disabled(),
+        "Exit should be present and enabled (asserted, never clicked)"
+    );
+    assert!(
+        h.query_by_label_contains("Recent ROMs").is_none(),
+        "no Recent ROMs entry should render while the recent list is empty"
+    );
+}
+
+#[test]
+fn control_menu_is_gated_without_a_rom_and_mute_toggles() {
+    // Reopening Control while muted renders the checkmark glyph, so
+    // this test uses the glyph-tolerant harness (see module doc).
+    let mut h = harness_allowing_missing_glyphs();
+    h.run();
+    assert!(!h.state().audio.is_muted(), "audio starts unmuted");
+
+    open_menu(&mut h, "Control");
+    for label in ["Pause", "Hard Reset", "Soft Reset"] {
+        assert!(
+            h.get_by_label_contains(label)
+                .accesskit_node()
+                .is_disabled(),
+            "{label} must stay disabled with no ROM loaded"
+        );
+    }
+    assert!(
+        !h.get_by_label_contains("Mute")
+            .accesskit_node()
+            .is_disabled(),
+        "Mute should be enabled with no ROM loaded"
+    );
+
+    click_by_label_contains(&h, "Mute");
+    h.run();
+    assert!(h.state().audio.is_muted(), "clicking Mute should mute");
+
+    // The muted menu reflects the state in the item's label.
+    open_menu(&mut h, "Control");
+    assert!(
+        h.query_by_label_contains("\u{2714} Mute").is_some(),
+        "the muted Mute item should carry the checkmark"
+    );
+    click_by_label_contains(&h, "Mute");
+    h.run();
+    assert!(!h.state().audio.is_muted(), "clicking Mute again unmutes");
+}
+
+#[test]
+fn config_menu_lists_every_item() {
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "Config");
+    // Window-opening items are only asserted present here; driving
+    // each window open/closed belongs to the config-window coverage.
+    for label in [
+        "Input...",
+        "Hotkeys...",
+        "Rewind...",
+        "Font...",
+        "Language",
+        "Palette",
+        "Zoom",
+        "Video Filter",
+        "Audio...",
+        "APU Monitor...",
+        "Fullscreen",
+    ] {
+        assert!(
+            h.query_by_label_contains(label).is_some(),
+            "the Config menu should show {label}"
+        );
+    }
+}
+
+#[test]
+fn palette_submenu_builtin_choices_change_the_active_palette() {
+    let mut h = harness();
+    h.run();
+    assert_eq!(
+        h.state().palette.active(),
+        PaletteSelection::Builtin(BuiltinPalette::Default),
+        "the fixture starts on the default builtin palette"
+    );
+
+    // Every builtin choice, in menu order: clicking each label must
+    // select exactly that palette, so a mis-wired radio fails here.
+    for (label, builtin) in [
+        ("NES Default", BuiltinPalette::Default),
+        ("Digital Prime (FBX)", BuiltinPalette::DigitalPrime),
+        ("Magnum (FBX)", BuiltinPalette::Magnum),
+        ("Smooth V2 (FBX)", BuiltinPalette::SmoothV2),
+        ("NES Classic (FBX)", BuiltinPalette::NesClassic),
+    ] {
+        open_config_submenu(&mut h, "Palette");
+        assert!(
+            h.query_by_label_contains("Load Palette File...").is_some(),
+            "the Palette submenu should offer loading a palette file (asserted, never clicked)"
+        );
+        assert!(
+            h.query_by_label_contains("About Builtin Palettes...")
+                .is_some(),
+            "the Palette submenu should offer the builtin attribution"
+        );
+        click_by_label_contains(&h, label);
+        h.run_steps(3);
+        assert_eq!(
+            h.state().palette.active(),
+            PaletteSelection::Builtin(builtin),
+            "clicking {label} should select that builtin palette"
+        );
+        assert!(
+            h.query_by_label_contains(label).is_none(),
+            "selecting {label} should close the Palette submenu"
+        );
+    }
+}
+
+#[test]
+fn zoom_submenu_choices_change_the_zoom() {
+    let mut h = harness();
+    h.run();
+    assert_eq!(h.state().zoom.zoom(), Zoom::Fit, "the fixture starts Fit");
+
+    open_config_submenu(&mut h, "Zoom");
+    for label in [
+        "Fit to window",
+        "1\u{d7}",
+        "2\u{d7}",
+        "3\u{d7}",
+        "4\u{d7}",
+        "5\u{d7}",
+        "6\u{d7}",
+        "7\u{d7}",
+        "8\u{d7}",
+        "9\u{d7}",
+    ] {
+        assert!(
+            h.query_all_by_label_contains(label).count() >= 1,
+            "the Zoom submenu should offer {label}"
+        );
+    }
+    click_by_label_contains(&h, "3\u{d7}");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().zoom.zoom(),
+        Zoom::Fixed(3),
+        "clicking 3x should select the fixed 3x zoom"
+    );
+    assert!(
+        h.query_by_label_contains("3\u{d7}").is_none(),
+        "selecting a zoom should close the Zoom submenu"
+    );
+
+    open_config_submenu(&mut h, "Zoom");
+    click_by_label_contains(&h, "Fit to window");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().zoom.zoom(),
+        Zoom::Fit,
+        "clicking Fit to window should return to Fit"
+    );
+}
+
+#[test]
+fn video_filter_submenu_choices_change_the_filter() {
+    let mut h = harness();
+    h.run();
+    assert_eq!(
+        h.state().video_filter.filter(),
+        VideoFilter::Off,
+        "the fixture starts with no video filter"
+    );
+
+    // Every filter, in menu order (see `VideoFilter::ALL`): each
+    // label must select exactly its filter.
+    for (label, filter) in [
+        ("Off", VideoFilter::Off),
+        ("Scanlines", VideoFilter::Scanlines),
+        ("CRT-lite", VideoFilter::CrtLite),
+        ("CRT-arcade", VideoFilter::CrtArcade),
+        ("LCD grid", VideoFilter::LcdGrid),
+        ("Scale2x", VideoFilter::Scale2x),
+        ("HQ2x", VideoFilter::Hq2x),
+        ("xBR", VideoFilter::Xbr),
+        ("2xSaI", VideoFilter::TwoXSai),
+        ("Super Eagle", VideoFilter::SuperEagle),
+    ] {
+        open_config_submenu(&mut h, "Video Filter");
+        click_by_label_contains(&h, label);
+        h.run_steps(3);
+        assert_eq!(
+            h.state().video_filter.filter(),
+            filter,
+            "clicking {label} should select that video filter"
+        );
+        assert!(
+            h.query_by_label_contains(label).is_none(),
+            "selecting {label} should close the Video Filter submenu"
+        );
+    }
+}
+
+#[test]
+fn language_submenu_presents_choices_without_switching_locale() {
+    // The Chinese native label wants the glyph-tolerant harness.
+    // Simplified Chinese is deliberately never clicked: it moves
+    // the process-global locale, which would rename labels under
+    // parallel tests (see the module doc). Clicking the
+    // already-selected English still proves the radio is wired to
+    // this app's language without moving the global.
+    let mut h = harness_allowing_missing_glyphs();
+    h.run();
+
+    open_config_submenu(&mut h, "Language");
+    assert!(
+        h.query_by_label_contains("English").is_some(),
+        "the Language submenu should offer English"
+    );
+    assert!(
+        h.query_all_by_label_contains("\u{7b80}\u{4f53}\u{4e2d}\u{6587}")
+            .count()
+            >= 1,
+        "the Language submenu should offer Simplified Chinese by its native label"
+    );
+    let english = h.get_by_label_contains("English");
+    assert_eq!(
+        english.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "English should render as the selected language choice"
+    );
+
+    click_by_label_contains(&h, "English");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().language,
+        Language::English,
+        "clicking the selected English should leave the language English"
+    );
+    assert_eq!(
+        &*rust_i18n::locale(),
+        "en",
+        "the global locale must stay English for the parallel suite"
+    );
+    assert!(
+        h.query_by_label_contains("English").is_none(),
+        "clicking a language should close the Language submenu"
+    );
+}
+
+#[test]
+fn fullscreen_checkbox_issues_a_fullscreen_viewport_command() {
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "Config");
+    let checkbox = h.get_by_label_contains("Fullscreen");
+    assert_eq!(
+        checkbox.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False),
+        "Fullscreen should start unchecked"
+    );
+    checkbox.click();
+    // The harness drops the viewport command instead of applying
+    // it, so the app still reads windowed; the command is only
+    // visible in the issuing frame's output, collected per step
+    // (see the module doc).
+    let mut saw_fullscreen_command = false;
+    for _ in 0..6 {
+        h.step();
+        saw_fullscreen_command |= h
+            .output()
+            .viewport_output
+            .values()
+            .flat_map(|vo| vo.commands.iter())
+            .any(|c| matches!(c, egui::ViewportCommand::Fullscreen(true)));
+    }
+    assert!(
+        saw_fullscreen_command,
+        "clicking Fullscreen should issue Fullscreen(true) in an issuing frame"
+    );
+}
+
+#[test]
+fn apu_monitor_checkbox_toggles_the_monitor() {
+    let mut h = harness();
+    h.run();
+    assert!(!h.state().monitor.is_open(), "the monitor starts closed");
+
+    open_menu(&mut h, "Config");
+    let checkbox = h.get_by_label_contains("APU Monitor...");
+    assert_eq!(
+        checkbox.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False),
+        "the APU Monitor checkbox should start unchecked"
+    );
+    checkbox.click();
+    h.run_steps(4);
+    assert!(
+        h.state().monitor.is_open(),
+        "checking APU Monitor should open the monitor"
+    );
+
+    // The monitor is not modal, so the menu bar stays reachable:
+    // reopen Config and uncheck to close it again.
+    click_by_label_contains(&h, "Config");
+    h.run_steps(3);
+    let checkbox = h.get_by_label_contains("APU Monitor...");
+    assert_eq!(
+        checkbox.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "the APU Monitor checkbox should reflect the open monitor"
+    );
+    checkbox.click();
+    h.run_steps(4);
+    assert!(
+        !h.state().monitor.is_open(),
+        "unchecking APU Monitor should close the monitor"
+    );
+}
+
+#[test]
+fn input_window_opens_shows_bindings_and_closes_via_close_button() {
+    let mut h = harness_tall();
+    h.run();
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Input...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Input),
+        "Input... should open the Input window"
+    );
+    assert!(
+        h.query_by_label_contains("Controller 1").is_some(),
+        "the Input window should show the first controller's bindings"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(
+        !h.state().config.is_open(),
+        "the Input window's Close button should close it"
+    );
+}
+
+#[test]
+fn input_window_suppresses_hotkeys_until_it_closes() {
+    let mut h = harness_tall();
+    h.run();
+    assert!(!h.state().audio.is_muted(), "audio starts unmuted");
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Input...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Input),
+        "the Input window should be open before probing suppression"
+    );
+
+    // M is the default unmodified Mute hotkey and is not owned by a
+    // controller binding. While the modal Input window is open,
+    // hotkeys are suppressed, so it must not mute.
+    h.key_press(egui::Key::M);
+    h.run_steps(3);
+    assert!(
+        !h.state().audio.is_muted(),
+        "the Mute hotkey must be suppressed while the Input window is open"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(!h.state().config.is_open(), "the Input window should close");
+
+    // Positive control: after closing, the same key press mutes.
+    h.key_press(egui::Key::M);
+    h.run_steps(3);
+    assert!(
+        h.state().audio.is_muted(),
+        "the Mute hotkey should work again once the Input window closes"
+    );
+}
+
+#[test]
+fn hotkeys_window_opens_shows_commands_and_closes_via_close_button() {
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Hotkeys...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Hotkeys),
+        "Hotkeys... should open the Hotkeys window"
+    );
+    assert!(
+        h.query_by_label_contains("Pause/Resume").is_some(),
+        "the Hotkeys window should list its commands"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(
+        !h.state().config.is_open(),
+        "the Hotkeys window's Close button should close it"
+    );
+}
+
+#[test]
+fn hotkeys_window_suppresses_hotkeys_until_it_closes() {
+    let mut h = harness();
+    h.run();
+    assert!(!h.state().audio.is_muted(), "audio starts unmuted");
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Hotkeys...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Hotkeys),
+        "the Hotkeys window should be open before probing suppression"
+    );
+
+    // Same Mute probe as the Input window: suppressed while the
+    // modal Hotkeys window is open, live again after it closes.
+    h.key_press(egui::Key::M);
+    h.run_steps(3);
+    assert!(
+        !h.state().audio.is_muted(),
+        "the Mute hotkey must be suppressed while the Hotkeys window is open"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(
+        !h.state().config.is_open(),
+        "the Hotkeys window should close"
+    );
+
+    h.key_press(egui::Key::M);
+    h.run_steps(3);
+    assert!(
+        h.state().audio.is_muted(),
+        "the Mute hotkey should work again once the Hotkeys window closes"
+    );
+}
+
+#[test]
+fn rewind_window_opens_and_closes_via_close_button() {
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Rewind...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Rewind),
+        "Rewind... should open the Rewind window"
+    );
+    assert!(
+        h.query_by_label_contains("Enable Rewind").is_some(),
+        "the Rewind window should show its enable control"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(
+        !h.state().config.is_open(),
+        "the Rewind window's Close button should close it"
+    );
+}
+
+#[test]
+fn font_window_accept_closes_it() {
+    // The Cancel path is covered by
+    // `typing_into_a_text_input_reaches_the_app`; this covers the
+    // other close control. Only open state is asserted, never the
+    // scanned family list (see the module doc).
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Font...");
+    h.run_steps(4);
+    assert!(
+        h.state().font_window.is_open(),
+        "Font... should open the Font window"
+    );
+    assert!(
+        h.query_by_label_contains("Family").is_some(),
+        "the Font window should show its family filter"
+    );
+
+    click_by_label(&h, "Accept");
+    h.run_steps(4);
+    assert!(
+        !h.state().font_window.is_open(),
+        "the Font window's Accept button should close it"
+    );
+}
+
+#[test]
+fn audio_window_opens_and_closes_via_title_bar_close() {
+    // Presence only here; the stereo-toggle and sample-rate
+    // interactions are covered by the Audio tests at the end of
+    // this module. `run_steps` throughout — a settling `run()`
+    // panics on the unnamed sample-rate ComboBox while open (see
+    // the module doc).
+    let mut h = harness();
+    h.run();
+    assert!(
+        !h.state().audio_window_open,
+        "the Audio window starts closed"
+    );
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Audio...");
+    h.run_steps(5);
+    assert!(
+        h.state().audio_window_open,
+        "Audio... should open the Audio window"
+    );
+    assert!(
+        h.query_by_label_contains("Sample Rate").is_some(),
+        "the Audio window should show its sample-rate control"
+    );
+    assert!(
+        h.query_by_label_contains("Stereo APU Mix").is_some(),
+        "the Audio window should show its stereo controls"
+    );
+
+    // The Audio window has no Close button in its body; egui's
+    // title-bar close button is labelled `Close window`.
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+    assert!(
+        !h.state().audio_window_open,
+        "the Audio window's title-bar close button should close it"
+    );
+}
+
+#[test]
+fn apu_monitor_window_opens_and_closes_via_title_bar_close() {
+    // Presence only here: the Freeze interaction is covered by the
+    // APU Monitor test at the end of this module, and open/close via
+    // the menu checkbox is covered by
+    // `apu_monitor_checkbox_toggles_the_monitor`; this covers the
+    // window's own title-bar close control.
+    let mut h = harness();
+    h.run();
+    assert!(!h.state().monitor.is_open(), "the monitor starts closed");
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "APU Monitor...");
+    h.run_steps(5);
+    assert!(
+        h.state().monitor.is_open(),
+        "checking APU Monitor should open the monitor window"
+    );
+    assert!(
+        h.query_by_label_contains("Freeze").is_some(),
+        "the APU Monitor window should show its Freeze control"
+    );
+    assert!(
+        h.query_all_by_label_contains("No active APU trace").count() >= 1,
+        "with no ROM loaded the monitor should show its empty state"
+    );
+
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+    assert!(
+        !h.state().monitor.is_open(),
+        "the APU Monitor window's title-bar close button should close it"
+    );
+}
+
+#[test]
+fn input_window_click_capture_rebinds_a_key_reset_restores_and_close_dismisses() {
+    // The tall harness: the Input window is taller than the default
+    // fixture screen (see the module doc).
+    let mut h = harness_tall();
+    h.run();
+    assert_eq!(
+        h.state().input.keyboard_binding(PadPort::A, Button::A),
+        Some(egui::Key::Z),
+        "Controller 1 A starts on its default Z"
+    );
+    assert_eq!(
+        h.state().input.keyboard_binding(PadPort::A, Button::B),
+        Some(egui::Key::X),
+        "Controller 1 B starts on its default X"
+    );
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Input...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Input),
+        "the Input window should be open before arming a capture"
+    );
+
+    // Arm the Controller 1 A keyboard cell by clicking its current
+    // binding: `Z` is the only cell with that exact label (the
+    // gamepad cells show pad-button names, Controller 2 is unbound).
+    click_by_label(&h, "Z");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().config.capture,
+        Some(CaptureRequest::Input(Capture {
+            target: BindingTarget::new(PadPort::A, Button::A),
+            kind: BindingKind::Keyboard,
+        })),
+        "clicking the A keyboard cell should arm its capture"
+    );
+    assert!(
+        h.query_by_label_contains("Press a key").is_some(),
+        "the armed cell should prompt for a key"
+    );
+
+    // Refusal path: X is already Controller 1 B, so the capture is
+    // refused with a notice, the binding is unchanged, and the
+    // capture stays armed for another key.
+    h.key_press(egui::Key::X);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().input.keyboard_binding(PadPort::A, Button::A),
+        Some(egui::Key::Z),
+        "a refused key must not rebind Controller 1 A"
+    );
+    assert!(
+        h.query_by_label_contains("already bound to Controller 1 B")
+            .is_some(),
+        "the refusal notice should name the owning Controller 1 B cell"
+    );
+    assert!(
+        h.state().config.capture.is_some(),
+        "a refused capture should stay armed"
+    );
+
+    // A free key completes the capture through the real keyboard path.
+    h.key_press(egui::Key::P);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().input.keyboard_binding(PadPort::A, Button::A),
+        Some(egui::Key::P),
+        "pressing P should rebind Controller 1 A to P"
+    );
+    assert_eq!(
+        h.state().config.capture,
+        None,
+        "a completed capture should disarm"
+    );
+    assert!(
+        h.query_by_label("P").is_some(),
+        "the rebound cell should show its new key"
+    );
+
+    click_by_label(&h, "Reset Defaults");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().input.keyboard_binding(PadPort::A, Button::A),
+        Some(egui::Key::Z),
+        "Reset Defaults should restore Controller 1 A to Z"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(
+        !h.state().config.is_open(),
+        "the Input window's Close button should dismiss it after a rebind"
+    );
+}
+
+#[test]
+fn hotkeys_window_click_capture_rebinds_a_key_reset_restores_and_close_dismisses() {
+    let mut h = harness();
+    h.run();
+    let soft_reset_default = Hotkey::new(egui::Key::F2, HotkeyModifiers::NONE);
+    assert_eq!(
+        h.state().hotkeys.binding(HotkeyCommand::SoftReset),
+        Some(soft_reset_default),
+        "Soft Reset starts on its default F2"
+    );
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Hotkeys...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Hotkeys),
+        "the Hotkeys window should be open before arming a capture"
+    );
+
+    // Arm the Soft Reset row by clicking its current binding: `F2`
+    // is the only cell with that exact label.
+    click_by_label(&h, "F2");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().config.capture,
+        Some(CaptureRequest::Hotkey(HotkeyCommand::SoftReset)),
+        "clicking the Soft Reset cell should arm its capture"
+    );
+    assert!(
+        h.query_by_label_contains("Press a key").is_some(),
+        "the armed cell should prompt for a key"
+    );
+
+    // Refusal path: an unmodified X already drives Controller 1 B,
+    // so the hotkey capture is refused, the binding is unchanged,
+    // and the capture stays armed for another key.
+    h.key_press(egui::Key::X);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().hotkeys.binding(HotkeyCommand::SoftReset),
+        Some(soft_reset_default),
+        "a refused key must not rebind Soft Reset"
+    );
+    assert!(
+        h.query_by_label_contains("already bound to Controller 1 B")
+            .is_some(),
+        "the refusal notice should name the owning Controller 1 B cell"
+    );
+    assert!(
+        h.state().config.capture.is_some(),
+        "a refused capture should stay armed"
+    );
+
+    // A free key completes the capture through the real keyboard path.
+    h.key_press(egui::Key::P);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().hotkeys.binding(HotkeyCommand::SoftReset),
+        Some(Hotkey::new(egui::Key::P, HotkeyModifiers::NONE)),
+        "pressing P should rebind Soft Reset to plain P"
+    );
+    assert_eq!(
+        h.state().config.capture,
+        None,
+        "a completed capture should disarm"
+    );
+    assert!(
+        h.query_by_label("P").is_some(),
+        "the rebound cell should show its new key"
+    );
+
+    click_by_label(&h, "Reset Defaults");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().hotkeys.binding(HotkeyCommand::SoftReset),
+        Some(soft_reset_default),
+        "Reset Defaults should restore Soft Reset to F2"
+    );
+    assert_eq!(
+        h.state().hotkeys.binding(HotkeyCommand::Mute),
+        Some(Hotkey::new(egui::Key::M, HotkeyModifiers::NONE)),
+        "Reset Defaults should restore Mute to M"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(
+        !h.state().config.is_open(),
+        "the Hotkeys window's Close button should dismiss it after a rebind"
+    );
+}
+
+#[test]
+fn rewind_window_click_capture_rebinds_a_key_reset_restores_and_close_dismisses() {
+    let mut h = harness();
+    h.run();
+    assert_eq!(
+        h.state().rewind_config.key_binding(RewindCommand::Commit),
+        Some(egui::Key::Enter),
+        "Commit starts on its default Enter"
+    );
+    assert_eq!(
+        h.state().rewind_config.key_binding(RewindCommand::Rewind),
+        Some(egui::Key::Backspace),
+        "Rewind starts on its default Backspace"
+    );
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Rewind...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Rewind),
+        "the Rewind window should be open before arming a capture"
+    );
+
+    // Arm the Commit modal-keyboard cell by clicking its current
+    // binding: `Enter` is the only cell with that exact label (the
+    // pad cells show pad-button names).
+    click_by_label(&h, "Enter");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().config.capture,
+        Some(CaptureRequest::RewindKey(RewindCommand::Commit)),
+        "clicking the Commit keyboard cell should arm its capture"
+    );
+    assert!(
+        h.query_by_label_contains("Press a key").is_some(),
+        "the armed cell should prompt for a key"
+    );
+
+    // Refusal path: Backspace already enters Rewind Mode, so the
+    // capture is refused with a notice, the binding is unchanged,
+    // and the capture stays armed for another key.
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().rewind_config.key_binding(RewindCommand::Commit),
+        Some(egui::Key::Enter),
+        "a refused key must not rebind Commit"
+    );
+    assert!(
+        h.query_by_label_contains("already bound to Rewind")
+            .is_some(),
+        "the refusal notice should name the owning Rewind command"
+    );
+    assert!(
+        h.state().config.capture.is_some(),
+        "a refused capture should stay armed"
+    );
+
+    // A free key completes the capture through the real keyboard path.
+    h.key_press(egui::Key::P);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().rewind_config.key_binding(RewindCommand::Commit),
+        Some(egui::Key::P),
+        "pressing P should rebind Commit to P"
+    );
+    assert_eq!(
+        h.state().config.capture,
+        None,
+        "a completed capture should disarm"
+    );
+    assert!(
+        h.query_by_label("P").is_some(),
+        "the rebound cell should show its new key"
+    );
+
+    click_by_label(&h, "Reset Defaults");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().rewind_config.key_binding(RewindCommand::Commit),
+        Some(egui::Key::Enter),
+        "Reset Defaults should restore Commit to Enter"
+    );
+    assert_eq!(
+        h.state().rewind_config.key_binding(RewindCommand::Rewind),
+        Some(egui::Key::Backspace),
+        "Reset Defaults should restore Rewind to Backspace"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(
+        !h.state().config.is_open(),
+        "the Rewind window's Close button should dismiss it after a rebind"
+    );
+}
+
+#[test]
+fn font_window_size_slider_accept_persists_the_draft_and_cancel_discards_it() {
+    let mut h = harness();
+    h.run();
+    assert_eq!(
+        h.state().font.base_size(),
+        13.0,
+        "the fixture starts at the default base size"
+    );
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Font...");
+    h.run_steps(4);
+    assert!(
+        h.state().font_window.is_open(),
+        "the Font window should open"
+    );
+    assert_eq!(
+        h.state().font_window.draft().size,
+        13.0,
+        "the draft starts at the accepted size"
+    );
+    assert!(
+        h.state().font_window.draft().family.is_none(),
+        "no family is chosen in the pinned-default setup"
+    );
+
+    drag_the_only_slider(&mut h, 0.2, 0.8);
+    let dragged = h.state().font_window.draft().size;
+    assert_ne!(dragged, 13.0, "dragging the slider should move the draft");
+    assert!(
+        (8.0..=32.0).contains(&dragged),
+        "the dragged draft {dragged} should stay within the slider bounds"
+    );
+    assert_eq!(
+        h.state().font.base_size(),
+        13.0,
+        "the slider previews only: the accepted size is unchanged until Accept"
+    );
+    assert_eq!(
+        h.state()
+            .font_window
+            .preview_size(h.state().font.base_size()),
+        dragged,
+        "the preview should follow the draft while the window is open"
+    );
+
+    click_by_label(&h, "Accept");
+    h.run_steps(4);
+    assert!(
+        !h.state().font_window.is_open(),
+        "Accept should close the Font window"
+    );
+    assert_eq!(
+        h.state().font.base_size(),
+        dragged,
+        "Accept should persist exactly the dragged draft"
+    );
+
+    // Reopening starts the draft at the accepted size; dragging back
+    // down and cancelling must discard that change.
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Font...");
+    h.run_steps(4);
+    assert_eq!(
+        h.state().font_window.draft().size,
+        dragged,
+        "a reopened draft should start at the accepted size"
+    );
+
+    drag_the_only_slider(&mut h, 0.8, 0.2);
+    let redragged = h.state().font_window.draft().size;
+    assert_ne!(
+        redragged, dragged,
+        "dragging back down should move the draft away from the accepted size"
+    );
+    assert_eq!(
+        h.state().font.base_size(),
+        dragged,
+        "the accepted size is still unchanged before Cancel"
+    );
+
+    click_by_label(&h, "Cancel");
+    h.run_steps(4);
+    assert!(
+        !h.state().font_window.is_open(),
+        "Cancel should close the Font window"
+    );
+    assert_eq!(
+        h.state().font.base_size(),
+        dragged,
+        "Cancel should discard the dragged change"
+    );
+    assert_eq!(
+        h.state().font_window.draft().size,
+        dragged,
+        "Cancel should restore the draft to the accepted size"
+    );
+}
+
+#[test]
+fn audio_window_stereo_toggles_are_mutually_exclusive_without_opening_a_stream() {
+    let mut h = harness();
+    h.run();
+    assert!(
+        !h.state().audio.is_open(),
+        "the fixture has no audio stream open"
+    );
+    assert!(!h.state().audio_config.stereo_enabled());
+    assert!(!h.state().audio_config.stereo_mix_enabled());
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Audio...");
+    h.run_steps(5);
+    assert_eq!(
+        h.get_by_label_contains("Stereo Widener")
+            .accesskit_node()
+            .toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+    assert_eq!(
+        h.get_by_label_contains("Stereo APU Mix")
+            .accesskit_node()
+            .toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+
+    click_by_label_contains(&h, "Stereo Widener");
+    h.run_steps(4);
+    assert!(
+        h.state().audio_config.stereo_enabled(),
+        "the widener should turn on"
+    );
+    assert!(!h.state().audio_config.stereo_mix_enabled());
+    assert_eq!(
+        h.get_by_label_contains("Stereo Widener")
+            .accesskit_node()
+            .toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    assert!(
+        !h.state().audio.is_open(),
+        "toggling must stay pure state with no stream"
+    );
+
+    click_by_label_contains(&h, "Stereo APU Mix");
+    h.run_steps(4);
+    assert!(
+        h.state().audio_config.stereo_mix_enabled(),
+        "the mix should turn on"
+    );
+    assert!(
+        !h.state().audio_config.stereo_enabled(),
+        "turning the mix on should turn the widener off"
+    );
+    assert_eq!(
+        h.get_by_label_contains("Stereo APU Mix")
+            .accesskit_node()
+            .toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    assert!(
+        h.get_by_label_contains("Stereo Widener")
+            .accesskit_node()
+            .is_disabled(),
+        "the widener section is disabled while the mix is on"
+    );
+    assert!(
+        !h.state().audio.is_open(),
+        "toggling must stay pure state with no stream"
+    );
+
+    click_by_label_contains(&h, "Stereo APU Mix");
+    h.run_steps(4);
+    assert!(
+        !h.state().audio_config.stereo_mix_enabled(),
+        "the mix should turn back off"
+    );
+    assert!(!h.state().audio_config.stereo_enabled());
+    assert!(
+        !h.get_by_label_contains("Stereo Widener")
+            .accesskit_node()
+            .is_disabled(),
+        "turning the mix off should re-enable the widener"
+    );
+
+    click_by_label_contains(&h, "Stereo Widener");
+    h.run_steps(4);
+    assert!(
+        h.state().audio_config.stereo_enabled(),
+        "the re-enabled widener should turn on"
+    );
+    assert!(!h.state().audio.is_open());
+
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Audio...");
+    h.run_steps(5);
+    assert_eq!(
+        h.get_by_label_contains("Stereo Widener")
+            .accesskit_node()
+            .toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "the widener state should survive closing and reopening the window"
+    );
+    assert_eq!(
+        h.get_by_label_contains("Stereo APU Mix")
+            .accesskit_node()
+            .toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+    assert!(!h.state().audio.is_open());
+
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+}
+
+#[test]
+fn audio_window_sample_rate_choice_applies_without_a_stream() {
+    let mut h = harness();
+    h.run();
+    assert!(
+        !h.state().audio.is_open(),
+        "the fixture has no audio stream open"
+    );
+    assert_eq!(h.state().audio_config.sample_rate(), 48_000);
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Audio...");
+    h.run_steps(5);
+
+    let combo = h.get_by_role(egui::accesskit::Role::ComboBox);
+    assert_eq!(combo.value(), Some("48000 Hz".to_string()));
+    combo.click();
+    h.run_steps(4);
+    assert!(
+        h.query_by_label_contains("22050 Hz").is_some(),
+        "opening the combo should offer the other sample rates"
+    );
+
+    click_by_label_contains(&h, "22050 Hz");
+    h.run_steps(4);
+    assert_eq!(
+        h.state().audio_config.sample_rate(),
+        22_050,
+        "choosing an option should apply the sample rate"
+    );
+    assert_eq!(
+        h.get_by_role(egui::accesskit::Role::ComboBox).value(),
+        Some("22050 Hz".to_string()),
+        "the combo should show the chosen rate"
+    );
+    assert!(
+        !h.state().audio.is_open(),
+        "with no ROM loaded the choice is pure state: no stream is opened"
+    );
+
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+}
+
+#[test]
+fn apu_monitor_freeze_checkbox_toggles_and_closing_releases_it() {
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "APU Monitor...");
+    h.run_steps(5);
+    assert!(
+        h.state().monitor.is_open(),
+        "the APU Monitor window should open"
+    );
+    assert!(!h.state().monitor.is_frozen());
+    assert_eq!(
+        h.get_by_label_contains("Freeze").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+
+    click_by_label_contains(&h, "Freeze");
+    h.run_steps(4);
+    assert!(
+        h.state().monitor.is_frozen(),
+        "Freeze should hold the picture"
+    );
+    assert_eq!(
+        h.get_by_label_contains("Freeze").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+
+    click_by_label_contains(&h, "Freeze");
+    h.run_steps(4);
+    assert!(
+        !h.state().monitor.is_frozen(),
+        "unchecking Freeze resumes updates"
+    );
+
+    click_by_label_contains(&h, "Freeze");
+    h.run_steps(4);
+    assert!(h.state().monitor.is_frozen());
+
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+    assert!(
+        !h.state().monitor.is_open(),
+        "the title-bar close should close the monitor"
+    );
+    assert!(
+        !h.state().monitor.is_frozen(),
+        "closing the monitor releases a held freeze"
+    );
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "APU Monitor...");
+    h.run_steps(5);
+    assert!(h.state().monitor.is_open());
+    assert!(
+        !h.state().monitor.is_frozen(),
+        "a reopened monitor starts unfrozen"
+    );
+    assert_eq!(
+        h.get_by_label_contains("Freeze").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+    assert!(!h.state().monitor.is_open());
+}

@@ -27,3 +27,6 @@ sys-locale = { workspace = true }
 [dev-dependencies]
 # WGSL parse and validation in unit tests, the same validator wgpu uses.
 naga = { version = "30", features = ["wgsl-in"] }
+# Headless egui_kittest harness for the GUI e2e tests (src/e2e_tests.rs);
+# `eframe` only — snapshot/wgpu/video stay off (see workspace Cargo.toml).
+egui_kittest = { workspace = true, features = ["eframe"] }

@@ -51,6 +51,18 @@ the stored ROM path (hard failure if missing), swapping in only on
 success; every failure leaves the machine untouched. ADR 0056 is the
 canonical contract — see it for the full decision.
 
+## GUI e2e tests
+
+Headless widget-driving tests live in `nes_gui/src/e2e_tests.rs`:
+`egui_kittest` over `NesGuiApp::with_loaded` with in-memory configs,
+so no display, audio device, gamepad, GPU, `rfd` dialog, or real
+`settings.toml` is touched. That module's doc comment is canonical
+for the fixture shape and its hazards (settling with `run()` vs
+`run_steps` under modal windows, hint-suffixed menu labels, glyph
+and accessibility-check policies) — read it before adding coverage
+there, and keep new hazards recorded there rather than restating
+them here.
+
 ## Licensing and shader provenance
 
 `nes_gui` is GPL-3.0-or-later (`nes_gui/Cargo.toml`); the full license text is

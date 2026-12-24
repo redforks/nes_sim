@@ -8,6 +8,7 @@ use crate::frame_gpu::is_srgb;
 use crate::hotkeys::HotkeyModifiers;
 use crate::palette::PaletteError;
 use crate::session::{NesGuiMachine, RateChangeError, push_gained, sha256_hex};
+use crate::test_support::loaded_configs_for_test;
 use eframe::egui::{Color32, ColorImage, Context, Key, TextureHandle, TextureOptions};
 use eframe::wgpu;
 use nes_audio::{AudioOutput, LiveAudio};
@@ -5087,26 +5088,6 @@ fn a_refused_app_switching_load_leaves_pause_turbo_and_recent_untouched() {
         app.load.status_text()
     );
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The configs [`NesGuiApp::new`] would load, at their defaults: building
-/// the app from these touches no filesystem, locale, or GPU state.
-fn loaded_configs_for_test() -> LoadedConfigs {
-    LoadedConfigs {
-        recent: RecentRoms::default(),
-        input: InputConfig::default(),
-        hotkeys: HotkeysConfig::default(),
-        audio_config: AudioConfig::default(),
-        palette: PaletteState::default(),
-        font: FontConfig::default(),
-        language: Language::English,
-        language_config: LanguageConfig::default(),
-        rewind_config: RewindConfig::default(),
-        zoom: ZoomConfig::default(),
-        video_filter: VideoFilterConfig::default(),
-        gamepads: None,
-        gamepad_error: None,
-    }
 }
 
 #[test]
