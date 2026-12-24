@@ -717,7 +717,7 @@ mod tests {
         );
         assert!(turbo_observed(TurboMode::Hold, &mut turbo, true, false).is_empty());
         turbo.suspend();
-        state.pause_for_rewind();
+        state.suspend();
         // Released and re-pressed while rewinding: no edges reach the
         // resolver, so its count and phase are untouched.
         assert!(turbo_observed(TurboMode::Hold, &mut turbo, false, false).is_empty());
