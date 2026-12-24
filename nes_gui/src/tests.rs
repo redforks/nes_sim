@@ -1207,7 +1207,10 @@ fn a_frame_at_modified_speed_feeds_silence_instead_of_its_samples() {
     let mut state = running_state();
     let (mut audio, sink) = audio_output();
 
-    state.step_frame_with_capture_at_speed(
+    // At a modified speed the stepped samples are dropped (counted, not
+    // pushed); the caller feeds the per-interval silence for the batch.
+    let mut pacing = crate::session::SilencePacing::default();
+    let dropped = state.step_frame_with_capture_at_speed(
         Some(&mut audio),
         &mut ApuMonitor::new(),
         1.0,
@@ -1215,12 +1218,170 @@ fn a_frame_at_modified_speed_feeds_silence_instead_of_its_samples() {
         true,
         true,
     );
+    assert!(dropped > 0, "the dropped frame's samples are counted");
+    assert!(
+        sink.chunks.borrow().is_empty(),
+        "dropped samples never reach the sink"
+    );
+    let silence_len = pacing.take(dropped, PlaybackSpeed::Slow);
+    state.push_speed_silence(Some(&mut audio), silence_len);
 
     let chunks = sink.chunks.borrow();
     assert!(!chunks.is_empty(), "silence still reaches the sink");
     assert!(
         chunks.iter().flatten().all(|sample| *sample == 0.0),
         "at a modified speed the sink is fed silence, never the stepped samples"
+    );
+}
+
+#[test]
+fn a_fast_batch_of_four_stepped_frames_feeds_one_nominal_frame_of_silence() {
+    // Reference: one frame of real audio at 1x.
+    let mut reference = running_state();
+    let (mut ref_audio, ref_sink) = audio_output();
+    // Warm up: the first frame after load produces fewer samples.
+    for _ in 0..3 {
+        reference.step_frame_with_capture_at_speed(
+            Some(&mut ref_audio),
+            &mut ApuMonitor::new(),
+            1.0,
+            false,
+            false,
+            true,
+        );
+    }
+    ref_sink.chunks.borrow_mut().clear();
+    reference.step_frame_with_capture_at_speed(
+        Some(&mut ref_audio),
+        &mut ApuMonitor::new(),
+        1.0,
+        false,
+        false,
+        true,
+    );
+    let nominal: usize = ref_sink
+        .chunks
+        .borrow()
+        .iter()
+        .map(|chunk| chunk.len())
+        .sum();
+    assert!(nominal > 0, "the reference frame produced audio");
+
+    // A 4x batch steps four frames over one nominal interval: the sink
+    // must receive one nominal frame of silence for that interval, not
+    // one per stepped frame.
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    let (audio_out, sink) = audio_output();
+    app.audio
+        .ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(audio_out));
+    app.step_frames(3, PlaybackSpeed::Normal);
+    sink.chunks.borrow_mut().clear();
+    app.step_frames(4, PlaybackSpeed::Fast);
+    let fed: usize = sink.chunks.borrow().iter().map(|chunk| chunk.len()).sum();
+    assert!(
+        fed.abs_diff(nominal) <= 4,
+        "4x batch of 4 stepped frames feeds one nominal frame of silence ({fed} vs {nominal})"
+    );
+    assert!(
+        sink.chunks
+            .borrow()
+            .iter()
+            .flatten()
+            .all(|sample| *sample == 0.0)
+    );
+}
+
+#[test]
+fn a_slow_frame_feeds_four_nominal_frames_of_silence() {
+    let mut reference = running_state();
+    let (mut ref_audio, ref_sink) = audio_output();
+    // Warm up: the first frame after load produces fewer samples.
+    for _ in 0..3 {
+        reference.step_frame_with_capture_at_speed(
+            Some(&mut ref_audio),
+            &mut ApuMonitor::new(),
+            1.0,
+            false,
+            false,
+            true,
+        );
+    }
+    ref_sink.chunks.borrow_mut().clear();
+    reference.step_frame_with_capture_at_speed(
+        Some(&mut ref_audio),
+        &mut ApuMonitor::new(),
+        1.0,
+        false,
+        false,
+        true,
+    );
+    let nominal: usize = ref_sink
+        .chunks
+        .borrow()
+        .iter()
+        .map(|chunk| chunk.len())
+        .sum();
+
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    let (audio_out, sink) = audio_output();
+    app.audio
+        .ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(audio_out));
+    app.step_frames(3, PlaybackSpeed::Normal);
+    sink.chunks.borrow_mut().clear();
+    app.step_frames(1, PlaybackSpeed::Slow);
+    let fed: usize = sink.chunks.borrow().iter().map(|chunk| chunk.len()).sum();
+    assert!(
+        fed.abs_diff(nominal * 4) <= 16,
+        "1/4x one stepped frame feeds four nominal frames of silence ({fed} vs {})",
+        nominal * 4
+    );
+}
+
+#[test]
+fn engaging_a_modified_speed_discards_queued_audio_and_release_resumes_normal_pushing() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    let (audio_out, sink) = audio_output();
+    app.audio
+        .ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(audio_out));
+
+    // A normal frame queues real audio.
+    app.step_frames(1, PlaybackSpeed::Normal);
+    assert_eq!(sink.discarded.get(), 0, "1x queues without discarding");
+    assert!(!sink.chunks.borrow().is_empty());
+
+    // Engaging 4x discards the queued 1x audio exactly once.
+    app.step_frames(4, PlaybackSpeed::Fast);
+    assert_eq!(
+        sink.discarded.get(),
+        1,
+        "engaging non-1x discards prior queue"
+    );
+
+    // Staying at 4x discards nothing more, and releasing to 1x resumes
+    // normal pushes with no discard.
+    app.step_frames(4, PlaybackSpeed::Fast);
+    assert_eq!(
+        sink.discarded.get(),
+        1,
+        "staying at 4x discards nothing more"
+    );
+    let before = sink
+        .chunks
+        .borrow()
+        .iter()
+        .map(|chunk: &Vec<f32>| chunk.len())
+        .sum::<usize>();
+    app.step_frames(1, PlaybackSpeed::Normal);
+    assert_eq!(sink.discarded.get(), 1, "releasing to 1x discards nothing");
+    let after: usize = sink.chunks.borrow().iter().map(|chunk| chunk.len()).sum();
+    assert!(after > before, "1x pushes samples again after release");
+    assert_eq!(
+        emulated_frame(&app.load),
+        1 + 4 + 4 + 1,
+        "every batch stepped"
     );
 }
 
@@ -3025,6 +3186,63 @@ fn a_halt_clears_keyboard_speed_until_repressed() {
         PlaybackSpeed::Fast,
         "released and pressed again, the key engages"
     );
+}
+
+#[test]
+fn a_pad_loss_forgets_keyboard_speed_so_its_release_cannot_cancel_a_pad_engagement() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.input.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Fast,
+        "keyboard fast held"
+    );
+
+    // Port A pad loss while the keyboard key is still held.
+    app.apply_speed_edges([SpeedEdge::Cancel]);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "pad loss clears speed"
+    );
+    assert!(
+        !app.held_keys.any_held(),
+        "the keyboard engagement is forgotten too"
+    );
+
+    // A (new) pad's fast trigger engages.
+    app.apply_speed_edges([SpeedEdge::Engage(SpeedKind::Fast)]);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Fast,
+        "pad fast engaged"
+    );
+
+    // Releasing the forgotten keyboard key must emit no Disengage that
+    // would drive the pad's engagement to zero.
+    let mut immediate = Vec::new();
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::Q, false)], &app.input, false);
+    assert!(
+        released.speed.is_empty(),
+        "the forgotten key's release emits nothing"
+    );
+    app.drain_key_input(released, &mut immediate);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Fast,
+        "the pad engagement survives the keyboard release"
+    );
+
+    app.apply_speed_edges([SpeedEdge::Disengage(SpeedKind::Fast)]);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Normal);
+
+    // The keyboard key works again once released and pressed again.
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Fast);
 }
 
 #[test]
