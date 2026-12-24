@@ -71,7 +71,9 @@
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
 use super::*;
+use crate::hotkeys::HotkeyModifiers;
 use crate::test_support::loaded_configs_for_test;
+use nes_core::nes::controller::Button;
 
 /// The harness driving the real app, as returned by [`harness`].
 type Harness = egui_kittest::Harness<'static, NesGuiApp>;
@@ -860,5 +862,291 @@ fn apu_monitor_window_opens_and_closes_via_title_bar_close() {
     assert!(
         !h.state().monitor.is_open(),
         "the APU Monitor window's title-bar close button should close it"
+    );
+}
+
+#[test]
+fn input_window_click_capture_rebinds_a_key_reset_restores_and_close_dismisses() {
+    // The tall harness: the Input window is taller than the default
+    // fixture screen (see the module doc).
+    let mut h = harness_tall();
+    h.run();
+    assert_eq!(
+        h.state().input.keyboard_binding(PadPort::A, Button::A),
+        Some(egui::Key::Z),
+        "Controller 1 A starts on its default Z"
+    );
+    assert_eq!(
+        h.state().input.keyboard_binding(PadPort::A, Button::B),
+        Some(egui::Key::X),
+        "Controller 1 B starts on its default X"
+    );
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Input...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Input),
+        "the Input window should be open before arming a capture"
+    );
+
+    // Arm the Controller 1 A keyboard cell by clicking its current
+    // binding: `Z` is the only cell with that exact label (the
+    // gamepad cells show pad-button names, Controller 2 is unbound).
+    click_by_label(&h, "Z");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().config.capture,
+        Some(CaptureRequest::Input(Capture {
+            target: BindingTarget::new(PadPort::A, Button::A),
+            kind: BindingKind::Keyboard,
+        })),
+        "clicking the A keyboard cell should arm its capture"
+    );
+    assert!(
+        h.query_by_label_contains("Press a key").is_some(),
+        "the armed cell should prompt for a key"
+    );
+
+    // Refusal path: X is already Controller 1 B, so the capture is
+    // refused with a notice, the binding is unchanged, and the
+    // capture stays armed for another key.
+    h.key_press(egui::Key::X);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().input.keyboard_binding(PadPort::A, Button::A),
+        Some(egui::Key::Z),
+        "a refused key must not rebind Controller 1 A"
+    );
+    assert!(
+        h.query_by_label_contains("already bound to Controller 1 B")
+            .is_some(),
+        "the refusal notice should name the owning Controller 1 B cell"
+    );
+    assert!(
+        h.state().config.capture.is_some(),
+        "a refused capture should stay armed"
+    );
+
+    // A free key completes the capture through the real keyboard path.
+    h.key_press(egui::Key::P);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().input.keyboard_binding(PadPort::A, Button::A),
+        Some(egui::Key::P),
+        "pressing P should rebind Controller 1 A to P"
+    );
+    assert_eq!(
+        h.state().config.capture,
+        None,
+        "a completed capture should disarm"
+    );
+    assert!(
+        h.query_by_label("P").is_some(),
+        "the rebound cell should show its new key"
+    );
+
+    click_by_label(&h, "Reset Defaults");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().input.keyboard_binding(PadPort::A, Button::A),
+        Some(egui::Key::Z),
+        "Reset Defaults should restore Controller 1 A to Z"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(
+        !h.state().config.is_open(),
+        "the Input window's Close button should dismiss it after a rebind"
+    );
+}
+
+#[test]
+fn hotkeys_window_click_capture_rebinds_a_key_reset_restores_and_close_dismisses() {
+    let mut h = harness();
+    h.run();
+    let soft_reset_default = Hotkey::new(egui::Key::F2, HotkeyModifiers::NONE);
+    assert_eq!(
+        h.state().hotkeys.binding(HotkeyCommand::SoftReset),
+        Some(soft_reset_default),
+        "Soft Reset starts on its default F2"
+    );
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Hotkeys...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Hotkeys),
+        "the Hotkeys window should be open before arming a capture"
+    );
+
+    // Arm the Soft Reset row by clicking its current binding: `F2`
+    // is the only cell with that exact label.
+    click_by_label(&h, "F2");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().config.capture,
+        Some(CaptureRequest::Hotkey(HotkeyCommand::SoftReset)),
+        "clicking the Soft Reset cell should arm its capture"
+    );
+    assert!(
+        h.query_by_label_contains("Press a key").is_some(),
+        "the armed cell should prompt for a key"
+    );
+
+    // Refusal path: an unmodified X already drives Controller 1 B,
+    // so the hotkey capture is refused, the binding is unchanged,
+    // and the capture stays armed for another key.
+    h.key_press(egui::Key::X);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().hotkeys.binding(HotkeyCommand::SoftReset),
+        Some(soft_reset_default),
+        "a refused key must not rebind Soft Reset"
+    );
+    assert!(
+        h.query_by_label_contains("already bound to Controller 1 B")
+            .is_some(),
+        "the refusal notice should name the owning Controller 1 B cell"
+    );
+    assert!(
+        h.state().config.capture.is_some(),
+        "a refused capture should stay armed"
+    );
+
+    // A free key completes the capture through the real keyboard path.
+    h.key_press(egui::Key::P);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().hotkeys.binding(HotkeyCommand::SoftReset),
+        Some(Hotkey::new(egui::Key::P, HotkeyModifiers::NONE)),
+        "pressing P should rebind Soft Reset to plain P"
+    );
+    assert_eq!(
+        h.state().config.capture,
+        None,
+        "a completed capture should disarm"
+    );
+    assert!(
+        h.query_by_label("P").is_some(),
+        "the rebound cell should show its new key"
+    );
+
+    click_by_label(&h, "Reset Defaults");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().hotkeys.binding(HotkeyCommand::SoftReset),
+        Some(soft_reset_default),
+        "Reset Defaults should restore Soft Reset to F2"
+    );
+    assert_eq!(
+        h.state().hotkeys.binding(HotkeyCommand::Mute),
+        Some(Hotkey::new(egui::Key::M, HotkeyModifiers::NONE)),
+        "Reset Defaults should restore Mute to M"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(
+        !h.state().config.is_open(),
+        "the Hotkeys window's Close button should dismiss it after a rebind"
+    );
+}
+
+#[test]
+fn rewind_window_click_capture_rebinds_a_key_reset_restores_and_close_dismisses() {
+    let mut h = harness();
+    h.run();
+    assert_eq!(
+        h.state().rewind_config.key_binding(RewindCommand::Commit),
+        Some(egui::Key::Enter),
+        "Commit starts on its default Enter"
+    );
+    assert_eq!(
+        h.state().rewind_config.key_binding(RewindCommand::Rewind),
+        Some(egui::Key::Backspace),
+        "Rewind starts on its default Backspace"
+    );
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Rewind...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Rewind),
+        "the Rewind window should be open before arming a capture"
+    );
+
+    // Arm the Commit modal-keyboard cell by clicking its current
+    // binding: `Enter` is the only cell with that exact label (the
+    // pad cells show pad-button names).
+    click_by_label(&h, "Enter");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().config.capture,
+        Some(CaptureRequest::RewindKey(RewindCommand::Commit)),
+        "clicking the Commit keyboard cell should arm its capture"
+    );
+    assert!(
+        h.query_by_label_contains("Press a key").is_some(),
+        "the armed cell should prompt for a key"
+    );
+
+    // Refusal path: Backspace already enters Rewind Mode, so the
+    // capture is refused with a notice, the binding is unchanged,
+    // and the capture stays armed for another key.
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().rewind_config.key_binding(RewindCommand::Commit),
+        Some(egui::Key::Enter),
+        "a refused key must not rebind Commit"
+    );
+    assert!(
+        h.query_by_label_contains("already bound to Rewind")
+            .is_some(),
+        "the refusal notice should name the owning Rewind command"
+    );
+    assert!(
+        h.state().config.capture.is_some(),
+        "a refused capture should stay armed"
+    );
+
+    // A free key completes the capture through the real keyboard path.
+    h.key_press(egui::Key::P);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().rewind_config.key_binding(RewindCommand::Commit),
+        Some(egui::Key::P),
+        "pressing P should rebind Commit to P"
+    );
+    assert_eq!(
+        h.state().config.capture,
+        None,
+        "a completed capture should disarm"
+    );
+    assert!(
+        h.query_by_label("P").is_some(),
+        "the rebound cell should show its new key"
+    );
+
+    click_by_label(&h, "Reset Defaults");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().rewind_config.key_binding(RewindCommand::Commit),
+        Some(egui::Key::Enter),
+        "Reset Defaults should restore Commit to Enter"
+    );
+    assert_eq!(
+        h.state().rewind_config.key_binding(RewindCommand::Rewind),
+        Some(egui::Key::Backspace),
+        "Reset Defaults should restore Rewind to Backspace"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(
+        !h.state().config.is_open(),
+        "the Rewind window's Close button should dismiss it after a rebind"
     );
 }
