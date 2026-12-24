@@ -3926,6 +3926,8 @@ fn the_frame_shader_validates() {
         "fs_xbr_srgb",
         "fs_2xsai",
         "fs_2xsai_srgb",
+        "fs_super_2xsai",
+        "fs_super_2xsai_srgb",
     ] {
         assert!(
             entries.contains(&required),
@@ -4248,45 +4250,52 @@ fn video_filter_fades_in_at_a_fractional_scale() {
     gpu.upload(&queue, &frame);
 
     let nearest = render_filter(&device, &queue, &gpu, VideoFilter::Off, 256, 240);
-    let full = render_filter(&device, &queue, &gpu, VideoFilter::Scale2x, 512, 480);
-    let faded = render_filter(&device, &queue, &gpu, VideoFilter::Scale2x, 384, 360);
+    // Both are 2x-grid upscalers, so the same 1.5x math applies.
+    for filter in [VideoFilter::Scale2x, VideoFilter::SuperTwoXSai] {
+        let full = render_filter(&device, &queue, &gpu, filter, 512, 480);
+        let faded = render_filter(&device, &queue, &gpu, filter, 384, 360);
 
-    let mut pinned = 0;
-    for y in 0..360u32 {
-        for x in 0..384u32 {
-            // The shader's own cell/sub math at 1.5x.
-            let pos_x = (x as f32 + 0.5) / 1.5;
-            let pos_y = (y as f32 + 0.5) / 1.5;
-            let cell_x = pos_x.floor();
-            let cell_y = pos_y.floor();
-            let sub_x = (pos_x * 2.0).floor() - cell_x * 2.0;
-            let sub_y = (pos_y * 2.0).floor() - cell_y * 2.0;
+        let mut pinned = 0;
+        for y in 0..360u32 {
+            for x in 0..384u32 {
+                // The shader's own cell/sub math at 1.5x.
+                let pos_x = (x as f32 + 0.5) / 1.5;
+                let pos_y = (y as f32 + 0.5) / 1.5;
+                let cell_x = pos_x.floor();
+                let cell_y = pos_y.floor();
+                let sub_x = (pos_x * 2.0).floor() - cell_x * 2.0;
+                let sub_y = (pos_y * 2.0).floor() - cell_y * 2.0;
 
-            let near = pixel(&nearest, 256, cell_x as u32, cell_y as u32);
-            let full_px = pixel(
-                &full,
-                512,
-                cell_x as u32 * 2 + sub_x as u32,
-                cell_y as u32 * 2 + sub_y as u32,
-            );
-            // Only pin fragments where nearest and the full algorithm
-            // differ enough that a 0.5 mix cannot round back to either.
-            let spread = near
-                .iter()
-                .zip(full_px.iter())
-                .map(|(a, b)| a.abs_diff(*b))
-                .max()
-                .unwrap();
-            if spread < 8 {
-                continue;
+                let near = pixel(&nearest, 256, cell_x as u32, cell_y as u32);
+                let full_px = pixel(
+                    &full,
+                    512,
+                    cell_x as u32 * 2 + sub_x as u32,
+                    cell_y as u32 * 2 + sub_y as u32,
+                );
+                // Only pin fragments where nearest and the full algorithm
+                // differ enough that a 0.5 mix cannot round back to either.
+                let spread = near
+                    .iter()
+                    .zip(full_px.iter())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap();
+                if spread < 8 {
+                    continue;
+                }
+                let got = pixel(&faded, 384, x, y);
+                assert_ne!(got, near, "{} fade is 0 at ({x}, {y})", filter.id());
+                assert_ne!(got, full_px, "{} fade is 1 at ({x}, {y})", filter.id());
+                pinned += 1;
             }
-            let got = pixel(&faded, 384, x, y);
-            assert_ne!(got, near, "fade is 0 at ({x}, {y})");
-            assert_ne!(got, full_px, "fade is 1 at ({x}, {y})");
-            pinned += 1;
         }
+        assert!(
+            pinned > 1000,
+            "{} only {pinned} fragments pinned the fade",
+            filter.id()
+        );
     }
-    assert!(pinned > 1000, "only {pinned} fragments pinned the fade");
 }
 
 #[test]

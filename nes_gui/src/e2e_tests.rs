@@ -510,10 +510,16 @@ fn video_filter_submenu_choices_change_the_filter() {
         ("HQ2x", VideoFilter::Hq2x),
         ("xBR", VideoFilter::Xbr),
         ("2xSaI", VideoFilter::TwoXSai),
+        ("Super 2xSaI", VideoFilter::SuperTwoXSai),
         ("Super Eagle", VideoFilter::SuperEagle),
     ] {
         open_config_submenu(&mut h, "Video Filter");
-        click_by_label_contains(&h, label);
+        // "2xSaI" is a substring of "Super 2xSaI"; click it exactly.
+        if label == "2xSaI" {
+            click_by_label(&h, label);
+        } else {
+            click_by_label_contains(&h, label);
+        }
         h.run_steps(3);
         assert_eq!(
             h.state().video_filter.filter(),
