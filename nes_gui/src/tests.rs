@@ -805,7 +805,9 @@ fn a_turbo_suffix_does_not_overlay_in_fullscreen() {
     let mut turbo = TurboState::default();
     turbo.toggle(PadPort::A, Button::A);
     let state = running_state();
-    let suffix = turbo.status_suffix().expect("the latch is active");
+    let suffix = turbo
+        .status_suffix(|_| TurboMode::Latch)
+        .expect("the latch is active");
     let line = format!("{}{}", state.status_text(), suffix);
 
     assert!(
