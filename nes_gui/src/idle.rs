@@ -14,8 +14,9 @@ pub(crate) fn should_inhibit(
     config_open: bool,
     rewind_active: bool,
     minimized: bool,
+    paused: bool,
 ) -> bool {
-    running && !config_open && !rewind_active && !minimized
+    running && !config_open && !rewind_active && !minimized && !paused
 }
 
 /// The OS side of one assertion. Tests implement this with a recording fake.
@@ -149,16 +150,17 @@ mod tests {
 
     #[test]
     fn inhibition_needs_running_visible_gameplay() {
-        assert!(should_inhibit(true, false, false, false));
-        for (running, config_open, rewind_active, minimized) in [
-            (false, false, false, false),
-            (true, true, false, false),
-            (true, false, true, false),
-            (true, false, false, true),
+        assert!(should_inhibit(true, false, false, false, false));
+        for (running, config_open, rewind_active, minimized, paused) in [
+            (false, false, false, false, false),
+            (true, true, false, false, false),
+            (true, false, true, false, false),
+            (true, false, false, true, false),
+            (true, false, false, false, true),
         ] {
             assert!(
-                !should_inhibit(running, config_open, rewind_active, minimized),
-                "running={running} config={config_open} rewind={rewind_active} minimized={minimized}"
+                !should_inhibit(running, config_open, rewind_active, minimized, paused),
+                "running={running} config={config_open} rewind={rewind_active} minimized={minimized} paused={paused}"
             );
         }
     }

@@ -1987,6 +1987,154 @@ fn continue_keeps_running() {
 }
 
 #[test]
+fn pausing_freezes_stepping_repaint_and_shows_paused_status() {
+    let mut state = running_state();
+    run_frames(&mut state, 12);
+    let frame = emulated_frame(&state);
+    let (output, sink) = audio_output();
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+    audio.set_muted(true);
+    let mut pacer = FramePacer::new(Instant::now());
+
+    assert!(toggle_pause(&mut state, &mut audio, &mut pacer));
+
+    assert!(state.is_paused());
+    assert!(!state.wants_repaint(), "a paused machine must not repaint");
+    assert_eq!(state.status_text(), "Paused");
+    assert_eq!(sink.discarded.get(), 1, "queued audio is dropped at once");
+    assert!(
+        audio.is_muted(),
+        "pausing leaves the user's Mute setting alone"
+    );
+    assert!(
+        state.can_toggle_pause(),
+        "the item stays enabled while paused"
+    );
+
+    state.step_frame(audio.output_mut(), &mut ApuMonitor::new(), 1.0);
+    assert_eq!(emulated_frame(&state), frame, "no frame steps while paused");
+    assert!(
+        sink.chunks.borrow().is_empty() && sink.stereo_chunks.borrow().is_empty(),
+        "no audio is pushed while paused"
+    );
+}
+
+#[test]
+fn resuming_re_arms_pacing_and_steps_again() {
+    let mut state = running_state();
+    run_frames(&mut state, 12);
+    let frame = emulated_frame(&state);
+    let (output, _sink) = audio_output();
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+    let mut pacer = FramePacer::new(Instant::now());
+    assert!(toggle_pause(&mut state, &mut audio, &mut pacer));
+    // A long pause must not be replayed as a catch-up burst on resume.
+    let mut pacer = FramePacer::new(Instant::now() - Duration::from_secs(60));
+
+    assert!(toggle_pause(&mut state, &mut audio, &mut pacer));
+
+    assert!(!state.is_paused());
+    assert!(state.wants_repaint());
+    assert_eq!(state.status_text(), "Loaded: game.nes");
+    assert_eq!(
+        pacer.steps(Instant::now()),
+        1,
+        "the pacer is re-armed: one on-time frame, no burst"
+    );
+    run_frames(&mut state, 1);
+    assert_eq!(emulated_frame(&state), frame + 1, "stepping resumes");
+}
+
+#[test]
+fn both_resets_clear_the_pause() {
+    for kind in [ResetKind::Hard, ResetKind::Soft] {
+        let mut state = running_state();
+        let (output, _sink) = audio_output();
+        let mut audio = GuiAudio::new();
+        audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+        let mut pacer = FramePacer::new(Instant::now());
+        assert!(toggle_pause(&mut state, &mut audio, &mut pacer));
+
+        state.apply_reset(kind);
+
+        assert!(!state.is_paused(), "{kind:?} reset clears the pause");
+        assert!(state.wants_repaint(), "{kind:?} reset resumes repaints");
+        assert_eq!(state.status_text(), "Loaded: game.nes");
+    }
+}
+
+#[test]
+fn loading_a_new_rom_starts_unpaused() {
+    let mut state = running_state();
+    let (output, _sink) = audio_output();
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+    let mut pacer = FramePacer::new(Instant::now());
+    assert!(toggle_pause(&mut state, &mut audio, &mut pacer));
+
+    let state = state.with_load_input(
+        chosen("second.nes", Ok(test_ines())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+
+    assert!(!state.is_paused());
+    assert!(state.wants_repaint());
+    assert_eq!(state.status_text(), "Loaded: second.nes");
+}
+
+#[test]
+fn a_load_failure_outranks_the_paused_status_but_keeps_the_pause() {
+    let mut state = running_state();
+    let (output, _sink) = audio_output();
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+    let mut pacer = FramePacer::new(Instant::now());
+    assert!(toggle_pause(&mut state, &mut audio, &mut pacer));
+
+    let state = state.with_load_input(
+        chosen("broken.nes", Err("invalid iNES header".to_owned())),
+        audio::DEFAULT_SAMPLE_RATE,
+        test_texture,
+    );
+
+    assert!(state.is_paused(), "a failed load changes no machine state");
+    assert_eq!(state.status_text(), "Failed to load: invalid iNES header");
+}
+
+#[test]
+fn pause_is_unavailable_without_a_rom_while_halted_and_while_rewinding() {
+    let (output, sink) = audio_output();
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+    let mut pacer = FramePacer::new(Instant::now());
+
+    let mut empty = LoadState::empty();
+    assert!(!empty.can_toggle_pause());
+    assert!(!toggle_pause(&mut empty, &mut audio, &mut pacer));
+    assert_eq!(empty.status_text(), "No ROM loaded");
+
+    let mut halted = running_state();
+    halted.record_frame_result(ExecuteResult::Stop(3));
+    assert!(!halted.can_toggle_pause());
+    assert!(!toggle_pause(&mut halted, &mut audio, &mut pacer));
+    assert!(!halted.is_paused());
+    assert_eq!(halted.status_text(), "Stopped with code 3");
+
+    let mut rewinding = running_state();
+    run_frames(&mut rewinding, 120);
+    assert!(rewinding.enter_rewind());
+    assert!(!rewinding.can_toggle_pause());
+    assert!(!toggle_pause(&mut rewinding, &mut audio, &mut pacer));
+    assert!(!rewinding.is_paused());
+    assert!(rewinding.rewind_active());
+
+    assert_eq!(sink.discarded.get(), 0, "no refused toggle discards audio");
+}
+
+#[test]
 fn nothing_loaded_never_requests_repaints() {
     assert!(!LoadState::empty().wants_repaint());
     let failed = LoadState::empty().with_load_input(
