@@ -41,9 +41,16 @@
 //!   must be collected per step.
 //! - The Language submenu's Chinese native label panics under the
 //!   harness's default missing-glyph policy on hosts without CJK
-//!   fonts. Tests that open it need an `allow_missing_glyphs()`
-//!   harness variant, and must not switch the process-global locale
-//!   in the parallel suite.
+//!   fonts. Tests that open it need the `allow_missing_glyphs()`
+//!   harness variant ([`harness_allowing_missing_glyphs`]), and must
+//!   not switch the process-global locale in the parallel suite:
+//!   selecting Simplified Chinese would rename every label under
+//!   concurrently running tests, so the Language test only presents
+//!   the choices and clicks the already-selected English.
+//! - The muted Control menu renders a `✔` checkmark in the Mute
+//!   item's label, which wants the same glyph-tolerant variant on
+//!   hosts whose fonts lack that glyph; reopening Control while
+//!   muted therefore uses [`harness_allowing_missing_glyphs`] too.
 //! - The Audio window's sample-rate `ComboBox` has no accessible
 //!   name, so a settling `run()` panics in the accessibility check
 //!   while that window is open. Drive Audio with `run_steps` (or an
@@ -68,12 +75,29 @@ type Harness = egui_kittest::Harness<'static, NesGuiApp>;
 /// the loaded configs already pin the app's language, and every
 /// label query in this suite is the English catalog text.
 fn harness() -> Harness {
+    build_harness(false)
+}
+
+/// Like [`harness`], but tolerates missing glyphs (tofu) instead of
+/// panicking on them. For tests that deliberately render a label
+/// whose glyphs the host fonts may lack: the Language submenu's
+/// Chinese native label and the muted Mute item's checkmark.
+fn harness_allowing_missing_glyphs() -> Harness {
+    build_harness(true)
+}
+
+fn build_harness(allow_missing_glyphs: bool) -> Harness {
     rust_i18n::set_locale(Language::English.tag());
-    egui_kittest::Harness::builder()
+    let builder = egui_kittest::Harness::builder()
         .with_size(egui::Vec2::new(1200.0, 900.0))
         .with_theme(egui::Theme::Dark)
-        .with_os(egui::os::OperatingSystem::Nix)
-        .build_eframe(|_cc| NesGuiApp::with_loaded(loaded_configs_for_test()))
+        .with_os(egui::os::OperatingSystem::Nix);
+    let builder = if allow_missing_glyphs {
+        builder.allow_missing_glyphs()
+    } else {
+        builder
+    };
+    builder.build_eframe(|_cc| NesGuiApp::with_loaded(loaded_configs_for_test()))
 }
 
 /// Click the widget whose accessible label is exactly `label`.
@@ -96,6 +120,15 @@ fn open_menu(h: &mut Harness, label: &str) {
     h.key_press(egui::Key::Escape);
     h.run_steps(2);
     click_by_label_contains(h, label);
+    h.run_steps(3);
+}
+
+/// Open the Config menu and then one of its submenus by title,
+/// stepping rather than settling: submenu clicks are driven the
+/// same way the probe drove them, and no modal window is involved.
+fn open_config_submenu(h: &mut Harness, title: &str) {
+    open_menu(h, "Config");
+    click_by_label_contains(h, title);
     h.run_steps(3);
 }
 
@@ -195,5 +228,364 @@ fn typing_into_a_text_input_reaches_the_app() {
     assert!(
         !h.state().font_window.is_open(),
         "Cancel should close the Font window"
+    );
+}
+
+#[test]
+fn file_menu_items_are_present_and_gated_without_a_rom() {
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "File");
+    // `Load` is the exact label; a contains query would also match
+    // `Load State`. It stays enabled: picking a ROM is how a load
+    // starts, so it is never clicked here (it opens an `rfd` dialog).
+    assert!(
+        !h.get_by_label("Load").accesskit_node().is_disabled(),
+        "Load should be enabled with no ROM loaded"
+    );
+    for label in ["Save State", "Load State", "Exit"] {
+        assert!(
+            h.query_by_label_contains(label).is_some(),
+            "the File menu should show {label}"
+        );
+    }
+    // Save needs a running machine, so it is disabled here; Load
+    // State is enabled even with no ROM (loading switches to the
+    // save's ROM). Neither is clicked: both open `rfd` dialogs.
+    assert!(
+        h.get_by_label_contains("Save State")
+            .accesskit_node()
+            .is_disabled(),
+        "Save State must stay disabled with no ROM loaded"
+    );
+    assert!(
+        !h.get_by_label_contains("Load State")
+            .accesskit_node()
+            .is_disabled(),
+        "Load State should be enabled with no ROM loaded (asserted, never clicked)"
+    );
+    assert!(
+        !h.get_by_label_contains("Exit")
+            .accesskit_node()
+            .is_disabled(),
+        "Exit should be present and enabled (asserted, never clicked)"
+    );
+    assert!(
+        h.query_by_label_contains("Recent ROMs").is_none(),
+        "no Recent ROMs entry should render while the recent list is empty"
+    );
+}
+
+#[test]
+fn control_menu_is_gated_without_a_rom_and_mute_toggles() {
+    // Reopening Control while muted renders the checkmark glyph, so
+    // this test uses the glyph-tolerant harness (see module doc).
+    let mut h = harness_allowing_missing_glyphs();
+    h.run();
+    assert!(!h.state().audio.is_muted(), "audio starts unmuted");
+
+    open_menu(&mut h, "Control");
+    for label in ["Pause", "Hard Reset", "Soft Reset"] {
+        assert!(
+            h.get_by_label_contains(label)
+                .accesskit_node()
+                .is_disabled(),
+            "{label} must stay disabled with no ROM loaded"
+        );
+    }
+    assert!(
+        !h.get_by_label_contains("Mute")
+            .accesskit_node()
+            .is_disabled(),
+        "Mute should be enabled with no ROM loaded"
+    );
+
+    click_by_label_contains(&h, "Mute");
+    h.run();
+    assert!(h.state().audio.is_muted(), "clicking Mute should mute");
+
+    // The muted menu reflects the state in the item's label.
+    open_menu(&mut h, "Control");
+    assert!(
+        h.query_by_label_contains("\u{2714} Mute").is_some(),
+        "the muted Mute item should carry the checkmark"
+    );
+    click_by_label_contains(&h, "Mute");
+    h.run();
+    assert!(!h.state().audio.is_muted(), "clicking Mute again unmutes");
+}
+
+#[test]
+fn config_menu_lists_every_item() {
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "Config");
+    // Window-opening items are only asserted present here; driving
+    // each window open/closed belongs to the config-window coverage.
+    for label in [
+        "Input...",
+        "Hotkeys...",
+        "Rewind...",
+        "Font...",
+        "Language",
+        "Palette",
+        "Zoom",
+        "Video Filter",
+        "Audio...",
+        "APU Monitor...",
+        "Fullscreen",
+    ] {
+        assert!(
+            h.query_by_label_contains(label).is_some(),
+            "the Config menu should show {label}"
+        );
+    }
+}
+
+#[test]
+fn palette_submenu_builtin_choices_change_the_active_palette() {
+    let mut h = harness();
+    h.run();
+    assert_eq!(
+        h.state().palette.active(),
+        PaletteSelection::Builtin(BuiltinPalette::Default),
+        "the fixture starts on the default builtin palette"
+    );
+
+    // Every builtin choice, in menu order: clicking each label must
+    // select exactly that palette, so a mis-wired radio fails here.
+    for (label, builtin) in [
+        ("NES Default", BuiltinPalette::Default),
+        ("Digital Prime (FBX)", BuiltinPalette::DigitalPrime),
+        ("Magnum (FBX)", BuiltinPalette::Magnum),
+        ("Smooth V2 (FBX)", BuiltinPalette::SmoothV2),
+        ("NES Classic (FBX)", BuiltinPalette::NesClassic),
+    ] {
+        open_config_submenu(&mut h, "Palette");
+        assert!(
+            h.query_by_label_contains("Load Palette File...").is_some(),
+            "the Palette submenu should offer loading a palette file (asserted, never clicked)"
+        );
+        assert!(
+            h.query_by_label_contains("About Builtin Palettes...")
+                .is_some(),
+            "the Palette submenu should offer the builtin attribution"
+        );
+        click_by_label_contains(&h, label);
+        h.run_steps(3);
+        assert_eq!(
+            h.state().palette.active(),
+            PaletteSelection::Builtin(builtin),
+            "clicking {label} should select that builtin palette"
+        );
+        assert!(
+            h.query_by_label_contains(label).is_none(),
+            "selecting {label} should close the Palette submenu"
+        );
+    }
+}
+
+#[test]
+fn zoom_submenu_choices_change_the_zoom() {
+    let mut h = harness();
+    h.run();
+    assert_eq!(h.state().zoom.zoom(), Zoom::Fit, "the fixture starts Fit");
+
+    open_config_submenu(&mut h, "Zoom");
+    for label in [
+        "Fit to window",
+        "1\u{d7}",
+        "2\u{d7}",
+        "3\u{d7}",
+        "4\u{d7}",
+        "5\u{d7}",
+        "6\u{d7}",
+        "7\u{d7}",
+        "8\u{d7}",
+        "9\u{d7}",
+    ] {
+        assert!(
+            h.query_all_by_label_contains(label).count() >= 1,
+            "the Zoom submenu should offer {label}"
+        );
+    }
+    click_by_label_contains(&h, "3\u{d7}");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().zoom.zoom(),
+        Zoom::Fixed(3),
+        "clicking 3x should select the fixed 3x zoom"
+    );
+    assert!(
+        h.query_by_label_contains("3\u{d7}").is_none(),
+        "selecting a zoom should close the Zoom submenu"
+    );
+
+    open_config_submenu(&mut h, "Zoom");
+    click_by_label_contains(&h, "Fit to window");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().zoom.zoom(),
+        Zoom::Fit,
+        "clicking Fit to window should return to Fit"
+    );
+}
+
+#[test]
+fn video_filter_submenu_choices_change_the_filter() {
+    let mut h = harness();
+    h.run();
+    assert_eq!(
+        h.state().video_filter.filter(),
+        VideoFilter::Off,
+        "the fixture starts with no video filter"
+    );
+
+    // Every filter, in menu order (see `VideoFilter::ALL`): each
+    // label must select exactly its filter.
+    for (label, filter) in [
+        ("Off", VideoFilter::Off),
+        ("Scanlines", VideoFilter::Scanlines),
+        ("CRT-lite", VideoFilter::CrtLite),
+        ("CRT-arcade", VideoFilter::CrtArcade),
+        ("LCD grid", VideoFilter::LcdGrid),
+        ("Scale2x", VideoFilter::Scale2x),
+        ("HQ2x", VideoFilter::Hq2x),
+        ("xBR", VideoFilter::Xbr),
+        ("2xSaI", VideoFilter::TwoXSai),
+        ("Super Eagle", VideoFilter::SuperEagle),
+    ] {
+        open_config_submenu(&mut h, "Video Filter");
+        click_by_label_contains(&h, label);
+        h.run_steps(3);
+        assert_eq!(
+            h.state().video_filter.filter(),
+            filter,
+            "clicking {label} should select that video filter"
+        );
+        assert!(
+            h.query_by_label_contains(label).is_none(),
+            "selecting {label} should close the Video Filter submenu"
+        );
+    }
+}
+
+#[test]
+fn language_submenu_presents_choices_without_switching_locale() {
+    // The Chinese native label wants the glyph-tolerant harness.
+    // Simplified Chinese is deliberately never clicked: it moves
+    // the process-global locale, which would rename labels under
+    // parallel tests (see the module doc). Clicking the
+    // already-selected English still proves the radio is wired to
+    // this app's language without moving the global.
+    let mut h = harness_allowing_missing_glyphs();
+    h.run();
+
+    open_config_submenu(&mut h, "Language");
+    assert!(
+        h.query_by_label_contains("English").is_some(),
+        "the Language submenu should offer English"
+    );
+    assert!(
+        h.query_all_by_label_contains("\u{7b80}\u{4f53}\u{4e2d}\u{6587}")
+            .count()
+            >= 1,
+        "the Language submenu should offer Simplified Chinese by its native label"
+    );
+    let english = h.get_by_label_contains("English");
+    assert_eq!(
+        english.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "English should render as the selected language choice"
+    );
+
+    click_by_label_contains(&h, "English");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().language,
+        Language::English,
+        "clicking the selected English should leave the language English"
+    );
+    assert_eq!(
+        &*rust_i18n::locale(),
+        "en",
+        "the global locale must stay English for the parallel suite"
+    );
+    assert!(
+        h.query_by_label_contains("English").is_none(),
+        "clicking a language should close the Language submenu"
+    );
+}
+
+#[test]
+fn fullscreen_checkbox_issues_a_fullscreen_viewport_command() {
+    let mut h = harness();
+    h.run();
+
+    open_menu(&mut h, "Config");
+    let checkbox = h.get_by_label_contains("Fullscreen");
+    assert_eq!(
+        checkbox.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False),
+        "Fullscreen should start unchecked"
+    );
+    checkbox.click();
+    // The harness drops the viewport command instead of applying
+    // it, so the app still reads windowed; the command is only
+    // visible in the issuing frame's output, collected per step
+    // (see the module doc).
+    let mut saw_fullscreen_command = false;
+    for _ in 0..6 {
+        h.step();
+        saw_fullscreen_command |= h
+            .output()
+            .viewport_output
+            .values()
+            .flat_map(|vo| vo.commands.iter())
+            .any(|c| matches!(c, egui::ViewportCommand::Fullscreen(true)));
+    }
+    assert!(
+        saw_fullscreen_command,
+        "clicking Fullscreen should issue Fullscreen(true) in an issuing frame"
+    );
+}
+
+#[test]
+fn apu_monitor_checkbox_toggles_the_monitor() {
+    let mut h = harness();
+    h.run();
+    assert!(!h.state().monitor.is_open(), "the monitor starts closed");
+
+    open_menu(&mut h, "Config");
+    let checkbox = h.get_by_label_contains("APU Monitor...");
+    assert_eq!(
+        checkbox.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False),
+        "the APU Monitor checkbox should start unchecked"
+    );
+    checkbox.click();
+    h.run_steps(4);
+    assert!(
+        h.state().monitor.is_open(),
+        "checking APU Monitor should open the monitor"
+    );
+
+    // The monitor is not modal, so the menu bar stays reachable:
+    // reopen Config and uncheck to close it again.
+    click_by_label_contains(&h, "Config");
+    h.run_steps(3);
+    let checkbox = h.get_by_label_contains("APU Monitor...");
+    assert_eq!(
+        checkbox.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "the APU Monitor checkbox should reflect the open monitor"
+    );
+    checkbox.click();
+    h.run_steps(4);
+    assert!(
+        !h.state().monitor.is_open(),
+        "unchecking APU Monitor should close the monitor"
     );
 }
