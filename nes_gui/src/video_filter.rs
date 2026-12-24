@@ -31,6 +31,8 @@ pub(crate) enum VideoFilter {
     Scale3x,
     /// Scale4x: edge-directed 4x smoothing (EPX applied twice).
     Scale4x,
+    /// ScaleFX: five-pass edge interpolation (Sp00kyFox), native 3x.
+    ScaleFx,
     /// Super Eagle: edge-directed 2x pixel-art smoothing with diagonal
     /// interpolation.
     SuperEagle,
@@ -54,7 +56,7 @@ pub(crate) enum VideoFilter {
 
 impl VideoFilter {
     /// Every filter, in menu order: Off first.
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 17] = [
         Self::Off,
         Self::Scanlines,
         Self::CrtLite,
@@ -63,6 +65,7 @@ impl VideoFilter {
         Self::Scale2x,
         Self::Scale3x,
         Self::Scale4x,
+        Self::ScaleFx,
         Self::Hq2x,
         Self::Hq3x,
         Self::Hq4x,
@@ -84,6 +87,7 @@ impl VideoFilter {
             Self::Scale2x => "scale2x",
             Self::Scale3x => "scale3x",
             Self::Scale4x => "scale4x",
+            Self::ScaleFx => "scalefx",
             Self::SuperEagle => "super-eagle",
             Self::Hq2x => "hq2x",
             Self::Hq3x => "hq3x",
@@ -106,6 +110,7 @@ impl VideoFilter {
             Self::Scale2x => "menu.config.video_filter.scale2x",
             Self::Scale3x => "menu.config.video_filter.scale3x",
             Self::Scale4x => "menu.config.video_filter.scale4x",
+            Self::ScaleFx => "menu.config.video_filter.scalefx",
             Self::SuperEagle => "menu.config.video_filter.super-eagle",
             Self::Hq2x => "menu.config.video_filter.hq2x",
             Self::Hq3x => "menu.config.video_filter.hq3x",
@@ -129,6 +134,7 @@ impl VideoFilter {
             "scale2x" => Self::Scale2x,
             "scale3x" => Self::Scale3x,
             "scale4x" => Self::Scale4x,
+            "scalefx" => Self::ScaleFx,
             "super-eagle" => Self::SuperEagle,
             "hq2x" => Self::Hq2x,
             "hq3x" => Self::Hq3x,
@@ -160,7 +166,7 @@ impl VideoFilter {
             | Self::TwoXSai
             | Self::SuperTwoXSai
             | Self::SuperEagle => 2,
-            Self::Scale3x | Self::Hq3x => 3,
+            Self::Scale3x | Self::Hq3x | Self::ScaleFx => 3,
             Self::Scale4x | Self::Hq4x => 4,
             Self::Off | Self::CrtLite | Self::Scanlines | Self::CrtArcade | Self::LcdGrid => 1,
         }
@@ -333,6 +339,7 @@ mod tests {
                 "scale2x",
                 "scale3x",
                 "scale4x",
+                "scalefx",
                 "hq2x",
                 "hq3x",
                 "hq4x",
@@ -354,6 +361,7 @@ mod tests {
         assert_eq!(VideoFilter::Scale4x.native_scale(), 4);
         assert_eq!(VideoFilter::Hq3x.native_scale(), 3);
         assert_eq!(VideoFilter::Hq4x.native_scale(), 4);
+        assert_eq!(VideoFilter::ScaleFx.native_scale(), 3);
         assert_eq!(VideoFilter::SuperXbr.native_scale(), 2);
         assert_eq!(VideoFilter::SuperTwoXSai.native_scale(), 2);
         assert_eq!(VideoFilter::Off.native_scale(), 1);

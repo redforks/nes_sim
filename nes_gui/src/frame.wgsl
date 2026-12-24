@@ -1,7 +1,7 @@
 // Frame presentation into the callback's viewport: a passthrough blit, plus
 // the Video Filter catalog (scanlines, CRT-lite, CRT-arcade, LCD grid and the
-// pixel-art upscalers: Scale2x, Scale3x, Scale4x, HQ2x, HQ3x, xBR, Super xBR,
-// 2xSaI, Super 2xSaI and Super Eagle).
+// pixel-art upscalers: Scale2x, Scale3x, Scale4x, ScaleFX, HQ2x, HQ3x, xBR,
+// Super xBR, 2xSaI, Super 2xSaI and Super Eagle).
 //
 // The frame texture holds gamma-encoded bytes (egui textures and the NES RGBA
 // frame are both `Rgba8Unorm`), so the non-sRGB path copies them verbatim and
@@ -35,7 +35,8 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
 // Second input for multi-pass chain passes and the chain final stage:
 // binding 0 is the pass's primary input (the previous intermediate, or the
 // frame for pass 0), binding 2 is its secondary input (the original frame
-// for Super xBR pass1 and the final stage). Single-pass entries do not use
+// for Super xBR pass1 and its final stage; ScaleFX pass0's metrics for
+// pass2, and ScaleFX's tags for its final stage). Single-pass entries do not use
 // it and keep the two-binding layout (see `frame_gpu.rs`).
 @group(0) @binding(2) var secondary_texture: texture_2d<f32>;
 
@@ -2589,5 +2590,404 @@ fn fs_super_xbr_final(in: VertexOutput) -> @location(0) vec4<f32> {
 @fragment
 fn fs_super_xbr_final_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
     let c = super_xbr_final(in);
+    return vec4<f32>(srgb_to_linear(c.rgb), c.a);
+}
+
+// ---- ScaleFX (five-pass chain, native 3x) ----
+//
+// Adapted from libretro/RetroArch `glsl-shaders` at commit
+// 69d34290a8bb300764b7fcf4171c820874c6e09a
+// (https://github.com/libretro/glsl-shaders), preset
+// `scalefx/scalefx.glslp` and shaders `scalefx/shaders/scalefx-pass0.glsl`
+// through `scalefx-pass4.glsl`. Licence: MIT-style (permissive) — each
+// reference pass header reads "Copyright (c) 2016 Sp00kyFox" followed by
+// the MIT permission text. The hybrid pass4 (Reverse-AA, `SFX_RAA`) is
+// a different preset and is not used. Parameters are the reference
+// defaults, fixed at compile time: SFX_CLR 0.5, SFX_SAA 1.0 (pass1),
+// SFX_SCN 1.0 (pass3); the plain pass4 has no parameters.
+//
+// Chain shape (see `SCALEFX_CHAIN` in `frame_gpu.rs`): passes 0-3 run
+// at the native 256x240 size; only the final stage (reference pass4)
+// expands, to display resolution, where the Nx fade (N=3) mixes it
+// with the plain frame. Passes 0-1 write Rgba16Float intermediates
+// (the preset's float framebuffers); passes 2-3 write Rgba8Unorm.
+// Binding roles differ per pass: pass2's primary is pass1 (strengths)
+// and its secondary is pass0 (metrics); in the final stage binding 0
+// is the plain frame and binding 2 the pass3 tags (the reference
+// swaps these: its Source is the tags and its original-frame input
+// supplies the selected neighbour colours).
+//
+// Neighbourhood layout (the reference comment diagram):
+//   A B C
+//   D E F
+//   G H I
+// Pass taps address texels by integer cell offset (the sampler is
+// nearest and clamp-to-edge), so no GLSL textureOffset distinction
+// survives the port.
+
+/// Neighbourhood tap on the primary input (binding 0), at an integer
+/// texel offset from `cell` in the 256x240 pass space.
+fn sfx_tap_p(cell: vec2<f32>, off: vec2<f32>) -> vec4<f32> {
+    return textureSample(frame_texture, frame_sampler, (cell + off + vec2<f32>(0.5)) / FRAME_PX);
+}
+
+/// Neighbourhood tap on the secondary input (binding 2).
+fn sfx_tap_s(cell: vec2<f32>, off: vec2<f32>) -> vec4<f32> {
+    return textureSample(secondary_texture, frame_sampler, (cell + off + vec2<f32>(0.5)) / FRAME_PX);
+}
+
+/// Redmean colour distance (reference pass0, compuphase metric).
+fn sfx_dist(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    let r = 0.5 * (a.r + b.r);
+    let d = a - b;
+    let c = vec3<f32>(2.0 + r, 4.0, 3.0 - r);
+    return sqrt(dot(c * d, d)) / 3.0;
+}
+
+/// Pass 0: frame -> metric distances dist(E,A/B/C/F) per pixel.
+@fragment
+fn fs_scalefx_pass0(in: VertexOutput) -> @location(0) vec4<f32> {
+    let cell = floor(in.uv * FRAME_PX);
+    let e = sfx_tap_p(cell, vec2<f32>(0.0, 0.0)).rgb;
+    return vec4<f32>(
+        sfx_dist(e, sfx_tap_p(cell, vec2<f32>(-1.0, -1.0)).rgb),
+        sfx_dist(e, sfx_tap_p(cell, vec2<f32>(0.0, -1.0)).rgb),
+        sfx_dist(e, sfx_tap_p(cell, vec2<f32>(1.0, -1.0)).rgb),
+        sfx_dist(e, sfx_tap_p(cell, vec2<f32>(1.0, 0.0)).rgb),
+    );
+}
+
+/// Pass 1 corner strength. SFX_SAA is 1.0, so the reference's
+/// `(SFX_SAA == 1. || 2.*d < a.x + a.y)` guard is always true and the
+/// strength is unconditional.
+fn sfx_str(d: f32, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let diff = a.x - a.y;
+    let wght1 = max(0.5 - d, 0.0) / 0.5;
+    let wght2 = clamp((1.0 - d) + select(-diff, diff, min(a.x, b.x) + a.x > min(a.y, b.y) + a.y), 0.0, 1.0);
+    return wght1 * wght2 * (a.x * a.y);
+}
+
+/// Pass 1: pass0 metrics -> strengths of the four corner candidates
+/// (x = top-left, y = top-right, z = bottom-right, w = bottom-left,
+/// as in the reference's grid/pattern comment).
+@fragment
+fn fs_scalefx_pass1(in: VertexOutput) -> @location(0) vec4<f32> {
+    let cell = floor(in.uv * FRAME_PX);
+    let a = sfx_tap_p(cell, vec2<f32>(-1.0, -1.0));
+    let b = sfx_tap_p(cell, vec2<f32>(0.0, -1.0));
+    let d = sfx_tap_p(cell, vec2<f32>(-1.0, 0.0));
+    let e = sfx_tap_p(cell, vec2<f32>(0.0, 0.0));
+    let f = sfx_tap_p(cell, vec2<f32>(1.0, 0.0));
+    let g = sfx_tap_p(cell, vec2<f32>(-1.0, 1.0));
+    let h = sfx_tap_p(cell, vec2<f32>(0.0, 1.0));
+    let i = sfx_tap_p(cell, vec2<f32>(1.0, 1.0));
+    return vec4<f32>(
+        sfx_str(d.z, vec2<f32>(d.w, e.y), vec2<f32>(a.w, d.y)),
+        sfx_str(f.x, vec2<f32>(e.w, e.y), vec2<f32>(b.w, f.y)),
+        sfx_str(h.z, vec2<f32>(e.w, h.y), vec2<f32>(h.w, i.y)),
+        sfx_str(h.x, vec2<f32>(d.w, h.y), vec2<f32>(g.w, g.y)),
+    );
+}
+
+// The reference pass2 comparison macros, translated literally:
+// GLSL `step(edge, x)` and WGSL `step(y, x)` agree, so LE(x,y) is
+// `x < y`, GE(x,y) is `y < x`, LEQ(x,y) is `x <= y`, GEQ(x,y) is
+// `x >= y` — keep the literals, do not "fix" the naming.
+fn sfx_le4(x: vec4<f32>, y: vec4<f32>) -> vec4<f32> { return vec4<f32>(1.0) - step(y, x); }
+fn sfx_ge4(x: vec4<f32>, y: vec4<f32>) -> vec4<f32> { return vec4<f32>(1.0) - step(x, y); }
+fn sfx_leq4(x: vec4<f32>, y: vec4<f32>) -> vec4<f32> { return step(x, y); }
+fn sfx_ge1(x: f32, y: f32) -> f32 { return 1.0 - step(x, y); }
+
+/// Corner dominance at a junction (reference `dom`).
+fn sfx_dom(x: vec3<f32>, y: vec3<f32>, z: vec3<f32>, w: vec3<f32>) -> vec4<f32> {
+    return 2.0 * vec4<f32>(x.y, y.y, z.y, w.y) - (vec4<f32>(x.x, y.x, z.x, w.x) + vec4<f32>(x.z, y.z, z.z, w.z));
+}
+
+/// Junction clearance gate (reference `clear`).
+fn sfx_clear(crn: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    return select(0.0, 1.0, crn.x >= max(min(a.x, a.y), min(b.x, b.y)) && crn.y >= max(min(a.x, b.y), min(b.x, a.y)));
+}
+
+/// Pass 2: pass1 strengths (primary) + pass0 metrics (secondary) ->
+/// packed flags `(res + 2*hori + 4*vert + 8*or) / 15`.
+@fragment
+fn fs_scalefx_pass2(in: VertexOutput) -> @location(0) vec4<f32> {
+    let cell = floor(in.uv * FRAME_PX);
+    // Strength data (primary = pass1 output).
+    let a_s = sfx_tap_p(cell, vec2<f32>(-1.0, -1.0));
+    let b_s = sfx_tap_p(cell, vec2<f32>(0.0, -1.0));
+    let c_s = sfx_tap_p(cell, vec2<f32>(1.0, -1.0));
+    let d_s = sfx_tap_p(cell, vec2<f32>(-1.0, 0.0));
+    let e_s = sfx_tap_p(cell, vec2<f32>(0.0, 0.0));
+    let f_s = sfx_tap_p(cell, vec2<f32>(1.0, 0.0));
+    let g_s = sfx_tap_p(cell, vec2<f32>(-1.0, 1.0));
+    let h_s = sfx_tap_p(cell, vec2<f32>(0.0, 1.0));
+    let i_s = sfx_tap_p(cell, vec2<f32>(1.0, 1.0));
+    // Metric data (secondary = pass0 output).
+    let a = sfx_tap_s(cell, vec2<f32>(-1.0, -1.0));
+    let b = sfx_tap_s(cell, vec2<f32>(0.0, -1.0));
+    let d = sfx_tap_s(cell, vec2<f32>(-1.0, 0.0));
+    let e = sfx_tap_s(cell, vec2<f32>(0.0, 0.0));
+    let f = sfx_tap_s(cell, vec2<f32>(1.0, 0.0));
+    let g = sfx_tap_s(cell, vec2<f32>(-1.0, 1.0));
+    let h = sfx_tap_s(cell, vec2<f32>(0.0, 1.0));
+    let i = sfx_tap_s(cell, vec2<f32>(1.0, 1.0));
+
+    let jsx = vec4<f32>(a_s.z, b_s.w, e_s.x, d_s.y);
+    let jdx = sfx_dom(a_s.yzw, b_s.zwx, e_s.wxy, d_s.xyz);
+    let jsy = vec4<f32>(b_s.z, c_s.w, f_s.x, e_s.y);
+    let jdy = sfx_dom(b_s.yzw, c_s.zwx, f_s.wxy, e_s.xyz);
+    let jsz = vec4<f32>(e_s.z, f_s.w, i_s.x, h_s.y);
+    let jdz = sfx_dom(e_s.yzw, f_s.zwx, i_s.wxy, h_s.xyz);
+    let jsw = vec4<f32>(d_s.z, e_s.w, h_s.x, g_s.y);
+    let jdw = sfx_dom(d_s.yzw, e_s.zwx, h_s.wxy, g_s.xyz);
+
+    let zero4 = vec4<f32>(0.0);
+    let jx = min(sfx_ge4(jdx, zero4) * (sfx_leq4(jdx.yzwx, zero4) * sfx_leq4(jdx.wxyz, zero4) + sfx_ge4(jdx + jdx.zwxy, jdx.yzwx + jdx.wxyz)), vec4<f32>(1.0));
+    let jy = min(sfx_ge4(jdy, zero4) * (sfx_leq4(jdy.yzwx, zero4) * sfx_leq4(jdy.wxyz, zero4) + sfx_ge4(jdy + jdy.zwxy, jdy.yzwx + jdy.wxyz)), vec4<f32>(1.0));
+    let jz = min(sfx_ge4(jdz, zero4) * (sfx_leq4(jdz.yzwx, zero4) * sfx_leq4(jdz.wxyz, zero4) + sfx_ge4(jdz + jdz.zwxy, jdz.yzwx + jdz.wxyz)), vec4<f32>(1.0));
+    let jw = min(sfx_ge4(jdw, zero4) * (sfx_leq4(jdw.yzwx, zero4) * sfx_leq4(jdw.wxyz, zero4) + sfx_ge4(jdw + jdw.zwxy, jdw.yzwx + jdw.wxyz)), vec4<f32>(1.0));
+
+    var res = vec4<f32>(0.0);
+    res.x = min(jx.z + (1.0 - jx.y) * (1.0 - jx.w) * sfx_ge1(jsx.z, 0.0) * (jx.x + sfx_ge1(jsx.x + jsx.z, jsx.y + jsx.w)), 1.0);
+    res.y = min(jy.w + (1.0 - jy.z) * (1.0 - jy.x) * sfx_ge1(jsy.w, 0.0) * (jy.y + sfx_ge1(jsy.y + jsy.w, jsy.x + jsy.z)), 1.0);
+    res.z = min(jz.x + (1.0 - jz.w) * (1.0 - jz.y) * sfx_ge1(jsz.x, 0.0) * (jz.z + sfx_ge1(jsz.x + jsz.z, jsz.y + jsz.w)), 1.0);
+    res.w = min(jw.y + (1.0 - jw.x) * (1.0 - jw.z) * sfx_ge1(jsw.y, 0.0) * (jw.w + sfx_ge1(jsw.y + jsw.w, jsw.x + jsw.z)), 1.0);
+    // Single pixel & end of line detection.
+    res = min(res * (vec4<f32>(jx.z, jy.w, jz.x, jw.y) + (vec4<f32>(1.0) - res.wxyz * res.yzwx)), vec4<f32>(1.0));
+
+    var clr = vec4<f32>(0.0);
+    clr.x = sfx_clear(vec2<f32>(d.z, e.x), vec2<f32>(d.w, e.y), vec2<f32>(a.w, d.y));
+    clr.y = sfx_clear(vec2<f32>(f.x, e.z), vec2<f32>(e.w, e.y), vec2<f32>(b.w, f.y));
+    clr.z = sfx_clear(vec2<f32>(h.z, i.x), vec2<f32>(e.w, h.y), vec2<f32>(h.w, i.y));
+    clr.w = sfx_clear(vec2<f32>(h.x, g.z), vec2<f32>(d.w, h.y), vec2<f32>(g.w, g.y));
+    let hh = vec4<f32>(min(d.w, a.w), min(e.w, b.w), min(e.w, h.w), min(d.w, g.w));
+    let vv = vec4<f32>(min(e.y, d.y), min(e.y, f.y), min(h.y, i.y), min(h.y, g.y));
+    let orv = sfx_ge4(hh + vec4<f32>(d.w, e.w, e.w, d.w), vv + vec4<f32>(e.y, e.y, h.y, h.y));
+    let hori = sfx_le4(hh, vv) * clr;
+    let vert = sfx_ge4(hh, vv) * clr;
+    return (res + 2.0 * hori + 4.0 * vert + 8.0 * orv) / 15.0;
+}
+
+// Pass3 flag extraction (reference `loadCorn`/`loadHori`/`loadVert`/
+// `loadOr`): each returns a 0/1 vec4 for one packed flag group. The
+// GLSL `mod(x, 2.)` is `x - 2*floor(x/2)` for these non-negative x.
+fn sfx_load_corn(x: vec4<f32>) -> vec4<f32> {
+    let m = x * 15.0 + 0.5;
+    return floor(m - 2.0 * floor(m / 2.0));
+}
+fn sfx_load_hori(x: vec4<f32>) -> vec4<f32> {
+    let m = x * 7.5 + 0.25;
+    return floor(m - 2.0 * floor(m / 2.0));
+}
+fn sfx_load_vert(x: vec4<f32>) -> vec4<f32> {
+    let m = x * 3.75 + 0.125;
+    return floor(m - 2.0 * floor(m / 2.0));
+}
+fn sfx_load_or(x: vec4<f32>) -> vec4<f32> {
+    let m = x * 1.875 + 0.0625;
+    return floor(m - 2.0 * floor(m / 2.0));
+}
+
+fn sfx_pick(cond: bool, val: f32, fallback: f32) -> f32 {
+    return select(fallback, val, cond);
+}
+
+/// Pass 3: packed flags -> subpixel tags `(crn + 9*mid) / 80`, where
+/// each corner/mid tag 0..8 selects the source pixel (0 = E itself,
+/// 1 = D, 2 = D0, 3 = F, 4 = F0, 5 = B, 6 = B0, 7 = H, 8 = H0) the
+/// final stage outputs for that subpixel. Flags are 0/1 floats, so
+/// the reference `&&`/`||`/`!` chains become products/sums/targeted
+/// comparisons; SFX_SCN is 1.0, which makes every lvl1 disjunction
+/// `(... || SFX_SCN == 1.)` true, so lvl1* is just its corner flag.
+@fragment
+fn fs_scalefx_pass3(in: VertexOutput) -> @location(0) vec4<f32> {
+    let cell = floor(in.uv * FRAME_PX);
+    let e = sfx_tap_p(cell, vec2<f32>(0.0, 0.0));
+    let d = sfx_tap_p(cell, vec2<f32>(-1.0, 0.0));
+    let d0 = sfx_tap_p(cell, vec2<f32>(-2.0, 0.0));
+    let d1 = sfx_tap_p(cell, vec2<f32>(-3.0, 0.0));
+    let f = sfx_tap_p(cell, vec2<f32>(1.0, 0.0));
+    let f0 = sfx_tap_p(cell, vec2<f32>(2.0, 0.0));
+    let f1 = sfx_tap_p(cell, vec2<f32>(3.0, 0.0));
+    let b = sfx_tap_p(cell, vec2<f32>(0.0, -1.0));
+    let b0 = sfx_tap_p(cell, vec2<f32>(0.0, -2.0));
+    let b1 = sfx_tap_p(cell, vec2<f32>(0.0, -3.0));
+    let h = sfx_tap_p(cell, vec2<f32>(0.0, 1.0));
+    let h0 = sfx_tap_p(cell, vec2<f32>(0.0, 2.0));
+    let h1 = sfx_tap_p(cell, vec2<f32>(0.0, 3.0));
+
+    let ec = sfx_load_corn(e); let eh = sfx_load_hori(e); let ev = sfx_load_vert(e); let eo = sfx_load_or(e);
+    let dc = sfx_load_corn(d); let dh = sfx_load_hori(d); let do_ = sfx_load_or(d);
+    let d0c = sfx_load_corn(d0); let d0h = sfx_load_hori(d0); let d1h = sfx_load_hori(d1);
+    let fc = sfx_load_corn(f); let fh = sfx_load_hori(f); let fo = sfx_load_or(f);
+    let f0c = sfx_load_corn(f0); let f0h = sfx_load_hori(f0); let f1h = sfx_load_hori(f1);
+    let bc = sfx_load_corn(b); let bv = sfx_load_vert(b); let bo = sfx_load_or(b);
+    let b0c = sfx_load_corn(b0); let b0v = sfx_load_vert(b0); let b1v = sfx_load_vert(b1);
+    let hc = sfx_load_corn(h); let hv = sfx_load_vert(h); let ho = sfx_load_or(h);
+    let h0c = sfx_load_corn(h0); let h0v = sfx_load_vert(h0); let h1v = sfx_load_vert(h1);
+
+    // lvl1 corners (SFX_SCN == 1: see the section note above).
+    let lvl1x = ec.x; let lvl1y = ec.y; let lvl1z = ec.z; let lvl1w = ec.w;
+    // lvl2 mids.
+    let lvl2x = vec2<f32>(ec.x * eh.y * dc.z, ec.y * eh.x * fc.w);
+    let lvl2y = vec2<f32>(ec.y * ev.z * bc.w, ec.z * ev.y * hc.x);
+    let lvl2z = vec2<f32>(ec.w * eh.z * dc.y, ec.z * eh.w * fc.x);
+    let lvl2w = vec2<f32>(ec.x * ev.w * bc.z, ec.w * ev.x * hc.y);
+    // lvl3 corners.
+    let lvl3x = vec2<f32>(lvl2x.y * dh.y * dh.x * fh.z, lvl2w.y * bv.w * bv.x * hv.z);
+    let lvl3y = vec2<f32>(lvl2x.x * fh.x * fh.y * dh.w, lvl2y.y * bv.z * bv.y * hv.w);
+    let lvl3z = vec2<f32>(lvl2z.x * fh.w * fh.z * dh.x, lvl2y.x * hv.y * hv.z * bv.x);
+    let lvl3w = vec2<f32>(lvl2z.y * dh.z * dh.w * fh.y, lvl2w.x * hv.x * hv.w * bv.y);
+    // lvl4 corners.
+    let lvl4x = vec2<f32>(dc.x * dh.y * eh.x * eh.y * fh.x * fh.y * d0c.z * d0h.w, bc.x * bv.w * ev.x * ev.w * hv.x * hv.w * b0c.z * b0v.y);
+    let lvl4y = vec2<f32>(fc.y * fh.x * eh.y * eh.x * dh.y * dh.x * f0c.w * f0h.z, bc.y * bv.z * ev.y * ev.z * hv.y * hv.z * b0c.w * b0v.x);
+    let lvl4z = vec2<f32>(fc.z * fh.w * eh.z * eh.w * dh.z * dh.w * f0c.x * f0h.y, hc.z * hv.y * ev.z * ev.y * bv.z * bv.y * h0c.x * h0v.w);
+    let lvl4w = vec2<f32>(dc.w * dh.z * eh.w * eh.z * fh.w * fh.z * d0c.y * d0h.x, hc.w * hv.x * ev.w * ev.x * bv.w * bv.x * h0c.y * h0v.z);
+    // lvl5 mids.
+    let lvl5x = vec2<f32>(lvl4x.x * f0h.x * f0h.y * d1h.z * d1h.w, lvl4y.x * d0h.y * d0h.x * f1h.w * f1h.z);
+    let lvl5y = vec2<f32>(lvl4y.y * h0v.y * h0v.z * b1v.w * b1v.x, lvl4z.y * b0v.z * b0v.y * h1v.x * h1v.w);
+    let lvl5z = vec2<f32>(lvl4w.x * f0h.w * f0h.z * d1h.y * d1h.x, lvl4z.x * d0h.z * d0h.w * f1h.x * f1h.y);
+    let lvl5w = vec2<f32>(lvl4x.y * h0v.x * h0v.w * b1v.z * b1v.y, lvl4w.y * b0v.w * b0v.x * h1v.y * h1v.z);
+    // lvl6 corners.
+    let lvl6x = vec2<f32>(lvl5x.y * d1h.y * d1h.x, lvl5w.y * b1v.w * b1v.x);
+    let lvl6y = vec2<f32>(lvl5x.x * f1h.x * f1h.y, lvl5y.y * b1v.z * b1v.y);
+    let lvl6z = vec2<f32>(lvl5z.x * f1h.w * f1h.z, lvl5y.x * h1v.y * h1v.z);
+    let lvl6w = vec2<f32>(lvl5z.y * d1h.z * d1h.w, lvl5w.x * h1v.x * h1v.w);
+
+    // Corner tags: the reference ternary cascades, applied in
+    // reverse priority order (later picks win).
+    var crn_x = sfx_pick(lvl6x.y > 0.5, 8.0, 0.0);
+    crn_x = sfx_pick(lvl6x.x > 0.5, 4.0, crn_x);
+    crn_x = sfx_pick(lvl4x.y > 0.5, 6.0, crn_x);
+    crn_x = sfx_pick(lvl4x.x > 0.5, 2.0, crn_x);
+    crn_x = sfx_pick(lvl3x.y > 0.5, 7.0, crn_x);
+    crn_x = sfx_pick(lvl3x.x > 0.5, 3.0, crn_x);
+    crn_x = sfx_pick(lvl1x > 0.5 || (lvl3x.y > 0.5 && eo.w < 0.5) || (lvl4x.y > 0.5 && bo.x < 0.5) || (lvl6x.y > 0.5 && ho.w < 0.5), 1.0, crn_x);
+    crn_x = sfx_pick((lvl1x > 0.5 && eo.x > 0.5) || (lvl3x.x > 0.5 && eo.y > 0.5) || (lvl4x.x > 0.5 && do_.x > 0.5) || (lvl6x.x > 0.5 && fo.y > 0.5), 5.0, crn_x);
+
+    var crn_y = sfx_pick(lvl6y.y > 0.5, 8.0, 0.0);
+    crn_y = sfx_pick(lvl6y.x > 0.5, 2.0, crn_y);
+    crn_y = sfx_pick(lvl4y.y > 0.5, 6.0, crn_y);
+    crn_y = sfx_pick(lvl4y.x > 0.5, 4.0, crn_y);
+    crn_y = sfx_pick(lvl3y.y > 0.5, 7.0, crn_y);
+    crn_y = sfx_pick(lvl3y.x > 0.5, 1.0, crn_y);
+    crn_y = sfx_pick(lvl1y > 0.5 || (lvl3y.y > 0.5 && eo.z < 0.5) || (lvl4y.y > 0.5 && bo.y < 0.5) || (lvl6y.y > 0.5 && ho.z < 0.5), 3.0, crn_y);
+    crn_y = sfx_pick((lvl1y > 0.5 && eo.y > 0.5) || (lvl3y.x > 0.5 && eo.x > 0.5) || (lvl4y.x > 0.5 && fo.y > 0.5) || (lvl6y.x > 0.5 && do_.x > 0.5), 5.0, crn_y);
+
+    var crn_z = sfx_pick(lvl6z.y > 0.5, 6.0, 0.0);
+    crn_z = sfx_pick(lvl6z.x > 0.5, 2.0, crn_z);
+    crn_z = sfx_pick(lvl4z.y > 0.5, 8.0, crn_z);
+    crn_z = sfx_pick(lvl4z.x > 0.5, 4.0, crn_z);
+    crn_z = sfx_pick(lvl3z.y > 0.5, 5.0, crn_z);
+    crn_z = sfx_pick(lvl3z.x > 0.5, 1.0, crn_z);
+    crn_z = sfx_pick(lvl1z > 0.5 || (lvl3z.y > 0.5 && eo.y < 0.5) || (lvl4z.y > 0.5 && ho.z < 0.5) || (lvl6z.y > 0.5 && bo.y < 0.5), 3.0, crn_z);
+    crn_z = sfx_pick((lvl1z > 0.5 && eo.z > 0.5) || (lvl3z.x > 0.5 && eo.w > 0.5) || (lvl4z.x > 0.5 && fo.z > 0.5) || (lvl6z.x > 0.5 && do_.w > 0.5), 7.0, crn_z);
+
+    var crn_w = sfx_pick(lvl6w.y > 0.5, 6.0, 0.0);
+    crn_w = sfx_pick(lvl6w.x > 0.5, 4.0, crn_w);
+    crn_w = sfx_pick(lvl4w.y > 0.5, 8.0, crn_w);
+    crn_w = sfx_pick(lvl4w.x > 0.5, 2.0, crn_w);
+    crn_w = sfx_pick(lvl3w.y > 0.5, 5.0, crn_w);
+    crn_w = sfx_pick(lvl3w.x > 0.5, 3.0, crn_w);
+    crn_w = sfx_pick(lvl1w > 0.5 || (lvl3w.y > 0.5 && eo.x < 0.5) || (lvl4w.y > 0.5 && ho.w < 0.5) || (lvl6w.y > 0.5 && bo.x < 0.5), 1.0, crn_w);
+    crn_w = sfx_pick((lvl1w > 0.5 && eo.w > 0.5) || (lvl3w.x > 0.5 && eo.z > 0.5) || (lvl4w.x > 0.5 && do_.w > 0.5) || (lvl6w.x > 0.5 && fo.z > 0.5), 7.0, crn_w);
+
+    // Mid tags, lowest priority special cases first.
+    var mid_x = 0.0;
+    if (ec.x > 0.5 && dc.z > 0.5 && ec.y > 0.5 && fc.w > 0.5) {
+        if (eo.x > 0.5) { mid_x = select(3.0, 5.0, eo.y > 0.5); } else { mid_x = 1.0; }
+    }
+    mid_x = sfx_pick(lvl5x.y > 0.5, 4.0, mid_x);
+    mid_x = sfx_pick(lvl5x.x > 0.5, 2.0, mid_x);
+    mid_x = sfx_pick(lvl2x.y > 0.5, 3.0, mid_x);
+    mid_x = sfx_pick(lvl2x.x > 0.5, 1.0, mid_x);
+    mid_x = sfx_pick((lvl2x.x > 0.5 && eo.x > 0.5) || (lvl2x.y > 0.5 && eo.y > 0.5) || (lvl5x.x > 0.5 && do_.x > 0.5) || (lvl5x.y > 0.5 && fo.y > 0.5), 5.0, mid_x);
+
+    var mid_y = 0.0;
+    if (ec.y > 0.5 && bc.w > 0.5 && ec.z > 0.5 && hc.x > 0.5) {
+        if (eo.y < 0.5) { mid_y = select(7.0, 3.0, eo.z < 0.5); } else { mid_y = 5.0; }
+    }
+    mid_y = sfx_pick(lvl5y.y > 0.5, 8.0, mid_y);
+    mid_y = sfx_pick(lvl5y.x > 0.5, 6.0, mid_y);
+    mid_y = sfx_pick(lvl2y.y > 0.5, 7.0, mid_y);
+    mid_y = sfx_pick(lvl2y.x > 0.5, 5.0, mid_y);
+    mid_y = sfx_pick((lvl2y.x > 0.5 && eo.y < 0.5) || (lvl2y.y > 0.5 && eo.z < 0.5) || (lvl5y.x > 0.5 && bo.y < 0.5) || (lvl5y.y > 0.5 && ho.z < 0.5), 3.0, mid_y);
+
+    var mid_z = 0.0;
+    if (ec.z > 0.5 && fc.x > 0.5 && ec.w > 0.5 && dc.y > 0.5) {
+        if (eo.z > 0.5) { mid_z = select(1.0, 7.0, eo.w > 0.5); } else { mid_z = 3.0; }
+    }
+    mid_z = sfx_pick(lvl5z.y > 0.5, 4.0, mid_z);
+    mid_z = sfx_pick(lvl5z.x > 0.5, 2.0, mid_z);
+    mid_z = sfx_pick(lvl2z.y > 0.5, 3.0, mid_z);
+    mid_z = sfx_pick(lvl2z.x > 0.5, 1.0, mid_z);
+    mid_z = sfx_pick((lvl2z.x > 0.5 && eo.w > 0.5) || (lvl2z.y > 0.5 && eo.z > 0.5) || (lvl5z.x > 0.5 && do_.w > 0.5) || (lvl5z.y > 0.5 && fo.z > 0.5), 7.0, mid_z);
+
+    var mid_w = 0.0;
+    if (ec.w > 0.5 && hc.y > 0.5 && ec.x > 0.5 && bc.z > 0.5) {
+        if (eo.w < 0.5) { mid_w = select(5.0, 1.0, eo.x < 0.5); } else { mid_w = 7.0; }
+    }
+    mid_w = sfx_pick(lvl5w.y > 0.5, 8.0, mid_w);
+    mid_w = sfx_pick(lvl5w.x > 0.5, 6.0, mid_w);
+    mid_w = sfx_pick(lvl2w.y > 0.5, 7.0, mid_w);
+    mid_w = sfx_pick(lvl2w.x > 0.5, 5.0, mid_w);
+    mid_w = sfx_pick((lvl2w.x > 0.5 && eo.x < 0.5) || (lvl2w.y > 0.5 && eo.w < 0.5) || (lvl5w.x > 0.5 && bo.x < 0.5) || (lvl5w.y > 0.5 && ho.w < 0.5), 1.0, mid_w);
+
+    let crn = vec4<f32>(crn_x, crn_y, crn_z, crn_w);
+    let mid = vec4<f32>(mid_x, mid_y, mid_z, mid_w);
+    return (crn + 9.0 * mid) / 80.0;
+}
+
+/// Final-stage tag extraction (reference pass4 `loadCrn`/`loadMid`).
+fn sfx_load_crn(x: vec4<f32>) -> vec4<f32> {
+    let m = x * 80.0 + 0.5;
+    return floor(m - 9.0 * floor(m / 9.0));
+}
+fn sfx_load_mid(x: vec4<f32>) -> vec4<f32> {
+    let m = x * 8.888888 + 0.055555;
+    return floor(m - 9.0 * floor(m / 9.0));
+}
+
+/// Chain final stage (reference pass4) at display resolution:
+/// binding 0 is the plain frame, binding 2 the pass3 tags. The tag
+/// for this fragment's 3x subpixel selects a neighbour texel of the
+/// plain frame (0 = own cell). Mixed by the N=3 fade, so fixed 1x is
+/// exactly the plain frame and fractional Fit scales fade in.
+fn scalefx_final(in: VertexOutput) -> vec4<f32> {
+    let grid = virtual_grid_n(in.uv, 3.0);
+    let plain = nes_texel(grid.cell);
+    let tags = textureSample(secondary_texture, frame_sampler, (grid.cell + vec2<f32>(0.5)) / FRAME_PX);
+    let crn = sfx_load_crn(tags);
+    let mid = sfx_load_mid(tags);
+    var sp = 0.0;
+    if (grid.sub.y < 0.5) {
+        if (grid.sub.x < 0.5) { sp = crn.x; } else if (grid.sub.x < 1.5) { sp = mid.x; } else { sp = crn.y; }
+    } else if (grid.sub.y < 1.5) {
+        if (grid.sub.x < 0.5) { sp = mid.w; } else if (grid.sub.x > 1.5) { sp = mid.y; }
+    } else {
+        if (grid.sub.x < 0.5) { sp = crn.w; } else if (grid.sub.x < 1.5) { sp = mid.z; } else { sp = crn.z; }
+    }
+    var off = vec2<f32>(0.0, 0.0);
+    if (sp == 1.0) { off = vec2<f32>(-1.0, 0.0); }
+    else if (sp == 2.0) { off = vec2<f32>(-2.0, 0.0); }
+    else if (sp == 3.0) { off = vec2<f32>(1.0, 0.0); }
+    else if (sp == 4.0) { off = vec2<f32>(2.0, 0.0); }
+    else if (sp == 5.0) { off = vec2<f32>(0.0, -1.0); }
+    else if (sp == 6.0) { off = vec2<f32>(0.0, -2.0); }
+    else if (sp == 7.0) { off = vec2<f32>(0.0, 1.0); }
+    else if (sp == 8.0) { off = vec2<f32>(0.0, 2.0); }
+    let col = nes_texel(grid.cell + off);
+    return vec4<f32>(mix(plain, col, grid.fade), 1.0);
+}
+
+@fragment
+fn fs_scalefx_final(in: VertexOutput) -> @location(0) vec4<f32> {
+    return scalefx_final(in);
+}
+
+@fragment
+fn fs_scalefx_final_srgb(in: VertexOutput) -> @location(0) vec4<f32> {
+    let c = scalefx_final(in);
     return vec4<f32>(srgb_to_linear(c.rgb), c.a);
 }
