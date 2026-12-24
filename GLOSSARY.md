@@ -520,6 +520,10 @@ _Avoid_: rapid fire, toggle (ambiguous without naming the mode)
 The per-**Pad Port** choice, defaulting to Latch, governing both keyboard and gamepad Turbo **Bindings** on that port. Latch: a fresh Turbo press toggles autofire until pressed again or the corresponding normal A/B input clears it. Hold: autofire runs only while a Turbo A/B Binding is physically held, and releasing it exits turbo. The **Input Mapping** persists the mode and the bindings (gamepad defaults are the left and right triggers, keyboard unbound).
 _Avoid_: gamepad turbo mode (the mode governs keyboard bindings too)
 
+**Playback Speed**:
+The `nes_gui` host-side speed multiplier (1x, 4x, or 1/4x) in effect while a **Pad Port** A speed binding is held: 4x runs emulated frames faster and 1/4x slower, and release returns to 1x. Presentation only, never emulated state, and distinct from **Turbo** autofire and the movie idle skip.
+_Avoid_: turbo speed, fast-forward (movie skip), emulation speed
+
 **Pacing**:
 One driver decision per frame: whether to throttle plus the frame deadline (`Pacing { throttle, deadline }`). The driver decides; the front end applies it: the windowless loop sleeps with `spin_sleep` until the deadline, the winit loop sets `ControlFlow::WaitUntil(deadline)` or `ControlFlow::Poll`. The video sink never changes pacing: interactive always throttles, movie playback throttles unless `--no-throttle` or `--output`.
 _Avoid_: frame limiter (the decision, not the sleeper), vsync (the wgpu present mode is separate)
