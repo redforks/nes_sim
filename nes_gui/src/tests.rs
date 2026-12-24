@@ -3920,6 +3920,8 @@ fn the_frame_shader_validates() {
         "fs_scale2x_srgb",
         "fs_scale3x",
         "fs_scale3x_srgb",
+        "fs_scale4x",
+        "fs_scale4x_srgb",
         "fs_super_eagle",
         "fs_super_eagle_srgb",
         "fs_hq2x",
@@ -4068,21 +4070,21 @@ fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
 }
 
 /// Opt-in GPU golden (#333): render each accepted filter look over a fixed
-/// synthetic frame at 3x and compare a 64x64 crop. It needs a wgpu adapter,
-/// so it is ignored by default and run by `just video-filter-gpu-test`.
-/// Set `NES_GUI_UPDATE_GOLDEN=1` to rewrite the goldens after an accepted
-/// look change.
+/// synthetic frame at `max(3, N)` (ADR 0058) and compare a 64x64 crop. It
+/// needs a wgpu adapter, so it is ignored by default and run by
+/// `just video-filter-gpu-test`. Set `NES_GUI_UPDATE_GOLDEN=1` to rewrite
+/// the goldens after an accepted look change.
 #[test]
 #[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
 fn video_filter_golden() {
     let (device, queue, gpu) = test_gpu();
     gpu.upload(&queue, &test_frame());
 
-    const SCALE: u32 = 3;
     const CROP: u32 = 64;
-    let width = FRAME_WIDTH as u32 * SCALE;
-    let height = FRAME_HEIGHT as u32 * SCALE;
     for filter in VideoFilter::ALL {
+        let scale = filter.native_scale().max(3);
+        let width = FRAME_WIDTH as u32 * scale;
+        let height = FRAME_HEIGHT as u32 * scale;
         let rendered = render_filter(&device, &queue, &gpu, filter, width, height);
         let mut got = Vec::with_capacity((CROP * CROP * 4) as usize);
         for y in 0..CROP {
@@ -4092,8 +4094,9 @@ fn video_filter_golden() {
         }
 
         let golden_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "goldens/video-filter-{}-3x-64x64.rgba",
-            filter.id()
+            "goldens/video-filter-{}-{}x-64x64.rgba",
+            filter.id(),
+            scale
         ));
         if std::env::var_os("NES_GUI_UPDATE_GOLDEN").is_some() {
             std::fs::create_dir_all(golden_path.parent().unwrap()).unwrap();
@@ -4234,7 +4237,7 @@ fn video_filters_are_a_no_op_at_1x() {
 
 /// Opt-in GPU check at a fractional Fit scale: each upscaler is rendered
 /// at (N - 0.5)x, where its fade is `(N - 1.5) / (N - 1)` (0.5 at 2x,
-/// 0.75 at 3x), so each upscaled fragment must differ from both the
+/// 0.75 at 3x, 5/6 at 4x), so each upscaled fragment must differ from both the
 /// nearest 1x sample and the full Nx algorithm output. That pins
 /// 0 < fade < 1 per native scale. (1.5x cannot serve N=3: every fragment
 /// centre then lies exactly on a sub-cell boundary, where the Rust and
@@ -4357,6 +4360,47 @@ fn scale3x_smoothing_at_a_corner_matches_the_reference_rules() {
         for (col, want) in expected_row.iter().enumerate() {
             let got = pixel(&rendered, 768, 30 + col as u32, 30 + row as u32);
             assert_eq!(&got, want, "scale3x corner block at ({col}, {row})");
+        }
+    }
+}
+
+/// Opt-in GPU check of the Scale4x corner rule at native 4x: the same
+/// two-colour corner as the Scale3x check, rendered through EPX applied
+/// twice (the first EPX turns the centre cell (10, 10) into W D / D D;
+/// the second EPX on that 2x image pulls white into the top row and the
+/// left column of its 4x4 block). Expected pixels are that hand-derived
+/// 4x4 from applying the EPX equations twice, not a re-render.
+#[test]
+#[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
+fn scale4x_smoothing_at_a_corner_matches_epx_applied_twice() {
+    let (device, queue, gpu) = test_gpu();
+    const WHITE: [u8; 4] = [240, 240, 240, 255];
+    const DARK: [u8; 4] = [10, 10, 200, 255];
+    let mut frame = Vec::with_capacity(FRAME_WIDTH * FRAME_HEIGHT * 4);
+    for y in 0..FRAME_HEIGHT {
+        for x in 0..FRAME_WIDTH {
+            let color = if x >= 10 && y >= 10 { DARK } else { WHITE };
+            frame.extend_from_slice(&color);
+        }
+    }
+    gpu.upload(&queue, &frame);
+
+    let rendered = render_filter(&device, &queue, &gpu, VideoFilter::Scale4x, 1024, 960);
+    // Centre cell (10, 10): its 4x4 block at device (40..44, 40..44) is
+    //   W W W D
+    //   W D D D
+    //   W D D D
+    //   D D D D
+    let expected = [
+        [WHITE, WHITE, WHITE, DARK],
+        [WHITE, DARK, DARK, DARK],
+        [WHITE, DARK, DARK, DARK],
+        [DARK, DARK, DARK, DARK],
+    ];
+    for (row, expected_row) in expected.iter().enumerate() {
+        for (col, want) in expected_row.iter().enumerate() {
+            let got = pixel(&rendered, 1024, 40 + col as u32, 40 + row as u32);
+            assert_eq!(&got, want, "scale4x corner block at ({col}, {row})");
         }
     }
 }
