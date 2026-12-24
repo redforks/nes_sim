@@ -1794,6 +1794,15 @@ impl SpeedState {
         }
     }
 
+    /// Whether any speed source is still counted, even when both kinds
+    /// are held and the multiplier cancels to 1x. Suspension clears key
+    /// off this, not the multiplier: a both-held gamepad stopped by
+    /// focus loss would otherwise keep its counts and engage as soon as
+    /// one trigger lets go.
+    pub(crate) fn any_held(&self) -> bool {
+        self.sources.iter().any(|count| *count > 0)
+    }
+
     pub(crate) fn multiplier(&self) -> PlaybackSpeed {
         match (
             self.sources[SpeedKind::Fast.index()] > 0,
@@ -3505,6 +3514,25 @@ name = "Pad A"
         );
         speed.engage(SpeedKind::Slow);
         assert_eq!(speed.multiplier(), PlaybackSpeed::Slow);
+    }
+
+    #[test]
+    fn speed_resolver_any_held_sees_both_held_even_when_cancelled_to_1x() {
+        let mut speed = SpeedState::default();
+        assert!(!speed.any_held());
+
+        speed.engage(SpeedKind::Fast);
+        speed.engage(SpeedKind::Slow);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Normal);
+        assert!(
+            speed.any_held(),
+            "both held cancels the multiplier but the holds still count"
+        );
+
+        speed.disengage(SpeedKind::Fast);
+        assert!(speed.any_held());
+        speed.clear();
+        assert!(!speed.any_held());
     }
 
     #[test]

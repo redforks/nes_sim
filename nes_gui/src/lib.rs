@@ -1245,6 +1245,21 @@ impl NesGuiApp {
         }
     }
 
+    /// Clear Playback Speed at a halt: unlike a preserving freeze the
+    /// halted machine never resumes the hold, so forget the device
+    /// engagements too — a trigger or key still held when the halt
+    /// clears (a reset or a load) must not engage until it is released
+    /// and pressed again.
+    fn clear_speed_on_halt(&mut self) {
+        for edge in self.held_keys.forget_speed() {
+            self.apply_speed_edge(edge);
+        }
+        if let Some(gamepads) = &mut self.gamepads {
+            gamepads.clear_speed_engagement();
+        }
+        self.speed.clear();
+    }
+
     /// Apply one Playback Speed edge in normal play.
     fn apply_speed_edge(&mut self, edge: SpeedEdge) {
         self.speed.apply(edge);
@@ -2946,15 +2961,16 @@ impl App for NesGuiApp {
             self.drain_key_input(releases, &mut immediate);
             immediate.extend(self.turbo.clear_all());
             self.speed.clear();
+            if let Some(gamepads) = &mut self.gamepads {
+                gamepads.clear_speed_engagement();
+            }
             self.load.forward_pad_edges(immediate);
         }
 
         // A window that lost focus may never deliver the key/pad releases
         // behind a hold or latch; drop them rather than fire unseen.
         if !ui.ctx().input(|state| state.focused)
-            && (self.turbo.any_active()
-                || self.held_keys.any_held()
-                || self.speed.multiplier().is_modified())
+            && (self.turbo.any_active() || self.held_keys.any_held() || self.speed.any_held())
         {
             let mut immediate = Vec::new();
             let releases = self.held_keys.release_all(&self.input);
@@ -3142,7 +3158,7 @@ impl App for NesGuiApp {
                 if self.load.is_halted() {
                     let releases = self.turbo.clear_all();
                     self.load.forward_pad_edges(releases);
-                    self.speed.clear();
+                    self.clear_speed_on_halt();
                 }
             }
         }
