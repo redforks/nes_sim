@@ -979,7 +979,7 @@ fn a_key_released_while_paused_stays_released_on_resume() {
     let released = app
         .held_keys
         .route(&[key_event(Key::ArrowRight, false)], &app.input, false);
-    assert!(released.edges.is_empty() && released.turbo.is_empty());
+    assert!(released.edges.is_empty() && released.turbo.is_empty() && released.speed.is_empty());
 }
 
 #[test]
@@ -995,7 +995,7 @@ fn a_key_first_pressed_while_paused_stays_dead_on_resume() {
     let discarded = app
         .held_keys
         .route(&[key_event(Key::ArrowLeft, true)], &app.input, true);
-    assert!(discarded.edges.is_empty() && discarded.turbo.is_empty());
+    assert!(discarded.edges.is_empty() && discarded.turbo.is_empty() && discarded.speed.is_empty());
 
     assert!(app.toggle_pause());
     app.resume_pending_keys(|key| key == Key::ArrowRight || key == Key::ArrowLeft);
@@ -1199,6 +1199,215 @@ fn a_running_frame_forwards_its_samples() {
     assert!(
         !sink.chunks.borrow().is_empty(),
         "the frame's flushed tail reaches the sink"
+    );
+}
+
+#[test]
+fn a_frame_at_modified_speed_feeds_silence_instead_of_its_samples() {
+    let mut state = running_state();
+    let (mut audio, sink) = audio_output();
+
+    // At a modified speed the stepped samples are dropped (counted, not
+    // pushed); the caller feeds the per-interval silence for the batch.
+    let mut pacing = crate::session::SilencePacing::default();
+    let dropped = state.step_frame_with_capture_at_speed(
+        Some(&mut audio),
+        &mut ApuMonitor::new(),
+        1.0,
+        false,
+        true,
+        true,
+    );
+    assert!(dropped > 0, "the dropped frame's samples are counted");
+    assert!(
+        sink.chunks.borrow().is_empty(),
+        "dropped samples never reach the sink"
+    );
+    let silence_len = pacing.take(dropped, PlaybackSpeed::Slow);
+    state.push_speed_silence(Some(&mut audio), silence_len);
+
+    let chunks = sink.chunks.borrow();
+    assert!(!chunks.is_empty(), "silence still reaches the sink");
+    assert!(
+        chunks.iter().flatten().all(|sample| *sample == 0.0),
+        "at a modified speed the sink is fed silence, never the stepped samples"
+    );
+}
+
+#[test]
+fn a_fast_batch_of_four_stepped_frames_feeds_one_nominal_frame_of_silence() {
+    // Reference: one frame of real audio at 1x.
+    let mut reference = running_state();
+    let (mut ref_audio, ref_sink) = audio_output();
+    // Warm up: the first frame after load produces fewer samples.
+    for _ in 0..3 {
+        reference.step_frame_with_capture_at_speed(
+            Some(&mut ref_audio),
+            &mut ApuMonitor::new(),
+            1.0,
+            false,
+            false,
+            true,
+        );
+    }
+    ref_sink.chunks.borrow_mut().clear();
+    reference.step_frame_with_capture_at_speed(
+        Some(&mut ref_audio),
+        &mut ApuMonitor::new(),
+        1.0,
+        false,
+        false,
+        true,
+    );
+    let nominal: usize = ref_sink
+        .chunks
+        .borrow()
+        .iter()
+        .map(|chunk| chunk.len())
+        .sum();
+    assert!(nominal > 0, "the reference frame produced audio");
+
+    // A 4x batch steps four frames over one nominal interval: the sink
+    // must receive one nominal frame of silence for that interval, not
+    // one per stepped frame.
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    let (audio_out, sink) = audio_output();
+    app.audio
+        .ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(audio_out));
+    app.step_frames(3, PlaybackSpeed::Normal);
+    sink.chunks.borrow_mut().clear();
+    app.step_frames(4, PlaybackSpeed::Fast);
+    let fed: usize = sink.chunks.borrow().iter().map(|chunk| chunk.len()).sum();
+    assert!(
+        fed.abs_diff(nominal) <= 4,
+        "4x batch of 4 stepped frames feeds one nominal frame of silence ({fed} vs {nominal})"
+    );
+    assert!(
+        sink.chunks
+            .borrow()
+            .iter()
+            .flatten()
+            .all(|sample| *sample == 0.0)
+    );
+}
+
+#[test]
+fn a_slow_frame_feeds_four_nominal_frames_of_silence() {
+    let mut reference = running_state();
+    let (mut ref_audio, ref_sink) = audio_output();
+    // Warm up: the first frame after load produces fewer samples.
+    for _ in 0..3 {
+        reference.step_frame_with_capture_at_speed(
+            Some(&mut ref_audio),
+            &mut ApuMonitor::new(),
+            1.0,
+            false,
+            false,
+            true,
+        );
+    }
+    ref_sink.chunks.borrow_mut().clear();
+    reference.step_frame_with_capture_at_speed(
+        Some(&mut ref_audio),
+        &mut ApuMonitor::new(),
+        1.0,
+        false,
+        false,
+        true,
+    );
+    let nominal: usize = ref_sink
+        .chunks
+        .borrow()
+        .iter()
+        .map(|chunk| chunk.len())
+        .sum();
+
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    let (audio_out, sink) = audio_output();
+    app.audio
+        .ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(audio_out));
+    app.step_frames(3, PlaybackSpeed::Normal);
+    sink.chunks.borrow_mut().clear();
+    app.step_frames(1, PlaybackSpeed::Slow);
+    let fed: usize = sink.chunks.borrow().iter().map(|chunk| chunk.len()).sum();
+    assert!(
+        fed.abs_diff(nominal * 4) <= 16,
+        "1/4x one stepped frame feeds four nominal frames of silence ({fed} vs {})",
+        nominal * 4
+    );
+}
+
+#[test]
+fn engaging_a_modified_speed_discards_queued_audio_and_release_resumes_normal_pushing() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    let (audio_out, sink) = audio_output();
+    app.audio
+        .ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(audio_out));
+
+    // A normal frame queues real audio.
+    app.step_frames(1, PlaybackSpeed::Normal);
+    assert_eq!(sink.discarded.get(), 0, "1x queues without discarding");
+    assert!(!sink.chunks.borrow().is_empty());
+
+    // Engaging 4x discards the queued 1x audio exactly once.
+    app.step_frames(4, PlaybackSpeed::Fast);
+    assert_eq!(
+        sink.discarded.get(),
+        1,
+        "engaging non-1x discards prior queue"
+    );
+
+    // Staying at 4x discards nothing more, and releasing to 1x resumes
+    // normal pushes with no discard.
+    app.step_frames(4, PlaybackSpeed::Fast);
+    assert_eq!(
+        sink.discarded.get(),
+        1,
+        "staying at 4x discards nothing more"
+    );
+    let before = sink
+        .chunks
+        .borrow()
+        .iter()
+        .map(|chunk: &Vec<f32>| chunk.len())
+        .sum::<usize>();
+    app.step_frames(1, PlaybackSpeed::Normal);
+    assert_eq!(sink.discarded.get(), 1, "releasing to 1x discards nothing");
+    let after: usize = sink.chunks.borrow().iter().map(|chunk| chunk.len()).sum();
+    assert!(after > before, "1x pushes samples again after release");
+    assert_eq!(
+        emulated_frame(&app.load),
+        1 + 4 + 4 + 1,
+        "every batch stepped"
+    );
+}
+
+#[test]
+fn an_unpresented_frame_steps_without_replacing_the_presented_texture() {
+    fn presented_rgba(state: &LoadState) -> Vec<u8> {
+        let LoadState::Running { frame_rgba, .. } = state else {
+            panic!("expected a running machine");
+        };
+        frame_rgba.clone()
+    }
+
+    let mut state = running_state();
+    let before = presented_rgba(&state);
+    let frames_before = emulated_frame(&state);
+
+    state.step_frame_with_capture_at_speed(None, &mut ApuMonitor::new(), 1.0, false, false, false);
+    assert_eq!(
+        emulated_frame(&state),
+        frames_before + 1,
+        "the frame still stepped"
+    );
+    assert_eq!(
+        presented_rgba(&state),
+        before,
+        "only the last stepped frame of a repaint is presented"
     );
 }
 
@@ -2608,6 +2817,61 @@ fn a_long_stall_resyncs_instead_of_bursting() {
 }
 
 #[test]
+fn pacer_due_frames_scale_with_playback_speed() {
+    use crate::input::PlaybackSpeed;
+
+    let start = std::time::Instant::now();
+    // One nominal frame interval after construction: the initial deadline
+    // plus this interval are due at 1x, five quarter-intervals at 4x, and
+    // only the initial deadline at 1/4x.
+    let mut normal = FramePacer::new(start);
+    assert_eq!(
+        normal.steps_at(start + FRAME_DURATION, PlaybackSpeed::Normal),
+        2
+    );
+    let mut fast = FramePacer::new(start);
+    assert_eq!(
+        fast.steps_at(start + FRAME_DURATION, PlaybackSpeed::Fast),
+        5
+    );
+    let mut slow = FramePacer::new(start);
+    assert_eq!(
+        slow.steps_at(start + FRAME_DURATION, PlaybackSpeed::Slow),
+        1
+    );
+    // At four nominal intervals the 1/4x pacer has its second frame due.
+    assert_eq!(
+        slow.steps_at(start + FRAME_DURATION * 4, PlaybackSpeed::Slow),
+        1
+    );
+    assert_eq!(
+        slow.steps_at(start + FRAME_DURATION * 4, PlaybackSpeed::Slow),
+        0
+    );
+}
+
+#[test]
+fn pacer_catch_up_cap_and_long_lag_resync_hold_at_modified_speeds() {
+    use crate::input::PlaybackSpeed;
+
+    let start = std::time::Instant::now();
+    let stalled = start + Duration::from_secs(5);
+    // The cap bounds wall-clock burst time: three nominal intervals'
+    // worth of frames (twelve quarter-interval frames at 4x, one
+    // quadruple-interval frame at 1/4x), then the long-lag resync.
+    let mut fast = FramePacer::new(start);
+    assert_eq!(
+        fast.steps_at(stalled, PlaybackSpeed::Fast),
+        FramePacer::MAX_CATCH_UP * 4
+    );
+    assert_eq!(fast.steps_at(stalled, PlaybackSpeed::Fast), 1, "resynced");
+
+    let mut slow = FramePacer::new(start);
+    assert_eq!(slow.steps_at(stalled, PlaybackSpeed::Slow), 1);
+    assert_eq!(slow.steps_at(stalled, PlaybackSpeed::Slow), 1, "resynced");
+}
+
+#[test]
 fn opening_a_config_window_marks_it_open_and_drops_the_capture() {
     let mut config = ConfigWindowState {
         capture: Some(CaptureRequest::Hotkey(HotkeyCommand::Mute)),
@@ -2703,6 +2967,327 @@ fn a_turbo_keyboard_cell_also_refuses_an_unmodified_hotkey_capture() {
         hotkey_capture_conflict(&input, Hotkey::new(Key::T, HotkeyModifiers::NONE), false)
             .map(|notice| notice.text()),
         Some("T is already bound to Controller 1 Turbo A.".to_owned())
+    );
+}
+
+#[test]
+fn a_speed_keyboard_cell_also_refuses_an_unmodified_hotkey_capture() {
+    let mut input = InputConfig::default();
+    input.set_speed_keyboard(SpeedKind::Fast, Some(Key::T));
+
+    assert_eq!(
+        hotkey_capture_conflict(&input, Hotkey::new(Key::T, HotkeyModifiers::NONE), false)
+            .map(|notice| notice.text()),
+        Some("T is already bound to Controller 1 Speed Fast.".to_owned())
+    );
+}
+
+#[test]
+fn a_held_keyboard_speed_key_is_forgotten_across_a_pause() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.input.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Fast);
+
+    assert!(app.toggle_pause());
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "Pause suspends keyboard speed instead of preserving it like Turbo"
+    );
+    assert!(!app.held_keys.any_held());
+
+    assert!(app.toggle_pause());
+    app.resume_pending_keys(|key| key == Key::Q);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "a still-held speed key does not re-engage after resume"
+    );
+
+    let mut immediate = Vec::new();
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::Q, false)], &app.input, false);
+    app.drain_key_input(released, &mut immediate);
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Fast,
+        "released and pressed again, the remapped key engages"
+    );
+}
+
+#[test]
+fn remapped_keyboard_speed_keys_cancel_while_both_held() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.input.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+    app.input.set_speed_keyboard(SpeedKind::Slow, Some(Key::W));
+
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Fast);
+    press_keyboard_key(&mut app, Key::W);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "both remapped speed keys held cancel to 1x"
+    );
+
+    let mut immediate = Vec::new();
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::Q, false)], &app.input, false);
+    app.drain_key_input(released, &mut immediate);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Slow,
+        "releasing fast leaves the still-held slow key in effect"
+    );
+
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::W, false)], &app.input, false);
+    app.drain_key_input(released, &mut immediate);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Normal);
+}
+
+#[test]
+fn keyboard_repeats_never_change_the_multiplier() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.input.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Fast);
+
+    for _ in 0..3 {
+        let repeat = egui::Event::Key {
+            key: Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let routed = app.held_keys.route(&[repeat], &app.input, false);
+        assert!(routed.speed.is_empty(), "an OS repeat engages nothing");
+        let mut immediate = Vec::new();
+        app.drain_key_input(routed, &mut immediate);
+        assert_eq!(
+            app.speed.multiplier(),
+            PlaybackSpeed::Fast,
+            "repeats do not stack or drop the held speed"
+        );
+    }
+
+    let mut immediate = Vec::new();
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::Q, false)], &app.input, false);
+    app.drain_key_input(released, &mut immediate);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "one release ends the one real press, however many repeats fell between"
+    );
+}
+
+#[test]
+fn port_b_keyboard_sources_never_change_playback_speed() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.input.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+    app.input.set_keyboard(PadPort::B, Button::A, Some(Key::K));
+    app.input
+        .set_turbo_keyboard(PadPort::B, Button::A, Some(Key::J));
+
+    let routed = app
+        .held_keys
+        .route(&[key_event(Key::K, true)], &app.input, false);
+    assert_eq!(
+        routed.edges,
+        vec![PadEdge::Press(PadPort::B, Button::A)],
+        "the key drives Port B normally"
+    );
+    assert!(routed.speed.is_empty(), "Port B keys are not speed sources");
+    let mut immediate = Vec::new();
+    app.drain_key_input(routed, &mut immediate);
+    press_keyboard_key(&mut app, Key::J);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "neither Port B normal nor Port B Turbo keys touch speed"
+    );
+}
+
+#[test]
+fn entering_rewind_clears_keyboard_speed_until_repressed() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.input.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Fast);
+
+    app.begin_rewind();
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "Rewind entry suspends speed instead of preserving it like Turbo"
+    );
+    assert!(!app.speed.any_held());
+
+    app.finish_rewind();
+    app.resume_pending_keys(|key| key == Key::Q);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "a still-held speed key does not re-engage after Rewind exit"
+    );
+
+    let mut immediate = Vec::new();
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::Q, false)], &app.input, false);
+    app.drain_key_input(released, &mut immediate);
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Fast,
+        "released and pressed again, the key engages"
+    );
+}
+
+#[test]
+fn a_halt_clears_keyboard_speed_until_repressed() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.input.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Fast);
+
+    app.load.record_frame_result(ExecuteResult::Halt);
+    assert!(app.load.is_halted());
+    app.clear_speed_on_halt();
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "a halt clears any held speed"
+    );
+    assert!(!app.held_keys.any_held());
+
+    let mut immediate = Vec::new();
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::Q, false)], &app.input, false);
+    app.drain_key_input(released, &mut immediate);
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Fast,
+        "released and pressed again, the key engages"
+    );
+}
+
+#[test]
+fn a_pad_loss_forgets_keyboard_speed_so_its_release_cannot_cancel_a_pad_engagement() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.input.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Fast,
+        "keyboard fast held"
+    );
+
+    // Port A pad loss while the keyboard key is still held.
+    app.apply_speed_edges([SpeedEdge::Cancel]);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Normal,
+        "pad loss clears speed"
+    );
+    assert!(
+        !app.held_keys.any_held(),
+        "the keyboard engagement is forgotten too"
+    );
+
+    // A (new) pad's fast trigger engages.
+    app.apply_speed_edges([SpeedEdge::Engage(SpeedKind::Fast)]);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Fast,
+        "pad fast engaged"
+    );
+
+    // Releasing the forgotten keyboard key must emit no Disengage that
+    // would drive the pad's engagement to zero.
+    let mut immediate = Vec::new();
+    let released = app
+        .held_keys
+        .route(&[key_event(Key::Q, false)], &app.input, false);
+    assert!(
+        released.speed.is_empty(),
+        "the forgotten key's release emits nothing"
+    );
+    app.drain_key_input(released, &mut immediate);
+    assert_eq!(
+        app.speed.multiplier(),
+        PlaybackSpeed::Fast,
+        "the pad engagement survives the keyboard release"
+    );
+
+    app.apply_speed_edges([SpeedEdge::Disengage(SpeedKind::Fast)]);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Normal);
+
+    // The keyboard key works again once released and pressed again.
+    press_keyboard_key(&mut app, Key::Q);
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Fast);
+}
+
+#[test]
+fn with_no_speed_binding_held_the_1x_paths_are_unchanged() {
+    // Resolver and suffix: nothing held is exactly 1x with no suffix.
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    assert_eq!(app.speed.multiplier(), PlaybackSpeed::Normal);
+    assert_eq!(app.speed.status_suffix(), None);
+    assert!(!app.speed.any_held());
+
+    // Pacing: one nominal interval yields the nominal two due frames
+    // (the construction deadline plus one interval), as at 1x before.
+    let start = std::time::Instant::now();
+    let mut pacer = FramePacer::new(start);
+    assert_eq!(
+        pacer.steps_at(start + FRAME_DURATION, app.speed.multiplier()),
+        2
+    );
+
+    // Turbo at 1x: a latch press still autofires on the next step.
+    app.turbo.toggle(PadPort::A, Button::A);
+    assert_eq!(
+        app.turbo.step_frame(),
+        vec![PadEdge::Press(PadPort::A, Button::A)]
+    );
+
+    // Audio and Rewind recording at 1x: real samples reach the sink and
+    // the buffer captures one entry per twelve emulated frames.
+    let mut state = running_state();
+    let (mut audio, sink) = audio_output();
+    let mut monitor = ApuMonitor::new();
+    state.step_frame_with_capture_at_speed(Some(&mut audio), &mut monitor, 1.0, true, false, true);
+    assert!(
+        !sink.chunks.borrow().is_empty(),
+        "at 1x the frame's samples reach the sink"
+    );
+    for _ in 0..11 {
+        state.step_frame_with_capture_at_speed(None, &mut monitor, 1.0, true, false, true);
+    }
+    assert_eq!(emulated_frame(&state), 12);
+    assert_eq!(
+        buffered_entries(&state),
+        1,
+        "one Rewind entry after twelve frames at 1x"
     );
 }
 

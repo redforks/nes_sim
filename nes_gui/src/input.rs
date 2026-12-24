@@ -129,29 +129,33 @@ fn button_key(button: Button) -> &'static str {
     button_texts(button).1
 }
 
-/// One cell a capture can bind: a NES button on a port, normal or Turbo.
+/// One cell a capture can bind: a NES button on a port (normal or Turbo),
+/// or one of Player 1's Playback Speed bindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BindingTarget {
-    pub(crate) port: PadPort,
-    pub(crate) button: Button,
-    /// The Turbo cell rather than the normal one.
-    pub(crate) turbo: bool,
+pub(crate) enum BindingTarget {
+    Normal { port: PadPort, button: Button },
+    Turbo { port: PadPort, button: Button },
+    Speed(SpeedKind),
 }
 
 impl BindingTarget {
     pub(crate) fn new(port: PadPort, button: Button) -> Self {
-        Self {
-            port,
-            button,
-            turbo: false,
-        }
+        Self::Normal { port, button }
     }
 
     pub(crate) fn turbo(port: PadPort, button: Button) -> Self {
-        Self {
-            port,
-            button,
-            turbo: true,
+        Self::Turbo { port, button }
+    }
+
+    /// A Playback Speed cell always belongs to Pad Port A (Player 1).
+    pub(crate) fn speed(kind: SpeedKind) -> Self {
+        Self::Speed(kind)
+    }
+
+    pub(crate) fn port(self) -> PadPort {
+        match self {
+            Self::Normal { port, .. } | Self::Turbo { port, .. } => port,
+            Self::Speed(_) => PadPort::A,
         }
     }
 
@@ -159,10 +163,15 @@ impl BindingTarget {
     /// NES button name and stays untranslated; the `Turbo` prefix is a catalog
     /// entry so a translation can put it in its own word order.
     pub(crate) fn label(self) -> String {
-        if self.turbo {
-            t!("input.turbo_button", button = button_name(self.button)).into_owned()
-        } else {
-            button_name(self.button).to_owned()
+        match self {
+            Self::Turbo { button, .. } => {
+                t!("input.turbo_button", button = button_name(button)).into_owned()
+            }
+            Self::Normal { button, .. } => button_name(button).to_owned(),
+            Self::Speed(kind) => match kind {
+                SpeedKind::Fast => t!("input.speed.fast").into_owned(),
+                SpeedKind::Slow => t!("input.speed.slow").into_owned(),
+            },
         }
     }
 }
@@ -228,7 +237,7 @@ pub(crate) fn captured_pad_button(
     target: BindingTarget,
     presses: PadPresses,
 ) -> Option<gilrs::Button> {
-    presses[target.port.index()].map(|press| press.button)
+    presses[target.port().index()].map(|press| press.button)
 }
 
 /// How one controller port's pad slot is described in the input window.
@@ -409,6 +418,14 @@ pub(crate) struct TurboBinding {
     pub(crate) gamepad: Option<gilrs::Button>,
 }
 
+/// One Playback Speed cell's host bindings (Player 1 only): an optional
+/// keyboard key and gamepad button that momentarily hold the speed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SpeedBinding {
+    pub(crate) keyboard: Option<Key>,
+    pub(crate) gamepad: Option<gilrs::Button>,
+}
+
 /// One port's bindings: eight keyboard slots indexed by [`BUTTONS`] order.
 ///
 /// The profile is the runtime model; the named-table shape it persists as
@@ -458,6 +475,20 @@ fn default_gamepad_slots() -> [Option<gilrs::Button>; 8] {
     slots
 }
 
+/// Playback Speed defaults (Player 1 only): gamepad triggers, no keyboard.
+fn default_speed_slots() -> [SpeedBinding; 2] {
+    [
+        SpeedBinding {
+            keyboard: None,
+            gamepad: default_speed_gamepad(SpeedKind::Fast),
+        },
+        SpeedBinding {
+            keyboard: None,
+            gamepad: default_speed_gamepad(SpeedKind::Slow),
+        },
+    ]
+}
+
 /// Turbo defaults shared by both ports: left trigger fires A, right trigger
 /// fires B, and no keyboard turbo key is bound.
 fn default_turbo_slots() -> [TurboBinding; 2] {
@@ -499,6 +530,9 @@ impl PortProfile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InputConfig {
     pub(crate) ports: [PortProfile; 2],
+    /// Player 1's Playback Speed bindings, indexed by [`SpeedKind::index`].
+    /// Kept out of the port profiles: Playback Speed exists only on Port A.
+    pub(crate) speed: [SpeedBinding; 2],
     store: Store,
 }
 
@@ -506,6 +540,7 @@ impl Default for InputConfig {
     fn default() -> Self {
         Self {
             ports: [PortProfile::player_one(), PortProfile::default()],
+            speed: default_speed_slots(),
             store: Store::default(),
         }
     }
@@ -527,10 +562,14 @@ impl InputConfig {
     pub(crate) fn load_from(store: Option<PathBuf>) -> Self {
         let store = Store::at(store);
         let mut config = match store.read_section::<PersistedInput>(&["input"], "input config") {
-            Some(persisted) => Self {
-                ports: persisted.into_ports(),
-                store,
-            },
+            Some(persisted) => {
+                let (ports, speed) = persisted.into_ports();
+                Self {
+                    ports,
+                    speed,
+                    store,
+                }
+            }
             None => Self {
                 store,
                 ..Self::default()
@@ -550,7 +589,8 @@ impl InputConfig {
     }
 
     /// Keyboard conflicts are global: normal cells across both ports win
-    /// before any Turbo cell, and `Escape` is reserved for capture cancel.
+    /// before Turbo and Playback Speed cells, and `Escape` is reserved for
+    /// capture cancel.
     fn sanitize_keyboard(&mut self) {
         let mut seen = std::collections::HashSet::new();
         for profile in &mut self.ports {
@@ -577,13 +617,23 @@ impl InputConfig {
                 }
             }
         }
+        for slot in &mut self.speed {
+            if slot.keyboard == Some(Key::Escape) {
+                slot.keyboard = None;
+            }
+            if let Some(key) = slot.keyboard
+                && !seen.insert(key)
+            {
+                slot.keyboard = None;
+            }
+        }
     }
 
-    /// Gamepad conflicts are per port (normal cells win before Turbo), and a
-    /// pad is pinned to at most one port.
+    /// Gamepad conflicts are per port (normal cells win before Turbo and,
+    /// on Port A, Playback Speed), and a pad is pinned to at most one port.
     fn sanitize_gamepads_and_pins(&mut self) {
         let mut seen_pins = std::collections::HashSet::new();
-        for profile in &mut self.ports {
+        for (index, profile) in self.ports.iter_mut().enumerate() {
             let mut seen_gamepad = std::collections::HashSet::new();
             for slot in &mut profile.gamepad {
                 if let Some(button) = *slot
@@ -597,6 +647,15 @@ impl InputConfig {
                     && !seen_gamepad.insert(button)
                 {
                     slot.gamepad = None;
+                }
+            }
+            if index == PadPort::A.index() {
+                for slot in &mut self.speed {
+                    if let Some(button) = slot.gamepad
+                        && !seen_gamepad.insert(button)
+                    {
+                        slot.gamepad = None;
+                    }
                 }
             }
             if let Some(pin) = &profile.pin {
@@ -688,8 +747,9 @@ impl InputConfig {
     }
 
     /// The port and NES button that already own `button` on `port`. Gamepad
-    /// conflicts are per port and span normal and Turbo cells: the same
-    /// physical button may drive another controller.
+    /// conflicts are per port and span normal, Turbo, and (on Port A)
+    /// Playback Speed cells: the same physical button may drive another
+    /// controller on the other port.
     pub(crate) fn gamepad_owner(
         &self,
         port: PadPort,
@@ -700,6 +760,13 @@ impl InputConfig {
             .or_else(|| {
                 self.turbo_gamepad_button(port, button)
                     .map(|owned| BindingTarget::turbo(port, owned))
+            })
+            .or_else(|| {
+                if port == PadPort::A {
+                    self.speed_gamepad_kind(button).map(BindingTarget::speed)
+                } else {
+                    None
+                }
             })
     }
 
@@ -726,16 +793,20 @@ impl InputConfig {
         target: BindingTarget,
         pad_button: gilrs::Button,
     ) -> CaptureResult {
-        if let Some(owner) = self.gamepad_owner(target.port, pad_button) {
+        if let Some(owner) = self.gamepad_owner(target.port(), pad_button) {
             if owner != target {
                 return CaptureResult::Conflict(owner);
             }
             return CaptureResult::Assigned;
         }
-        if target.turbo {
-            self.set_turbo_gamepad(target.port, target.button, Some(pad_button));
-        } else {
-            self.set_gamepad(target.port, target.button, Some(pad_button));
+        match target {
+            BindingTarget::Turbo { port, button } => {
+                self.set_turbo_gamepad(port, button, Some(pad_button))
+            }
+            BindingTarget::Normal { port, button } => {
+                self.set_gamepad(port, button, Some(pad_button))
+            }
+            BindingTarget::Speed(kind) => self.set_speed_gamepad(kind, Some(pad_button)),
         }
         CaptureResult::Assigned
     }
@@ -792,7 +863,8 @@ impl InputConfig {
     }
 
     /// The port and NES button that already own `key`, across both ports and
-    /// normal/Turbo cells: a keyboard key may drive only one cell.
+    /// normal/Turbo/Playback Speed cells: a keyboard key may drive only
+    /// one cell.
     pub(crate) fn keyboard_owner(&self, key: Key) -> Option<BindingTarget> {
         PadPort::ALL
             .into_iter()
@@ -801,6 +873,7 @@ impl InputConfig {
                     .map(|button| BindingTarget::new(port, button))
             })
             .or_else(|| self.turbo_keyboard_owner(key))
+            .or_else(|| self.speed_keyboard_kind(key).map(BindingTarget::speed))
     }
 
     /// Bind `key` (or unbind with `None`) to one button and persist.
@@ -815,8 +888,8 @@ impl InputConfig {
     }
 
     /// Resolve one captured key: `Escape` cancels, a key owned by another
-    /// cell (normal or Turbo) is refused, and anything else binds and
-    /// persists.
+    /// cell (normal, Turbo, or Playback Speed) is refused, and anything
+    /// else binds and persists.
     pub(crate) fn capture_key(&mut self, target: BindingTarget, key: Key) -> CaptureResult {
         if key == Key::Escape {
             return CaptureResult::Cancelled;
@@ -827,10 +900,12 @@ impl InputConfig {
             }
             return CaptureResult::Assigned;
         }
-        if target.turbo {
-            self.set_turbo_keyboard(target.port, target.button, Some(key));
-        } else {
-            self.set_keyboard(target.port, target.button, Some(key));
+        match target {
+            BindingTarget::Turbo { port, button } => {
+                self.set_turbo_keyboard(port, button, Some(key))
+            }
+            BindingTarget::Normal { port, button } => self.set_keyboard(port, button, Some(key)),
+            BindingTarget::Speed(kind) => self.set_speed_keyboard(kind, Some(key)),
         }
         CaptureResult::Assigned
     }
@@ -910,6 +985,52 @@ impl InputConfig {
         self.set_turbo_gamepad(port, button, None);
     }
 
+    /// The keyboard key bound to one Playback Speed cell, if any.
+    pub(crate) fn speed_keyboard_binding(&self, kind: SpeedKind) -> Option<Key> {
+        self.speed[kind.index()].keyboard
+    }
+
+    /// The Playback Speed a keyboard key drives, if any (Player 1 only).
+    pub(crate) fn speed_keyboard_kind(&self, key: Key) -> Option<SpeedKind> {
+        SpeedKind::ALL
+            .into_iter()
+            .find(|kind| self.speed[kind.index()].keyboard == Some(key))
+    }
+
+    /// Bind `key` (or unbind with `None`) to one Playback Speed cell.
+    pub(crate) fn set_speed_keyboard(&mut self, kind: SpeedKind, key: Option<Key>) {
+        self.speed[kind.index()].keyboard = key;
+        self.save();
+    }
+
+    /// Unbind one Playback Speed keyboard cell and persist.
+    pub(crate) fn clear_speed_keyboard(&mut self, kind: SpeedKind) {
+        self.set_speed_keyboard(kind, None);
+    }
+
+    /// The gamepad button bound to one Playback Speed cell, if any.
+    pub(crate) fn speed_gamepad_binding(&self, kind: SpeedKind) -> Option<gilrs::Button> {
+        self.speed[kind.index()].gamepad
+    }
+
+    /// The Playback Speed a gamepad button drives on Port A, if any.
+    pub(crate) fn speed_gamepad_kind(&self, pad_button: gilrs::Button) -> Option<SpeedKind> {
+        SpeedKind::ALL
+            .into_iter()
+            .find(|kind| self.speed[kind.index()].gamepad == Some(pad_button))
+    }
+
+    /// Bind `pad_button` (or unbind with `None`) to one Playback Speed cell.
+    pub(crate) fn set_speed_gamepad(&mut self, kind: SpeedKind, pad_button: Option<gilrs::Button>) {
+        self.speed[kind.index()].gamepad = pad_button;
+        self.save();
+    }
+
+    /// Unbind one Playback Speed gamepad cell and persist.
+    pub(crate) fn clear_speed_gamepad(&mut self, kind: SpeedKind) {
+        self.set_speed_gamepad(kind, None);
+    }
+
     /// This port's Turbo Mode.
     pub(crate) fn turbo_mode(&self, port: PadPort) -> TurboMode {
         self.ports[port.index()].turbo_mode
@@ -924,7 +1045,9 @@ impl InputConfig {
 
     /// Restore the documented defaults for both ports and persist them.
     pub(crate) fn reset_defaults(&mut self) {
-        self.ports = Self::default().ports;
+        let defaults = Self::default();
+        self.ports = defaults.ports;
+        self.speed = defaults.speed;
         self.save();
     }
 
@@ -944,8 +1067,15 @@ impl InputConfig {
         let mut removals = Vec::new();
         let ports = ["port1", "port2"];
         let defaults = [PortProfile::player_one(), PortProfile::default()];
-        let port1 = persisted_port(&self.ports[0], &defaults[0], ports[0], &mut removals);
-        let port2 = persisted_port(&self.ports[1], &defaults[1], ports[1], &mut removals);
+        let default_speed = default_speed_slots();
+        let port1 = persisted_port(
+            &self.ports[0],
+            &defaults[0],
+            ports[0],
+            &mut removals,
+            Some((&self.speed, &default_speed)),
+        );
+        let port2 = persisted_port(&self.ports[1], &defaults[1], ports[1], &mut removals, None);
         (PersistedInput { port1, port2 }, removals)
     }
 }
@@ -1020,14 +1150,56 @@ impl PersistedButtons {
     }
 }
 
-/// One Turbo cell's optional keyboard and gamepad trigger names.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct PersistedTurboCell {
+/// One persisted controller-binding cell's optional trigger names,
+/// shared by the Turbo A/B cells and the Playback Speed fast/slow
+/// cells: the stored shape is identical, only the owning tables'
+/// keys differ.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedBindingCell {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     keyboard: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gamepad: Option<String>,
 }
+
+/// One Playback Speed cell's optional trigger names (Player 1 only).
+type PersistedSpeedCell = PersistedBindingCell;
+
+/// Player 1's Playback Speed fast/slow cells. An empty cell is omitted.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedSpeed {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fast: Option<PersistedSpeedCell>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slow: Option<PersistedSpeedCell>,
+}
+
+impl PersistedSpeed {
+    fn is_empty(&self) -> bool {
+        self.fast.is_none() && self.slow.is_none()
+    }
+
+    fn cell_mut(&mut self, kind: SpeedKind) -> &mut Option<PersistedSpeedCell> {
+        match kind {
+            SpeedKind::Fast => &mut self.fast,
+            SpeedKind::Slow => &mut self.slow,
+        }
+    }
+
+    fn into_slots(self) -> [SpeedBinding; 2] {
+        let cell = |cell: Option<PersistedSpeedCell>| {
+            let cell = cell.unwrap_or_default();
+            SpeedBinding {
+                keyboard: cell.keyboard.as_deref().and_then(Key::from_name),
+                gamepad: cell.gamepad.as_deref().and_then(gamepad_button_from_name),
+            }
+        };
+        [cell(self.fast), cell(self.slow)]
+    }
+}
+
+/// One Turbo cell's optional keyboard and gamepad trigger names.
+type PersistedTurboCell = PersistedBindingCell;
 
 /// The Turbo A/B cells of one port. An empty cell is omitted.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -1096,6 +1268,9 @@ struct PersistedPort {
     gamepad: Option<PersistedButtons>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turbo: Option<PersistedTurbo>,
+    /// Player 1 only; a port2 table is parsed but never read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    speed: Option<PersistedSpeed>,
     /// Absent loads as Latch, the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turbo_mode: Option<String>,
@@ -1108,6 +1283,7 @@ impl PersistedPort {
         self.keyboard.is_none()
             && self.gamepad.is_none()
             && self.turbo.is_none()
+            && self.speed.is_none()
             && self.turbo_mode.is_none()
             && self.pin.is_none()
     }
@@ -1149,16 +1325,25 @@ struct PersistedInput {
 }
 
 impl PersistedInput {
-    fn into_ports(self) -> [PortProfile; 2] {
+    fn into_ports(self) -> ([PortProfile; 2], [SpeedBinding; 2]) {
         let defaults = [PortProfile::player_one(), PortProfile::default()];
-        [
+        let speed = match &self.port1 {
+            Some(port) => port
+                .speed
+                .clone()
+                .map(PersistedSpeed::into_slots)
+                .unwrap_or_else(default_speed_slots),
+            None => default_speed_slots(),
+        };
+        let ports = [
             self.port1
                 .map(|port| port.into_profile(defaults[0].clone()))
                 .unwrap_or_else(|| defaults[0].clone()),
             self.port2
                 .map(|port| port.into_profile(defaults[1].clone()))
                 .unwrap_or_else(|| defaults[1].clone()),
-        ]
+        ];
+        (ports, speed)
     }
 }
 
@@ -1175,6 +1360,7 @@ fn persisted_port(
     default: &PortProfile,
     port: &'static str,
     removals: &mut Vec<Vec<&'static str>>,
+    speed: Option<(&[SpeedBinding; 2], &[SpeedBinding; 2])>,
 ) -> Option<PersistedPort> {
     let mut persisted = PersistedPort::default();
     let mut keyboard = PersistedButtons::default();
@@ -1224,6 +1410,37 @@ fn persisted_port(
     }
     if !turbo.is_empty() || profile.turbo != default.turbo {
         persisted.turbo = Some(turbo);
+    }
+
+    // Playback Speed persists only in the port1 section, following the
+    // Turbo pattern: a present table is authoritative, absent is default.
+    if let Some((speed_bindings, default_speed)) = speed {
+        let mut persisted_speed = PersistedSpeed::default();
+        for kind in SpeedKind::ALL {
+            let binding = speed_bindings[kind.index()];
+            let key = kind.key();
+            let keyboard = binding.keyboard.map(|key| key.name().to_owned());
+            let gamepad = binding
+                .gamepad
+                .and_then(gamepad_button_name)
+                .map(str::to_owned);
+            let has_keyboard = keyboard.is_some();
+            let has_gamepad = gamepad.is_some();
+            if has_keyboard || has_gamepad {
+                persisted_speed
+                    .cell_mut(kind)
+                    .replace(PersistedSpeedCell { keyboard, gamepad });
+            }
+            if !has_keyboard {
+                removals.push(vec![port, "speed", key, "keyboard"]);
+            }
+            if !has_gamepad {
+                removals.push(vec![port, "speed", key, "gamepad"]);
+            }
+        }
+        if !persisted_speed.is_empty() || *speed_bindings != *default_speed {
+            persisted.speed = Some(persisted_speed);
+        }
     }
 
     // Only a non-default mode is written; an absent mode loads as Latch,
@@ -1464,6 +1681,146 @@ impl TurboState {
         } else {
             let separator = t!("turbo.separator");
             Some(t!("turbo.suffix", buttons = parts.join(&separator)).to_string())
+        }
+    }
+}
+
+/// Which Playback Speed a held binding asks for: fast (4x) or slow (1/4x).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpeedKind {
+    Fast,
+    Slow,
+}
+
+impl SpeedKind {
+    pub(crate) const ALL: [Self; 2] = [Self::Fast, Self::Slow];
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Fast => 0,
+            Self::Slow => 1,
+        }
+    }
+
+    /// The stable TOML key of this Playback Speed cell (`fast` / `slow`).
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Slow => "slow",
+        }
+    }
+}
+
+/// The effective Playback Speed multiplier for a pass: the momentary hold
+/// of Player 1's speed bindings, never latched and never persisted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PlaybackSpeed {
+    /// No speed binding held (or both held): nominal rate.
+    #[default]
+    Normal,
+    /// Only the fast binding held: 4x.
+    Fast,
+    /// Only the slow binding held: 1/4x.
+    Slow,
+}
+
+impl PlaybackSpeed {
+    pub(crate) fn is_modified(self) -> bool {
+        !matches!(self, Self::Normal)
+    }
+
+    /// `(numerator, denominator)` scaling the nominal frame interval:
+    /// 4x quarters the interval, 1/4x quadruples it.
+    pub(crate) fn interval_ratio(self) -> (u32, u32) {
+        match self {
+            Self::Normal => (1, 1),
+            Self::Fast => (1, 4),
+            Self::Slow => (4, 1),
+        }
+    }
+}
+
+/// A Playback Speed edge from a device, or the Pad Port A pad leaving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpeedEdge {
+    Engage(SpeedKind),
+    Disengage(SpeedKind),
+    /// The pad driving Pad Port A left: clear every held speed source.
+    Cancel,
+}
+
+/// The default speed gamepad triggers: Port A triggers, no keyboard key.
+/// Remapped bindings live in [`InputConfig`]; this only seeds defaults.
+pub(crate) fn default_speed_gamepad(kind: SpeedKind) -> Option<gilrs::Button> {
+    Some(match kind {
+        SpeedKind::Fast => gilrs::Button::LeftTrigger2,
+        SpeedKind::Slow => gilrs::Button::RightTrigger2,
+    })
+}
+
+/// Pure Playback Speed resolver, mirroring [`TurboState`]'s Hold shape:
+/// per-kind source counts, fast-only = 4x, slow-only = 1/4x, both or
+/// neither = 1x. Only Player 1 (Pad Port A) sources ever engage it;
+/// callers scope first.
+#[derive(Debug, Default)]
+pub(crate) struct SpeedState {
+    sources: [u8; SpeedKind::ALL.len()],
+}
+
+impl SpeedState {
+    pub(crate) fn engage(&mut self, kind: SpeedKind) {
+        let slot = &mut self.sources[kind.index()];
+        *slot = slot.saturating_add(1);
+    }
+
+    pub(crate) fn disengage(&mut self, kind: SpeedKind) {
+        let slot = &mut self.sources[kind.index()];
+        *slot = slot.saturating_sub(1);
+    }
+
+    /// Forget every held source (Pause, Rewind Mode, config windows, pad
+    /// or focus loss, halt, ROM load). A trigger still physically down
+    /// does not re-engage until released and pressed again: the device
+    /// front ends forget their engagement too, so no new edge arrives.
+    pub(crate) fn clear(&mut self) {
+        self.sources = [0; SpeedKind::ALL.len()];
+    }
+
+    pub(crate) fn apply(&mut self, edge: SpeedEdge) {
+        match edge {
+            SpeedEdge::Engage(kind) => self.engage(kind),
+            SpeedEdge::Disengage(kind) => self.disengage(kind),
+            SpeedEdge::Cancel => self.clear(),
+        }
+    }
+
+    /// Whether any speed source is still counted, even when both kinds
+    /// are held and the multiplier cancels to 1x. Suspension clears key
+    /// off this, not the multiplier: a both-held gamepad stopped by
+    /// focus loss would otherwise keep its counts and engage as soon as
+    /// one trigger lets go.
+    pub(crate) fn any_held(&self) -> bool {
+        self.sources.iter().any(|count| *count > 0)
+    }
+
+    pub(crate) fn multiplier(&self) -> PlaybackSpeed {
+        match (
+            self.sources[SpeedKind::Fast.index()] > 0,
+            self.sources[SpeedKind::Slow.index()] > 0,
+        ) {
+            (true, false) => PlaybackSpeed::Fast,
+            (false, true) => PlaybackSpeed::Slow,
+            _ => PlaybackSpeed::Normal,
+        }
+    }
+
+    /// The status-bar suffix while a multiplier is in effect, mirroring
+    /// the Turbo suffix: ` | 4x` or ` | 1/4x`, else nothing.
+    pub(crate) fn status_suffix(&self) -> Option<String> {
+        match self.multiplier() {
+            PlaybackSpeed::Normal => None,
+            PlaybackSpeed::Fast => Some(t!("speed.fast_suffix").to_string()),
+            PlaybackSpeed::Slow => Some(t!("speed.slow_suffix").to_string()),
         }
     }
 }
@@ -1771,6 +2128,10 @@ name = "Pad A"
                 config.clear_turbo_gamepad(port, button);
             }
             config.set_pin(port, None).unwrap();
+        }
+        for kind in SpeedKind::ALL {
+            config.clear_speed_keyboard(kind);
+            config.clear_speed_gamepad(kind);
         }
 
         let body = std::fs::read_to_string(&store).unwrap();
@@ -3088,6 +3449,324 @@ name = "Pad A"
             "a Hold-mode port never shows the suffix, even with a latch-shaped state"
         );
         assert_eq!(turbo.status_suffix(|_| TurboMode::Hold), None);
+    }
+
+    #[test]
+    fn speed_resolver_is_normal_until_a_binding_is_held_then_follows_the_hold() {
+        let mut speed = SpeedState::default();
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Normal);
+        assert_eq!(speed.status_suffix(), None);
+
+        speed.engage(SpeedKind::Fast);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Fast);
+        assert_eq!(speed.status_suffix().as_deref(), Some(" | 4x"));
+
+        speed.disengage(SpeedKind::Fast);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Normal);
+        assert_eq!(speed.status_suffix(), None);
+
+        speed.engage(SpeedKind::Slow);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Slow);
+        assert_eq!(speed.status_suffix().as_deref(), Some(" | 1/4x"));
+
+        speed.disengage(SpeedKind::Slow);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Normal);
+    }
+
+    #[test]
+    fn speed_resolver_both_held_cancels_and_releasing_one_applies_the_other() {
+        let mut speed = SpeedState::default();
+        speed.engage(SpeedKind::Fast);
+        speed.engage(SpeedKind::Slow);
+        assert_eq!(
+            speed.multiplier(),
+            PlaybackSpeed::Normal,
+            "both held cancels"
+        );
+        assert_eq!(speed.status_suffix(), None);
+
+        speed.disengage(SpeedKind::Fast);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Slow);
+
+        speed.engage(SpeedKind::Fast);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Normal);
+        speed.disengage(SpeedKind::Slow);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Fast);
+    }
+
+    #[test]
+    fn speed_resolver_counts_sources_and_clear_forgets_every_hold() {
+        let mut speed = SpeedState::default();
+        // Two sources (e.g. gamepad + keyboard in a later slice) engage fast;
+        // one letting go must not drop the other.
+        speed.engage(SpeedKind::Fast);
+        speed.engage(SpeedKind::Fast);
+        speed.disengage(SpeedKind::Fast);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Fast);
+
+        speed.clear();
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Normal);
+        speed.disengage(SpeedKind::Fast);
+        assert_eq!(
+            speed.multiplier(),
+            PlaybackSpeed::Normal,
+            "a stale release after clear must not underflow or re-engage"
+        );
+        speed.engage(SpeedKind::Slow);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Slow);
+    }
+
+    #[test]
+    fn speed_resolver_any_held_sees_both_held_even_when_cancelled_to_1x() {
+        let mut speed = SpeedState::default();
+        assert!(!speed.any_held());
+
+        speed.engage(SpeedKind::Fast);
+        speed.engage(SpeedKind::Slow);
+        assert_eq!(speed.multiplier(), PlaybackSpeed::Normal);
+        assert!(
+            speed.any_held(),
+            "both held cancels the multiplier but the holds still count"
+        );
+
+        speed.disengage(SpeedKind::Fast);
+        assert!(speed.any_held());
+        speed.clear();
+        assert!(!speed.any_held());
+    }
+
+    #[test]
+    fn speed_defaults_are_port_a_gamepad_triggers() {
+        assert_eq!(
+            default_speed_gamepad(SpeedKind::Fast),
+            Some(gilrs::Button::LeftTrigger2)
+        );
+        assert_eq!(
+            default_speed_gamepad(SpeedKind::Slow),
+            Some(gilrs::Button::RightTrigger2)
+        );
+        // Keyboard speed bindings are unbound by default.
+        let config = InputConfig::default();
+        assert_eq!(
+            config.speed_gamepad_binding(SpeedKind::Fast),
+            Some(gilrs::Button::LeftTrigger2)
+        );
+        assert_eq!(
+            config.speed_gamepad_binding(SpeedKind::Slow),
+            Some(gilrs::Button::RightTrigger2)
+        );
+        assert_eq!(config.speed_keyboard_binding(SpeedKind::Fast), None);
+        assert_eq!(config.speed_keyboard_binding(SpeedKind::Slow), None);
+    }
+
+    #[test]
+    fn speed_bindings_round_trip_through_the_store() {
+        let store = temp_store("speed_roundtrip");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        config.set_speed_keyboard(SpeedKind::Fast, Some(Key::Q));
+        config.set_speed_gamepad(SpeedKind::Fast, Some(gilrs::Button::West));
+        config.set_speed_keyboard(SpeedKind::Slow, Some(Key::W));
+        config.set_speed_gamepad(SpeedKind::Slow, Some(gilrs::Button::North));
+
+        let reloaded = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(reloaded, config);
+        assert_eq!(
+            reloaded.speed_keyboard_binding(SpeedKind::Fast),
+            Some(Key::Q)
+        );
+        assert_eq!(
+            reloaded.speed_gamepad_binding(SpeedKind::Fast),
+            Some(gilrs::Button::West)
+        );
+        assert_eq!(
+            reloaded.speed_keyboard_binding(SpeedKind::Slow),
+            Some(Key::W)
+        );
+        assert_eq!(
+            reloaded.speed_gamepad_binding(SpeedKind::Slow),
+            Some(gilrs::Button::North)
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn clearing_a_speed_table_round_trips() {
+        let store = temp_store("clear_speed_table");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        for kind in SpeedKind::ALL {
+            config.clear_speed_keyboard(kind);
+            config.clear_speed_gamepad(kind);
+        }
+
+        let reloaded = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(reloaded, config);
+        assert_eq!(reloaded.speed, [SpeedBinding::default(); 2]);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn an_absent_speed_table_loads_the_defaults() {
+        let store = write_store("speed_absent", "[input.port1.keyboard]\na = \"K\"\n");
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(
+            config.speed_gamepad_binding(SpeedKind::Fast),
+            Some(gilrs::Button::LeftTrigger2)
+        );
+        assert_eq!(
+            config.speed_gamepad_binding(SpeedKind::Slow),
+            Some(gilrs::Button::RightTrigger2)
+        );
+        assert_eq!(config.speed_keyboard_binding(SpeedKind::Fast), None);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_present_speed_table_is_authoritative_and_unknown_names_unbind() {
+        let store = write_store(
+            "speed_present",
+            "[input.port1.speed.fast]\nkeyboard = \"Q\"\ngamepad = \"BogusButton\"\n\n[input.port1.speed.slow]\nkeyboard = \"BogusKey\"\n",
+        );
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.speed_keyboard_binding(SpeedKind::Fast), Some(Key::Q));
+        assert_eq!(
+            config.speed_gamepad_binding(SpeedKind::Fast),
+            None,
+            "an unknown gamepad name unbinds its cell"
+        );
+        assert_eq!(
+            config.speed_keyboard_binding(SpeedKind::Slow),
+            None,
+            "an unknown key name unbinds its cell"
+        );
+        assert_eq!(
+            config.speed_gamepad_binding(SpeedKind::Slow),
+            None,
+            "an omitted cell in a present table is unbound, not the default trigger"
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn speed_bindings_share_the_global_keyboard_conflict_namespace() {
+        let mut config = InputConfig::default();
+        let fast = BindingTarget::speed(SpeedKind::Fast);
+        let slow = BindingTarget::speed(SpeedKind::Slow);
+
+        assert_eq!(
+            config.capture_key(fast, Key::Z),
+            CaptureResult::Conflict(BindingTarget::new(PadPort::A, Button::A)),
+            "a speed cell cannot steal a Port A normal key"
+        );
+        assert_eq!(config.capture_key(fast, Key::Q), CaptureResult::Assigned);
+        assert_eq!(config.keyboard_owner(Key::Q), Some(fast));
+        assert_eq!(
+            config.capture_key(BindingTarget::turbo(PadPort::A, Button::A), Key::Q),
+            CaptureResult::Conflict(fast),
+            "a Turbo cell cannot steal a speed key"
+        );
+        assert_eq!(
+            config.capture_key(slow, Key::Q),
+            CaptureResult::Conflict(fast),
+            "the other speed cell cannot steal it either"
+        );
+        assert_eq!(
+            config.capture_key(BindingTarget::new(PadPort::B, Button::A), Key::W),
+            CaptureResult::Assigned
+        );
+        assert_eq!(
+            config.capture_key(slow, Key::W),
+            CaptureResult::Conflict(BindingTarget::new(PadPort::B, Button::A)),
+            "keyboard conflicts span both ports"
+        );
+    }
+
+    #[test]
+    fn speed_gamepad_conflicts_are_scoped_to_port_a() {
+        let mut config = InputConfig::default();
+        let fast = BindingTarget::speed(SpeedKind::Fast);
+        let slow = BindingTarget::speed(SpeedKind::Slow);
+
+        assert_eq!(
+            config.capture_gamepad(fast, gilrs::Button::South),
+            CaptureResult::Conflict(BindingTarget::new(PadPort::A, Button::A)),
+            "a speed cell cannot steal a Port A normal button"
+        );
+        assert_eq!(
+            config.capture_gamepad(fast, gilrs::Button::LeftTrigger),
+            CaptureResult::Conflict(BindingTarget::turbo(PadPort::A, Button::A)),
+            "nor a Port A Turbo button"
+        );
+        assert_eq!(
+            config.capture_gamepad(fast, gilrs::Button::RightTrigger2),
+            CaptureResult::Conflict(slow),
+            "nor the other speed cell on Port A"
+        );
+        assert_eq!(
+            config.capture_gamepad(
+                BindingTarget::turbo(PadPort::A, Button::B),
+                gilrs::Button::LeftTrigger2
+            ),
+            CaptureResult::Conflict(fast),
+            "Port A Turbo cannot steal a speed button"
+        );
+        assert_eq!(
+            config.capture_gamepad(
+                BindingTarget::new(PadPort::B, Button::A),
+                gilrs::Button::LeftTrigger2
+            ),
+            CaptureResult::Assigned,
+            "Port B is unaffected by Port A speed bindings"
+        );
+        assert_eq!(
+            config.capture_gamepad(slow, gilrs::Button::West),
+            CaptureResult::Assigned
+        );
+        assert_eq!(
+            config.capture_gamepad(
+                BindingTarget::turbo(PadPort::B, Button::B),
+                gilrs::Button::West
+            ),
+            CaptureResult::Assigned,
+            "Port B may reuse a button Port A speed holds"
+        );
+    }
+
+    #[test]
+    fn sanitize_keeps_normal_and_turbo_bindings_over_speed_duplicates() {
+        let store = write_store(
+            "speed_duplicates",
+            "[input.port1.keyboard]\na = \"Z\"\n\n[input.port1.gamepad]\na = \"South\"\n\n[input.port1.turbo.a]\nkeyboard = \"Q\"\ngamepad = \"LeftTrigger\"\n\n[input.port1.speed.fast]\nkeyboard = \"Escape\"\ngamepad = \"South\"\n\n[input.port1.speed.slow]\nkeyboard = \"Q\"\ngamepad = \"LeftTrigger\"\n",
+        );
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(
+            config.speed_keyboard_binding(SpeedKind::Fast),
+            None,
+            "Escape stays reserved"
+        );
+        assert_eq!(
+            config.speed_gamepad_binding(SpeedKind::Fast),
+            None,
+            "normal wins over speed"
+        );
+        assert_eq!(
+            config.speed_keyboard_binding(SpeedKind::Slow),
+            None,
+            "Turbo wins over speed"
+        );
+        assert_eq!(config.speed_gamepad_binding(SpeedKind::Slow), None);
+        assert_eq!(
+            config.turbo_keyboard_binding(PadPort::A, Button::A),
+            Some(Key::Q)
+        );
+        cleanup(&store);
     }
 
     #[test]
