@@ -6,7 +6,7 @@
 //! through `LoadState` and `GuiAudio` without seeing the `Empty`/`Running`
 //! split or the rollback ordering of a live rate/stereo change.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{Color32, ColorImage, TextureHandle, TextureOptions};
@@ -17,7 +17,7 @@ use nes_core::{
     nes::NesMcu,
     nes::ppu::palette::ColorTheme,
     nes_machine::NesMachine,
-    snapshot::{load_state_json, save_state_json},
+    snapshot::{load_state_json, peek_snapshot_header, rom_sha256, save_state_json},
 };
 use rust_i18n::t;
 
@@ -93,12 +93,18 @@ pub(crate) fn rom_display_name(path: &Path) -> String {
 }
 
 /// What the file dialog produced this pass.
+// Transient dialog result: boxing the ROM would add indirection at every
+// construction site for no benefit, since the enum is consumed immediately.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LoadInput {
     /// The dialog was cancelled (or failed to open): change nothing.
     Cancelled,
-    /// A file was picked; `file_name` is the display name component.
+    /// A file was picked; `file_name` is the display name component and
+    /// `rom_path` is the path it was picked from (the session stores it
+    /// for save-state prefill and the canonicalized envelope path).
     Chosen {
         file_name: String,
+        rom_path: Option<PathBuf>,
         rom: Result<INesFile, String>,
     },
 }
@@ -135,6 +141,10 @@ pub(crate) enum LoadState {
         /// change can rebuild the machine at the new rate exactly as a ROM
         /// load would, without re-reading the file.
         rom: Box<INesFile>,
+        /// The path `rom` was loaded from, when the load knew one. Save
+        /// State canonicalizes it at save time for the envelope and
+        /// prefills its dialog from it; in-place loads never consult it.
+        rom_path: Option<PathBuf>,
         texture: TextureHandle,
         /// The latest RGBA frame, kept for the wgpu passthrough's own texture:
         /// the egui texture above stays the fallback path.
@@ -162,6 +172,15 @@ pub(crate) enum LoadState {
 pub(crate) enum StatusMessage {
     /// A ROM failed to load; the payload is the raw load error.
     LoadFailed(String),
+    /// A save state was written; the payload is its display file name.
+    StateSaved(String),
+    /// A save state was loaded; the payload is its display file name.
+    StateLoaded(String),
+    /// A save state was refused or failed to write; the payload is the
+    /// raw error.
+    StateSaveFailed(String),
+    /// A save state file was refused; the payload is the raw error.
+    StateLoadFailed(String),
     /// The machine stopped with nothing loaded; the halt text is the status.
     Halted(Halt),
 }
@@ -171,16 +190,52 @@ impl StatusMessage {
     pub(crate) fn text(&self) -> String {
         match self {
             Self::LoadFailed(error) => t!("status.failed_to_load", error = error).to_string(),
+            Self::StateSaved(file) => t!("status.state_saved", file = file).to_string(),
+            Self::StateLoaded(file) => t!("status.state_loaded", file = file).to_string(),
+            Self::StateSaveFailed(error) => {
+                t!("status.state_save_failed", error = error).to_string()
+            }
+            Self::StateLoadFailed(error) => {
+                t!("status.state_load_failed", error = error).to_string()
+            }
             Self::Halted(halt) => halt.status_text(),
         }
     }
 
-    /// The failure text this message reports, if it reports one. Both
-    /// variants are failures: a load error and a halt.
+    /// The failure text this message reports, if it reports one. Load
+    /// errors, save-state failures and a halt are failures; a saved or
+    /// loaded state is a normal readout.
     pub(crate) fn failure_text(&self) -> Option<String> {
         match self {
-            Self::LoadFailed(_) | Self::Halted(_) => Some(self.text()),
+            Self::LoadFailed(_)
+            | Self::StateSaveFailed(_)
+            | Self::StateLoadFailed(_)
+            | Self::Halted(_) => Some(self.text()),
+            Self::StateSaved(_) | Self::StateLoaded(_) => None,
         }
+    }
+}
+
+/// What a Load State transaction did. `LoadedSwitched` carries the ROM
+/// path taken from the save file's envelope, so the app layer can apply
+/// the ROM-load side-effects (Recent ROMs, palette, APU Sample Rate,
+/// stereo) that only a machine replacement needs; an in-place restore
+/// keeps the current machine and settings. `Inert` is the Rewind Mode
+/// gate (nothing changed, not even the status line); `Refused` set a
+/// failure status and left the session otherwise untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StateLoadOutcome {
+    Inert,
+    Refused,
+    LoadedInPlace,
+    LoadedSwitched(PathBuf),
+}
+
+impl StateLoadOutcome {
+    /// Whether a state was actually loaded (in place or by switching).
+    #[cfg(test)]
+    pub(crate) fn is_loaded(&self) -> bool {
+        matches!(self, Self::LoadedInPlace | Self::LoadedSwitched(_))
     }
 }
 
@@ -389,6 +444,7 @@ impl LoadState {
         self,
         machine: Box<NesGuiMachine>,
         rom: Box<INesFile>,
+        rom_path: Option<PathBuf>,
         file_name: String,
         make_texture: impl FnOnce() -> TextureHandle,
     ) -> Self {
@@ -403,6 +459,7 @@ impl LoadState {
         Self::Running {
             machine,
             rom,
+            rom_path,
             texture,
             frame_rgba,
             file_name,
@@ -432,6 +489,253 @@ impl LoadState {
             Self::Running { halt, rewind, .. } => halt.is_none() && !rewind.is_active(),
             Self::Empty { .. } => false,
         }
+    }
+
+    /// Whether Save State may act: a ROM is loaded and the session is not
+    /// in Rewind Mode (a save would capture the rewind-restore boundary).
+    pub(crate) fn can_save_state(&self) -> bool {
+        matches!(self, Self::Running { rewind, .. } if !rewind.is_active())
+    }
+
+    /// Whether Load State may act: with no ROM loaded (loading from empty
+    /// switches to the save's ROM) or with a running machine, including a
+    /// halted one. Inert only during Rewind Mode, like Save State.
+    pub(crate) fn can_load_state(&self) -> bool {
+        match self {
+            Self::Empty { .. } => true,
+            Self::Running { rewind, .. } => !rewind.is_active(),
+        }
+    }
+
+    /// Seed for the Save State dialog (the loaded ROM's directory and its
+    /// file stem with a `.state` extension), or the reason it cannot be formed.
+    /// Save State is enabled whenever a machine is running, so a missing
+    /// seed (no known ROM path, no file stem, or a non-UTF-8 stem) must
+    /// surface as a reported save failure rather than falling through
+    /// silently; no lossy fallback file name is invented.
+    pub(crate) fn save_dialog_seed_or_error(&self) -> Result<(PathBuf, String), String> {
+        let Self::Running {
+            rom_path: Some(path),
+            ..
+        } = self
+        else {
+            return Err(match self {
+                Self::Running { .. } => "no ROM path is known for the loaded ROM".to_string(),
+                Self::Empty { .. } => "no ROM is loaded".to_string(),
+            });
+        };
+        let stem = path
+            .file_stem()
+            .ok_or_else(|| {
+                format!(
+                    "the loaded ROM path {} has no file name to seed the save file name from",
+                    path.display()
+                )
+            })?
+            .to_str()
+            .ok_or_else(|| {
+                format!(
+                    "the loaded ROM file name {} is not valid UTF-8",
+                    path.display()
+                )
+            })?;
+        Ok((
+            path.parent().unwrap_or(Path::new("")).to_path_buf(),
+            format!("{stem}.state"),
+        ))
+    }
+
+    /// Report a Save State failure that happens before a target path
+    /// exists (the dialog seed): warn through the `log` facade and put
+    /// the failure on the status line, like a failed save write.
+    pub(crate) fn fail_state_save(&mut self, error: String) {
+        log::warn!("save state failed: {error}");
+        self.set_message(StatusMessage::StateSaveFailed(error));
+    }
+
+    /// The directory the loaded ROM was picked from, when known. Used to
+    /// seed the Load State dialog.
+    pub(crate) fn rom_directory(&self) -> Option<PathBuf> {
+        match self {
+            Self::Running {
+                rom_path: Some(path),
+                ..
+            } => path.parent().map(Path::to_path_buf),
+            _ => None,
+        }
+    }
+
+    fn set_message(&mut self, message: StatusMessage) {
+        match self {
+            Self::Empty { message: slot } | Self::Running { message: slot, .. } => {
+                *slot = Some(message);
+            }
+        }
+    }
+
+    /// Write an envelope `{rom_path, snapshot}` holding this machine's
+    /// current snapshot to `target`, transactionally: the full text is
+    /// written and synced to a temporary sibling file, then renamed over
+    /// `target`, so a failed save never corrupts a previous checkpoint
+    /// at that path. `rom_path` is the canonicalized path the loaded ROM
+    /// came from. Inert (returns `false`, status untouched) while
+    /// rewinding; a failed save leaves the machine untouched.
+    pub(crate) fn save_state_to(&mut self, target: &Path) -> bool {
+        if !self.can_save_state() {
+            return false;
+        }
+        match self.save_state_envelope(target) {
+            Ok(()) => {
+                self.set_message(StatusMessage::StateSaved(state_display_name(target)));
+                true
+            }
+            Err(error) => {
+                log::warn!("save state failed: {error}");
+                self.set_message(StatusMessage::StateSaveFailed(error));
+                false
+            }
+        }
+    }
+
+    fn save_state_envelope(&self, target: &Path) -> Result<(), String> {
+        let Self::Running {
+            machine,
+            rom_path: Some(rom_path),
+            ..
+        } = self
+        else {
+            return Err("no ROM path is known for the loaded ROM".to_string());
+        };
+        let canonical = std::fs::canonicalize(rom_path).map_err(|error| {
+            format!(
+                "cannot resolve the loaded ROM path {}: {error}",
+                rom_path.display()
+            )
+        })?;
+        let canonical = canonical
+            .to_str()
+            .ok_or_else(|| "the loaded ROM path is not valid UTF-8".to_string())?;
+        let dto_text = save_state_json(machine.as_ref()).map_err(|error| error.to_string())?;
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&dto_text).map_err(|error| error.to_string())?;
+        let envelope = serde_json::json!({
+            "rom_path": canonical,
+            "snapshot": snapshot,
+        });
+        let text = serde_json::to_string_pretty(&envelope).map_err(|error| error.to_string())?;
+        write_state_transaction(target, &text)
+    }
+
+    /// Load the save state at `target`. The file may be an envelope or a
+    /// plain snapshot DTO.
+    ///
+    /// When a ROM is loaded and its hash matches the peeked save hash,
+    /// the restore happens in place and the stored `rom_path` is never
+    /// consulted, so it succeeds even if the ROM file has moved. On any
+    /// other hash — a different ROM loaded, or nothing loaded — the
+    /// envelope's stored `rom_path` is required: that ROM is read and
+    /// parsed directly, a temporary machine is built from it at
+    /// `sample_rate`, the restore is verified on the temporary machine
+    /// (`load_state_json` refuses a hash, version or mapper mismatch
+    /// before mutating, so a replaced ROM file at the same path is
+    /// refused too), and the temporary machine swaps in only on success.
+    /// Every failure leaves the empty state or the current machine, its
+    /// Rewind Buffer, halt and Pause untouched. A successful load in
+    /// either branch clears halt, Pause and the Rewind Buffer (a switch
+    /// gets a fresh buffer from `with_machine`, a ROM load's clearing);
+    /// the app layer additionally resets Turbo, held input, queued audio
+    /// and the APU monitor, and on a switch applies the ROM-load
+    /// side-effects. `make_texture` is called only when a switching load
+    /// from empty needs the first frame texture, mirroring ROM loads.
+    /// Inert while rewinding.
+    pub(crate) fn load_state_from(
+        &mut self,
+        target: &Path,
+        sample_rate: u32,
+        make_texture: impl FnOnce() -> TextureHandle,
+    ) -> StateLoadOutcome {
+        if !self.can_load_state() {
+            return StateLoadOutcome::Inert;
+        }
+        match self.load_state_file(target, sample_rate, make_texture) {
+            Ok(outcome) => {
+                if let Self::Running {
+                    halt,
+                    paused,
+                    rewind,
+                    message,
+                    ..
+                } = self
+                {
+                    *halt = None;
+                    *paused = false;
+                    rewind.clear();
+                    *message = Some(StatusMessage::StateLoaded(state_display_name(target)));
+                }
+                outcome
+            }
+            Err(error) => {
+                log::warn!("load state failed: {error}");
+                self.set_message(StatusMessage::StateLoadFailed(error));
+                StateLoadOutcome::Refused
+            }
+        }
+    }
+
+    fn load_state_file(
+        &mut self,
+        target: &Path,
+        sample_rate: u32,
+        make_texture: impl FnOnce() -> TextureHandle,
+    ) -> Result<StateLoadOutcome, String> {
+        let text = std::fs::read_to_string(target)
+            .map_err(|error| format!("cannot read {}: {error}", target.display()))?;
+        let (dto_text, header, stored_rom_path) = unwrap_snapshot_text(&text)?;
+        let matches_loaded = match self {
+            Self::Running { rom, .. } => header.rom_sha256 == sha256_hex(&rom_sha256(rom.as_ref())),
+            Self::Empty { .. } => false,
+        };
+        if matches_loaded {
+            // Version, mapper and every structural check are refused
+            // inside `load_state_json` before it mutates the machine.
+            match self {
+                Self::Running { machine, .. } => load_state_json(machine.as_mut(), &dto_text)
+                    .map_err(|error| error.to_string())?,
+                Self::Empty { .. } => {
+                    return Err("no ROM is loaded".to_string());
+                }
+            }
+            return Ok(StateLoadOutcome::LoadedInPlace);
+        }
+        // Switching load: the stored path is the only ROM source.
+        let Some(stored_rom_path) = stored_rom_path else {
+            return Err(format!(
+                "save state is for ROM {} and stores no ROM path; it was not loaded",
+                header.rom_sha256
+            ));
+        };
+        let ines = load_ines_file(&stored_rom_path).map_err(|error| {
+            format!(
+                "cannot load the ROM at {}: {error}",
+                stored_rom_path.display()
+            )
+        })?;
+        let mut temporary =
+            NesGuiMachine::new_with_sample_rate(&ines, EmptyPlugin::new(), sample_rate);
+        // Fully verify the restore on the temporary machine before any
+        // visible side-effect: version, hash and mapper refusals all
+        // happen here, leaving the current session untouched.
+        load_state_json(&mut temporary, &dto_text).map_err(|error| error.to_string())?;
+        let file_name = rom_display_name(&stored_rom_path);
+        let previous = std::mem::replace(self, Self::empty());
+        *self = previous.with_machine(
+            Box::new(temporary),
+            Box::new(ines),
+            Some(stored_rom_path.clone()),
+            file_name,
+            make_texture,
+        );
+        Ok(StateLoadOutcome::LoadedSwitched(stored_rom_path))
     }
 
     /// Whether the frame loop should ask for another repaint: only while a
@@ -824,14 +1128,18 @@ impl LoadState {
     ) -> Self {
         match input {
             LoadInput::Cancelled => self,
-            LoadInput::Chosen { file_name, rom } => match rom {
+            LoadInput::Chosen {
+                file_name,
+                rom_path,
+                rom,
+            } => match rom {
                 Ok(ines) => {
                     let machine = Box::new(NesGuiMachine::new_with_sample_rate(
                         &ines,
                         EmptyPlugin::new(),
                         sample_rate,
                     ));
-                    self.with_machine(machine, Box::new(ines), file_name, make_texture)
+                    self.with_machine(machine, Box::new(ines), rom_path, file_name, make_texture)
                 }
                 Err(error) => self.with_message(Some(StatusMessage::LoadFailed(error))),
             },
@@ -1326,6 +1634,74 @@ pub(crate) fn apply_stereo_setting(
         audio.set_stereo_width(width);
     }
     true
+}
+
+/// Lowercase hex of a SHA-256 digest, matching the stored snapshot form.
+pub(crate) fn sha256_hex(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Display name of a save-state file for the status line.
+fn state_display_name(target: &Path) -> String {
+    target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| target.to_string_lossy().into_owned())
+}
+
+/// Extract the snapshot DTO text from a save file: an envelope's nested
+/// `snapshot`, or the file itself when it is a plain snapshot DTO. An
+/// envelope's string `rom_path` is returned alongside; a plain DTO (or a
+/// malformed non-string `rom_path`) yields `None`. The caller consults
+/// the path only on a switching load: an in-place hash match never
+/// reads it, so a stale or malformed stored path cannot block it.
+fn unwrap_snapshot_text(
+    text: &str,
+) -> Result<(String, nes_core::snapshot::SnapshotHeader, Option<PathBuf>), String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| format!("save state is corrupt: {error}"))?;
+    if let Some(snapshot) = value.get("snapshot") {
+        let dto_text = snapshot.to_string();
+        let header = peek_snapshot_header(&dto_text).map_err(|error| error.to_string())?;
+        let rom_path = value
+            .get("rom_path")
+            .and_then(serde_json::Value::as_str)
+            .map(PathBuf::from);
+        Ok((dto_text, header, rom_path))
+    } else {
+        let header = peek_snapshot_header(text).map_err(|error| error.to_string())?;
+        Ok((text.to_string(), header, None))
+    }
+}
+
+/// Write `text` to `target` transactionally: write and sync a temporary
+/// sibling file, then rename it over `target`. On any failure the
+/// temporary file is removed and a previous file at `target` is intact.
+fn write_state_transaction(target: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    static TEMP_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = target.parent().unwrap_or(Path::new("."));
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| format!("{} has no file name", target.display()))?
+        .to_string_lossy();
+    let unique = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let temp = dir.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
+    let attempt = (|| -> Result<(), String> {
+        let mut file = std::fs::File::create(&temp)
+            .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+        file.write_all(text.as_bytes())
+            .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("cannot sync {}: {error}", temp.display()))?;
+        drop(file);
+        std::fs::rename(&temp, target)
+            .map_err(|error| format!("cannot save to {}: {error}", target.display()))
+    })();
+    if attempt.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    attempt
 }
 
 /// Open the GUI's cpal output at `sample_rate` for `mode`: a stereo-capable
