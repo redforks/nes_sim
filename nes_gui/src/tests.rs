@@ -2660,6 +2660,41 @@ fn rewind_entry_is_refused_while_paused() {
 }
 
 #[test]
+fn the_rewind_entry_pass_keeps_the_repaint_loop_alive() {
+    let mut state = running_state();
+    run_frames(&mut state, 120);
+    assert!(!state.rewind_active());
+
+    // The entry pass: Rewind Mode was not active at its start, but the
+    // pad is polled only inside a pass, so this pass must still request
+    // the next one or gamepad Rewind input is never seen again.
+    assert!(state.enter_rewind());
+    assert!(
+        frozen_pass_repaints(false, &state),
+        "the entry pass must request a repaint"
+    );
+    assert!(frozen_pass_repaints(true, &state), "active passes repaint");
+
+    // The exit pass (commit or cancel already applied) still repaints
+    // once, via the was-active half; normal play repaints from there.
+    assert!(state.commit_rewind());
+    assert!(!state.rewind_active());
+    assert!(frozen_pass_repaints(true, &state));
+
+    // A user Pause deliberately requests no repaint: it is treated like
+    // halted, with pad losses picked up on the next event-driven pass.
+    let (output, _sink) = audio_output();
+    let mut audio = GuiAudio::new();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(output));
+    let mut pacer = FramePacer::new(Instant::now());
+    assert!(toggle_pause(&mut state, &mut audio, &mut pacer));
+    assert!(
+        !frozen_pass_repaints(false, &state),
+        "a user Pause requests no repaint"
+    );
+}
+
+#[test]
 fn a_config_window_opening_while_paused_leaves_the_pause() {
     let mut state = running_state();
     run_frames(&mut state, 12);

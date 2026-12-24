@@ -1494,6 +1494,21 @@ pub(crate) fn toggle_pause(
     true
 }
 
+/// Whether a frozen pass must request the next repaint so the pad is
+/// polled again on the following pass.
+///
+/// The gamepad is polled only inside a pass, so Rewind Mode lives or dies
+/// by the repaint loop: the pass that enters the mode (`was_rewinding` is
+/// still false there, but the mode is active by the time the pass ends)
+/// and every pass while active must request the next one, or no further
+/// pass runs until an egui event (a key press) happens to wake the
+/// window — gamepad-only Rewind input would never be seen. A user Pause
+/// deliberately requests none: it is treated exactly like halted, and a
+/// pad loss is picked up on the next event-driven pass.
+pub(crate) fn frozen_pass_repaints(was_rewinding: bool, load: &LoadState) -> bool {
+    was_rewinding || load.rewind_active()
+}
+
 /// Leave Rewind Mode when a config window opens: restore the newest entry
 /// only if the player stepped away from it, dropping the buffer if that
 /// restore fails; then end the session so no mute, queued audio or stale
