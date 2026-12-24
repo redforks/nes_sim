@@ -472,6 +472,10 @@ _Avoid_: winit runner (ambiguous with the shared run loop), event loop (the `Eve
 The `eframe::App` in `nes_gui/src/lib.rs`, entered from `nes_gui/src/main.rs`: it owns the window and main thread, draws the File menu (Load, Recent ROMs, Exit), the Control menu (Hard Reset, Soft Reset), the Config menu (Input..., Hotkeys..., Rewind..., Font..., Audio..., APU Monitor...) and the status line, translates egui key events and **Gamepad** edges through the per-port **Input Mapping** into controller edges for either **Pad Port**, steps the machine once per repaint, forwards each running frame's samples to the live audio output, uploads the 256x240 RGBA frame into a nearest-neighbour texture, and re-arms a ~16 ms repaint while running. The Config > Input... and Config > Hotkeys... windows pause emulation and suppress every controller edge while either is open; Config > Font... previews a **Font Setting**, Config > Audio... edits playback settings and Config > APU Monitor... shows the **APU Monitor** graph, all live without pausing. The native file dialog is `rfd`; the front end holds no emulation policy of its own: it forwards `nes_core`'s `ExecuteResult` (soft-reset, halt/stop) and presents frames.
 _Avoid_: egui runner, eframe loop
 
+**Pause**:
+A user-chosen freeze of a running machine in the **Eframe Front End**, toggled from Control > Pause/Resume: no frames step, no audio plays, and controller input is held aside until resume. Distinct from a machine Halt, from a config window pausing emulation, and from **Rewind Mode**.
+_Avoid_: halt, stopped
+
 **Recent ROMs**:
 The most-recently-used list of successfully loaded ROM paths shown under File > Recent ROMs, newest first and capped at 10. Persisted as one path per line in `recent_roms.txt` under the platform app config dir; an entry is dropped when its file fails to load, and Clear Recent empties the list.
 _Avoid_: recent files, history
@@ -505,7 +509,7 @@ One NES button's assignment to a host input on one **Pad Port**: an egui `Key` f
 _Avoid_: shortcut, hotkey (hotkeys are separate from controller bindings)
 
 **Hotkey**:
-A front-end shortcut in `nes_gui`: one `HotkeyCommand` (Mute, Hard Reset, Soft Reset, Input, Hotkeys, Exit) assigned to an egui `Key` plus the raw Ctrl/Alt/Shift/Mac Cmd flags, persisted as `[hotkeys.<Command>]` tables in the shared `settings.toml`. Distinct from a controller **Binding**, which drives a NES button on a **Pad Port**: a Hotkey drives a GUI command, never the emulated controller. Matching is exact on the stored flags (Ctrl+S does not fire for Ctrl+Shift+S), the derived egui `command` flag is never persisted, and `Escape` is reserved for cancelling a capture or closing the window. A Mac Cmd binding persists as Cmd and stays inert on platforms without that key rather than being remapped.
+A front-end shortcut in `nes_gui`: one `HotkeyCommand` (Mute, Pause, Hard Reset, Soft Reset, Input, Hotkeys, Exit) assigned to an egui `Key` plus the raw Ctrl/Alt/Shift/Mac Cmd flags, persisted as `[hotkeys.<Command>]` tables in the shared `settings.toml`. Distinct from a controller **Binding**, which drives a NES button on a **Pad Port**: a Hotkey drives a GUI command, never the emulated controller. Matching is exact on the stored flags (Ctrl+S does not fire for Ctrl+Shift+S), the derived egui `command` flag is never persisted, and `Escape` is reserved for cancelling a capture or closing the window. A Mac Cmd binding persists as Cmd and stays inert on platforms without that key rather than being remapped.
 _Avoid_: binding (that is controller-only), macro, global hotkey (these only work in the focused app window)
 
 **Font Setting**:
@@ -513,7 +517,7 @@ The one global `nes_gui` UI text size and optional system font family, persisted
 _Avoid_: font scale, zoom (that would imply scaling the image too)
 
 **Turbo**:
-Autofire for NES A or B on one **Pad Port** under that port's **Turbo Mode**, alternating the button on and off through the same per-frame resolver in both modes. A **Rewind Mode** session preserves Turbo state; a config window, pad loss, focus loss, halt or ROM load still clear it.
+Autofire for NES A or B on one **Pad Port** under that port's **Turbo Mode**, alternating the button on and off through the same per-frame resolver in both modes. A **Rewind Mode** session and a user **Pause** preserve Turbo state; a config window, pad loss, focus loss, halt or ROM load still clear it.
 _Avoid_: rapid fire, toggle (ambiguous without naming the mode)
 
 **Turbo Mode**:
