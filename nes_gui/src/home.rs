@@ -1,47 +1,30 @@
 //! Home View state and tiles: the full-window library view that replaces
-//! the frame area, with Recent Games and Recent Save States tabs.
+//! the frame area, showing only the Recent Games tile grid.
 //!
 //! The app (`lib.rs`) owns entering/leaving and the pause it implies;
 //! this module owns the view state and the tile widgets.
+//!
+//! The Recent Save States feature was deleted (#412): there is no tab
+//! strip and no save-state registry. A pre-existing `recent_saves.txt`
+//! in the config directory is orphaned and ignored — never read and
+//! never deleted by this app.
 
-use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::path::PathBuf;
 
 use eframe::egui::{Image, Sense, TextureHandle, Ui, Vec2};
 
-/// Which Home View tab is showing. The app starts on Recent Games.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HomeTab {
-    RecentGames,
-    RecentSaves,
-}
-
-impl HomeTab {
-    /// The two tabs, in display order.
-    pub(crate) const ALL: [Self; 2] = [Self::RecentGames, Self::RecentSaves];
-
-    /// The i18n key for the tab label.
-    pub(crate) fn label_key(self) -> &'static str {
-        match self {
-            Self::RecentGames => "home.tab.recent_games",
-            Self::RecentSaves => "home.tab.recent_saves",
-        }
-    }
-}
-/// Runtime Home View state: which tab is showing, and whether opening
-/// Home View is what paused the machine. The latter decides whether
-/// leaving resumes it: a game already paused (or halted) before Home
-/// View stays as it was. Runtime-only; never persisted.
+/// Runtime Home View state: whether opening Home View is what paused
+/// the machine. That decides whether leaving resumes it: a game
+/// already paused (or halted) before Home View stays as it was.
+/// Runtime-only; never persisted.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HomeState {
-    pub(crate) tab: HomeTab,
     pub(crate) paused_by_home: bool,
 }
 
 impl HomeState {
     pub(crate) fn new() -> Self {
         Self {
-            tab: HomeTab::RecentGames,
             paused_by_home: false,
         }
     }
@@ -58,7 +41,6 @@ const TILE_IMAGE_HEIGHT: f32 = TILE_WIDTH * 240.0 / 256.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HomeChoice {
     Rom(PathBuf),
-    Save(PathBuf),
     /// Continue this entry's Auto Save (its captured machine state).
     Continue(PathBuf),
 }
@@ -68,8 +50,8 @@ pub(crate) enum HomeChoice {
 /// reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TileAction {
-    /// Load this tile's ROM or Save State (the tile's primary action:
-    /// Continue when an Auto Save exists, a fresh ROM load otherwise).
+    /// The tile's primary action: Continue when an Auto Save exists,
+    /// a fresh ROM load otherwise.
     Open,
     /// Continue this tile's Auto Save (its captured moment).
     Continue,
@@ -81,22 +63,21 @@ pub(crate) enum TileAction {
 }
 
 /// Which explicit Continue/Replay buttons a tile shows below its
-/// datetime. Recent Games tiles with an Auto Save offer both
+/// datetime. A tile with an Auto Save offers both
 /// (`ContinueAndReplay`); one with none offers Replay only — never a
-/// disabled Continue. Recent Save States tiles offer neither.
+/// disabled Continue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ContinueReplayButtons {
-    Hidden,
     ReplayOnly,
     ContinueAndReplay,
 }
 
 /// One Home tile: the thumbnail over its title, plus the datetime
 /// as a `YYYY-MM-DD HH:MM` local-time line when one is known — the
-/// last-loaded stamp on Recent Games tiles, the save file's mtime
-/// on Recent Save States tiles — the explicit Continue/Replay
-/// buttons its `buttons` selects, and a small always-visible Remove
-/// button. The image and the title are both primary-action targets. Returns
+/// last-loaded stamp (or the Auto Save capture time when it has
+/// one) — the explicit Continue/Replay buttons its `buttons`
+/// selects, and a small always-visible Remove button. The image and
+/// the title are both primary-action targets. Returns
 /// the action requested this pass, if any. Removal is a plain
 /// visible button (not hover-only or a context menu) so it is
 /// discoverable and directly clickable.
@@ -122,35 +103,21 @@ pub(crate) fn tile(
         if let Some(text) = stamp.and_then(format_local_datetime) {
             ui.label(text);
         }
-        if buttons != ContinueReplayButtons::Hidden {
-            ui.horizontal(|ui| {
-                if buttons == ContinueReplayButtons::ContinueAndReplay
-                    && ui.button(rust_i18n::t!("home.continue")).clicked()
-                {
-                    action = Some(TileAction::Continue);
-                }
-                if ui.button(rust_i18n::t!("home.replay")).clicked() {
-                    action = Some(TileAction::Replay);
-                }
-            });
-        }
+        ui.horizontal(|ui| {
+            if buttons == ContinueReplayButtons::ContinueAndReplay
+                && ui.button(rust_i18n::t!("home.continue")).clicked()
+            {
+                action = Some(TileAction::Continue);
+            }
+            if ui.button(rust_i18n::t!("home.replay")).clicked() {
+                action = Some(TileAction::Replay);
+            }
+        });
         if ui.small_button(rust_i18n::t!("home.remove")).clicked() {
             action = Some(TileAction::Remove);
         }
     });
     action
-}
-
-/// A save file's modification time in Unix seconds, when the
-/// filesystem reports one. Recent Save States datetimes only:
-/// Recent Games stamps come from the successful-load record, never
-/// from the ROM file's mtime.
-pub(crate) fn file_mtime_secs(path: &Path) -> Option<u64> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    modified
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|elapsed| elapsed.as_secs())
 }
 
 /// The datetime a Recent Games tile shows: the entry's Auto Save
@@ -225,9 +192,8 @@ mod tests {
     }
 
     #[test]
-    fn new_state_starts_on_recent_games_without_pausing() {
+    fn new_state_starts_without_pausing() {
         let state = HomeState::new();
-        assert_eq!(state.tab, HomeTab::RecentGames);
         assert!(!state.paused_by_home);
     }
 
@@ -250,12 +216,5 @@ mod tests {
         // not a leap year, so February ends on the 28th).
         assert_eq!(format_datetime(1_772_323_200, -3_600), "2026-02-28 23:00");
         assert_eq!(format_datetime(1_772_323_200, 0), "2026-03-01 00:00");
-    }
-
-    #[test]
-    fn tab_labels_are_the_spec_terms() {
-        assert_eq!(HomeTab::RecentGames.label_key(), "home.tab.recent_games");
-        assert_eq!(HomeTab::RecentSaves.label_key(), "home.tab.recent_saves");
-        assert_eq!(HomeTab::ALL.len(), 2);
     }
 }
