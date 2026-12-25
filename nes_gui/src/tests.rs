@@ -3918,14 +3918,39 @@ fn the_frame_shader_validates() {
         "fs_lcd_grid_srgb",
         "fs_scale2x",
         "fs_scale2x_srgb",
+        "fs_scale3x",
+        "fs_scale3x_srgb",
+        "fs_scale4x",
+        "fs_scale4x_srgb",
         "fs_super_eagle",
         "fs_super_eagle_srgb",
         "fs_hq2x",
         "fs_hq2x_srgb",
+        "fs_hq3x",
+        "fs_hq3x_srgb",
+        "fs_hq4x",
+        "fs_hq4x_srgb",
         "fs_xbr",
         "fs_xbr_srgb",
         "fs_2xsai",
         "fs_2xsai_srgb",
+        "fs_super_2xsai",
+        "fs_super_2xsai_srgb",
+        "fs_super_xbr_pass0",
+        "fs_super_xbr_pass1",
+        "fs_super_xbr_pass2",
+        "fs_super_xbr_final",
+        "fs_super_xbr_final_srgb",
+        "fs_scalefx_pass0",
+        "fs_scalefx_pass1",
+        "fs_scalefx_pass2",
+        "fs_scalefx_pass3",
+        "fs_scalefx_final",
+        "fs_scalefx_final_srgb",
+        "fs_xbr_hybrid_pass0",
+        "fs_xbr_hybrid_pass1",
+        "fs_xbr_hybrid_final",
+        "fs_xbr_hybrid_final_srgb",
     ] {
         assert!(
             entries.contains(&required),
@@ -3946,6 +3971,26 @@ fn test_gpu() -> (wgpu::Device, wgpu::Queue, FrameGpu) {
             .expect("a device");
     let gpu = FrameGpu::new(&device, wgpu::TextureFormat::Rgba8Unorm).expect("pipelines");
     (device, queue, gpu)
+}
+
+/// Chain (and single-pass) creation failure degrades as ADR 0053
+/// prescribes: `FrameGpu::from_shader` logs once and returns `None`, so
+/// the app keeps the plain egui frame and the saved Filter Selection is
+/// untouched. Needs a wgpu adapter, like the other GPU tests.
+#[test]
+#[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
+fn a_broken_frame_shader_degrades_to_no_gpu_resources() {
+    let instance = wgpu::Instance::default();
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("an adapter");
+    let (device, _queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            .expect("a device");
+    assert!(
+        FrameGpu::from_shader(&device, wgpu::TextureFormat::Rgba8Unorm, "not wgsl").is_none(),
+        "a rejected shader must degrade to no GPU resources (plain frame)"
+    );
 }
 
 /// Deterministic and high-frequency: every NES pixel differs.
@@ -3974,6 +4019,11 @@ fn render_filter(
     width: u32,
     height: u32,
 ) -> Vec<u8> {
+    // Chain filters first render their passes into native-size
+    // intermediates (the final pass below then samples the last one);
+    // single-pass filters have no chain and skip straight through. The
+    // frame was uploaded by the caller before this render.
+    gpu.execute_chain(device, queue, filter);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("video filter test target"),
         size: wgpu::Extent3d {
@@ -4008,7 +4058,7 @@ fn render_filter(
             multiview_mask: None,
         });
         pass.set_pipeline(gpu.pipeline_for(filter));
-        pass.set_bind_group(0, gpu.bind_group(), &[]);
+        pass.set_bind_group(0, gpu.bind_group_for(filter), &[]);
         pass.draw(0..3, 0..1);
     }
     let unpadded = width * 4;
@@ -4064,21 +4114,21 @@ fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
 }
 
 /// Opt-in GPU golden (#333): render each accepted filter look over a fixed
-/// synthetic frame at 3x and compare a 64x64 crop. It needs a wgpu adapter,
-/// so it is ignored by default and run by `just video-filter-gpu-test`.
-/// Set `NES_GUI_UPDATE_GOLDEN=1` to rewrite the goldens after an accepted
-/// look change.
+/// synthetic frame at `max(3, N)` (ADR 0058) and compare a 64x64 crop. It
+/// needs a wgpu adapter, so it is ignored by default and run by
+/// `just video-filter-gpu-test`. Set `NES_GUI_UPDATE_GOLDEN=1` to rewrite
+/// the goldens after an accepted look change.
 #[test]
 #[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
 fn video_filter_golden() {
     let (device, queue, gpu) = test_gpu();
     gpu.upload(&queue, &test_frame());
 
-    const SCALE: u32 = 3;
     const CROP: u32 = 64;
-    let width = FRAME_WIDTH as u32 * SCALE;
-    let height = FRAME_HEIGHT as u32 * SCALE;
     for filter in VideoFilter::ALL {
+        let scale = filter.native_scale().max(3);
+        let width = FRAME_WIDTH as u32 * scale;
+        let height = FRAME_HEIGHT as u32 * scale;
         let rendered = render_filter(&device, &queue, &gpu, filter, width, height);
         let mut got = Vec::with_capacity((CROP * CROP * 4) as usize);
         for y in 0..CROP {
@@ -4088,8 +4138,9 @@ fn video_filter_golden() {
         }
 
         let golden_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "goldens/video-filter-{}-3x-64x64.rgba",
-            filter.id()
+            "goldens/video-filter-{}-{}x-64x64.rgba",
+            filter.id(),
+            scale
         ));
         if std::env::var_os("NES_GUI_UPDATE_GOLDEN").is_some() {
             std::fs::create_dir_all(golden_path.parent().unwrap()).unwrap();
@@ -4145,6 +4196,7 @@ fn video_filter_4k_timing() {
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
     for filter in VideoFilter::ALL {
+        gpu.execute_chain(&device, &queue, filter);
         let mut warmup = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = warmup.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4164,7 +4216,7 @@ fn video_filter_4k_timing() {
                 multiview_mask: None,
             });
             pass.set_pipeline(gpu.pipeline_for(filter));
-            pass.set_bind_group(0, gpu.bind_group(), &[]);
+            pass.set_bind_group(0, gpu.bind_group_for(filter), &[]);
             pass.draw(0..3, 0..1);
         }
         queue.submit([warmup.finish()]);
@@ -4175,6 +4227,9 @@ fn video_filter_4k_timing() {
         const RUNS: u32 = 5;
         let start = std::time::Instant::now();
         for _ in 0..RUNS {
+            // Chain passes are part of the filter's cost (they run at
+            // native resolution; only the final stage is at 4K).
+            gpu.execute_chain(&device, &queue, filter);
             let mut encoder =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             {
@@ -4195,7 +4250,7 @@ fn video_filter_4k_timing() {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(gpu.pipeline_for(filter));
-                pass.set_bind_group(0, gpu.bind_group(), &[]);
+                pass.set_bind_group(0, gpu.bind_group_for(filter), &[]);
                 pass.draw(0..3, 0..1);
             }
             queue.submit([encoder.finish()]);
@@ -4228,15 +4283,19 @@ fn video_filters_are_a_no_op_at_1x() {
     }
 }
 
-/// Opt-in GPU check at a fractional Fit scale (1.5x): the fade is 0.5, so
-/// each upscaled fragment must differ from both the nearest 1x sample and
-/// the full 2x algorithm output. That pins 0 < fade < 1.
+/// Opt-in GPU check at a fractional Fit scale: each upscaler is rendered
+/// at (N - 0.5)x, where its fade is `(N - 1.5) / (N - 1)` (0.5 at 2x,
+/// 0.75 at 3x, 5/6 at 4x), so each upscaled fragment must differ from both the
+/// nearest 1x sample and the full Nx algorithm output. That pins
+/// 0 < fade < 1 per native scale. (1.5x cannot serve N=3: every fragment
+/// centre then lies exactly on a sub-cell boundary, where the Rust and
+/// shader `floor` computations can disagree by rounding.)
 #[test]
 #[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
 fn video_filter_fades_in_at_a_fractional_scale() {
     let (device, queue, gpu) = test_gpu();
-    // Flat 8x8 blocks: Scale2x only rewrites a pixel when its neighbours
-    // tie, which a per-pixel gradient almost never does.
+    // Flat 8x8 blocks: the upscalers only rewrite a pixel when its
+    // neighbours tie, which a per-pixel gradient almost never does.
     const PALETTE: [[u8; 3]; 4] = [[220, 40, 40], [40, 200, 60], [50, 60, 230], [230, 210, 50]];
     let mut frame = Vec::with_capacity(FRAME_WIDTH * FRAME_HEIGHT * 4);
     for y in 0..FRAME_HEIGHT {
@@ -4248,45 +4307,229 @@ fn video_filter_fades_in_at_a_fractional_scale() {
     gpu.upload(&queue, &frame);
 
     let nearest = render_filter(&device, &queue, &gpu, VideoFilter::Off, 256, 240);
-    let full = render_filter(&device, &queue, &gpu, VideoFilter::Scale2x, 512, 480);
-    let faded = render_filter(&device, &queue, &gpu, VideoFilter::Scale2x, 384, 360);
+    for filter in VideoFilter::ALL {
+        let n = filter.native_scale();
+        if n < 2 {
+            continue;
+        }
+        let display_scale = n as f32 - 0.5;
+        let faded_w = (256.0 * display_scale) as u32;
+        let faded_h = (240.0 * display_scale) as u32;
+        let full_w = 256 * n;
+        let full_h = 240 * n;
+        let full = render_filter(&device, &queue, &gpu, filter, full_w, full_h);
+        let faded = render_filter(&device, &queue, &gpu, filter, faded_w, faded_h);
 
-    let mut pinned = 0;
-    for y in 0..360u32 {
-        for x in 0..384u32 {
-            // The shader's own cell/sub math at 1.5x.
-            let pos_x = (x as f32 + 0.5) / 1.5;
-            let pos_y = (y as f32 + 0.5) / 1.5;
-            let cell_x = pos_x.floor();
-            let cell_y = pos_y.floor();
-            let sub_x = (pos_x * 2.0).floor() - cell_x * 2.0;
-            let sub_y = (pos_y * 2.0).floor() - cell_y * 2.0;
+        let mut pinned = 0;
+        for y in 0..faded_h {
+            for x in 0..faded_w {
+                // The shader's own cell/sub math on the Nx grid.
+                let pos_x = (x as f32 + 0.5) / display_scale;
+                let pos_y = (y as f32 + 0.5) / display_scale;
+                // Skip fragments on a sub-cell boundary: there the Rust
+                // and shader floor computations may legitimately differ
+                // by rounding.
+                let frac_x = (pos_x * n as f32).fract();
+                let frac_y = (pos_y * n as f32).fract();
+                if frac_x < 0.001 || frac_x > 0.999 || frac_y < 0.001 || frac_y > 0.999 {
+                    continue;
+                }
+                let cell_x = pos_x.floor();
+                let cell_y = pos_y.floor();
+                let sub_x = (pos_x * n as f32).floor() - cell_x * n as f32;
+                let sub_y = (pos_y * n as f32).floor() - cell_y * n as f32;
 
-            let near = pixel(&nearest, 256, cell_x as u32, cell_y as u32);
-            let full_px = pixel(
-                &full,
-                512,
-                cell_x as u32 * 2 + sub_x as u32,
-                cell_y as u32 * 2 + sub_y as u32,
-            );
-            // Only pin fragments where nearest and the full algorithm
-            // differ enough that a 0.5 mix cannot round back to either.
-            let spread = near
-                .iter()
-                .zip(full_px.iter())
-                .map(|(a, b)| a.abs_diff(*b))
-                .max()
-                .unwrap();
-            if spread < 8 {
-                continue;
+                let near = pixel(&nearest, 256, cell_x as u32, cell_y as u32);
+                let full_px = pixel(
+                    &full,
+                    full_w,
+                    cell_x as u32 * n + sub_x as u32,
+                    cell_y as u32 * n + sub_y as u32,
+                );
+                // Only pin fragments where nearest and the full algorithm
+                // differ enough that the fractional mix cannot round back
+                // to either endpoint.
+                let spread = near
+                    .iter()
+                    .zip(full_px.iter())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap();
+                if spread < 8 {
+                    continue;
+                }
+                let got = pixel(&faded, faded_w, x, y);
+                assert_ne!(got, near, "{} fade is 0 at ({x}, {y})", filter.id());
+                assert_ne!(got, full_px, "{} fade is 1 at ({x}, {y})", filter.id());
+                pinned += 1;
             }
-            let got = pixel(&faded, 384, x, y);
-            assert_ne!(got, near, "fade is 0 at ({x}, {y})");
-            assert_ne!(got, full_px, "fade is 1 at ({x}, {y})");
-            pinned += 1;
+        }
+        assert!(
+            pinned > 100,
+            "{}: only {pinned} fragments pinned the fade",
+            filter.id()
+        );
+    }
+}
+
+/// The two-colour corner frame shared by the Scale3x/Scale4x/HQ3x/HQ4x
+/// corner checks: white above/left of NES pixel (10, 10), `dark` at and
+/// below/right of it, so (10, 10) is the dark centre pixel enclosed by
+/// white above and left.
+fn corner_frame(dark: [u8; 4]) -> Vec<u8> {
+    const WHITE: [u8; 4] = [240, 240, 240, 255];
+    let mut frame = Vec::with_capacity(FRAME_WIDTH * FRAME_HEIGHT * 4);
+    for y in 0..FRAME_HEIGHT {
+        for x in 0..FRAME_WIDTH {
+            let color = if x >= 10 && y >= 10 { dark } else { WHITE };
+            frame.extend_from_slice(&color);
         }
     }
-    assert!(pinned > 1000, "only {pinned} fragments pinned the fade");
+    frame
+}
+
+/// Render `filter` at native `scale`x over [`corner_frame`] and return
+/// the rendered pixels and their width (`256 * scale`).
+fn render_corner(filter: VideoFilter, dark: [u8; 4], scale: u32) -> (Vec<u8>, u32) {
+    let (device, queue, gpu) = test_gpu();
+    gpu.upload(&queue, &corner_frame(dark));
+    let width = FRAME_WIDTH as u32 * scale;
+    let height = FRAME_HEIGHT as u32 * scale;
+    (
+        render_filter(&device, &queue, &gpu, filter, width, height),
+        width,
+    )
+}
+
+/// Assert the `N`x`N` block of the centre cell (10, 10) -- device pixels
+/// `(10*N .. 10*N+N, 10*N .. 10*N+N)` -- equals the hand-derived
+/// `expected` block, pixel by pixel.
+fn assert_corner_block<const N: usize>(
+    rendered: &[u8],
+    width: u32,
+    expected: &[[[u8; 4]; N]; N],
+    label: &str,
+) {
+    let origin = 10 * N as u32;
+    for (row, expected_row) in expected.iter().enumerate() {
+        for (col, want) in expected_row.iter().enumerate() {
+            let got = pixel(rendered, width, origin + col as u32, origin + row as u32);
+            assert_eq!(&got, want, "{label} corner block at ({col}, {row})");
+        }
+    }
+}
+
+/// Opt-in GPU check of the Scale3x corner rule at native 3x: a two-colour
+/// corner (white above/left of (10,10), dark at and below/right of it)
+/// renders the centre cell's 3x3 block with the dark colour pulled only
+/// into the bottom-right outputs, per the reference EPX equations
+/// (E0/E1/E3 take the neighbouring white, the rest stay dark). Expected
+/// pixels are that hand-derived 3x3, not a re-render.
+#[test]
+#[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
+fn scale3x_smoothing_at_a_corner_matches_the_reference_rules() {
+    const WHITE: [u8; 4] = [240, 240, 240, 255];
+    const DARK: [u8; 4] = [10, 10, 200, 255];
+    let (rendered, width) = render_corner(VideoFilter::Scale3x, DARK, 3);
+    // Centre cell (10, 10) is the dark pixel enclosed by white above and
+    // left: its 3x3 block at device (30..33, 30..33) is
+    //   W W D
+    //   W D D
+    //   D D D
+    let expected = [
+        [WHITE, WHITE, DARK],
+        [WHITE, DARK, DARK],
+        [DARK, DARK, DARK],
+    ];
+    assert_corner_block(&rendered, width, &expected, "scale3x");
+}
+
+/// Opt-in GPU check of the Scale4x corner rule at native 4x: the same
+/// two-colour corner as the Scale3x check, rendered through EPX applied
+/// twice (the first EPX turns the centre cell (10, 10) into W D / D D;
+/// the second EPX on that 2x image pulls white into the top row and the
+/// left column of its 4x4 block). Expected pixels are that hand-derived
+/// 4x4 from applying the EPX equations twice, not a re-render.
+#[test]
+#[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
+fn scale4x_smoothing_at_a_corner_matches_epx_applied_twice() {
+    const WHITE: [u8; 4] = [240, 240, 240, 255];
+    const DARK: [u8; 4] = [10, 10, 200, 255];
+    let (rendered, width) = render_corner(VideoFilter::Scale4x, DARK, 4);
+    // Centre cell (10, 10): its 4x4 block at device (40..44, 40..44) is
+    //   W W W D
+    //   W D D D
+    //   W D D D
+    //   D D D D
+    let expected = [
+        [WHITE, WHITE, WHITE, DARK],
+        [WHITE, DARK, DARK, DARK],
+        [WHITE, DARK, DARK, DARK],
+        [DARK, DARK, DARK, DARK],
+    ];
+    assert_corner_block(&rendered, width, &expected, "scale4x");
+}
+
+/// Opt-in GPU check of the HQ3x pattern rules at native 3x: a two-colour
+/// corner (white above/left of (10,10), dark at and below/right of it)
+/// puts the dark centre pixel in pattern 239 (NW/N/NE/W differ, E/SW/S/SE
+/// do not). The reference case 239 is, in row-major output order:
+/// `if Diff(w4,w2) { PIXEL00_C } else { PIXEL00_2 }`, `PIXEL01_C`,
+/// `PIXEL02_1R`, `PIXEL10_C`, `PIXEL11`, `PIXEL12_1`,
+/// `if Diff(w8,w4) { PIXEL20_C } else { PIXEL20_2 }`, `PIXEL21_C`,
+/// `PIXEL22_1R`. Here both whites make the first test false, so
+/// PIXEL00_2 = (2E+W+W)/4, and dark-vs-white makes the second true, so
+/// PIXEL20_C; every other output resolves to the dark centre. Expected
+/// pixels are that hand-derived 3x3, not a re-render. Both colours are
+/// multiples of 16 per channel so every blend above is exact.
+#[test]
+#[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
+fn hq3x_smoothing_at_a_corner_matches_the_reference_rules() {
+    const DARK: [u8; 4] = [16, 16, 208, 255];
+    const BLEND: [u8; 4] = [128, 128, 224, 255];
+    let (rendered, width) = render_corner(VideoFilter::Hq3x, DARK, 3);
+    // Centre cell (10, 10) is the dark pixel enclosed by white above and
+    // left: its 3x3 block at device (30..33, 30..33) is
+    //   BLEND D D
+    //   D     D D
+    //   D     D D
+    let expected = [[BLEND, DARK, DARK], [DARK, DARK, DARK], [DARK, DARK, DARK]];
+    assert_corner_block(&rendered, width, &expected, "hq3x");
+}
+
+/// Opt-in GPU check of the HQ4x pattern rules at native 4x: the same
+/// two-colour corner as HQ3x above puts the dark centre pixel (10, 10) in
+/// pattern 47 (NW/N/NE/W/SW differ from the dark centre, E/S/SE do not;
+/// 1+2+4+8+32). The reference case 47 is, in row-major output order:
+/// `if Diff(w4,w2) { PIXEL00_0 } else { PIXEL00_20 }`, `PIXEL01_0`,
+/// `PIXEL02_32`, `PIXEL03_82`, `PIXEL10_0`, `PIXEL11_0`, `PIXEL12_32`,
+/// `PIXEL13_82`, `PIXEL20_31`, `PIXEL21_31`, `PIXEL22_70`, `PIXEL23_60`,
+/// `PIXEL30_81`, `PIXEL31_81`, `PIXEL32_60`, `PIXEL33_20`. Here both
+/// whites make the Diff test false, so output 00 is
+/// PIXEL00_20 = Interp2(E, w2, w4) = (2E+W+W)/4, and every other macro
+/// interpolates only between dark pixels (E with E-side neighbours w6/w8,
+/// or the plain centre), so it resolves to the dark centre. Expected
+/// pixels are that hand-derived 4x4, not a re-render. Both colours are
+/// multiples of 16 per channel so every blend above is exact.
+#[test]
+#[ignore = "needs a wgpu adapter; run with just video-filter-gpu-test"]
+fn hq4x_smoothing_at_a_corner_matches_the_reference_rules() {
+    const DARK: [u8; 4] = [16, 16, 208, 255];
+    const BLEND: [u8; 4] = [128, 128, 224, 255];
+    let (rendered, width) = render_corner(VideoFilter::Hq4x, DARK, 4);
+    // Centre cell (10, 10) is the dark pixel enclosed by white above and
+    // left: its 4x4 block at device (40..44, 40..44) is
+    //   BLEND D D D
+    //   D     D D D
+    //   D     D D D
+    //   D     D D D
+    let expected = [
+        [BLEND, DARK, DARK, DARK],
+        [DARK, DARK, DARK, DARK],
+        [DARK, DARK, DARK, DARK],
+        [DARK, DARK, DARK, DARK],
+    ];
+    assert_corner_block(&rendered, width, &expected, "hq4x");
 }
 
 #[test]

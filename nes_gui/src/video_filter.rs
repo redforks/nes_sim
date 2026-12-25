@@ -1,7 +1,8 @@
 //! Video Filter selection for the GUI, persisted as `[video] filter` in the
 //! shared `settings.toml`.
 //!
-//! One named filter at a time, never a chain. An unknown saved id falls back
+//! One named filter at a time (a multi-pass chain filter is still one
+//! named filter; see ADR 0058). An unknown saved id falls back
 //! to `off` without rewriting the file, so a hand edit survives.
 
 use std::path::PathBuf;
@@ -26,29 +27,55 @@ pub(crate) enum VideoFilter {
     LcdGrid,
     /// Scale2x/EPX: edge-directed 2x pixel-art smoothing.
     Scale2x,
+    /// Scale3x: edge-directed 3x pixel-art smoothing.
+    Scale3x,
+    /// Scale4x: edge-directed 4x smoothing (EPX applied twice).
+    Scale4x,
+    /// ScaleFX: five-pass edge interpolation (Sp00kyFox), native 3x.
+    ScaleFx,
     /// Super Eagle: edge-directed 2x pixel-art smoothing with diagonal
     /// interpolation.
     SuperEagle,
     /// HQ2x: pattern-classified 2x pixel-art smoothing.
     Hq2x,
-    /// xBR: edge-directed 2x pixel-art smoothing with corner detection.
+    /// HQ3x: pattern-classified 3x pixel-art smoothing.
+    Hq3x,
+    /// HQ4x: pattern-classified 4x pixel-art smoothing.
+    Hq4x,
+    /// xBR-lv3: edge-directed 2x pixel-art smoothing with corner detection.
+    /// Persisted id `xbr` (unchanged); display label is "xBR-lv3".
     Xbr,
+    /// Super xBR: Hyllian's multi-pass edge-directed 2x smoothing.
+    SuperXbr,
+    /// xBR-Hybrid: multi-pass xBR smoothing combined with Reverse-AA.
+    XbrHybrid,
     /// 2xSaI: edge-directed 2x pixel-art smoothing with blended edges.
     TwoXSai,
+    /// Super 2xSaI: edge-directed 2x pixel-art smoothing with blended
+    /// diagonals.
+    SuperTwoXSai,
 }
 
 impl VideoFilter {
     /// Every filter, in menu order: Off first.
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 18] = [
         Self::Off,
         Self::Scanlines,
         Self::CrtLite,
         Self::CrtArcade,
         Self::LcdGrid,
         Self::Scale2x,
+        Self::Scale3x,
+        Self::Scale4x,
+        Self::ScaleFx,
         Self::Hq2x,
+        Self::Hq3x,
+        Self::Hq4x,
         Self::Xbr,
+        Self::SuperXbr,
+        Self::XbrHybrid,
         Self::TwoXSai,
+        Self::SuperTwoXSai,
         Self::SuperEagle,
     ];
 
@@ -61,10 +88,18 @@ impl VideoFilter {
             Self::CrtArcade => "crt-arcade",
             Self::LcdGrid => "lcd-grid",
             Self::Scale2x => "scale2x",
+            Self::Scale3x => "scale3x",
+            Self::Scale4x => "scale4x",
+            Self::ScaleFx => "scalefx",
             Self::SuperEagle => "super-eagle",
             Self::Hq2x => "hq2x",
+            Self::Hq3x => "hq3x",
+            Self::Hq4x => "hq4x",
             Self::Xbr => "xbr",
+            Self::SuperXbr => "super-xbr",
+            Self::XbrHybrid => "xbr-hybrid",
             Self::TwoXSai => "2xsai",
+            Self::SuperTwoXSai => "super-2xsai",
         }
     }
 
@@ -77,10 +112,18 @@ impl VideoFilter {
             Self::CrtArcade => "menu.config.video_filter.crt-arcade",
             Self::LcdGrid => "menu.config.video_filter.lcd-grid",
             Self::Scale2x => "menu.config.video_filter.scale2x",
+            Self::Scale3x => "menu.config.video_filter.scale3x",
+            Self::Scale4x => "menu.config.video_filter.scale4x",
+            Self::ScaleFx => "menu.config.video_filter.scalefx",
             Self::SuperEagle => "menu.config.video_filter.super-eagle",
             Self::Hq2x => "menu.config.video_filter.hq2x",
+            Self::Hq3x => "menu.config.video_filter.hq3x",
+            Self::Hq4x => "menu.config.video_filter.hq4x",
             Self::Xbr => "menu.config.video_filter.xbr",
+            Self::SuperXbr => "menu.config.video_filter.super-xbr",
+            Self::XbrHybrid => "menu.config.video_filter.xbr-hybrid",
             Self::TwoXSai => "menu.config.video_filter.2xsai",
+            Self::SuperTwoXSai => "menu.config.video_filter.super-2xsai",
         }
     }
 
@@ -94,14 +137,49 @@ impl VideoFilter {
             "crt-arcade" => Self::CrtArcade,
             "lcd-grid" => Self::LcdGrid,
             "scale2x" => Self::Scale2x,
+            "scale3x" => Self::Scale3x,
+            "scale4x" => Self::Scale4x,
+            "scalefx" => Self::ScaleFx,
             "super-eagle" => Self::SuperEagle,
             "hq2x" => Self::Hq2x,
+            "hq3x" => Self::Hq3x,
+            "hq4x" => Self::Hq4x,
             "xbr" => Self::Xbr,
+            "super-xbr" => Self::SuperXbr,
+            "xbr-hybrid" => Self::XbrHybrid,
             "2xsai" => Self::TwoXSai,
+            "super-2xsai" => Self::SuperTwoXSai,
             other => {
                 log::debug!("unknown [video] filter {other:?}; using off");
                 Self::Off
             }
+        }
+    }
+
+    /// Declared native scale N: the Nx virtual grid (or chain output) a
+    /// filter is full-strength at. Upscalers declare 2, 3 or 4; screen
+    /// effects and `off` declare 1 (no Nx grid, so they never use the Nx
+    /// fade formula).
+    ///
+    /// Test-only: production entry points hardcode the same N in WGSL
+    /// (`virtual_grid_n(uv, N)` for single-pass filters and the
+    /// `2.0`/`3.0` final-stage fades for chain filters), so no production
+    /// code calls this. The golden/fade tests render at `max(3, N)` /
+    /// the declared N, pinning the declaration to the hardcoded values.
+    #[cfg(test)]
+    pub(crate) fn native_scale(self) -> u32 {
+        match self {
+            Self::Scale2x
+            | Self::Hq2x
+            | Self::Xbr
+            | Self::SuperXbr
+            | Self::XbrHybrid
+            | Self::TwoXSai
+            | Self::SuperTwoXSai
+            | Self::SuperEagle => 2,
+            Self::Scale3x | Self::Hq3x | Self::ScaleFx => 3,
+            Self::Scale4x | Self::Hq4x => 4,
+            Self::Off | Self::CrtLite | Self::Scanlines | Self::CrtArcade | Self::LcdGrid => 1,
         }
     }
 }
@@ -270,12 +348,37 @@ mod tests {
                 "crt-arcade",
                 "lcd-grid",
                 "scale2x",
+                "scale3x",
+                "scale4x",
+                "scalefx",
                 "hq2x",
+                "hq3x",
+                "hq4x",
                 "xbr",
+                "super-xbr",
+                "xbr-hybrid",
                 "2xsai",
+                "super-2xsai",
                 "super-eagle",
             ]
         );
+    }
+
+    #[test]
+    fn upscalers_declare_their_native_scale() {
+        // Native scale N: the grid/fade scale at which the filter is full.
+        // Non-upscalers declare 1 (no Nx grid); the golden scale is max(3, N).
+        assert_eq!(VideoFilter::Scale2x.native_scale(), 2);
+        assert_eq!(VideoFilter::Scale3x.native_scale(), 3);
+        assert_eq!(VideoFilter::Scale4x.native_scale(), 4);
+        assert_eq!(VideoFilter::Hq3x.native_scale(), 3);
+        assert_eq!(VideoFilter::Hq4x.native_scale(), 4);
+        assert_eq!(VideoFilter::ScaleFx.native_scale(), 3);
+        assert_eq!(VideoFilter::SuperXbr.native_scale(), 2);
+        assert_eq!(VideoFilter::XbrHybrid.native_scale(), 2);
+        assert_eq!(VideoFilter::SuperTwoXSai.native_scale(), 2);
+        assert_eq!(VideoFilter::Off.native_scale(), 1);
+        assert_eq!(VideoFilter::Scanlines.native_scale(), 1);
     }
 
     #[test]
