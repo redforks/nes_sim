@@ -1,6 +1,9 @@
 //! Recent Games thumbnails: the presented palette-applied frame,
-//! captured about every ten seconds of running time and stored per
-//! ROM in the app config dir (never beside the user's ROM files).
+//! stored per ROM in the app config dir (never beside the user's
+//! ROM files). A thumbnail refreshes only when its game is left —
+//! Home View opening, app exit, or a load replacing it — from the
+//! same presented frame as that leaving capture's Auto Save; there
+//! is no periodic capture.
 //!
 //! Storage format: PNG. A raw RGBA frame is 246 KB; PNG brings a
 //! gameplay frame to roughly 10-30 KB, and the workspace `image`
@@ -15,51 +18,13 @@ use std::path::{Path, PathBuf};
 use crate::config::config_dir;
 use crate::{FRAME_HEIGHT, FRAME_WIDTH};
 
-/// How much running time passes between thumbnail captures.
-pub(crate) const CAPTURE_INTERVAL_SECS: f64 = 10.0;
-
-/// The capture clock: accumulates running seconds (as injected by
-/// the caller) and reports when a capture is due. Suspended time
-/// never accumulates, so the interval is ten seconds of gameplay.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ThumbCapture {
-    accumulated: f64,
-}
-
-impl ThumbCapture {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    /// Advance by `elapsed_secs` of running time; true exactly when
-    /// a capture is due now (the accumulator then restarts). While
-    /// `running` is false nothing accumulates and nothing fires.
-    pub(crate) fn advance(&mut self, running: bool, elapsed_secs: f64) -> bool {
-        if !running || elapsed_secs <= 0.0 {
-            return false;
-        }
-        self.accumulated += elapsed_secs;
-        if self.accumulated >= CAPTURE_INTERVAL_SECS {
-            self.accumulated = 0.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-
 /// The stored thumbnail file name for a ROM path: a stable FNV-1a
 /// hash of the path string the Recent ROMs entry carries. Two paths
 /// that stringify alike are the same Recent ROMs entry anyway, and
 /// a 64-bit hash collision across at most ten live entries is not a
 /// practical concern.
 pub(crate) fn thumb_file_name(rom_path: &Path) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in rom_path.to_string_lossy().bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}.png")
+    crate::autosave::hashed_file_name(rom_path, "png")
 }
 
 /// Where thumbnails live, and the store/load/remove operations on
@@ -207,29 +172,6 @@ mod tests {
 
     fn frame(value: u8) -> Vec<u8> {
         vec![value; FRAME_WIDTH * FRAME_HEIGHT * 4]
-    }
-
-    #[test]
-    fn capture_fires_after_an_interval_of_running_time() {
-        let mut capture = ThumbCapture::new();
-        assert!(!capture.advance(true, CAPTURE_INTERVAL_SECS - 1.0));
-        assert!(capture.advance(true, 1.0), "the interval completes");
-        assert!(!capture.advance(true, CAPTURE_INTERVAL_SECS - 0.1));
-        assert!(capture.advance(true, 0.1), "and fires again next interval");
-    }
-
-    #[test]
-    fn suspended_time_never_accumulates_or_fires() {
-        let mut capture = ThumbCapture::new();
-        for _ in 0..5 {
-            assert!(!capture.advance(false, 100.0));
-        }
-        assert!(
-            !capture.advance(true, CAPTURE_INTERVAL_SECS - 1.0),
-            "suspended time did not count toward the interval"
-        );
-        assert!(!capture.advance(false, 1.0));
-        assert!(capture.advance(true, 1.0));
     }
 
     #[test]

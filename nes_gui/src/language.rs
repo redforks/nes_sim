@@ -478,26 +478,84 @@ mod tests {
     }
 
     #[test]
-    fn home_empty_tab_text_resolves_in_both_languages() {
-        // The empty-tab wording (issue #407): resolving with an
-        // explicit locale never touches the process-global locale,
-        // so this is parallel-safe alongside the English e2e suite.
-        for key in ["home.empty.games", "home.empty.saves"] {
-            for locale in ["en", "zh-CN"] {
-                let resolved = rust_i18n::t!(key, locale = locale);
-                assert_ne!(
-                    resolved, key,
-                    "{key} has no {locale} catalog entry (the raw key reaches the UI)"
-                );
-            }
+    fn home_empty_games_text_resolves_in_both_languages() {
+        // The empty-grid wording: resolving with an explicit locale
+        // never touches the process-global locale, so this is
+        // parallel-safe alongside the English e2e suite. (The
+        // saves empty-state key went with the deleted tab, #412.)
+        for locale in ["en", "zh-CN"] {
+            let resolved = rust_i18n::t!("home.empty.games", locale = locale);
+            assert_ne!(
+                resolved, "home.empty.games",
+                "home.empty.games has no {locale} catalog entry (the raw key reaches the UI)"
+            );
         }
         assert_eq!(
             rust_i18n::t!("home.empty.games", locale = "zh-CN"),
             "暂无玩过的游戏。加载 ROM 后会出现在这里。"
         );
+    }
+
+    #[test]
+    fn home_removal_labels_resolve_in_both_languages() {
+        // The corner icon's tooltip (#413) and the confirmation dialog
+        // naming the game and sparing its ROM file, in both catalogs.
         assert_eq!(
-            rust_i18n::t!("home.empty.saves", locale = "zh-CN"),
-            "暂无最近保存的状态。保存或读取状态后会出现在这里。"
+            rust_i18n::t!("home.remove_tooltip", locale = "en"),
+            "Remove from Recent Games"
         );
+        assert_eq!(
+            rust_i18n::t!("home.remove_tooltip", locale = "zh-CN"),
+            "从最近游戏中移除"
+        );
+        assert_eq!(
+            rust_i18n::t!(
+                "home.remove_confirm.title",
+                name = "game.nes",
+                locale = "en"
+            ),
+            "Remove game.nes?"
+        );
+        assert_eq!(
+            rust_i18n::t!(
+                "home.remove_confirm.title",
+                name = "game.nes",
+                locale = "zh-CN"
+            ),
+            "移除 game.nes？"
+        );
+        assert_eq!(
+            rust_i18n::t!("home.remove_confirm.body", name = "game.nes", locale = "en"),
+            "game.nes's Continue point will be deleted. The ROM file itself will not be deleted."
+        );
+        assert_eq!(
+            rust_i18n::t!(
+                "home.remove_confirm.body",
+                name = "game.nes",
+                locale = "zh-CN"
+            ),
+            "game.nes 的继续点将被删除，但 ROM 文件本身不会被删除。"
+        );
+        assert_eq!(rust_i18n::t!("home.remove", locale = "en"), "Remove");
+        assert_eq!(rust_i18n::t!("home.remove", locale = "zh-CN"), "移除");
+        assert_eq!(
+            rust_i18n::t!("home.remove_confirm.cancel", locale = "en"),
+            "Cancel"
+        );
+        assert_eq!(
+            rust_i18n::t!("home.remove_confirm.cancel", locale = "zh-CN"),
+            "取消"
+        );
+    }
+
+    #[test]
+    fn home_continue_and_replay_labels_resolve_in_both_languages() {
+        // The explicit tile buttons (#411): Replay is a fresh
+        // power-on load, so its Chinese is 重新开始, not a movie
+        // replay. Explicit locales keep this parallel-safe.
+        assert_eq!(rust_i18n::t!("home.continue", locale = "en"), "Continue");
+        assert_eq!(rust_i18n::t!("home.replay", locale = "en"), "Replay");
+        assert_eq!(rust_i18n::t!("home.continue", locale = "zh-CN"), "继续");
+        assert_eq!(rust_i18n::t!("home.replay", locale = "zh-CN"), "重新开始");
     }
 }

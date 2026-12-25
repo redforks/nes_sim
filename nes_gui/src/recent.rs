@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::autosave::AutoSaves;
 use crate::config::config_dir;
 use crate::thumbnails::Thumbnails;
 
@@ -31,6 +32,9 @@ pub(crate) struct RecentRoms {
     /// production) so eviction, removal, and clearing can delete
     /// them; `None` keeps thumbnails unmanaged (in-memory lists).
     thumbs_dir: Option<PathBuf>,
+    /// Where entry Auto Save slots live (`<store dir>/autosaves`),
+    /// deleted alongside thumbnails; `None` keeps them unmanaged.
+    autosaves_dir: Option<PathBuf>,
 }
 
 impl Default for RecentRoms {
@@ -41,6 +45,7 @@ impl Default for RecentRoms {
             entries: Vec::new(),
             store: None,
             thumbs_dir: None,
+            autosaves_dir: None,
         }
     }
 }
@@ -63,10 +68,15 @@ impl RecentRoms {
             .as_deref()
             .and_then(Path::parent)
             .map(|dir| dir.join("thumbs"));
+        let autosaves_dir = store
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|dir| dir.join("autosaves"));
         Self {
             entries,
             store,
             thumbs_dir,
+            autosaves_dir,
         }
     }
 
@@ -76,6 +86,14 @@ impl RecentRoms {
     fn delete_thumb(&self, rom_path: &Path) {
         if let Some(dir) = &self.thumbs_dir {
             Thumbnails::remove_in(dir, rom_path);
+        }
+    }
+
+    /// Delete one ROM's stored Auto Save slot, when this list
+    /// manages them. Failures log inside the store.
+    fn delete_autosave(&self, rom_path: &Path) {
+        if let Some(dir) = &self.autosaves_dir {
+            AutoSaves::remove_in(dir, rom_path);
         }
     }
 
@@ -99,11 +117,21 @@ impl RecentRoms {
     /// [`Self::record`] with an explicit stamp: the test seam behind
     /// it, and the only way to place an unstamped entry in tests.
     pub(crate) fn record_at(&mut self, path: &Path, loaded_at: Option<u64>) {
-        self.entries.retain(|known| known.path != path);
+        // Identity is by ROM file, not spelling: an entry naming the
+        // same file through another spelling (symlinked dir, `.`/`..`
+        // components) is this entry. Keep the existing spelling when
+        // one matches, because its Auto Save slot/thumbnail are keyed
+        // by that path string and re-spelling would orphan them.
+        let existing = self
+            .entries
+            .iter()
+            .find(|known| same_path(&known.path, path))
+            .map(|known| known.path.clone());
+        self.entries.retain(|known| !same_path(&known.path, path));
         self.entries.insert(
             0,
             RecentRomEntry {
-                path: path.to_path_buf(),
+                path: existing.unwrap_or_else(|| path.to_path_buf()),
                 loaded_at,
             },
         );
@@ -118,6 +146,7 @@ impl RecentRoms {
         self.entries.truncate(MAX_RECENT_ROMS);
         for evicted_path in &evicted {
             self.delete_thumb(evicted_path);
+            self.delete_autosave(evicted_path);
         }
         self.save();
     }
@@ -125,12 +154,21 @@ impl RecentRoms {
     /// Drop `path` if present and persist the change; its stored
     /// thumbnail goes with it.
     pub(crate) fn remove(&mut self, path: &Path) {
-        let before = self.entries.len();
-        self.entries.retain(|known| known.path != path);
-        if self.entries.len() != before {
-            self.delete_thumb(path);
-            self.save();
+        let removed: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .filter(|known| same_path(&known.path, path))
+            .map(|known| known.path.clone())
+            .collect();
+        if removed.is_empty() {
+            return;
         }
+        self.entries.retain(|known| !same_path(&known.path, path));
+        for removed_path in &removed {
+            self.delete_thumb(removed_path);
+            self.delete_autosave(removed_path);
+        }
+        self.save();
     }
 
     /// Drop every entry and persist the empty list; every stored
@@ -147,6 +185,7 @@ impl RecentRoms {
         self.entries.clear();
         for removed_path in &removed {
             self.delete_thumb(removed_path);
+            self.delete_autosave(removed_path);
         }
         self.save();
     }
@@ -214,8 +253,21 @@ fn parse_entry(line: &str) -> Option<RecentRomEntry> {
     })
 }
 
+/// Whether two paths name the same file, by spelling or by
+/// canonical identity. Canonicalization additionally equates
+/// spellings differing through symlinks or `.`/`..` components
+/// (only when both resolve). This is the identity Recent ROMs
+/// entries, Auto Save slots, and replacement-load detection use.
+pub(crate) fn same_path(first: &Path, second: &Path) -> bool {
+    first == second
+        || matches!(
+            (std::fs::canonicalize(first), std::fs::canonicalize(second)),
+            (Ok(first), Ok(second)) if first == second
+        )
+}
+
 /// The current Unix time in seconds; `None` only before the epoch.
-fn now_unix_seconds() -> Option<u64> {
+pub(crate) fn now_unix_seconds() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -370,6 +422,24 @@ mod tests {
             .unwrap()
     }
 
+    fn write_autosave(store: &Path, rom: &Path) {
+        let dir = store.parent().unwrap().join("autosaves");
+        let saves = crate::autosave::AutoSaves::at(Some(dir));
+        let save = crate::autosave::AutoSave {
+            rom_path: rom.to_string_lossy().into_owned(),
+            rom_sha256: "hash".to_owned(),
+            captured_at: 99,
+            snapshot: serde_json::json!({"format_version": 1}),
+        };
+        assert!(saves.store(rom, &save));
+    }
+
+    fn autosave_path(store: &Path, rom: &Path) -> PathBuf {
+        crate::autosave::AutoSaves::at(Some(store.parent().unwrap().join("autosaves")))
+            .path_for(rom)
+            .unwrap()
+    }
+
     #[test]
     fn eviction_deletes_the_evicted_thumbnail() {
         let store = temp_store("evictthumb");
@@ -378,6 +448,7 @@ mod tests {
             let rom = path(&format!("game{index}"));
             recent.record_at(&rom, Some(1));
             write_thumb(&store, &rom);
+            write_autosave(&store, &rom);
         }
 
         assert_eq!(recent.entries().len(), MAX_RECENT_ROMS);
@@ -388,6 +459,14 @@ mod tests {
         assert!(
             thumb_path(&store, &path("game10")).exists(),
             "the survivor keeps its thumbnail"
+        );
+        assert!(
+            !autosave_path(&store, &path("game0")).exists(),
+            "the evicted game's auto save is gone"
+        );
+        assert!(
+            autosave_path(&store, &path("game10")).exists(),
+            "the survivor keeps its auto save"
         );
         std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
@@ -400,13 +479,18 @@ mod tests {
         recent.record_at(&path("b"), Some(2));
         write_thumb(&store, &path("a"));
         write_thumb(&store, &path("b"));
+        write_autosave(&store, &path("a"));
+        write_autosave(&store, &path("b"));
 
         recent.remove(&path("a"));
         assert!(!thumb_path(&store, &path("a")).exists());
         assert!(thumb_path(&store, &path("b")).exists());
+        assert!(!autosave_path(&store, &path("a")).exists());
+        assert!(autosave_path(&store, &path("b")).exists());
 
         recent.clear();
         assert!(!thumb_path(&store, &path("b")).exists());
+        assert!(!autosave_path(&store, &path("b")).exists());
         std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 }
