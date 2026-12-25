@@ -89,7 +89,7 @@ use session::{
     open_cpal_audio, palette_status, reset_machine_and_monitor, rom_display_name, sha256_hex,
     sync_apu_trace, toggle_pause,
 };
-use thumbnails::{ThumbCapture, Thumbnails};
+use thumbnails::Thumbnails;
 use video_filter::{VideoFilter, VideoFilterConfig};
 use zoom::{Zoom, ZoomConfig};
 
@@ -623,10 +623,10 @@ pub struct NesGuiApp {
     thumbnails: Thumbnails,
     /// Per-entry Auto Save slots, stored beside the thumbnails.
     autosaves: AutoSaves,
-    /// The thumbnail capture clock's running-time accumulator.
-    thumb_capture: ThumbCapture,
-    /// When the thumbnail capture clock last ticked.
-    thumb_clock: Instant,
+    /// Whether the exit capture already fired: app exit can signal
+    /// more than once (menu Exit, then shutdown), and only the
+    /// first capture stands.
+    exit_captured: bool,
     /// Decoded Home tile thumbnails, valid for the current Home
     /// session only (cleared when Home View opens).
     home_thumb_cache: HashMap<PathBuf, TextureHandle>,
@@ -762,6 +762,22 @@ pub fn wgpu_configuration() -> eframe::egui_wgpu::WgpuConfiguration {
     adapter::wgpu_configuration(adapter::AdapterSelectionConfig::load().selection())
 }
 
+/// A leaving-game capture taken from the live machine but not yet
+/// written: the Auto Save, the presented frame it was taken with,
+/// and the entry it belongs to. A trigger that fires only on a
+/// successful transition (a switching load) prepares the capture
+/// before the transition and commits it only when the transition
+/// lands, so a failed or in-place load writes nothing.
+struct PendingCapture {
+    entry_path: PathBuf,
+    save: AutoSave,
+    frame: Vec<u8>,
+    /// Mid-Rewind the presented frame is the preview, not the game:
+    /// the Auto Save still captures the live machine, but no
+    /// thumbnail is refreshed from preview pixels.
+    skip_thumbnail: bool,
+}
+
 impl NesGuiApp {
     /// Build the app. No texture is created until the first ROM loads, and no
     /// audio device is opened until the first load succeeds.
@@ -890,8 +906,7 @@ impl NesGuiApp {
             recent_saves,
             thumbnails,
             autosaves,
-            thumb_capture: ThumbCapture::new(),
-            thumb_clock: Instant::now(),
+            exit_captured: false,
             home_thumb_cache: HashMap::new(),
             audio: GuiAudio::new(),
             pacer: FramePacer::new(Instant::now()),
@@ -1072,6 +1087,28 @@ impl NesGuiApp {
 
     fn load_rom(&mut self, ctx: &egui::Context, input: LoadInput) {
         let loaded = matches!(&input, LoadInput::Chosen { rom: Ok(_), .. });
+        // A successful fresh load of another ROM replaces the current
+        // game: capture the outgoing machine first (issue #408). A
+        // fresh reload of the same ROM is no capture trigger, and a
+        // failed or cancelled load captures nothing. The capture is
+        // log-only on failure and never blocks the load.
+        let replaces_other = loaded
+            && match (&self.load, &input) {
+                (
+                    LoadState::Running {
+                        rom_path: Some(current),
+                        ..
+                    },
+                    LoadInput::Chosen {
+                        rom_path: Some(incoming),
+                        ..
+                    },
+                ) => current != incoming,
+                _ => false,
+            };
+        if replaces_other {
+            self.capture_autosave_at(recent::now_unix_seconds().unwrap_or(0));
+        }
         let sample_rate = self.audio_config.sample_rate();
         let previous = std::mem::replace(&mut self.load, LoadState::empty());
         self.load = previous.with_load_input(input, sample_rate, || {
@@ -1194,6 +1231,12 @@ impl NesGuiApp {
             return false;
         };
         let sample_rate = self.audio_config.sample_rate();
+        // Continuing into another ROM is a switching load: the
+        // outgoing capture is prepared before the transition and
+        // committed only when the switch lands, exactly like a
+        // manual save-state load. An in-place Continue discards it,
+        // so the slot being continued is never overwritten.
+        let pending = self.prepare_autosave_capture(recent::now_unix_seconds().unwrap_or(0));
         let outcome = self.load.load_state_from(&target, sample_rate, || {
             ctx.load_texture(
                 "nes_frame",
@@ -1203,6 +1246,9 @@ impl NesGuiApp {
         });
         match outcome {
             StateLoadOutcome::LoadedSwitched(switched_path) => {
+                if let Some(pending) = pending {
+                    self.commit_autosave_capture(pending);
+                }
                 self.apply_fresh_machine_side_effects(sample_rate);
                 self.recent.record(&switched_path);
             }
@@ -1239,6 +1285,11 @@ impl NesGuiApp {
     /// a refused load leaves Pause (and everything else) untouched.
     fn load_state(&mut self, ctx: &egui::Context, target: &Path) {
         let sample_rate = self.audio_config.sample_rate();
+        // A switching load replaces the current game, so its outgoing
+        // capture is taken before the transition — but committed only
+        // when the switch lands: an in-place load (same ROM) and a
+        // refused one capture nothing (issue #408).
+        let pending = self.prepare_autosave_capture(recent::now_unix_seconds().unwrap_or(0));
         let outcome = self.load.load_state_from(target, sample_rate, || {
             ctx.load_texture(
                 "nes_frame",
@@ -1248,6 +1299,9 @@ impl NesGuiApp {
         });
         match outcome {
             StateLoadOutcome::LoadedSwitched(rom_path) => {
+                if let Some(pending) = pending {
+                    self.commit_autosave_capture(pending);
+                }
                 // Exactly the ROM-load side-effects for the fresh
                 // machine, plus Recent ROMs (the session seam already
                 // swapped in the stored ROM's identity and texture).
@@ -1577,51 +1631,6 @@ impl NesGuiApp {
         }
     }
 
-    /// Step `due` frames at `speed`, Turbo-resolved per stepped frame.
-    ///
-    /// At a modified speed the stepped samples are dropped and the sink
-    /// receives one stretch of silence per batch, sized by
-    /// [`SilencePacing`] to the nominal interval the batch covered —
-    /// never one frame of silence per stepped frame. Engaging a
-    /// modified speed from 1x discards the queued 1x audio first, so no
-    /// pre-engage backlog plays through the silence; releasing to 1x
-    /// resumes normal sample pushes with no backlog to drain. At 4x only
-    /// the last stepped frame of the batch is presented; Rewind capture
-    /// stays per emulated frame.
-    /// Capture the presented frame as the running ROM's thumbnail
-    /// when the capture clock comes due. Never while paused,
-    /// halted, rewinding, in Home View, or behind a config window:
-    /// those passes only tick the clock (the tick capped, so a long
-    /// suspension cannot burst-capture on resume), and suspended
-    /// wall time never counts toward the interval. The frame read
-    /// is the presented one (`frame_rgba` after stepping), and any
-    /// store failure logs inside the store, keeping the previous
-    /// thumbnail.
-    fn maybe_capture_thumbnail(&mut self) {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.thumb_clock).as_secs_f64().min(1.0);
-        self.thumb_clock = now;
-        let running = self.home.is_none()
-            && !self.config.is_open()
-            && !self.load.is_paused()
-            && !self.load.is_halted()
-            && !self.load.rewind_active();
-        if !self.thumb_capture.advance(running, elapsed) {
-            return;
-        }
-        let LoadState::Running {
-            rom_path: Some(rom_path),
-            frame_rgba,
-            ..
-        } = &self.load
-        else {
-            return;
-        };
-        let rom_path = rom_path.clone();
-        let frame = frame_rgba.clone();
-        self.thumbnails.store(&rom_path, &frame);
-    }
-
     /// The texture for a Home tile: the entry's stored thumbnail
     /// decoded once for this Home session, or the shared placeholder
     /// when none exists (or fails to decode). Keyed the same way for
@@ -1643,6 +1652,17 @@ impl NesGuiApp {
         texture
     }
 
+    /// Step `due` frames at `speed`, Turbo-resolved per stepped frame.
+    ///
+    /// At a modified speed the stepped samples are dropped and the sink
+    /// receives one stretch of silence per batch, sized by
+    /// [`SilencePacing`] to the nominal interval the batch covered —
+    /// never one frame of silence per stepped frame. Engaging a
+    /// modified speed from 1x discards the queued 1x audio first, so no
+    /// pre-engage backlog plays through the silence; releasing to 1x
+    /// resumes normal sample pushes with no backlog to drain. At 4x only
+    /// the last stepped frame of the batch is presented; Rewind capture
+    /// stays per emulated frame.
     fn step_frames(&mut self, due: u32, speed: PlaybackSpeed) {
         if speed != self.last_stepped_speed {
             if speed.is_modified() && !self.last_stepped_speed.is_modified() {
@@ -1763,18 +1783,16 @@ impl NesGuiApp {
         true
     }
 
-    /// Capture an Auto Save of the loaded machine for its Recent
-    /// ROMs entry, and refresh that entry's thumbnail from the same
-    /// presented frame. Called when Home View opens, over a running,
-    /// paused, or halted machine alike (the snapshot seam runs in
-    /// every state); with nothing loaded it captures nothing. The
-    /// Snapshot DTO comes straight from the machine — bypassing the
-    /// Save State envelope path, which would refuse a ROM file that
-    /// moved since it was loaded — stamped with the in-memory ROM's
-    /// content hash and the canonical ROM path when one resolves.
-    /// Both writes fail-keeps-previous and log only: a failed
-    /// capture never blocks Home View.
-    fn capture_autosave_at(&mut self, captured_at: u64) {
+    /// Take a leaving-game capture of the loaded machine without
+    /// writing it: the Auto Save plus its presented frame, for the
+    /// machine's Recent ROMs entry. The Snapshot DTO comes straight
+    /// from the live machine — bypassing the Save State envelope
+    /// path, which would refuse a ROM file that moved since it was
+    /// loaded, and ignoring any Rewind preview cursor — stamped
+    /// with the in-memory ROM's content hash and the canonical ROM
+    /// path when one resolves. `None` with nothing loaded. Capture
+    /// failures log only and prepare nothing.
+    fn prepare_autosave_capture(&self, captured_at: u64) -> Option<PendingCapture> {
         let LoadState::Running {
             machine,
             rom,
@@ -1783,7 +1801,7 @@ impl NesGuiApp {
             ..
         } = &self.load
         else {
-            return;
+            return None;
         };
         let dto_text = match save_state_json(machine.as_ref()) {
             Ok(text) => text,
@@ -1792,7 +1810,7 @@ impl NesGuiApp {
                     "cannot capture auto save for {}: {error}",
                     rom_path.display()
                 );
-                return;
+                return None;
             }
         };
         let snapshot: serde_json::Value = match serde_json::from_str(&dto_text) {
@@ -1802,7 +1820,7 @@ impl NesGuiApp {
                     "cannot capture auto save for {}: {error}",
                     rom_path.display()
                 );
-                return;
+                return None;
             }
         };
         let canonical = std::fs::canonicalize(rom_path).unwrap_or_else(|_| rom_path.clone());
@@ -1815,18 +1833,57 @@ impl NesGuiApp {
                 "cannot capture auto save for {}: path is not UTF-8",
                 rom_path.display()
             );
+            return None;
+        };
+        Some(PendingCapture {
+            entry_path: rom_path.clone(),
+            save: AutoSave {
+                rom_path: wrapper_path,
+                rom_sha256: sha256_hex(&rom_sha256(rom.as_ref())),
+                captured_at,
+                snapshot,
+            },
+            frame: frame_rgba.clone(),
+            skip_thumbnail: self.load.rewind_active(),
+        })
+    }
+
+    /// Write a prepared capture: the Auto Save overwrites the
+    /// previous slot transactionally, and the presented frame
+    /// refreshes the entry's thumbnail unless the capture was taken
+    /// mid-Rewind (its frame is preview pixels). Both writes are
+    /// fail-keeps-previous and log only.
+    fn commit_autosave_capture(&mut self, pending: PendingCapture) {
+        self.autosaves.store(&pending.entry_path, &pending.save);
+        if !pending.skip_thumbnail {
+            self.thumbnails.store(&pending.entry_path, &pending.frame);
+        }
+    }
+
+    /// Capture an Auto Save of the loaded machine for its Recent
+    /// ROMs entry, and refresh that entry's thumbnail from the same
+    /// presented frame, in one step. A leaving trigger that acts
+    /// immediately (Home View opening, app exit) uses this; one
+    /// that fires only on a successful transition prepares first
+    /// and commits on success. With nothing loaded it captures
+    /// nothing, and a failed capture never blocks the trigger.
+    fn capture_autosave_at(&mut self, captured_at: u64) {
+        if let Some(pending) = self.prepare_autosave_capture(captured_at) {
+            self.commit_autosave_capture(pending);
+        }
+    }
+
+    /// Capture the leaving Auto Save for app exit, exactly once:
+    /// File > Exit, the Exit hotkey, an OS window close, and
+    /// eframe's shutdown hook all funnel here, so the first signal
+    /// wins and later ones change nothing. Runs over any open
+    /// surface and in any machine state.
+    fn capture_for_exit(&mut self) {
+        if self.exit_captured {
             return;
-        };
-        let save = AutoSave {
-            rom_path: wrapper_path,
-            rom_sha256: sha256_hex(&rom_sha256(rom.as_ref())),
-            captured_at,
-            snapshot,
-        };
-        let entry_path = rom_path.clone();
-        let frame = frame_rgba.clone();
-        self.autosaves.store(&entry_path, &save);
-        self.thumbnails.store(&entry_path, &frame);
+        }
+        self.exit_captured = true;
+        self.capture_autosave_at(recent::now_unix_seconds().unwrap_or(0));
     }
 
     /// Open Home View over the frame area. Entering pauses a running
@@ -1975,8 +2032,10 @@ impl NesGuiApp {
         }
     }
 
-    /// Ask the viewport to close. File > Exit and the Exit hotkey share it.
-    fn request_exit(&self, ctx: &egui::Context) {
+    /// Capture the leaving Auto Save, then ask the viewport to
+    /// close. File > Exit and the Exit hotkey share it.
+    fn request_exit(&mut self, ctx: &egui::Context) {
+        self.capture_for_exit();
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
@@ -3665,8 +3724,20 @@ impl App for NesGuiApp {
     /// eframe runs no `ui` pass while the window is hidden or minimized, but
     /// still calls `logic` for a requested repaint: the only chance to
     /// release the idle assertion when the game is minimized.
-    fn logic(&mut self, _ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // An OS window close is an exit trigger too (issue #408):
+        // capture before the close lands, whatever surface is open.
+        // `on_exit` below remains the backstop.
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.capture_for_exit();
+        }
         self.sync_idle_inhibition(frame);
+    }
+
+    /// eframe's shutdown hook: the backstop exit capture, for a
+    /// window close that never passed through File > Exit.
+    fn on_exit(&mut self) {
+        self.capture_for_exit();
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -3929,8 +4000,6 @@ impl App for NesGuiApp {
                 self.step_frames(due, speed);
             }
         }
-        self.maybe_capture_thumbnail();
-
         // A freeze (Rewind Mode or user Pause) released held keys. Once
         // every freeze and any config pause are over, re-press the ones
         // still physically down so they work again without a new press,
