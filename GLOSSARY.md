@@ -485,16 +485,20 @@ A user-chosen freeze of a running machine in the **Eframe Front End**, toggled f
 _Avoid_: halt, stopped
 
 **Recent ROMs**:
-The most-recently-used list of successfully loaded ROM paths shown under File > Recent ROMs and on the **Home View**'s Recent Games tab, newest first and capped at 10. Each entry also carries the time its ROM was last successfully loaded and a **Thumbnail** when one has been captured; a load attempted from File > Recent ROMs drops the entry when its file fails to load, while a **Home View** tile stays listed on failure until manually removed (ADR 0061), and Clear Recent empties the list.
-_Avoid_: recent files, history, recent games (the tab label, not the list)
+The most-recently-used list of successfully loaded ROM paths shown under File > Recent ROMs and on the **Home View**'s Recent Games tiles, newest first and capped at 10. Each entry also carries the time its ROM was last successfully loaded, a **Thumbnail** and an **Auto Save** when they have been captured; a load attempted from File > Recent ROMs drops the entry when its file fails to load, while a **Home View** tile stays listed on failure until manually removed (ADR 0061), and Clear Recent empties the list together with its Auto Saves and Thumbnails.
+_Avoid_: recent files, history
 
 **Home View**:
-The `nes_gui` view that replaces the frame area with two tabs, Recent Games and **Recent Save States**, each a tile grid of a ROM's **Thumbnail**, ROM name and datetime. Reachable at any time; while it is shown a running machine is paused, and clicking a tile loads that tile's ROM or **Save State**. A tile whose file was moved or deleted stays listed (clicking it reports the load failure) until its Remove control deletes the entry and its **Thumbnail** — never the ROM or save file itself.
+The `nes_gui` view that replaces the frame area with the Recent Games tiles — each a game's **Thumbnail**, ROM name and datetime, plus Continue and Replay actions when an **Auto Save** exists. Reachable at any time; while it is shown a running machine is paused, Back leaves without loading, and a tile's primary action continues its Auto Save or loads the ROM fresh. A tile whose file was moved or deleted stays listed (activating it reports the load failure) until its confirmed Remove control deletes the entry, its **Thumbnail** and its **Auto Save** — never the ROM file itself.
 _Avoid_: launcher, library (the view is not a ROM collection manager)
 
 **Thumbnail**:
-A captured NES frame image shown on a **Home View** tile: periodically during play for a game, and at the moment of saving for a **Save State**. Distinct from a **Rewind Entry**'s in-memory preview and from the **Snapshot DTO** inside a save file, neither of which is a picture for display.
+A captured NES frame image shown on a **Home View** tile, taken from the presented frame at the moment the player leaves a game — entering Home View, exiting the app, or a successful load replacing it — so it shows the exact frame that game's **Auto Save** restores. Distinct from a **Rewind Entry**'s in-memory preview and from the **Snapshot DTO** inside a save file, neither of which is a picture for display.
 _Avoid_: snapshot (the DTO or in-memory state, never the image), screenshot thumbnail
+
+**Auto Save**:
+The GUI-owned persisted **Snapshot DTO** for one **Recent ROMs** entry, kept in the app config directory under a GUI-chosen name and overwritten in place each time the player leaves that game. Continue restores it; Replay ignores it and loads the ROM from power-on. Deleting or evicting the entry deletes its Auto Save. Distinct from a user-chosen **Save State** file, which it never overwrites, and from the **Thumbnail** picture captured beside it.
+_Avoid_: snapshot (ambiguous with the DTO), checkpoint, resume save
 
 **Shared Frame Driver** (`FrameDriver`):
 The front-end-free per-frame policy in `nescli/src/frame_driver.rs`: applies queued Actions, advances the movie source, applies reset precedence, latches controllers, handles fast-forward/idle skip, `ExecuteResult`, trim-after and the extra-frames countdown, gates key repeats, and returns the throttle decision as Pacing. The Winit Front End and the windowless loop run it, so movie, hotkey and throttle semantics cannot drift between sinks; the Eframe Front End does not run it in v1 (it drives the machine directly).
@@ -597,10 +601,6 @@ _Avoid_: frame end after scanline 261
 **Save State**:
 The on-disk file artifact holding one **Snapshot DTO** at a frame boundary, written and read through the GUI's File > Save State / Load State actions (ADR 0056). A `nes_gui` save file is a JSON envelope — the canonicalized absolute `rom_path` of the ROM the machine was built from plus the unchanged DTO nested as `snapshot` — so a switching load can build a replacement machine from the stored ROM; a plain DTO file (as `nescli` writes) carries no path and loads in the GUI only when its hash matches the loaded ROM. Distinct from the DTO it contains, from in-memory snapshots, and from a **Rewind Entry** (one buffered moment with its preview frame, never persisted as a file).
 _Avoid_: snapshot (the DTO inside the file, or an in-memory capture), checkpoint file, slot
-
-**Recent Save States**:
-The most-recently-used registry of **Save State** paths shown on the **Home View**'s Recent Save States tab, newest first and capped at 20. An entry is recorded on every successful GUI save or load of that path and carries a **Thumbnail** captured at save time when one exists; removing an entry never deletes the save file itself.
-_Avoid_: recent saves (the tab shortens it; the term is the registry), save history, save slots
 
 **Snapshot DTO**:
 The versioned, serde-serialized mirror of emulator state that is written to a save file. Separate from core types, which carry no serde derives, and distinct from `CpuSnapshot`, which is the read-model for register inspection.
