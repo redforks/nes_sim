@@ -489,11 +489,11 @@ The most-recently-used list of successfully loaded ROM paths shown under File > 
 _Avoid_: recent files, history
 
 **Home View**:
-The `nes_gui` view that replaces the frame area with the Recent Games tiles — each a game's **Thumbnail**, ROM name and datetime, plus Continue and Replay actions when an **Auto Save** exists. Reachable at any time; while it is shown a running machine is paused, Back leaves without loading, and a tile's primary action continues its Auto Save or loads the ROM fresh. A tile whose file was moved or deleted stays listed (activating it reports the load failure) until its confirmed Remove control deletes the entry, its **Thumbnail** and its **Auto Save** — never the ROM file itself.
+The `nes_gui` view that replaces the frame area with the Recent Games tiles — each a game's **Thumbnail** at native 256x240, ROM name and datetime, plus a Continue action (restoring its **Auto Save**) and Replay; a tile with no Auto Save shows Replay only. Reachable at any time; while it is shown a running machine is paused, Back leaves without loading, and a tile's primary action continues its Auto Save or loads the ROM fresh. A tile whose file was moved or deleted stays listed (activating it reports the load failure) until its confirmed Remove control deletes the entry, its **Thumbnail** and its **Auto Save** — never the ROM file itself.
 _Avoid_: launcher, library (the view is not a ROM collection manager)
 
 **Thumbnail**:
-A captured NES frame image shown on a **Home View** tile, taken from the presented frame at the moment the player leaves a game — entering Home View, exiting the app, or a successful load replacing it — so it shows the exact frame that game's **Auto Save** restores. Distinct from a **Rewind Entry**'s in-memory preview and from the **Snapshot DTO** inside a save file, neither of which is a picture for display.
+A captured NES frame image shown on a **Home View** tile, taken from the presented frame at the moment the player leaves a game — entering Home View, exiting the app, or a successful load replacing it — so it shows the exact frame that game's **Auto Save** restores; an exit mid-**Rewind Mode** is the exception, capturing the live **Auto Save** but leaving the previous thumbnail rather than refreshing it from preview pixels. Distinct from a **Rewind Entry**'s in-memory preview and from the **Snapshot DTO** inside a save file, neither of which is a picture for display.
 _Avoid_: snapshot (the DTO or in-memory state, never the image), screenshot thumbnail
 
 **Auto Save**:
