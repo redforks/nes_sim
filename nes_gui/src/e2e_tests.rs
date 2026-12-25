@@ -2021,3 +2021,71 @@ fn recent_game_tiles_show_the_last_loaded_datetime_when_stamped() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn recent_save_state_tiles_render_and_load_their_save() {
+    let dir = std::env::temp_dir().join(format!("nes_gui_home_save_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rom_path = dir.join("game.nes");
+    let mut image = vec![0x4e, 0x45, 0x53, 0x1a, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    image.extend(std::iter::repeat_n(0u8, 16 * 1024));
+    std::fs::write(&rom_path, &image).unwrap();
+    let canonical = std::fs::canonicalize(&rom_path).unwrap();
+    let ines = INesFile::new(image).expect("minimal test ROM is valid");
+    let mut donor = LoadState::empty().with_load_input(
+        LoadInput::Chosen {
+            file_name: "game.nes".to_owned(),
+            rom_path: Some(canonical),
+            rom: Ok(ines),
+        },
+        crate::audio::DEFAULT_SAMPLE_RATE,
+        || {
+            egui::Context::default().load_texture(
+                "test",
+                egui::ColorImage::filled([1, 1], egui::Color32::BLACK),
+                egui::TextureOptions::NEAREST,
+            )
+        },
+    );
+    // A save is only valid at a frame boundary, so run the donor first.
+    let mut monitor = ApuMonitor::new();
+    for _ in 0..12 {
+        donor.step_frame_with_capture(None, &mut monitor, 1.0, true);
+    }
+    let save_path = dir.join("game.state");
+    assert!(donor.save_state_to(&save_path), "the donor save is written");
+    let mut configs = loaded_configs_for_test();
+    configs.recent_saves.record(&save_path, "game.nes");
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    h.run_steps(2);
+    click_by_label_contains(&h, "Recent Save States");
+    h.run_steps(2);
+    assert!(
+        h.query_by_label_contains("game.nes").is_some(),
+        "the save tile shows its ROM name"
+    );
+    // The save file was just written, so its mtime line renders too.
+    let mtime = crate::home::file_mtime_secs(&save_path).expect("fresh save has an mtime");
+    let expected = crate::home::format_local_datetime(mtime).expect("representable instant");
+    assert!(
+        h.query_by_label_contains(&expected).is_some(),
+        "the save tile shows the save mtime {expected}"
+    );
+    click_by_label(&h, "game.nes");
+    h.run_steps(3);
+    assert!(
+        matches!(h.state().load, LoadState::Running { .. }),
+        "the tile loads its save (switching ROMs from Empty): status={:?} failure={:?} home_open={} saves={}",
+        h.state().load.status_text(),
+        h.state().load.failure_text(),
+        h.state().home.is_some(),
+        h.state().recent_saves.entries().len(),
+    );
+    assert!(h.state().home.is_none(), "loading leaves Home View");
+    assert_eq!(
+        h.state().recent_saves.entries()[0].path,
+        save_path,
+        "the load re-records the save at the front"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

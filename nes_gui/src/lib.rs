@@ -19,6 +19,7 @@ mod language;
 mod monitor;
 mod palette;
 mod recent;
+mod recent_saves;
 mod rewind;
 mod rewind_settings;
 mod routing;
@@ -34,7 +35,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 use rust_i18n::t;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use eframe::App;
@@ -70,6 +71,7 @@ use language::{Language, LanguageConfig};
 use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
 use palette::{AttributionDialog, BuiltinPalette, PaletteSelection, PaletteState};
 use recent::RecentRoms;
+use recent_saves::RecentSaves;
 use rewind::{RewindCommand, RewindInput};
 use rewind_settings::{MAX_DEPTH_SECONDS, MIN_DEPTH_SECONDS, RewindCaptureResult, RewindConfig};
 use routing::{HeldKeys, KeyInput};
@@ -573,6 +575,7 @@ enum CjkFallback {
 /// the OS locale, or the GPU again.
 struct LoadedConfigs {
     recent: RecentRoms,
+    recent_saves: RecentSaves,
     input: InputConfig,
     hotkeys: HotkeysConfig,
     audio_config: AudioConfig,
@@ -604,6 +607,8 @@ pub struct NesGuiApp {
     load: LoadState,
     /// File > Recent ROMs, newest first, persisted across runs.
     recent: RecentRoms,
+    /// Home View Recent Save States, newest first, persisted across runs.
+    recent_saves: RecentSaves,
     /// One live output stream for the app's lifetime, opened after the first
     /// successful ROM load.
     audio: GuiAudio,
@@ -807,6 +812,7 @@ impl NesGuiApp {
             (Vec::new(), None);
         let mut app = Self::with_loaded(LoadedConfigs {
             recent: RecentRoms::load(),
+            recent_saves: RecentSaves::load(),
             input: InputConfig::load(),
             hotkeys: HotkeysConfig::load(),
             audio_config: AudioConfig::load(),
@@ -835,6 +841,7 @@ impl NesGuiApp {
     fn with_loaded(loaded: LoadedConfigs) -> Self {
         let LoadedConfigs {
             recent,
+            recent_saves,
             input,
             hotkeys,
             audio_config,
@@ -855,6 +862,7 @@ impl NesGuiApp {
         Self {
             load: LoadState::empty(),
             recent,
+            recent_saves,
             audio: GuiAudio::new(),
             pacer: FramePacer::new(Instant::now()),
             idle: IdleGuard::new(SystemInhibitor),
@@ -1113,6 +1121,13 @@ impl NesGuiApp {
             StateLoadOutcome::LoadedInPlace => {}
             StateLoadOutcome::Inert | StateLoadOutcome::Refused => return,
         }
+        // Every successful GUI load (dialog-picked included) joins
+        // the Recent Save States registry under its ROM's name: the
+        // loaded ROM at save time is the envelope's stored ROM here
+        // on both the in-place and the switching outcome.
+        if let Some(rom_name) = self.loaded_rom_name() {
+            self.recent_saves.record(target, &rom_name);
+        }
         // A successful load leaves Home View, exactly like a ROM load.
         self.home = None;
         self.turbo = TurboState::default();
@@ -1125,9 +1140,28 @@ impl NesGuiApp {
     }
 
     /// Save the running machine's state to `target` through the session
-    /// seam; no app-layer state changes on either outcome.
+    /// seam. A successful save joins the Recent Save States registry;
+    /// a refused one changes nothing, registry included. The seam
+    /// refuses without a loaded ROM path, so a recorded save always
+    /// has the ROM name its tile shows.
     fn save_state(&mut self, target: &Path) {
-        self.load.save_state_to(target);
+        if self.load.save_state_to(target)
+            && let Some(rom_name) = self.loaded_rom_name()
+        {
+            self.recent_saves.record(target, &rom_name);
+        }
+    }
+
+    /// The display name of the ROM the machine is running, when one
+    /// is loaded: the name Recent Save States tiles carry.
+    fn loaded_rom_name(&self) -> Option<String> {
+        match &self.load {
+            LoadState::Running {
+                rom_path: Some(path),
+                ..
+            } => Some(rom_display_name(path)),
+            _ => None,
+        }
     }
 
     /// The one Save State action behind File > Save State and the
@@ -2063,11 +2097,11 @@ impl NesGuiApp {
         let failure = self.load.failure_text();
         let overlay = fullscreen_overlay(fullscreen, &line, failure.as_deref());
         let mut frame_area = egui::Rect::ZERO;
-        let mut chosen_game: Option<PathBuf> = None;
+        let mut chosen_home: Option<home::HomeChoice> = None;
         panel.show(ui, |ui| {
             frame_area = ui.available_rect_before_wrap();
             if self.home.is_some() {
-                chosen_game = self.show_home(ui);
+                chosen_home = self.show_home(ui);
                 return;
             }
             match &self.load {
@@ -2125,11 +2159,19 @@ impl NesGuiApp {
                 }
             }
         });
-        if let Some(path) = chosen_game {
-            // A successful load closes Home View inside `load_rom`; a
-            // failed one leaves it open, with the failure on the status
-            // bar (and the entry dropped, as every failed load path is).
-            self.load_path(ui.ctx(), &path);
+        if let Some(choice) = chosen_home {
+            // A successful load closes Home View inside the load
+            // seams; a failed one leaves it open, with the failure on
+            // the status bar (and, for ROMs, the entry dropped, as
+            // every failed load path is).
+            match choice {
+                home::HomeChoice::Rom(path) => {
+                    self.load_path(ui.ctx(), &path);
+                }
+                home::HomeChoice::Save(path) => {
+                    self.load_state(ui.ctx(), &path);
+                }
+            }
         }
         self.apply_pending_zoom_resize(ui.ctx(), frame_area);
     }
@@ -2154,10 +2196,10 @@ impl NesGuiApp {
     /// below. Returns a clicked game tile's ROM path, if any; the
     /// caller loads it after the panel closes. Back leaves and
     /// resumes a Home-caused pause; a tab switch just re-renders.
-    fn show_home(&mut self, ui: &mut Ui) -> Option<PathBuf> {
+    fn show_home(&mut self, ui: &mut Ui) -> Option<home::HomeChoice> {
         let placeholder = self.home_placeholder_texture(ui);
         let mut tab = self.home.as_ref().map_or(HomeTab::RecentGames, |h| h.tab);
-        let mut chosen = None;
+        let mut chosen: Option<home::HomeChoice> = None;
         let mut back = false;
         ui.vertical(|ui| {
             if ui.button(t!("home.back")).clicked() {
@@ -2183,15 +2225,27 @@ impl NesGuiApp {
                     } else {
                         ui.horizontal_wrapped(|ui| {
                             for entry in self.recent.entries() {
-                                if home::game_tile(ui, &placeholder, &entry.path, entry.loaded_at) {
-                                    chosen = Some(entry.path.clone());
+                                let title = rom_display_name(&entry.path);
+                                if home::tile(ui, &placeholder, &title, entry.loaded_at) {
+                                    chosen = Some(home::HomeChoice::Rom(entry.path.clone()));
                                 }
                             }
                         });
                     }
                 }
                 HomeTab::RecentSaves => {
-                    ui.label(t!("home.empty.saves"));
+                    if self.recent_saves.is_empty() {
+                        ui.label(t!("home.empty.saves"));
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            for entry in self.recent_saves.entries() {
+                                let stamp = home::file_mtime_secs(&entry.path);
+                                if home::tile(ui, &placeholder, &entry.rom_name, stamp) {
+                                    chosen = Some(home::HomeChoice::Save(entry.path.clone()));
+                                }
+                            }
+                        });
+                    }
                 }
             });
         });
