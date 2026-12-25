@@ -59,6 +59,8 @@ const TILE_IMAGE_HEIGHT: f32 = TILE_WIDTH * 240.0 / 256.0;
 pub(crate) enum HomeChoice {
     Rom(PathBuf),
     Save(PathBuf),
+    /// Continue this entry's Auto Save (its captured machine state).
+    Continue(PathBuf),
 }
 
 /// What the user asked for on one Home tile this pass. The app
@@ -121,6 +123,13 @@ pub(crate) fn file_mtime_secs(path: &Path) -> Option<u64> {
         .map(|elapsed| elapsed.as_secs())
 }
 
+/// The datetime a Recent Games tile shows: the entry's Auto Save
+/// capture time when it has a readable one, else its last-loaded
+/// time, else no date at all (a legacy unstamped entry).
+pub(crate) fn recent_game_stamp(loaded_at: Option<u64>, captured_at: Option<u64>) -> Option<u64> {
+    captured_at.or(loaded_at)
+}
+
 /// Format `unix_secs` as `YYYY-MM-DD HH:MM` at a fixed UTC offset,
 /// dropping seconds: the Home View date line. Pure and host-timezone
 /// independent so the calendar arithmetic is unit-testable at day,
@@ -168,6 +177,22 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recent_game_shows_its_auto_save_capture_time_when_it_has_one() {
+        assert_eq!(recent_game_stamp(Some(100), Some(200)), Some(200));
+        assert_eq!(recent_game_stamp(None, Some(200)), Some(200));
+    }
+
+    #[test]
+    fn a_recent_game_without_an_auto_save_shows_its_last_loaded_time() {
+        assert_eq!(recent_game_stamp(Some(100), None), Some(100));
+    }
+
+    #[test]
+    fn a_legacy_recent_game_without_either_time_shows_no_date() {
+        assert_eq!(recent_game_stamp(None, None), None);
+    }
 
     #[test]
     fn new_state_starts_on_recent_games_without_pausing() {
