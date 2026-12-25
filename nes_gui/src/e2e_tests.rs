@@ -1991,3 +1991,33 @@ fn clicking_a_recent_game_tile_loads_it_and_leaves_home_view() {
     assert!(h.state().home.is_none(), "loading leaves Home View");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn recent_game_tiles_show_the_last_loaded_datetime_when_stamped() {
+    let dir = std::env::temp_dir().join(format!("nes_gui_home_date_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stamped_path = dir.join("stamped_game.nes");
+    let legacy_path = dir.join("legacy_game.nes");
+    for rom_path in [&stamped_path, &legacy_path] {
+        let mut image = vec![0x4e, 0x45, 0x53, 0x1a, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        image.extend(std::iter::repeat_n(0u8, 16 * 1024));
+        std::fs::write(rom_path, &image).unwrap();
+    }
+    // 2026-01-01 00:30 UTC; the rendered line is host-timezone local.
+    let stamp = 1_767_227_400;
+    let mut configs = loaded_configs_for_test();
+    configs.recent.record_at(&legacy_path, None);
+    configs.recent.record_at(&stamped_path, Some(stamp));
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    h.run_steps(2);
+    let expected = crate::home::format_local_datetime(stamp).expect("representable instant");
+    assert!(
+        h.query_by_label_contains(&expected).is_some(),
+        "the stamped tile shows its local datetime {expected}"
+    );
+    assert!(
+        h.query_by_label_contains("1970").is_none(),
+        "the legacy tile shows no datetime line"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

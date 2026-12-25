@@ -23,6 +23,9 @@ serde_json = { workspace = true }
 toml_edit = { version = "0.25", features = ["serde"] }
 rust-i18n = { workspace = true }
 sys-locale = { workspace = true }
+# The system time zone offset at an instant, for Home View datetimes.
+# Already locked transitively via env_logger; formatting stays local.
+jiff = "0.2"
 
 [dev-dependencies]
 # WGSL parse and validation in unit tests, the same validator wgpu uses.
