@@ -507,13 +507,27 @@ fn video_filter_submenu_choices_change_the_filter() {
         ("CRT-arcade", VideoFilter::CrtArcade),
         ("LCD grid", VideoFilter::LcdGrid),
         ("Scale2x", VideoFilter::Scale2x),
+        ("Scale3x", VideoFilter::Scale3x),
+        ("Scale4x", VideoFilter::Scale4x),
+        ("ScaleFX", VideoFilter::ScaleFx),
         ("HQ2x", VideoFilter::Hq2x),
-        ("xBR", VideoFilter::Xbr),
+        ("HQ3x", VideoFilter::Hq3x),
+        ("HQ4x", VideoFilter::Hq4x),
+        ("xBR-lv3", VideoFilter::Xbr),
+        ("Super xBR", VideoFilter::SuperXbr),
+        ("xBR-Hybrid", VideoFilter::XbrHybrid),
         ("2xSaI", VideoFilter::TwoXSai),
+        ("Super 2xSaI", VideoFilter::SuperTwoXSai),
         ("Super Eagle", VideoFilter::SuperEagle),
     ] {
         open_config_submenu(&mut h, "Video Filter");
-        click_by_label_contains(&h, label);
+        // "2xSaI" is a substring of "Super 2xSaI" and every xBR label
+        // shares the "xBR" substring; click those exactly.
+        if label == "2xSaI" || label.contains("xBR") {
+            click_by_label(&h, label);
+        } else {
+            click_by_label_contains(&h, label);
+        }
         h.run_steps(3);
         assert_eq!(
             h.state().video_filter.filter(),
