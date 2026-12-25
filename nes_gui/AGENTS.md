@@ -86,9 +86,14 @@ with no Auto Save shows Replay only. A
 tile's datetime is its Auto Save capture time when readable, else
 its last-loaded time. A tile click otherwise loads through the
 normal seams (a failed Home load keeps the tile, unlike File >
-Recent ROMs which drops the entry). Each tile's Remove deletes
-only the entry, its thumbnail, and its Auto Save slot, never the
-ROM or save file.
+Recent ROMs which drops the entry). Tile images render at exactly
+256x240 points (the native frame size, placeholder included) at
+every window size and zoom. Each tile carries an always-visible
+corner ✕ over its thumbnail (localized tooltip, click isolated
+from the primary action) that opens a modal confirmation naming
+the game; confirming deletes only the entry, its thumbnail, and
+its Auto Save slot, never the ROM or save file, and Escape or
+Cancel leaves everything untouched.
 
 ## Adapter Selection
 

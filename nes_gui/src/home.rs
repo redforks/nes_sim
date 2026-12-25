@@ -11,30 +11,84 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{Image, Sense, TextureHandle, Ui, Vec2};
+use eframe::egui::{Button, Image, Rect, Sense, TextureHandle, Ui, Vec2, pos2};
+
+/// The removal asking to be confirmed: the Recent ROMs entry's path
+/// and its display name (the dialog names the game). At most one
+/// exists at a time while Home View is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingRemove {
+    pub(crate) path: PathBuf,
+    pub(crate) title: String,
+}
 
 /// Runtime Home View state: whether opening Home View is what paused
 /// the machine. That decides whether leaving resumes it: a game
 /// already paused (or halted) before Home View stays as it was.
+/// Also carries the one pending tile-removal confirmation, if any.
 /// Runtime-only; never persisted.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct HomeState {
     pub(crate) paused_by_home: bool,
+    pub(crate) pending_remove: Option<PendingRemove>,
 }
 
 impl HomeState {
     pub(crate) fn new() -> Self {
         Self {
             paused_by_home: false,
+            pending_remove: None,
         }
+    }
+
+    /// Ask to remove one tile: pend its confirmation. A second
+    /// request while one is already pending is ignored, so at most
+    /// one confirmation modal exists at a time.
+    pub(crate) fn request_remove(&mut self, path: PathBuf, title: String) {
+        if self.pending_remove.is_none() {
+            self.pending_remove = Some(PendingRemove { path, title });
+        }
+    }
+
+    /// Dismiss the pending confirmation without removing anything.
+    pub(crate) fn cancel_remove(&mut self) {
+        self.pending_remove = None;
+    }
+
+    /// Take the pending confirmation out, e.g. to act on a confirmed
+    /// removal.
+    pub(crate) fn take_pending_remove(&mut self) -> Option<PendingRemove> {
+        self.pending_remove.take()
     }
 }
 
-/// Fixed Home tile width, in points.
-pub(crate) const TILE_WIDTH: f32 = 168.0;
+/// Home tile image size, in points: exactly the native 256x240 frame
+/// size, at every window size and zoom level (#413).
+pub(crate) const TILE_IMAGE_SIZE: Vec2 = Vec2::new(256.0, 240.0);
 
-/// Tile image height: [`TILE_WIDTH`] at the 256x240 frame aspect.
-const TILE_IMAGE_HEIGHT: f32 = TILE_WIDTH * 240.0 / 256.0;
+/// Edge length, in points, of the corner remove icon's hit target:
+/// comfortably above a text button's height.
+const REMOVE_ICON_SIZE: f32 = 28.0;
+
+/// Inset, in points, between the tile image's top-right corner and
+/// the remove icon overlaid on it.
+const REMOVE_ICON_MARGIN: f32 = 4.0;
+
+/// The always-visible corner remove glyph.
+pub(crate) const REMOVE_ICON: &str = "\u{2715}";
+
+/// Where the remove icon sits over a tile image: its top-right
+/// corner, inset by [`REMOVE_ICON_MARGIN`], at a fixed
+/// [`REMOVE_ICON_SIZE`] hit target.
+pub(crate) fn remove_icon_rect(image_rect: Rect) -> Rect {
+    Rect::from_min_size(
+        pos2(
+            image_rect.max.x - REMOVE_ICON_MARGIN - REMOVE_ICON_SIZE,
+            image_rect.min.y + REMOVE_ICON_MARGIN,
+        ),
+        Vec2::splat(REMOVE_ICON_SIZE),
+    )
+}
 /// What a clicked Home tile asks the app to load. The app keeps the
 /// load seams (and their pause/registration side-effects); this view
 /// only reports the choice.
@@ -57,8 +111,9 @@ pub(crate) enum TileAction {
     Continue,
     /// Replay this tile's ROM: a deliberate fresh load from power-on.
     Replay,
-    /// Remove this tile's list entry (and its thumbnail). The
-    /// underlying ROM or save file is never touched.
+    /// Ask to remove this tile: the caller opens the confirmation
+    /// dialog; nothing is deleted yet, and the underlying ROM file
+    /// is never touched.
     Remove,
 }
 
@@ -72,15 +127,19 @@ pub(crate) enum ContinueReplayButtons {
     ContinueAndReplay,
 }
 
-/// One Home tile: the thumbnail over its title, plus the datetime
-/// as a `YYYY-MM-DD HH:MM` local-time line when one is known — the
-/// last-loaded stamp (or the Auto Save capture time when it has
-/// one) — the explicit Continue/Replay buttons its `buttons`
-/// selects, and a small always-visible Remove button. The image and
-/// the title are both primary-action targets. Returns
-/// the action requested this pass, if any. Removal is a plain
-/// visible button (not hover-only or a context menu) so it is
-/// discoverable and directly clickable.
+/// One Home tile: the thumbnail at exactly [`TILE_IMAGE_SIZE`]
+/// (256x240 points, the native frame size) over its title, plus the
+/// datetime as a `YYYY-MM-DD HH:MM` local-time line when one is
+/// known — the last-loaded stamp (or the Auto Save capture time
+/// when it has one) — and the explicit Continue/Replay buttons its
+/// `buttons` selects. An always-visible ✕ icon button is
+/// overlaid at the thumbnail's top-right corner (not hover-only,
+/// with a localized tooltip): clicking it asks to remove this tile
+/// and must never trigger the primary action, so the icon is laid
+/// out after the image and wins whenever both report a click in
+/// the same pass. The image and the title are both primary-action
+/// targets. Returns the action requested this pass, if any;
+/// acting on `Remove` (opening the confirmation) is the caller's.
 pub(crate) fn tile(
     ui: &mut Ui,
     thumbnail: &TextureHandle,
@@ -90,11 +149,21 @@ pub(crate) fn tile(
 ) -> Option<TileAction> {
     let mut action = None;
     ui.vertical(|ui| {
-        ui.set_width(TILE_WIDTH);
-        let image = Image::from_texture(thumbnail)
-            .fit_to_exact_size(Vec2::new(TILE_WIDTH, TILE_IMAGE_HEIGHT))
-            .sense(Sense::click());
-        if ui.add(image).clicked() {
+        ui.set_width(TILE_IMAGE_SIZE.x);
+        let image_response = ui.add(
+            Image::from_texture(thumbnail)
+                .fit_to_exact_size(TILE_IMAGE_SIZE)
+                .sense(Sense::click()),
+        );
+        let remove_response = ui
+            .put(
+                remove_icon_rect(image_response.rect),
+                Button::new(REMOVE_ICON).min_size(Vec2::splat(REMOVE_ICON_SIZE)),
+            )
+            .on_hover_text(rust_i18n::t!("home.remove_tooltip"));
+        if remove_response.clicked() {
+            action = Some(TileAction::Remove);
+        } else if image_response.clicked() {
             action = Some(TileAction::Open);
         }
         if ui.button(title).clicked() {
@@ -113,9 +182,6 @@ pub(crate) fn tile(
                 action = Some(TileAction::Replay);
             }
         });
-        if ui.small_button(rust_i18n::t!("home.remove")).clicked() {
-            action = Some(TileAction::Remove);
-        }
     });
     action
 }
@@ -195,6 +261,47 @@ mod tests {
     fn new_state_starts_without_pausing() {
         let state = HomeState::new();
         assert!(!state.paused_by_home);
+        assert!(state.pending_remove.is_none());
+    }
+
+    #[test]
+    fn tile_images_render_at_the_native_frame_size() {
+        assert_eq!(TILE_IMAGE_SIZE, Vec2::new(256.0, 240.0));
+    }
+
+    #[test]
+    fn remove_icon_sits_at_the_images_top_right_with_a_comfortable_hit_target() {
+        let image = Rect::from_min_size(pos2(10.0, 20.0), TILE_IMAGE_SIZE);
+        let icon = remove_icon_rect(image);
+        assert_eq!(icon.width(), 28.0);
+        assert_eq!(icon.height(), 28.0);
+        assert_eq!(icon.max.x, image.max.x - 4.0);
+        assert_eq!(icon.min.y, image.min.y + 4.0);
+    }
+
+    #[test]
+    fn requesting_removal_keeps_at_most_one_pending_confirmation() {
+        let mut state = HomeState::new();
+        state.request_remove(PathBuf::from("a.nes"), "a.nes".to_owned());
+        state.request_remove(PathBuf::from("b.nes"), "b.nes".to_owned());
+        let pending = state.pending_remove.expect("one confirmation is pending");
+        assert_eq!(pending.path, PathBuf::from("a.nes"));
+        assert_eq!(pending.title, "a.nes");
+    }
+
+    #[test]
+    fn cancelling_or_taking_removal_clears_the_pending_confirmation() {
+        let mut state = HomeState::new();
+        state.request_remove(PathBuf::from("a.nes"), "a.nes".to_owned());
+        state.cancel_remove();
+        assert!(state.pending_remove.is_none());
+
+        state.request_remove(PathBuf::from("a.nes"), "a.nes".to_owned());
+        let taken = state
+            .take_pending_remove()
+            .expect("a confirmation was pending");
+        assert_eq!(taken.path, PathBuf::from("a.nes"));
+        assert!(state.pending_remove.is_none());
     }
 
     #[test]
