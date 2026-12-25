@@ -5302,6 +5302,56 @@ fn a_successful_app_switching_load_applies_rom_load_side_effects() {
 }
 
 #[test]
+fn a_successful_app_save_records_the_save_state_under_its_rom_name() {
+    let dir = temp_save_dir("appsave");
+    let rom_path = dir.join("game.nes");
+    std::fs::write(&rom_path, test_rom_image()).unwrap();
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state_at(&rom_path);
+    run_frames(&mut app.load, 12);
+    let target = dir.join("game.state");
+
+    app.save_state(&target);
+
+    assert_eq!(app.recent_saves.entries().len(), 1);
+    assert_eq!(app.recent_saves.entries()[0].path, target);
+    assert_eq!(app.recent_saves.entries()[0].rom_name, "game.nes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_refused_app_save_records_nothing() {
+    let dir = temp_save_dir("apprefused");
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    // No ROM loaded: the session seam refuses and the registry stays empty.
+    app.save_state(&dir.join("game.state"));
+
+    assert!(app.recent_saves.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_successful_app_load_records_the_save_state() {
+    let dir = temp_save_dir("appload");
+    let rom_path = dir.join("game.nes");
+    std::fs::write(&rom_path, test_rom_image()).unwrap();
+    let mut donor = running_state_at(&rom_path);
+    run_frames(&mut donor, 12);
+    let target = dir.join("game.state");
+    assert!(donor.save_state_to(&target));
+
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state_at(&rom_path);
+    run_frames(&mut app.load, 12);
+    app.load_state(&Context::default(), &target);
+
+    assert_eq!(app.recent_saves.entries().len(), 1);
+    assert_eq!(app.recent_saves.entries()[0].path, target);
+    assert_eq!(app.recent_saves.entries()[0].rom_name, "game.nes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_refused_app_switching_load_leaves_pause_turbo_and_recent_untouched() {
     let dir = temp_save_dir("apprefusedswitch");
     let (target, canonical) = alt_envelope(&dir);
