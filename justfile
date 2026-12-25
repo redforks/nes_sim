@@ -21,6 +21,75 @@ build-nescli-pi3 features="":
     file "$BIN"
     ls -lh "$BIN"
 
+# Cross-compile nes_gui (Eframe Front End) for Windows (x86_64-pc-windows-gnu)
+# from Linux, mirroring build-nescli-pi3 above. Artifact lands in the
+# workspace target dir: target/x86_64-pc-windows-gnu/<profile>/nes_gui.exe.
+# Builds the fat-LTO release-lto profile (see [profile.release-lto] in
+# Cargo.toml); if that build/link fails the recipe retries once with the
+# plain release profile in the same run instead of failing.
+# DLL audit (release gate): the .exe must import only Windows system/UCRT
+# DLLs -- any MinGW-runtime import (libgcc_s_*, libwinpthread-*, libstdc++-*,
+# ...) or any other non-system import fails the recipe.
+# Podman/MSVC fallback (documented only, not exercised here): a containerized
+# windows-msvc build is the escape hatch ONLY for missing-library link
+# errors that MinGW cannot supply, or a DLL audit showing a non-system
+# dependency. An LTO linker failure does NOT trigger it (that drops to the
+# plain release profile above instead). If such a missing-library/non-system
+# trigger ever fires, stop and report it as a blocker rather than
+# improvising container infrastructure in this recipe.
+build-nes_gui-windows:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    TARGET=x86_64-pc-windows-gnu
+    # Fail fast, before compiling, when the MinGW linker is absent.
+    if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then echo "error: x86_64-w64-mingw32-gcc not found (the MinGW linker for $TARGET)" >&2; echo "hint: Debian/Ubuntu: sudo apt install gcc-mingw-w64-x86-64 mingw-w64-x86-64-dev | Arch: pacman -S mingw-w64-gcc mingw-w64-binutils" >&2; exit 1; fi
+    if command -v x86_64-w64-mingw32-objdump >/dev/null 2>&1; then OBJDUMP=x86_64-w64-mingw32-objdump; elif command -v objdump >/dev/null 2>&1; then OBJDUMP=objdump; else echo "error: objdump not found (needed for the DLL/subsystem audit)" >&2; echo "hint: Debian/Ubuntu: sudo apt install binutils binutils-mingw-w64-x86-64 | Arch: pacman -S binutils mingw-w64-binutils" >&2; exit 1; fi
+    if ! rustup target list --installed | grep -qx "$TARGET"; then echo ">> Adding target $TARGET..."; rustup target add "$TARGET"; fi
+    PROFILE=release-lto
+    echo ">> Building nes_gui for $TARGET ($PROFILE, fat-LTO)..."
+    if ! cargo build -p nes_gui --profile release-lto --target "$TARGET"; then echo "warning: release-lto (fat-LTO) build/link failed; retrying with the plain release profile" >&2; echo "note: an LTO failure does not trigger the podman/MSVC fallback (missing-library-only)" >&2; PROFILE=release; cargo build -p nes_gui --release --target "$TARGET"; fi
+    BIN="target/${TARGET}/${PROFILE}/nes_gui.exe"
+    if [ ! -f "$BIN" ]; then echo "error: expected artifact not found: $BIN" >&2; exit 1; fi
+    echo ">> Artifact: $BIN (profile: $PROFILE)"
+    file "$BIN"
+    ls -lh "$BIN"
+    SUBSYSTEM_LINE=$("$OBJDUMP" -x "$BIN" | awk '/^[[:space:]]*Subsystem[[:space:]]/{print; exit}' || true)
+    echo ">> Subsystem: $SUBSYSTEM_LINE"
+    if ! echo "$SUBSYSTEM_LINE" | grep -q "Windows GUI"; then echo "error: expected Windows GUI subsystem, got: '$SUBSYSTEM_LINE'" >&2; exit 1; fi
+    echo ">> Imported DLLs (objdump -p):"
+    DLLS=$("$OBJDUMP" -p "$BIN" | grep -i "DLL Name" | awk '{print tolower($NF)}' | sort -u || true)
+    if [ -z "$DLLS" ]; then echo "error: no imported DLLs found in $BIN" >&2; exit 1; fi
+    echo "$DLLS" | sed 's/^/  /'
+    # DLL audit gate. Deny-list first (MinGW runtimes), then an allowlist of
+    # Windows system/UCRT DLLs only -- anything else fails. Allowlist entries,
+    # derived from the produced binary's imports: api-ms-win-* (Windows
+    # API-set / UCRT crt DLLs), kernel32/kernelbase/ntdll/combase (core OS),
+    # user32/gdi32/dwmapi/uxtheme/imm32 (windowing; dwrite/opengl32/dxgi are
+    # the graphics stack), ole32/oleaut32 (COM), advapi32/bcrypt/
+    # bcryptprimitives/crypt32/secur32 (security/crypto), setupapi/hid
+    # (devices), shell32/shlwapi (shell), mmdevapi/winmm (audio),
+    # version/ws2_32 (system versioning/networking), msvcrt/ucrtbase
+    # (legacy/UCRT C runtimes), uiautomationcore (accessibility).
+    # vulkan-1.dll is deliberately NOT allowed: it is a vendor loader loaded
+    # dynamically at runtime, not a Windows system import.
+    AUDIT_FAIL=0
+    while IFS= read -r dll; do
+        [ -n "$dll" ] || continue
+        case "$dll" in
+            libgcc*|libstdc++*|libwinpthread*|*winpthread*|libssp*|libc++*|libunwind*|*mingw*)
+                echo "error: DLL audit FAIL: MinGW-runtime import '$dll'" >&2; AUDIT_FAIL=1; continue ;;
+        esac
+        case "$dll" in
+            api-ms-win-*.dll|advapi32.dll|bcrypt.dll|bcryptprimitives.dll|combase.dll|crypt32.dll|dwmapi.dll|dxgi.dll|dwrite.dll|gdi32.dll|hid.dll|imm32.dll|kernel32.dll|kernelbase.dll|mmdevapi.dll|msvcrt.dll|ntdll.dll|ole32.dll|oleaut32.dll|opengl32.dll|secur32.dll|setupapi.dll|shell32.dll|shlwapi.dll|ucrtbase.dll|uiautomationcore.dll|user32.dll|uxtheme.dll|version.dll|winmm.dll|ws2_32.dll)
+                ;;
+            *)
+                echo "error: DLL audit FAIL: non-system/unknown import '$dll'" >&2; AUDIT_FAIL=1 ;;
+        esac
+    done <<< "$DLLS"
+    if [ "$AUDIT_FAIL" -ne 0 ]; then echo ">> DLL audit: FAIL ($BIN)" >&2; exit 1; fi
+    echo ">> DLL audit: PASS (only Windows system/UCRT DLLs; no MinGW-runtime imports)"
+    echo ">> Done: $BIN"
+
 unit-test:
     cargo test --lib --workspace
 
