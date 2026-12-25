@@ -50,6 +50,11 @@ impl HomeState {
         }
     }
 
+    /// Whether a removal confirmation is currently pending.
+    pub(crate) fn has_pending_remove(&self) -> bool {
+        self.pending_remove.is_some()
+    }
+
     /// Dismiss the pending confirmation without removing anything.
     pub(crate) fn cancel_remove(&mut self) {
         self.pending_remove = None;
