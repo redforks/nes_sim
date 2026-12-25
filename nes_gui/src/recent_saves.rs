@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::config_dir;
+use crate::thumbnails::Thumbnails;
 
 /// How many recent save states the list keeps.
 const MAX_RECENT_SAVES: usize = 20;
@@ -30,6 +31,10 @@ pub(crate) struct RecentSaves {
     entries: Vec<RecentSaveEntry>,
     /// Where the list persists; `None` keeps it in memory only.
     store: Option<PathBuf>,
+    /// Where entry thumbnails live (`<store dir>/thumbs` in
+    /// production) so eviction can delete them; `None` keeps
+    /// thumbnails unmanaged (in-memory lists).
+    thumbs_dir: Option<PathBuf>,
 }
 
 impl Default for RecentSaves {
@@ -39,6 +44,7 @@ impl Default for RecentSaves {
         Self {
             entries: Vec::new(),
             store: None,
+            thumbs_dir: None,
         }
     }
 }
@@ -57,7 +63,24 @@ impl RecentSaves {
     fn load_from(store: Option<PathBuf>) -> Self {
         let mut entries = store.as_deref().map(read_entries).unwrap_or_default();
         entries.truncate(MAX_RECENT_SAVES);
-        Self { entries, store }
+        let thumbs_dir = store
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|dir| dir.join("thumbs"));
+        Self {
+            entries,
+            store,
+            thumbs_dir,
+        }
+    }
+
+    /// Delete one save's stored thumbnail, when this list manages
+    /// thumbnails. Failures log inside the store; cleanup never
+    /// disturbs the list operation itself.
+    fn delete_thumb(&self, save_path: &Path) {
+        if let Some(dir) = &self.thumbs_dir {
+            Thumbnails::remove_in(dir, save_path);
+        }
     }
 
     /// The entries to list, newest first.
@@ -83,7 +106,19 @@ impl RecentSaves {
                 rom_name: sanitize_rom_name(rom_name),
             },
         );
+        // Entries pushed past the cap are evicted; their stored
+        // thumbnails go with them. The save files themselves are
+        // never touched.
+        let evicted: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .skip(MAX_RECENT_SAVES)
+            .map(|entry| entry.path.clone())
+            .collect();
         self.entries.truncate(MAX_RECENT_SAVES);
+        for evicted_path in &evicted {
+            self.delete_thumb(evicted_path);
+        }
         self.save();
     }
 
@@ -237,5 +272,29 @@ mod tests {
         recent.record(&path("a"), "bad\tname\n.nes");
 
         assert_eq!(recent.entries()[0].rom_name, "bad name .nes");
+    }
+
+    #[test]
+    fn eviction_deletes_the_evicted_thumbnail() {
+        let store = temp_store("evictthumb");
+        let thumbs = Thumbnails::at(Some(store.parent().unwrap().join("thumbs")));
+        let mut recent = RecentSaves::load_from(Some(store.clone()));
+        for index in 0..21 {
+            let save = path(&format!("s{index}"));
+            recent.record(&save, "game.nes");
+            assert!(thumbs.store(&save, &vec![7u8; 256 * 240 * 4]));
+        }
+
+        assert_eq!(recent.entries().len(), MAX_RECENT_SAVES);
+        assert_eq!(
+            thumbs.load_rgba(&path("s0")),
+            None,
+            "the evicted save's thumbnail is gone"
+        );
+        assert!(
+            thumbs.load_rgba(&path("s20")).is_some(),
+            "the survivor keeps its thumbnail"
+        );
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 }
