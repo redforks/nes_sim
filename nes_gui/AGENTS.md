@@ -61,10 +61,18 @@ owns the shared PNG store under `<config_dir>/thumbs/`, and
 `autosave.rs` owns the per-entry Auto Save slots under
 `<config_dir>/autosaves/`; ADR 0061 records the file formats and
 settlements. Opening Home pauses a running machine with user-pause
-semantics and Back resumes only a Home-caused pause; entering Home
-with a ROM loaded (running, paused, or halted) also captures that
-entry's Auto Save and refreshes its thumbnail from the same
-presented frame, logging-only on write failure. A Recent Games
+semantics and Back resumes only a Home-caused pause. Leaving a
+loaded game captures that entry's Auto Save and refreshes its
+thumbnail from the same presented frame, logging-only on write
+failure; the triggers are entering Home (running, paused, or
+halted), app exit (File > Exit, the Exit hotkey, or window close,
+over any open surface — a mid-Rewind exit captures the live
+machine but refreshes no thumbnail from the preview), and
+immediately before a successful load replaces it (another ROM
+fresh-loaded, or a switching Save State load — committed only
+when the switch lands). Pause, resets, a same-ROM reload or
+Save/Load, and any failed load capture nothing, and thumbnails
+have no periodic capture. A Recent Games
 tile whose entry has an Auto Save slot Continues it (in place, or
 by switching to the stored ROM) instead of fresh-loading the ROM;
 Continue validates the slot and the ROM file's current contents
