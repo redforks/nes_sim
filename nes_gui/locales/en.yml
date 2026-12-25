@@ -31,6 +31,7 @@ menu.config.video_filter.2xsai: "2xSaI"
 menu.config.video_filter.super-2xsai: "Super 2xSaI"
 menu.config.video_filter.super-eagle: "Super Eagle"
 menu.config.audio: "Audio..."
+menu.config.gpu: "GPU..."
 menu.config.apu_monitor: "APU Monitor..."
 menu.config.fullscreen: "Fullscreen"
 
@@ -122,6 +123,19 @@ audio_window.stereo: "Stereo"
 audio_window.stereo_mix: "Stereo APU Mix"
 audio_window.stereo_widener: "Stereo Widener"
 audio_window.stereo_width: "Stereo Width"
+
+# GPU window (ticket #395). Backend names stay untranslated; the
+# device-type words and window labels are catalog entries.
+gpu_window.title: "GPU"
+gpu_window.automatic: "Automatic"
+gpu_window.in_use: "Adapter in use now: %{adapter}"
+gpu_window.in_use_none: "Adapter in use now: not available"
+gpu_window.restart_required: "Restart required to apply the selected Adapter"
+gpu.device_type.other: "Other"
+gpu.device_type.integrated-gpu: "Integrated GPU"
+gpu.device_type.discrete-gpu: "Discrete GPU"
+gpu.device_type.virtual-gpu: "Virtual GPU"
+gpu.device_type.cpu: "CPU"
 
 # APU Monitor window (ticket #289).
 apu_monitor.title: "APU Monitor"

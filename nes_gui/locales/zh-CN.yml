@@ -31,6 +31,7 @@ menu.config.video_filter.2xsai: "2xSaI"
 menu.config.video_filter.super-2xsai: "Super 2xSaI"
 menu.config.video_filter.super-eagle: "Super Eagle"
 menu.config.audio: "音频..."
+menu.config.gpu: "GPU..."
 menu.config.apu_monitor: "APU 监视器..."
 menu.config.fullscreen: "全屏"
 
@@ -122,6 +123,19 @@ audio_window.stereo: "立体声"
 audio_window.stereo_mix: "APU 立体声混合"
 audio_window.stereo_widener: "立体声扩展"
 audio_window.stereo_width: "立体声宽度"
+
+# GPU 窗口（ticket #395）。后端名称不翻译；设备类型词与窗口标签
+# 是目录条目。
+gpu_window.title: "GPU"
+gpu_window.automatic: "自动"
+gpu_window.in_use: "当前在用的适配器：%{adapter}"
+gpu_window.in_use_none: "当前在用的适配器：不可用"
+gpu_window.restart_required: "需要重启才能应用所选适配器"
+gpu.device_type.other: "其他"
+gpu.device_type.integrated-gpu: "集成显卡"
+gpu.device_type.discrete-gpu: "独立显卡"
+gpu.device_type.virtual-gpu: "虚拟 GPU"
+gpu.device_type.cpu: "CPU"
 
 # APU Monitor window (ticket #289).
 apu_monitor.title: "APU 监视器"

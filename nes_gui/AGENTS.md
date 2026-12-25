@@ -67,6 +67,16 @@ before device creation and overrides the environment power
 preference. A changed selection applies on the next launch. See
 `docs/adr/0059-gpu-adapter-selection.md`.
 
+`Config > GPU...` changes the selection: Automatic first, then every
+enumerated Adapter from the wgpu render state at construction
+(`name — backend — device type`, plus PCI bus ID when reported;
+headless construction has no render state and shows only
+Automatic). Clicking a row saves immediately (Automatic clears),
+shows the Adapter in use now, and shows a restart-required note
+exactly when the selection resolves to a different Adapter than
+the one in use. Like the Audio window it is non-modal: opening it
+never pauses emulation or suppresses controller input.
+
 ## GUI e2e tests
 
 Headless widget-driving tests live in `nes_gui/src/e2e_tests.rs`:
