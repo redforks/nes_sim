@@ -1,4 +1,4 @@
-nes_cpu_test := "/tmp/nes-sim-target/debug/nes_cpu_test"
+nes_cpu_test := "target/debug/nes_cpu_test"
 
 import "just/rom-tests.just"
 
@@ -12,7 +12,7 @@ build-nescli-pi3 features="":
     #!/usr/bin/env bash
     set -euo pipefail
     TARGET=aarch64-unknown-linux-gnu
-    BIN="/tmp/nes-sim-target/${TARGET}/release-lto/nescli"
+    BIN="target/${TARGET}/release-lto/nescli"
     if ! rustup target list --installed | grep -q "$TARGET"; then echo ">> Adding target $TARGET..."; rustup target add "$TARGET"; fi
     if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then echo "error: aarch64-linux-gnu-gcc not found (Debian: apt install gcc-aarch64-linux-gnu | Arch: pacman -S aarch64-linux-gnu-gcc)" >&2; exit 1; fi
     EXTRA=""; test -z "{{ features }}" || EXTRA="--features {{ features }}";
@@ -156,7 +156,7 @@ profile frames="500" flamegraph="true":
     echo ">> Building profiling binary (profile.profiling, force-frame-pointers)..."
     RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling -p nescli
     echo ">> Sampling {{ frames }} frames video-out-none/no-throttle via perf record -F 997 -g..."
-    perf record -o /tmp/perf.data -F 997 -g -- /tmp/nes-sim-target/profiling/nescli run "$NES_ROM" --movie "$NES_MOVIE" --no-throttle --video-out none --trim-after {{ frames }}
+    perf record -o /tmp/perf.data -F 997 -g -- target/profiling/nescli run "$NES_ROM" --movie "$NES_MOVIE" --no-throttle --video-out none --trim-after {{ frames }}
     echo ">> perf report (children) -> /tmp/perf-report.txt"
     perf report -i /tmp/perf.data --stdio --percent-limit 1 > /tmp/perf-report.txt 2>&1 || true
     echo ">> perf report (self) -> /tmp/perf-report-self.txt"
@@ -194,7 +194,7 @@ profile-cachegrind frames="200":
     NES_ROM="../Super Mario Bros. (Japan, USA).nes"
     NES_MOVIE="../happylee-supermariobros,warped.fm2"
     RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling -p nescli
-    valgrind --tool=cachegrind --cachegrind-out-file=/tmp/cachegrind.out -- /tmp/nes-sim-target/profiling/nescli run "$NES_ROM" --movie "$NES_MOVIE" --no-throttle --video-out none --trim-after {{ frames }}
+    valgrind --tool=cachegrind --cachegrind-out-file=/tmp/cachegrind.out -- target/profiling/nescli run "$NES_ROM" --movie "$NES_MOVIE" --no-throttle --video-out none --trim-after {{ frames }}
     if command -v cg_annotate >/dev/null 2>&1; then cg_annotate /tmp/cachegrind.out | head -n 80; else echo "cg_annotate not found; raw output at /tmp/cachegrind.out"; fi
 
 
