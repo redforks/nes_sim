@@ -80,25 +80,15 @@ never pauses emulation or suppresses controller input.
 ## Windows crossbuild
 
 From a Linux host, `just build-nes_gui-windows` cross-compiles `nes_gui`
-for `x86_64-pc-windows-gnu`; see `docs/adr/0060-windows-gnu-crossbuild.md`
-for the ABI choice and the podman/MSVC fallback policy. The recipe probes
-for the MinGW linker first (`x86_64-w64-mingw32-gcc` — Debian/Ubuntu:
-`sudo apt install gcc-mingw-w64-x86-64 mingw-w64-x86-64-dev`, Arch:
-`pacman -S mingw-w64-gcc mingw-w64-binutils`) and for `objdump` (the
-MinGW variant preferred, system `objdump` otherwise), stopping with the
-install hint before compiling when either is missing; it auto-adds the
-`x86_64-pc-windows-gnu` rust target when that is missing. It builds the
-fat-LTO `release-lto` profile, retrying once with the plain `release`
-profile in the same run if that build/link fails, and the artifact lands
-at `target/x86_64-pc-windows-gnu/<profile>/nes_gui.exe` (`release-lto`
-or `release`, whichever built).
-
-After building, the recipe gates on the Windows GUI subsystem and audits
-the imported DLLs: any MinGW-runtime import (`libgcc*`, `libstdc++*`,
-`libwinpthread*`, …) or other non-system import fails the run, so the
-`.exe` must import only Windows system/UCRT DLLs. A successful run proves
-the artifact's shape only — runtime smoke testing is manual on a real
-Windows machine (#400, human-only), not automated.
+for `x86_64-pc-windows-gnu`; the artifact lands at
+`target/x86_64-pc-windows-gnu/<profile>/nes_gui.exe`. Prerequisites are
+probed fail-fast by the recipe — see the recipe comments in `justfile`
+for install hints and the full build/audit contract, and
+`docs/adr/0060-windows-gnu-crossbuild.md` for the decision (ABI choice,
+profile fallback, DLL/subsystem gates, podman/MSVC fallback trigger).
+A successful run proves the artifact's shape only — runtime smoke
+testing is manual on a real Windows machine (#400, human-only), not
+automated.
 
 ## GUI e2e tests
 

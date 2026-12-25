@@ -44,6 +44,7 @@ build-nes_gui-windows:
     # Fail fast, before compiling, when the MinGW linker is absent.
     if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then echo "error: x86_64-w64-mingw32-gcc not found (the MinGW linker for $TARGET)" >&2; echo "hint: Debian/Ubuntu: sudo apt install gcc-mingw-w64-x86-64 mingw-w64-x86-64-dev | Arch: pacman -S mingw-w64-gcc mingw-w64-binutils" >&2; exit 1; fi
     if command -v x86_64-w64-mingw32-objdump >/dev/null 2>&1; then OBJDUMP=x86_64-w64-mingw32-objdump; elif command -v objdump >/dev/null 2>&1; then OBJDUMP=objdump; else echo "error: objdump not found (needed for the DLL/subsystem audit)" >&2; echo "hint: Debian/Ubuntu: sudo apt install binutils binutils-mingw-w64-x86-64 | Arch: pacman -S binutils mingw-w64-binutils" >&2; exit 1; fi
+    if ! command -v file >/dev/null 2>&1; then echo "error: file not found (needed to identify the crossbuilt artifact)" >&2; echo "hint: Debian/Ubuntu: sudo apt install file | Arch: pacman -S file" >&2; exit 1; fi
     if ! rustup target list --installed | grep -qx "$TARGET"; then echo ">> Adding target $TARGET..."; rustup target add "$TARGET"; fi
     PROFILE=release-lto
     echo ">> Building nes_gui for $TARGET ($PROFILE, fat-LTO)..."
@@ -53,11 +54,18 @@ build-nes_gui-windows:
     echo ">> Artifact: $BIN (profile: $PROFILE)"
     file "$BIN"
     ls -lh "$BIN"
-    SUBSYSTEM_LINE=$("$OBJDUMP" -x "$BIN" | awk '/^[[:space:]]*Subsystem[[:space:]]/{print; exit}' || true)
+    # Check objdump's exit status explicitly and fail naming it: masking a
+    # crash with || true would mis-report it as "no subsystem/no DLLs".
+    # The || true below now only covers the downstream awk/grep/sort stage
+    # (e.g. grep finding no "DLL Name" line), which still fails closed via
+    # the subsystem/empty-DLLs gates that follow.
+    OBJDUMP_X_RAW=$("$OBJDUMP" -x "$BIN") || { s=$?; echo "error: $OBJDUMP failed to inspect $BIN (-x, exit $s); cannot verify the Windows GUI subsystem" >&2; exit 1; }
+    SUBSYSTEM_LINE=$(printf '%s\n' "$OBJDUMP_X_RAW" | awk '/^[[:space:]]*Subsystem[[:space:]]/{print; exit}' || true)
     echo ">> Subsystem: $SUBSYSTEM_LINE"
     if ! echo "$SUBSYSTEM_LINE" | grep -q "Windows GUI"; then echo "error: expected Windows GUI subsystem, got: '$SUBSYSTEM_LINE'" >&2; exit 1; fi
     echo ">> Imported DLLs (objdump -p):"
-    DLLS=$("$OBJDUMP" -p "$BIN" | grep -i "DLL Name" | awk '{print tolower($NF)}' | sort -u || true)
+    OBJDUMP_P_RAW=$("$OBJDUMP" -p "$BIN") || { s=$?; echo "error: $OBJDUMP failed to inspect $BIN (-p, exit $s); cannot audit imported DLLs" >&2; exit 1; }
+    DLLS=$(printf '%s\n' "$OBJDUMP_P_RAW" | grep -i "DLL Name" | awk '{print tolower($NF)}' | sort -u || true)
     if [ -z "$DLLS" ]; then echo "error: no imported DLLs found in $BIN" >&2; exit 1; fi
     echo "$DLLS" | sed 's/^/  /'
     # DLL audit gate. Deny-list first (MinGW runtimes), then an allowlist of
