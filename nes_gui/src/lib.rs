@@ -11,6 +11,7 @@ mod config;
 mod font;
 mod frame_gpu;
 mod gamepad;
+mod home;
 mod hotkeys;
 mod idle;
 mod input;
@@ -33,13 +34,13 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 use rust_i18n::t;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::App;
 use eframe::egui::{
-    self, CentralPanel, Color32, ColorImage, Image, MenuBar, Panel, TextureOptions, Ui,
-    ViewportCommand,
+    self, CentralPanel, Color32, ColorImage, Image, MenuBar, Panel, TextureHandle, TextureOptions,
+    Ui, ViewportCommand,
 };
 use eframe::egui_wgpu;
 use nes_audio::{MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
@@ -53,6 +54,7 @@ use audio::{AudioConfig, OFFERED_SAMPLE_RATES};
 use font::{FontConfig, FontWindow};
 use frame_gpu::{FrameCallback, FrameGpu};
 use gamepad::{ConnectedPad, Gamepads};
+use home::{HomeState, HomeTab};
 use hotkeys::{
     DispatchGates, Hotkey, HotkeyCaptureResult, HotkeyCommand, HotkeysConfig, captured_hotkey,
     dispatch,
@@ -718,6 +720,12 @@ pub struct NesGuiApp {
     /// The floating fullscreen menu bar's rect from the last pass, so a
     /// pointer resting on the revealed bar keeps it visible.
     menu_bar_rect: Option<egui::Rect>,
+    /// Home View, open at startup (nothing is loaded yet) and whenever
+    /// File > Home opened it since. While it is shown the frame area is
+    /// the tile grid and a running machine is paused (see `ui`).
+    home: Option<HomeState>,
+    /// The shared placeholder tile image, created on first Home pass.
+    home_placeholder: Option<TextureHandle>,
 }
 
 /// The wgpu configuration for startup, honoring the persisted Adapter
@@ -890,6 +898,8 @@ impl NesGuiApp {
             gamepads,
             gamepad_error,
             menu_bar_rect: None,
+            home: Some(HomeState::new()),
+            home_placeholder: None,
         }
     }
 
@@ -1034,8 +1044,12 @@ impl NesGuiApp {
             )
         });
         // A failed load never opens or feeds a device; a successful one opens
-        // the stream once and keeps it across later reloads and halts.
+        // the stream once and keeps it across later reloads and halts, and
+        // leaves Home View (a load shows the game, never the grid). The
+        // fresh machine is unpaused; the per-frame backstop finishes any
+        // input freeze a Home View pause left behind.
         if loaded {
+            self.home = None;
             self.apply_fresh_machine_side_effects(sample_rate);
             // A load is a fresh start: the machine is replaced, so a Turbo
             // release edge has no one to reach and the whole resolver resets.
@@ -1049,7 +1063,7 @@ impl NesGuiApp {
 
     /// Load `path` and keep the recent list honest: a successful load moves
     /// it to the front, a failed one drops it.
-    fn load_path(&mut self, ctx: &egui::Context, path: &Path) {
+    fn load_path(&mut self, ctx: &egui::Context, path: &Path) -> bool {
         let rom = load_ines_file(path);
         let loaded = rom.is_ok();
         let input = LoadInput::Chosen {
@@ -1063,6 +1077,7 @@ impl NesGuiApp {
         } else {
             self.recent.remove(path);
         }
+        loaded
     }
 
     /// Load the save state at `target` through the session seam. The
@@ -1098,6 +1113,8 @@ impl NesGuiApp {
             StateLoadOutcome::LoadedInPlace => {}
             StateLoadOutcome::Inert | StateLoadOutcome::Refused => return,
         }
+        // A successful load leaves Home View, exactly like a ROM load.
+        self.home = None;
         self.turbo = TurboState::default();
         self.clear_speed();
         self.held_keys = HeldKeys::default();
@@ -1504,6 +1521,36 @@ impl NesGuiApp {
         true
     }
 
+    /// Open Home View over the frame area. Entering pauses a running
+    /// machine with the ordinary user-Pause path and remembers that
+    /// Home View caused it, so leaving can resume exactly that pause
+    /// and no other. A machine already paused stays paused (and is
+    /// not Home View's to resume); a halted or empty one has nothing
+    /// to pause. Inert when already open or during Rewind Mode.
+    fn open_home(&mut self) {
+        if self.home.is_some() || self.load.rewind_active() {
+            return;
+        }
+        let mut state = HomeState::new();
+        if !self.load.is_paused() && self.load.can_toggle_pause() && self.toggle_pause() {
+            state.paused_by_home = true;
+        }
+        self.home = Some(state);
+    }
+
+    /// Leave Home View. With `resume`, a pause Home View itself caused
+    /// is undone through the same central path; any other pause (the
+    /// user's own, including one entered from the Control menu while
+    /// Home View was open) is left exactly as it is.
+    fn close_home(&mut self, resume: bool) {
+        let Some(state) = self.home.take() else {
+            return;
+        };
+        if resume && state.paused_by_home && self.load.is_paused() {
+            self.toggle_pause();
+        }
+    }
+
     /// Enter a user Pause: suspend keyboard and gamepad holds, preserve
     /// every Turbo latch and Hold engagement but re-resolve it on resume,
     /// and release every controller button on the machine. No temporary
@@ -1768,10 +1815,21 @@ impl NesGuiApp {
                     .add_filter("NES ROM", &["nes"])
                     .pick_file();
                 match picked {
-                    Some(path) => self.load_path(ui.ctx(), &path),
+                    Some(path) => {
+                        self.load_path(ui.ctx(), &path);
+                    }
                     // A cancelled dialog is a no-op in the load seam.
                     None => self.load_rom(ui.ctx(), LoadInput::Cancelled),
                 }
+                ui.close();
+            }
+
+            // Home View lives in the shared menu contents, so the
+            // fullscreen floating bar offers it too. Rewind Mode is
+            // modal over the pad, so Home is unreachable while it runs.
+            let home_enabled = !self.load.rewind_active();
+            if command_button(ui, &t!("menu.file.home"), None, home_enabled).clicked() {
+                self.open_home();
                 ui.close();
             }
 
@@ -2005,8 +2063,13 @@ impl NesGuiApp {
         let failure = self.load.failure_text();
         let overlay = fullscreen_overlay(fullscreen, &line, failure.as_deref());
         let mut frame_area = egui::Rect::ZERO;
+        let mut chosen_game: Option<PathBuf> = None;
         panel.show(ui, |ui| {
             frame_area = ui.available_rect_before_wrap();
+            if self.home.is_some() {
+                chosen_game = self.show_home(ui);
+                return;
+            }
             match &self.load {
                 LoadState::Running {
                     texture,
@@ -2062,7 +2125,84 @@ impl NesGuiApp {
                 }
             }
         });
+        if let Some(path) = chosen_game {
+            // A successful load closes Home View inside `load_rom`; a
+            // failed one leaves it open, with the failure on the status
+            // bar (and the entry dropped, as every failed load path is).
+            self.load_path(ui.ctx(), &path);
+        }
         self.apply_pending_zoom_resize(ui.ctx(), frame_area);
+    }
+
+    /// The one placeholder tile image, created lazily on the first Home
+    /// View pass and shared by every tile that has no capture yet.
+    fn home_placeholder_texture(&mut self, ui: &Ui) -> TextureHandle {
+        if let Some(texture) = &self.home_placeholder {
+            return texture.clone();
+        }
+        let texture = ui.ctx().load_texture(
+            "home_placeholder",
+            ColorImage::filled([FRAME_WIDTH, FRAME_HEIGHT], Color32::from_gray(64)),
+            TextureOptions::NEAREST,
+        );
+        self.home_placeholder = Some(texture.clone());
+        texture
+    }
+
+    /// Home View in the frame area: Back at the top left, the two tabs
+    /// centred under it, and the showing tab's tile grid scrolling
+    /// below. Returns a clicked game tile's ROM path, if any; the
+    /// caller loads it after the panel closes. Back leaves and
+    /// resumes a Home-caused pause; a tab switch just re-renders.
+    fn show_home(&mut self, ui: &mut Ui) -> Option<PathBuf> {
+        let placeholder = self.home_placeholder_texture(ui);
+        let mut tab = self.home.as_ref().map_or(HomeTab::RecentGames, |h| h.tab);
+        let mut chosen = None;
+        let mut back = false;
+        ui.vertical(|ui| {
+            if ui.button(t!("home.back")).clicked() {
+                back = true;
+            }
+            ui.vertical_centered(|ui| {
+                ui.horizontal(|ui| {
+                    for candidate in HomeTab::ALL {
+                        if ui
+                            .selectable_label(tab == candidate, t!(candidate.label_key()))
+                            .clicked()
+                        {
+                            tab = candidate;
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| match tab {
+                HomeTab::RecentGames => {
+                    if self.recent.is_empty() {
+                        ui.label(t!("home.empty.games"));
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            for path in self.recent.paths() {
+                                if home::game_tile(ui, &placeholder, path) {
+                                    chosen = Some(path.clone());
+                                }
+                            }
+                        });
+                    }
+                }
+                HomeTab::RecentSaves => {
+                    ui.label(t!("home.empty.saves"));
+                }
+            });
+        });
+        if back {
+            self.close_home(true);
+            return None;
+        }
+        if let Some(home) = &mut self.home {
+            home.tab = tab;
+        }
+        chosen
     }
 
     /// Grow the window to hold the selected fixed Window Zoom plus the menu
@@ -3194,6 +3334,19 @@ impl App for NesGuiApp {
         // no hold or Turbo engagement strands in its suspended state.
         if self.pause_suspended && !self.load.is_paused() {
             self.finish_pause();
+        }
+
+        // Home View invariant: while it is shown a running machine is
+        // paused. Entering already paused it (`open_home`); this covers
+        // a machine that appeared by another path (or was resumed from
+        // the Control menu) while Home View stayed open.
+        if self.home.is_some()
+            && !self.load.is_paused()
+            && self.load.can_toggle_pause()
+            && self.toggle_pause()
+            && let Some(home) = &mut self.home
+        {
+            home.paused_by_home = true;
         }
 
         // Opening a config window clears every Turbo latch and ends every

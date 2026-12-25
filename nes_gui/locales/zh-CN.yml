@@ -43,12 +43,20 @@ menu.file.load_state: "读取状态"
 menu.file.recent_roms: "最近的 ROM"
 menu.file.clear_recent: "清除最近记录"
 menu.file.exit: "退出"
+menu.file.home: "主页"
 menu.control: "控制"
 menu.control.pause: "暂停"
 menu.control.resume: "继续"
 menu.control.mute: "静音"
 menu.control.hard_reset: "硬复位"
 menu.control.soft_reset: "软复位"
+
+# 主页视图（票据 #402）。
+home.back: "返回"
+home.tab.recent_games: "最近玩过的游戏"
+home.tab.recent_saves: "最近保存的状态"
+home.empty.games: "暂无玩过的游戏。加载 ROM 后会出现在这里。"
+home.empty.saves: "暂无最近保存的状态。保存或读取状态后会出现在这里。"
 # Shared banners.
 common.precedence_banner: "控制器绑定优先处理未修饰的按键；带 Ctrl、Alt、Shift 或 Cmd 的按键保留给快捷键，不会发送给控制器。"
 
