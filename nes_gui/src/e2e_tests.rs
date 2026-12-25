@@ -124,6 +124,14 @@ fn build_harness(allow_missing_glyphs: bool) -> Harness {
 }
 
 fn build_harness_with_size(size: egui::Vec2, allow_missing_glyphs: bool) -> Harness {
+    build_harness_with_configs(loaded_configs_for_test(), size, allow_missing_glyphs)
+}
+
+fn build_harness_with_configs(
+    configs: LoadedConfigs,
+    size: egui::Vec2,
+    allow_missing_glyphs: bool,
+) -> Harness {
     rust_i18n::set_locale(Language::English.tag());
     let builder = egui_kittest::Harness::builder()
         .with_size(size)
@@ -134,7 +142,47 @@ fn build_harness_with_size(size: egui::Vec2, allow_missing_glyphs: bool) -> Harn
     } else {
         builder
     };
-    builder.build_eframe(|_cc| NesGuiApp::with_loaded(loaded_configs_for_test()))
+    builder.build_eframe(move |_cc| NesGuiApp::with_loaded(configs))
+}
+
+/// One synthetic enumerated Adapter for the GPU-window harness: the
+/// test seam behind the live render state's adapter list, which the
+/// headless harness fabricates none of.
+fn synthetic_adapter(
+    name: &str,
+    backend: egui_wgpu::wgpu::Backend,
+    device_type: egui_wgpu::wgpu::DeviceType,
+    pci_bus_id: &str,
+) -> AdapterIdentity {
+    AdapterIdentity {
+        backend,
+        vendor: 0x10de,
+        device: 0x2484,
+        device_type,
+        pci_bus_id: pci_bus_id.to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+/// A harness whose app was built with a synthetic adapter list, the
+/// Adapter in use now, and the given persisted Adapter Selection.
+fn harness_with_gpu(
+    adapters: Vec<AdapterIdentity>,
+    adapter_in_use: Option<AdapterIdentity>,
+    adapter_selection: AdapterSelectionConfig,
+) -> Harness {
+    let mut configs = loaded_configs_for_test();
+    configs.adapters = adapters;
+    configs.adapter_in_use = adapter_in_use;
+    configs.adapter_selection = adapter_selection;
+    build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false)
+}
+
+/// Open the Config > GPU... window and step it open.
+fn open_gpu_window(h: &mut Harness) {
+    open_menu(h, "Config");
+    click_by_label_contains(h, "GPU...");
+    h.run_steps(5);
 }
 
 /// Click the widget whose accessible label is exactly `label`.
@@ -389,6 +437,7 @@ fn config_menu_lists_every_item() {
         "Zoom",
         "Video Filter",
         "Audio...",
+        "GPU...",
         "APU Monitor...",
         "Fullscreen",
     ] {
@@ -1529,4 +1578,194 @@ fn apu_monitor_freeze_checkbox_toggles_and_closing_releases_it() {
     click_by_label(&h, "Close window");
     h.run_steps(4);
     assert!(!h.state().monitor.is_open());
+}
+
+#[test]
+fn gpu_window_lists_automatic_and_synthetic_adapters_and_shows_in_use() {
+    let discrete = synthetic_adapter(
+        "NVIDIA RTX 3070",
+        egui_wgpu::wgpu::Backend::Vulkan,
+        egui_wgpu::wgpu::DeviceType::DiscreteGpu,
+        "0000:01:00.0",
+    );
+    let integrated = synthetic_adapter(
+        "Intel UHD Graphics",
+        egui_wgpu::wgpu::Backend::Vulkan,
+        egui_wgpu::wgpu::DeviceType::IntegratedGpu,
+        "",
+    );
+    let cpu = synthetic_adapter(
+        "llvmpipe (LLVMpipe)",
+        egui_wgpu::wgpu::Backend::Gl,
+        egui_wgpu::wgpu::DeviceType::Cpu,
+        "",
+    );
+    let mut h = harness_with_gpu(
+        vec![discrete.clone(), integrated, cpu],
+        Some(discrete),
+        AdapterSelectionConfig::default(),
+    );
+    h.run();
+    open_gpu_window(&mut h);
+
+    assert!(
+        h.state().gpu_window_open,
+        "GPU... should open the GPU window"
+    );
+    // Automatic is the first row and starts selected; every synthetic
+    // adapter then lists as name — backend — device type, with the PCI
+    // bus ID shown where the adapter reports one. CPU adapters list
+    // like any other. Exact row labels are the spec's format.
+    assert_eq!(
+        h.get_by_label("Automatic").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "Automatic should be the selected row first"
+    );
+    for row in [
+        "NVIDIA RTX 3070 \u{2014} Vulkan \u{2014} Discrete GPU \u{2014} 0000:01:00.0",
+        "Intel UHD Graphics \u{2014} Vulkan \u{2014} Integrated GPU",
+        "llvmpipe (LLVMpipe) \u{2014} Gl \u{2014} CPU",
+    ] {
+        assert!(
+            h.query_by_label(row).is_some(),
+            "the GPU window should list the row {row:?}"
+        );
+    }
+    assert!(
+        h.query_by_label_contains("Adapter in use now: NVIDIA RTX 3070")
+            .is_some(),
+        "the window should show the Adapter in use now"
+    );
+    assert!(
+        h.query_by_label_contains("Restart required").is_none(),
+        "Automatic resolving to the in-use Adapter needs no restart note"
+    );
+}
+
+#[test]
+fn gpu_window_selection_persists_immediately_and_restart_note_tracks_the_in_use_adapter() {
+    let discrete = synthetic_adapter(
+        "NVIDIA RTX 3070",
+        egui_wgpu::wgpu::Backend::Vulkan,
+        egui_wgpu::wgpu::DeviceType::DiscreteGpu,
+        "0000:01:00.0",
+    );
+    let integrated = synthetic_adapter(
+        "Intel UHD Graphics",
+        egui_wgpu::wgpu::Backend::Vulkan,
+        egui_wgpu::wgpu::DeviceType::IntegratedGpu,
+        "",
+    );
+    let store = crate::config::test_support::temp_store("gpu_window_e2e");
+    let config = AdapterSelectionConfig::load_from(Some(store.clone()));
+    let mut h = harness_with_gpu(
+        vec![discrete.clone(), integrated.clone()],
+        Some(discrete.clone()),
+        config,
+    );
+    h.run();
+    open_gpu_window(&mut h);
+
+    // Selecting another Adapter saves immediately (reload proves the
+    // persisted text, not just in-memory state) and differs from the
+    // Adapter in use, so the restart-required note appears.
+    click_by_label_contains(&h, "Intel UHD Graphics");
+    h.run_steps(4);
+    assert_eq!(
+        h.state().adapter_selection.selection(),
+        &AdapterSelection::Explicit(integrated.clone()),
+        "clicking a row should select that Adapter"
+    );
+    assert_eq!(
+        AdapterSelectionConfig::load_from(Some(store.clone())).selection(),
+        &AdapterSelection::Explicit(integrated),
+        "the selection should persist immediately, with no Apply step"
+    );
+    assert!(
+        h.query_by_label_contains("Restart required").is_some(),
+        "a selection differing from the in-use Adapter should show the note"
+    );
+
+    // Selecting the Adapter in use needs no restart.
+    click_by_label(
+        &h,
+        "NVIDIA RTX 3070 \u{2014} Vulkan \u{2014} Discrete GPU \u{2014} 0000:01:00.0",
+    );
+    h.run_steps(4);
+    assert_eq!(
+        h.state().adapter_selection.selection(),
+        &AdapterSelection::Explicit(discrete.clone()),
+        "clicking the in-use row should select it explicitly"
+    );
+    assert!(
+        h.query_by_label_contains("Restart required").is_none(),
+        "selecting the in-use Adapter should hide the note"
+    );
+
+    // Selecting Automatic clears the saved selection.
+    click_by_label(&h, "Automatic");
+    h.run_steps(4);
+    assert_eq!(
+        h.state().adapter_selection.selection(),
+        &AdapterSelection::Automatic,
+        "clicking Automatic should clear the selection"
+    );
+    assert_eq!(
+        AdapterSelectionConfig::load_from(Some(store.clone())).selection(),
+        &AdapterSelection::Automatic,
+        "Automatic should persist as a cleared selection"
+    );
+    assert!(
+        h.query_by_label_contains("Restart required").is_none(),
+        "Automatic resolving to the in-use Adapter should hide the note"
+    );
+    crate::config::test_support::cleanup(&store);
+}
+
+#[test]
+fn gpu_window_with_no_adapters_shows_only_automatic() {
+    // The default fixture has no render state: no enumerated adapters
+    // and no Adapter in use.
+    let mut h = harness();
+    h.run();
+    open_gpu_window(&mut h);
+
+    assert!(
+        h.state().gpu_window_open,
+        "GPU... should open the GPU window"
+    );
+    assert_eq!(
+        h.get_by_label("Automatic").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "Automatic should be the only, selected row"
+    );
+    assert!(
+        h.query_by_label_contains("Adapter in use now: not available")
+            .is_some(),
+        "with no render state the in-use line should say so"
+    );
+    assert!(
+        h.query_by_label_contains("Restart required").is_none(),
+        "Automatic with nothing in use needs no restart note"
+    );
+}
+
+#[test]
+fn opening_the_gpu_window_does_not_pause_emulation() {
+    let mut h = harness();
+    h.run();
+    open_gpu_window(&mut h);
+
+    assert!(
+        h.state().gpu_window_open,
+        "the GPU window should be open for this check"
+    );
+    assert!(
+        !h.state().config.is_open(),
+        "the GPU window must not open a pausing modal config window"
+    );
+    assert!(
+        !h.state().load.is_paused(),
+        "opening the GPU window must not pause emulation"
+    );
 }
