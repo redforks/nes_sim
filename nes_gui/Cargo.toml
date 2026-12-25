@@ -26,6 +26,8 @@ sys-locale = { workspace = true }
 # The system time zone offset at an instant, for Home View datetimes.
 # Already locked transitively via env_logger; formatting stays local.
 jiff = "0.2"
+# PNG encode/decode for Recent Games thumbnails (workspace pins png-only).
+image = { workspace = true }
 
 [dev-dependencies]
 # WGSL parse and validation in unit tests, the same validator wgpu uses.

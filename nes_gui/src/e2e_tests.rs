@@ -2023,6 +2023,29 @@ fn recent_game_tiles_show_the_last_loaded_datetime_when_stamped() {
 }
 
 #[test]
+fn recent_game_tile_resolves_its_stored_thumbnail() {
+    let dir = std::env::temp_dir().join(format!("nes_gui_home_thumb_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rom_path = dir.join("thumb_game.nes");
+    let mut configs = loaded_configs_for_test();
+    configs.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
+    assert!(
+        configs
+            .thumbnails
+            .store(&rom_path, &vec![128u8; 256 * 240 * 4]),
+        "the thumbnail is stored"
+    );
+    configs.recent.record_at(&rom_path, Some(1_700_000_000));
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    h.run_steps(2);
+    assert!(
+        h.state().home_thumb_cache.contains_key(&rom_path),
+        "the Home tile decoded the stored thumbnail instead of the placeholder"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn recent_save_state_tiles_render_and_load_their_save() {
     let dir = std::env::temp_dir().join(format!("nes_gui_home_save_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
