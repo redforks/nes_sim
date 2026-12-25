@@ -2523,8 +2523,11 @@ impl NesGuiApp {
             return None;
         }
         // Resolve the tiles before rendering: the thumbnail cache
-        // is app state a borrow of the entries would block.
-        let tiles: Vec<(PathBuf, String, Option<u64>)> = self
+        // is app state a borrow of the entries would block. A tile
+        // whose entry has an Auto Save slot (even a corrupt one —
+        // Continue then refuses it, with Replay still offered)
+        // shows both buttons; one without shows Replay only.
+        let tiles: Vec<(PathBuf, String, Option<u64>, home::ContinueReplayButtons)> = self
             .recent
             .entries()
             .iter()
@@ -2536,16 +2539,29 @@ impl NesGuiApp {
                         entry.loaded_at,
                         self.autosaves.captured_at(&entry.path),
                     ),
+                    if self.autosaves.exists(&entry.path) {
+                        home::ContinueReplayButtons::ContinueAndReplay
+                    } else {
+                        home::ContinueReplayButtons::ReplayOnly
+                    },
                 )
             })
             .collect();
         let mut chosen = None;
         ui.horizontal_wrapped(|ui| {
-            for (path, title, loaded_at) in tiles {
+            for (path, title, loaded_at, buttons) in tiles {
                 let texture = self.home_thumb_texture(ui, &path);
-                match home::tile(ui, &texture, &title, loaded_at) {
+                match home::tile(ui, &texture, &title, loaded_at, buttons) {
                     Some(home::TileAction::Open) => {
                         chosen = Some(self.tile_primary_choice(&path));
+                    }
+                    Some(home::TileAction::Continue) => {
+                        chosen = Some(home::HomeChoice::Continue(path));
+                    }
+                    Some(home::TileAction::Replay) => {
+                        // A deliberate fresh load from power-on through
+                        // the normal Home ROM load path, Auto Save or not.
+                        chosen = Some(home::HomeChoice::Rom(path));
                     }
                     Some(home::TileAction::Remove) => {
                         self.recent.remove(&path);
@@ -2583,10 +2599,19 @@ impl NesGuiApp {
         ui.horizontal_wrapped(|ui| {
             for (path, title, stamp) in tiles {
                 let texture = self.home_thumb_texture(ui, &path);
-                match home::tile(ui, &texture, &title, stamp) {
+                match home::tile(
+                    ui,
+                    &texture,
+                    &title,
+                    stamp,
+                    home::ContinueReplayButtons::Hidden,
+                ) {
                     Some(home::TileAction::Open) => {
                         chosen = Some(home::HomeChoice::Save(path));
                     }
+                    // Save tiles hide both buttons, so the tile never
+                    // returns these actions for them.
+                    Some(home::TileAction::Continue | home::TileAction::Replay) => {}
                     Some(home::TileAction::Remove) => {
                         self.recent_saves.remove(&path);
                         self.home_thumb_cache.remove(&path);

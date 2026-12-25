@@ -68,18 +68,35 @@ pub(crate) enum HomeChoice {
 /// reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TileAction {
-    /// Load this tile's ROM or Save State.
+    /// Load this tile's ROM or Save State (the tile's primary action:
+    /// Continue when an Auto Save exists, a fresh ROM load otherwise).
     Open,
+    /// Continue this tile's Auto Save (its captured moment).
+    Continue,
+    /// Replay this tile's ROM: a deliberate fresh load from power-on.
+    Replay,
     /// Remove this tile's list entry (and its thumbnail). The
     /// underlying ROM or save file is never touched.
     Remove,
 }
 
+/// Which explicit Continue/Replay buttons a tile shows below its
+/// datetime. Recent Games tiles with an Auto Save offer both
+/// (`ContinueAndReplay`); one with none offers Replay only — never a
+/// disabled Continue. Recent Save States tiles offer neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContinueReplayButtons {
+    Hidden,
+    ReplayOnly,
+    ContinueAndReplay,
+}
+
 /// One Home tile: the thumbnail over its title, plus the datetime
 /// as a `YYYY-MM-DD HH:MM` local-time line when one is known — the
 /// last-loaded stamp on Recent Games tiles, the save file's mtime
-/// on Recent Save States tiles — and a small always-visible Remove
-/// button. The image and the title are both open targets. Returns
+/// on Recent Save States tiles — the explicit Continue/Replay
+/// buttons its `buttons` selects, and a small always-visible Remove
+/// button. The image and the title are both primary-action targets. Returns
 /// the action requested this pass, if any. Removal is a plain
 /// visible button (not hover-only or a context menu) so it is
 /// discoverable and directly clickable.
@@ -88,6 +105,7 @@ pub(crate) fn tile(
     thumbnail: &TextureHandle,
     title: &str,
     stamp: Option<u64>,
+    buttons: ContinueReplayButtons,
 ) -> Option<TileAction> {
     let mut action = None;
     ui.vertical(|ui| {
@@ -103,6 +121,18 @@ pub(crate) fn tile(
         }
         if let Some(text) = stamp.and_then(format_local_datetime) {
             ui.label(text);
+        }
+        if buttons != ContinueReplayButtons::Hidden {
+            ui.horizontal(|ui| {
+                if buttons == ContinueReplayButtons::ContinueAndReplay
+                    && ui.button(rust_i18n::t!("home.continue")).clicked()
+                {
+                    action = Some(TileAction::Continue);
+                }
+                if ui.button(rust_i18n::t!("home.replay")).clicked() {
+                    action = Some(TileAction::Replay);
+                }
+            });
         }
         if ui.small_button(rust_i18n::t!("home.remove")).clicked() {
             action = Some(TileAction::Remove);
