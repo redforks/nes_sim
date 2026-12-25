@@ -46,8 +46,8 @@ use nes_audio::{MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
 use nes_core::{nes::apu::ApuTraceChannel, snapshot::load_state_json};
 
 use adapter::{
-    AdapterIdentity, AdapterSelection, AdapterSelectionConfig, device_type_label_key,
-    restart_required,
+    AdapterIdentity, AdapterSelection, AdapterSelectionConfig, EnumeratedAdapter,
+    device_type_label_key, restart_required,
 };
 use audio::{AudioConfig, OFFERED_SAMPLE_RATES};
 use font::{FontConfig, FontWindow};
@@ -584,9 +584,12 @@ struct LoadedConfigs {
     /// The persisted Adapter Selection (which live list it names is
     /// checked against `adapters` at startup, not here).
     adapter_selection: AdapterSelectionConfig,
-    /// Every enumerated Adapter from the live render state;
-    /// empty with no render state (headless/test construction).
-    adapters: Vec<AdapterIdentity>,
+    /// Every enumerated Adapter from the live render state, with
+    /// its presentation compatibility as far as construction can
+    /// prove it (see `NesGuiApp::new`); empty with no render state
+    /// (headless/test construction) or on web, where egui-wgpu
+    /// exposes no enumeration.
+    adapters: Vec<EnumeratedAdapter>,
     /// The Adapter in use now, from the live render state; `None`
     /// with no render state.
     adapter_in_use: Option<AdapterIdentity>,
@@ -626,8 +629,9 @@ pub struct NesGuiApp {
     /// The persisted Adapter Selection, changed by the GPU window.
     adapter_selection: AdapterSelectionConfig,
     /// Every enumerated Adapter from the live render state at
-    /// construction; empty in headless/test construction.
-    adapters: Vec<AdapterIdentity>,
+    /// construction; empty in headless/test construction and on
+    /// web (no enumeration exposed there).
+    adapters: Vec<EnumeratedAdapter>,
     /// The Adapter in use now, read from the live render state at
     /// construction; `None` in headless/test construction.
     adapter_in_use: Option<AdapterIdentity>,
@@ -755,23 +759,44 @@ impl NesGuiApp {
         // The enumerated list and the Adapter in use now come from the
         // live render state; with none (headless construction) both
         // stay empty, and the GPU window shows only Automatic.
+        // The pair is kept consistent: either both halves come from
+        // a live render state, or both are absent. On web egui-wgpu
+        // exposes no enumeration and its selector path is not used,
+        // so the list is empty and nothing is recorded as in use —
+        // keeping an in-use Adapter beside an empty list would
+        // manufacture a restart note for Automatic.
+        #[cfg(not(target_arch = "wasm32"))]
         let (adapters, adapter_in_use) = match &cc.wgpu_render_state {
             Some(render_state) => {
-                #[cfg(not(target_arch = "wasm32"))]
+                let in_use = AdapterIdentity::from_info(&render_state.adapter.get_info());
+                // `RenderState` exposes no surface here, so surface
+                // compatibility cannot be probed for the enumerated
+                // Adapters. The one Adapter in use is proven
+                // presentable (its device was created for the window
+                // surface) and is the only one marked so; the flag's
+                // only use here is resolving Automatic for the
+                // restart-required note, where treating the rest as
+                // unproven avoids claiming Automatic would move to
+                // an Adapter it cannot present on. The next launch
+                // re-derives true compatibility in the selector.
                 let adapters = render_state
                     .available_adapters
                     .iter()
-                    .map(|adapter| AdapterIdentity::from_info(&adapter.get_info()))
+                    .map(|adapter| {
+                        let identity = AdapterIdentity::from_info(&adapter.get_info());
+                        EnumeratedAdapter {
+                            surface_compatible: identity == in_use,
+                            identity,
+                        }
+                    })
                     .collect();
-                #[cfg(target_arch = "wasm32")]
-                let adapters = Vec::new();
-                (
-                    adapters,
-                    Some(AdapterIdentity::from_info(&render_state.adapter.get_info())),
-                )
+                (adapters, Some(in_use))
             }
             None => (Vec::new(), None),
         };
+        #[cfg(target_arch = "wasm32")]
+        let (adapters, adapter_in_use): (Vec<EnumeratedAdapter>, Option<AdapterIdentity>) =
+            (Vec::new(), None);
         let mut app = Self::with_loaded(LoadedConfigs {
             recent: RecentRoms::load(),
             input: InputConfig::load(),
@@ -2769,11 +2794,12 @@ impl NesGuiApp {
     /// device type, plus the PCI bus ID where the backend reports
     /// one (two identical models are told apart by it).
     fn adapter_label(identity: &AdapterIdentity) -> String {
+        let device_type_key = device_type_label_key(identity.device_type);
         let mut label = format!(
             "{} \u{2014} {:?} \u{2014} {}",
             identity.name,
             identity.backend,
-            t!(device_type_label_key(identity.device_type))
+            t!(device_type_key.as_str())
         );
         if !identity.pci_bus_id.is_empty() {
             label.push_str(&format!(" \u{2014} {}", identity.pci_bus_id));
@@ -2824,9 +2850,9 @@ impl NesGuiApp {
                             chosen = Some(AdapterSelection::Automatic);
                         }
                         for adapter in &self.adapters {
-                            let selection = AdapterSelection::Explicit(adapter.clone());
+                            let selection = AdapterSelection::Explicit(adapter.identity.clone());
                             if ui
-                                .radio(current == selection, Self::adapter_label(adapter))
+                                .radio(current == selection, Self::adapter_label(&adapter.identity))
                                 .clicked()
                             {
                                 chosen = Some(selection);

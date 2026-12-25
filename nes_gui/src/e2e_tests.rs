@@ -88,6 +88,7 @@ use super::*;
 use crate::hotkeys::HotkeyModifiers;
 use crate::test_support::loaded_configs_for_test;
 use nes_core::nes::controller::Button;
+use nes_core::{SystemClock, ines::INesFile, mcu::Mcu};
 
 /// The harness driving the real app, as returned by [`harness`].
 type Harness = egui_kittest::Harness<'static, NesGuiApp>;
@@ -172,7 +173,15 @@ fn harness_with_gpu(
     adapter_selection: AdapterSelectionConfig,
 ) -> Harness {
     let mut configs = loaded_configs_for_test();
-    configs.adapters = adapters;
+    // Synthetic fixtures are all presentable: the harness has no
+    // surface to probe, mirroring `enumerated_adapter(.., None)`.
+    configs.adapters = adapters
+        .into_iter()
+        .map(|identity| EnumeratedAdapter {
+            identity,
+            surface_compatible: true,
+        })
+        .collect();
     configs.adapter_in_use = adapter_in_use;
     configs.adapter_selection = adapter_selection;
     build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false)
@@ -1767,5 +1776,98 @@ fn opening_the_gpu_window_does_not_pause_emulation() {
     assert!(
         !h.state().load.is_paused(),
         "opening the GPU window must not pause emulation"
+    );
+}
+
+/// Whether Pad Port A's A button is held on the running machine,
+/// strobed the way `tests.rs::a_button_held` reads it.
+fn port_a_held(app: &mut NesGuiApp) -> bool {
+    let LoadState::Running { machine, .. } = &mut app.load else {
+        panic!("expected a running machine");
+    };
+    let clock = SystemClock::default();
+    machine.mcu_mut().write(0x4016, 1, clock);
+    let held = machine.mcu().peek(0x4016) & 0x01 == 0x01;
+    machine.mcu_mut().write(0x4016, 0, clock);
+    held
+}
+
+#[test]
+fn controller_input_reaches_the_machine_while_the_gpu_window_is_open() {
+    // The ROM-less harness cannot observe pad state, so this loads
+    // a synthetic ROM and drives a real keyboard press through the
+    // production routing path (events -> `HeldKeys::route` ->
+    // `forward_pad_edges` -> machine), not only the open/pause flags.
+    let mut h = harness();
+    let mut image = vec![0x4e, 0x45, 0x53, 0x1a, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    image.extend(std::iter::repeat_n(0u8, 16 * 1024));
+    let ines = INesFile::new(image).expect("minimal test ROM is valid");
+    h.state_mut().load = LoadState::empty().with_load_input(
+        LoadInput::Chosen {
+            file_name: "game.nes".to_owned(),
+            rom_path: None,
+            rom: Ok(ines),
+        },
+        crate::audio::DEFAULT_SAMPLE_RATE,
+        || {
+            egui::Context::default().load_texture(
+                "test",
+                egui::ColorImage::filled([1, 1], egui::Color32::BLACK),
+                egui::TextureOptions::NEAREST,
+            )
+        },
+    );
+    open_gpu_window(&mut h);
+    assert!(h.state().gpu_window_open, "the GPU window should be open");
+    assert!(
+        !h.state().config.is_open(),
+        "the GPU window must not open a pausing modal config window"
+    );
+    assert!(
+        !h.state().load.is_paused(),
+        "opening the GPU window must not pause emulation"
+    );
+
+    // Press-only (no release yet): `key_press` queues press+release
+    // together, which would end unheld. Z is the default Pad Port A
+    // Button A binding.
+    h.event(egui::Event::Key {
+        key: egui::Key::Z,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    // A/B edges are emitted by the Turbo resolver per emulated
+    // frame, and the pacer is wall-clock: headless steps run in
+    // microseconds, so no frame comes due on its own. Re-arming the
+    // pacer makes the next pass step deterministically (no sleeps).
+    h.state_mut().pacer = FramePacer::new(std::time::Instant::now());
+    h.run_steps(1);
+    assert!(
+        h.state().held_keys.any_held(),
+        "the keyboard hold should route while the GPU window is open"
+    );
+    assert!(
+        port_a_held(h.state_mut()),
+        "Button A should reach the machine while the GPU window is open"
+    );
+
+    h.event(egui::Event::Key {
+        key: egui::Key::Z,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.state_mut().pacer = FramePacer::new(std::time::Instant::now());
+    h.run_steps(1);
+    assert!(
+        !h.state().held_keys.any_held(),
+        "release should clear the hold"
+    );
+    assert!(
+        !port_a_held(h.state_mut()),
+        "release should reach the machine while the GPU window is open"
     );
 }
