@@ -5414,6 +5414,11 @@ fn probe_menus_open_and_mute_toggles() {
     );
     assert!(h.query_all_by_label_contains("No ROM loaded").count() >= 1);
 
+    // Leave Home View (open at rest) so its "Recent Save States" tab
+    // cannot shadow the "Save State" menu query below.
+    probe_click_contains(&h, "Back");
+    h.run_steps(2);
+
     probe_click_contains(&h, "File");
     h.run();
     eprintln!("file-menu labels={:?}", probe_labels(&h));
@@ -5771,4 +5776,60 @@ fn probe_language_submenu_glyph_policy() {
     h.run_steps(3);
     assert_eq!(h.state().language, Language::English);
     eprintln!("locale after English click={:?}", &*rust_i18n::locale());
+}
+
+#[test]
+fn home_is_open_at_startup_on_recent_games() {
+    let app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    let home = app.home.expect("Home View opens at startup");
+    assert_eq!(home.tab, HomeTab::RecentGames);
+    assert!(!home.paused_by_home);
+}
+
+#[test]
+fn opening_home_pauses_a_running_game_and_leaving_resumes_it() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.home = None;
+    app.open_home();
+    assert!(app.load.is_paused(), "Home View pauses a running machine");
+    assert!(
+        app.home.expect("Home View open").paused_by_home,
+        "the pause is Home View's to undo"
+    );
+    app.close_home(true);
+    assert!(!app.load.is_paused(), "leaving resumes a Home-caused pause");
+    assert!(app.home.is_none());
+}
+#[test]
+fn opening_home_over_a_user_pause_leaves_the_pause_alone() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.home = None;
+    assert!(app.toggle_pause(), "the user Pause engages");
+    app.open_home();
+    assert!(app.load.is_paused());
+    assert!(
+        !app.home.expect("Home View open").paused_by_home,
+        "a pre-existing pause is not Home View's"
+    );
+    app.close_home(true);
+    assert!(
+        app.load.is_paused(),
+        "Back must not resume a pause it did not cause"
+    );
+}
+
+#[test]
+fn opening_home_is_refused_during_rewind_mode() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.home = None;
+    run_frames(&mut app.load, 120);
+    assert!(app.load.enter_rewind(), "Rewind Mode entered");
+    app.open_home();
+    assert!(
+        app.home.is_none(),
+        "Home View is unreachable while rewinding"
+    );
 }
