@@ -64,8 +64,8 @@ the status line, or a placeholder — never a failed load or save.
   or eframe's shutdown hook, funneled through one exactly-once
   capture over any open surface, taking the live machine's state
   and ignoring any Rewind Mode preview cursor (mid-Rewind the
-  presented frame is preview pixels, so the Auto Save is captured
-  but no thumbnail is refreshed from it);
+  presented frame is preview pixels, so the thumbnail is refreshed
+  from the live machine's framebuffer, never from the preview);
   (c) immediately before a successful load replaces the current
   game — a fresh load of another ROM (captured after the incoming
   ROM parses, before the swap) or a switching Save State load
@@ -108,8 +108,9 @@ the status line, or a placeholder — never a failed load or save.
   (28pt hit target, localized "Remove from Recent Games" tooltip,
   click isolated from the primary action). Clicking it opens a
   modal confirmation naming the game and stating that its Continue
-  point will be deleted but the ROM file itself will not; Cancel,
-  Escape, or a backdrop click leaves everything untouched, at most
+  point will be deleted but the ROM file itself will not; Cancel
+  or Escape leaves everything untouched (a backdrop click does
+  not dismiss the modal), at most
   one confirmation exists at a time, and nothing behind the modal
   acts. Confirming deletes only the entry, its Auto Save, and its
   Thumbnail — never the ROM or any manual save file. There is no
@@ -140,8 +141,9 @@ the status line, or a placeholder — never a failed load or save.
   Continue at the last clean leaving point. The previous Auto Save
   is never destroyed by a crash, only staled by it.
 - An exit mid-Rewind updates the Auto Save from the live machine
-  but leaves the previous thumbnail in place, so that one tile's
-  picture can lag the frame its Continue now restores.
+  and refreshes the thumbnail from the same live frame (read from
+  the machine's framebuffer, which previewing never touches), so
+  the tile's picture matches the frame its Continue restores.
 - The orphaned `recent_saves.txt` from pre-#412 builds stays on
   disk forever, ignored; it is app-owned state in the config dir,
   so the cost is a few dead lines in a directory the app owns.

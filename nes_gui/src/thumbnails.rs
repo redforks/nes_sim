@@ -24,12 +24,7 @@ use crate::{FRAME_HEIGHT, FRAME_WIDTH};
 /// a 64-bit hash collision across at most ten live entries is not a
 /// practical concern.
 pub(crate) fn thumb_file_name(rom_path: &Path) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in rom_path.to_string_lossy().bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}.png")
+    crate::autosave::hashed_file_name(rom_path, "png")
 }
 
 /// Where thumbnails live, and the store/load/remove operations on

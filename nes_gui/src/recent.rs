@@ -117,11 +117,21 @@ impl RecentRoms {
     /// [`Self::record`] with an explicit stamp: the test seam behind
     /// it, and the only way to place an unstamped entry in tests.
     pub(crate) fn record_at(&mut self, path: &Path, loaded_at: Option<u64>) {
-        self.entries.retain(|known| known.path != path);
+        // Identity is by ROM file, not spelling: an entry naming the
+        // same file through another spelling (symlinked dir, `.`/`..`
+        // components) is this entry. Keep the existing spelling when
+        // one matches, because its Auto Save slot/thumbnail are keyed
+        // by that path string and re-spelling would orphan them.
+        let existing = self
+            .entries
+            .iter()
+            .find(|known| same_path(&known.path, path))
+            .map(|known| known.path.clone());
+        self.entries.retain(|known| !same_path(&known.path, path));
         self.entries.insert(
             0,
             RecentRomEntry {
-                path: path.to_path_buf(),
+                path: existing.unwrap_or_else(|| path.to_path_buf()),
                 loaded_at,
             },
         );
@@ -144,13 +154,21 @@ impl RecentRoms {
     /// Drop `path` if present and persist the change; its stored
     /// thumbnail goes with it.
     pub(crate) fn remove(&mut self, path: &Path) {
-        let before = self.entries.len();
-        self.entries.retain(|known| known.path != path);
-        if self.entries.len() != before {
-            self.delete_thumb(path);
-            self.delete_autosave(path);
-            self.save();
+        let removed: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .filter(|known| same_path(&known.path, path))
+            .map(|known| known.path.clone())
+            .collect();
+        if removed.is_empty() {
+            return;
         }
+        self.entries.retain(|known| !same_path(&known.path, path));
+        for removed_path in &removed {
+            self.delete_thumb(removed_path);
+            self.delete_autosave(removed_path);
+        }
+        self.save();
     }
 
     /// Drop every entry and persist the empty list; every stored
@@ -233,6 +251,19 @@ fn parse_entry(line: &str) -> Option<RecentRomEntry> {
         path: PathBuf::from(line),
         loaded_at: None,
     })
+}
+
+/// Whether two paths name the same file, by spelling or by
+/// canonical identity. Canonicalization additionally equates
+/// spellings differing through symlinks or `.`/`..` components
+/// (only when both resolve). This is the identity Recent ROMs
+/// entries, Auto Save slots, and replacement-load detection use.
+pub(crate) fn same_path(first: &Path, second: &Path) -> bool {
+    first == second
+        || matches!(
+            (std::fs::canonicalize(first), std::fs::canonicalize(second)),
+            (Ok(first), Ok(second)) if first == second
+        )
 }
 
 /// The current Unix time in seconds; `None` only before the epoch.
