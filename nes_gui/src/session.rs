@@ -569,6 +569,15 @@ impl LoadState {
         self.set_message(StatusMessage::StateSaveFailed(error));
     }
 
+    /// Report a Load State failure that happens before the load
+    /// seam itself runs (Continue's Auto Save validation): warn
+    /// through the `log` facade and put the failure on the status
+    /// line, like a refused load.
+    pub(crate) fn fail_state_load(&mut self, error: String) {
+        log::warn!("load state failed: {error}");
+        self.set_message(StatusMessage::StateLoadFailed(error));
+    }
+
     /// The directory the loaded ROM was picked from, when known. Used to
     /// seed the Load State dialog.
     pub(crate) fn rom_directory(&self) -> Option<PathBuf> {
@@ -1824,7 +1833,7 @@ fn unwrap_snapshot_text(
 /// Write `text` to `target` transactionally: write and sync a temporary
 /// sibling file, then rename it over `target`. On any failure the
 /// temporary file is removed and a previous file at `target` is intact.
-fn write_state_transaction(target: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write_state_transaction(target: &Path, text: &str) -> Result<(), String> {
     use std::io::Write as _;
     static TEMP_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = target.parent().unwrap_or(Path::new("."));

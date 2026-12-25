@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::LoadedConfigs;
 use crate::adapter::AdapterSelectionConfig;
 use crate::audio::AudioConfig;
+use crate::autosave::AutoSaves;
 use crate::font::FontConfig;
 use crate::hotkeys::HotkeysConfig;
 use crate::input::InputConfig;
@@ -51,6 +52,7 @@ pub(crate) fn loaded_configs_for_test() -> LoadedConfigs {
         recent: RecentRoms::default(),
         recent_saves: RecentSaves::default(),
         thumbnails: Thumbnails::default(),
+        autosaves: AutoSaves::default(),
         input: InputConfig::default(),
         hotkeys: HotkeysConfig::default(),
         audio_config: AudioConfig::default(),
