@@ -60,7 +60,7 @@ impl RecentSaves {
     }
 
     /// The test seam behind [`Self::load`].
-    fn load_from(store: Option<PathBuf>) -> Self {
+    pub(crate) fn load_from(store: Option<PathBuf>) -> Self {
         let mut entries = store.as_deref().map(read_entries).unwrap_or_default();
         entries.truncate(MAX_RECENT_SAVES);
         let thumbs_dir = store
@@ -119,6 +119,14 @@ impl RecentSaves {
         for evicted_path in &evicted {
             self.delete_thumb(evicted_path);
         }
+        self.save();
+    }
+
+    /// Remove one entry (a Home tile's Remove button) and its stored
+    /// thumbnail. The save file itself is never touched.
+    pub(crate) fn remove(&mut self, save_path: &Path) {
+        self.entries.retain(|entry| entry.path != save_path);
+        self.delete_thumb(save_path);
         self.save();
     }
 
@@ -294,6 +302,36 @@ mod tests {
         assert!(
             thumbs.load_rgba(&path("s20")).is_some(),
             "the survivor keeps its thumbnail"
+        );
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn removal_deletes_the_entry_and_thumbnail_and_persists() {
+        let store = temp_store("remove");
+        let thumbs = Thumbnails::at(Some(store.parent().unwrap().join("thumbs")));
+        let mut recent = RecentSaves::load_from(Some(store.clone()));
+        recent.record(&path("keep"), "keep.nes");
+        recent.record(&path("gone"), "gone.nes");
+        assert!(thumbs.store(&path("gone"), &vec![9u8; 256 * 240 * 4]));
+        assert!(thumbs.store(&path("keep"), &vec![9u8; 256 * 240 * 4]));
+
+        recent.remove(&path("gone"));
+
+        let reloaded = RecentSaves::load_from(Some(store.clone()));
+        assert_eq!(
+            reloaded
+                .entries()
+                .iter()
+                .map(|e| e.path.as_path())
+                .collect::<Vec<_>>(),
+            vec![path("keep").as_path()],
+            "the entry is gone and the removal persisted"
+        );
+        assert_eq!(thumbs.load_rgba(&path("gone")), None, "thumbnail deleted");
+        assert!(
+            thumbs.load_rgba(&path("keep")).is_some(),
+            "survivor untouched"
         );
         std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
