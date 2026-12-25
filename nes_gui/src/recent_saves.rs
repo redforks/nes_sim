@@ -1,0 +1,241 @@
+//! The Home View Recent Save States list: most-recently-used save
+//! state paths with the ROM name each belongs to, persisted in the
+//! platform app config dir beside the Recent ROMs list.
+//!
+//! The registry only remembers where saves live; the save files
+//! themselves are never moved, copied, or written by this module.
+
+use std::path::{Path, PathBuf};
+
+use crate::config::config_dir;
+
+/// How many recent save states the list keeps.
+const MAX_RECENT_SAVES: usize = 20;
+
+/// File name under the app config dir.
+const RECENT_SAVES_FILE: &str = "recent_saves.txt";
+
+/// One Recent Save States entry: the save file path and the display
+/// name of the ROM it belongs to (the loaded ROM at save time, or the
+/// envelope's stored ROM at load time).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecentSaveEntry {
+    pub(crate) path: PathBuf,
+    pub(crate) rom_name: String,
+}
+
+/// Most-recently-used save entries, newest first, mirrored to a text
+/// file: one `<save_path>\t<rom_name>` line per entry.
+pub(crate) struct RecentSaves {
+    entries: Vec<RecentSaveEntry>,
+    /// Where the list persists; `None` keeps it in memory only.
+    store: Option<PathBuf>,
+}
+
+impl Default for RecentSaves {
+    /// An empty, in-memory-only list: the default behind [`Self::load`]
+    /// when no list was saved.
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            store: None,
+        }
+    }
+}
+
+impl RecentSaves {
+    /// Load the persisted list from the app config dir.
+    ///
+    /// An unreadable or absent file is an empty list: the recent list
+    /// is a convenience, never a reason to refuse startup.
+    pub(crate) fn load() -> Self {
+        let store = config_dir().map(|dir| dir.join(RECENT_SAVES_FILE));
+        Self::load_from(store)
+    }
+
+    /// The test seam behind [`Self::load`].
+    fn load_from(store: Option<PathBuf>) -> Self {
+        let mut entries = store.as_deref().map(read_entries).unwrap_or_default();
+        entries.truncate(MAX_RECENT_SAVES);
+        Self { entries, store }
+    }
+
+    /// The entries to list, newest first.
+    pub(crate) fn entries(&self) -> &[RecentSaveEntry] {
+        &self.entries
+    }
+
+    /// Whether there is anything to list.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Move `path` to the front under `rom_name`, cap the list, and
+    /// persist it. Callers record only successful GUI saves and loads
+    /// (dialog-loaded included); a refused or inert attempt records
+    /// nothing. Re-recording a path replaces its ROM name.
+    pub(crate) fn record(&mut self, path: &Path, rom_name: &str) {
+        self.entries.retain(|known| known.path != path);
+        self.entries.insert(
+            0,
+            RecentSaveEntry {
+                path: path.to_path_buf(),
+                rom_name: sanitize_rom_name(rom_name),
+            },
+        );
+        self.entries.truncate(MAX_RECENT_SAVES);
+        self.save();
+    }
+
+    /// Write the list back, one entry per line. Failures are logged,
+    /// not surfaced: losing the recent list on exit is minor.
+    fn save(&self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        if let Some(parent) = store.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            log::warn!(
+                "cannot create recent saves dir {}: {error}",
+                parent.display()
+            );
+            return;
+        }
+        let body: String = self
+            .entries
+            .iter()
+            .map(|entry| format!("{}\t{}\n", entry.path.display(), entry.rom_name))
+            .collect();
+        if let Err(error) = std::fs::write(store, body) {
+            log::warn!("cannot write recent saves {}: {error}", store.display());
+        }
+    }
+}
+
+/// Read one `<path>\t<rom_name>` entry per line, ignoring blank and
+/// malformed (tab-less or half-empty) lines.
+fn read_entries(store: &Path) -> Vec<RecentSaveEntry> {
+    let Ok(body) = std::fs::read_to_string(store) else {
+        return Vec::new();
+    };
+    body.lines().filter_map(parse_entry).collect()
+}
+
+fn parse_entry(line: &str) -> Option<RecentSaveEntry> {
+    let (path, rom_name) = line.split_once('\t')?;
+    let path = path.trim();
+    let rom_name = rom_name.trim();
+    if path.is_empty() || rom_name.is_empty() {
+        return None;
+    }
+    Some(RecentSaveEntry {
+        path: PathBuf::from(path),
+        rom_name: rom_name.to_string(),
+    })
+}
+
+/// A ROM name can never break the one-line-per-entry store format:
+/// separator and line-break characters become spaces.
+fn sanitize_rom_name(rom_name: &str) -> String {
+    rom_name
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '\t' | '\n' | '\r') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(name: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!(
+                "nes_gui_recent_saves_{name}_{}",
+                std::process::id()
+            ))
+            .join(RECENT_SAVES_FILE)
+    }
+
+    fn path(name: &str) -> PathBuf {
+        PathBuf::from(format!("/saves/{name}.state"))
+    }
+
+    fn entry_paths(recent: &RecentSaves) -> Vec<PathBuf> {
+        recent
+            .entries()
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
+    #[test]
+    fn record_keeps_newest_first_and_dedups_by_path() {
+        let mut recent = RecentSaves::load_from(None);
+        recent.record(&path("a"), "a.nes");
+        recent.record(&path("b"), "b.nes");
+        recent.record(&path("a"), "a-renamed.nes");
+
+        assert_eq!(entry_paths(&recent), [path("a"), path("b")]);
+        assert_eq!(
+            recent.entries()[0].rom_name,
+            "a-renamed.nes",
+            "re-recording replaces the ROM name"
+        );
+    }
+
+    #[test]
+    fn record_caps_the_list_at_twenty() {
+        let mut recent = RecentSaves::load_from(None);
+        for index in 0..25 {
+            recent.record(&path(&format!("s{index}")), "game.nes");
+        }
+
+        assert_eq!(recent.entries().len(), MAX_RECENT_SAVES);
+        assert_eq!(recent.entries()[0].path, path("s24"));
+    }
+
+    #[test]
+    fn persists_and_reloads_in_order() {
+        let store = temp_store("roundtrip");
+        let mut recent = RecentSaves::load_from(Some(store.clone()));
+        recent.record(&path("a"), "a.nes");
+        recent.record(&path("b"), "b.nes");
+
+        let reloaded = RecentSaves::load_from(Some(store.clone()));
+
+        assert_eq!(entry_paths(&reloaded), [path("b"), path("a")]);
+        assert_eq!(reloaded.entries()[1].rom_name, "a.nes");
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn malformed_lines_are_ignored() {
+        let store = temp_store("malformed");
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(
+            &store,
+            "\n/saves/a.state\ta.nes\nno-tab-here\n\tmissing-path\n/saves/b.state\t\n/saves/c.state\tc.nes\n",
+        )
+        .unwrap();
+
+        let recent = RecentSaves::load_from(Some(store.clone()));
+
+        assert_eq!(entry_paths(&recent), [path("a"), path("c")]);
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn rom_names_cannot_break_the_line_format() {
+        let mut recent = RecentSaves::load_from(None);
+        recent.record(&path("a"), "bad\tname\n.nes");
+
+        assert_eq!(recent.entries()[0].rom_name, "bad name .nes");
+    }
+}
