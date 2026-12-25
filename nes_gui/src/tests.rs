@@ -5436,6 +5436,33 @@ fn a_thumbnail_write_failure_never_fails_the_save() {
 }
 
 #[test]
+fn a_failed_home_load_keeps_the_recent_entry() {
+    // Home View semantics: a tile whose ROM file is gone stays listed
+    // (with the load-failure status) until manually removed.
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    let missing = Path::new("definitely_missing_rom.nes");
+    app.recent.record_at(missing, Some(1_700_000_000));
+
+    assert!(!app.load_path_from_home(&Context::default(), missing));
+
+    assert_eq!(app.recent.entries().len(), 1, "the entry is kept");
+    assert_eq!(app.recent.entries()[0].path, missing);
+}
+
+#[test]
+fn a_failed_file_menu_load_drops_the_recent_entry() {
+    // File > Recent ROMs semantics stay as they were: a path that
+    // fails to load is dropped from the list.
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    let missing = Path::new("definitely_missing_rom.nes");
+    app.recent.record_at(missing, Some(1_700_000_000));
+
+    assert!(!app.load_path(&Context::default(), missing));
+
+    assert!(app.recent.is_empty(), "the entry is dropped");
+}
+
+#[test]
 fn a_refused_app_switching_load_leaves_pause_turbo_and_recent_untouched() {
     let dir = temp_save_dir("apprefusedswitch");
     let (target, canonical) = alt_envelope(&dir);

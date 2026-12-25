@@ -485,11 +485,11 @@ A user-chosen freeze of a running machine in the **Eframe Front End**, toggled f
 _Avoid_: halt, stopped
 
 **Recent ROMs**:
-The most-recently-used list of successfully loaded ROM paths shown under File > Recent ROMs and on the **Home View**'s Recent Games tab, newest first and capped at 10. Each entry also carries the time its ROM was last successfully loaded and a **Thumbnail** when one has been captured; an entry is dropped when its file fails to load, and Clear Recent empties the list.
+The most-recently-used list of successfully loaded ROM paths shown under File > Recent ROMs and on the **Home View**'s Recent Games tab, newest first and capped at 10. Each entry also carries the time its ROM was last successfully loaded and a **Thumbnail** when one has been captured; a load attempted from File > Recent ROMs drops the entry when its file fails to load, while a **Home View** tile stays listed on failure until manually removed, and Clear Recent empties the list.
 _Avoid_: recent files, history, recent games (the tab label, not the list)
 
 **Home View**:
-The `nes_gui` view that replaces the frame area with two tabs, Recent Games and **Recent Save States**, each a tile grid of a ROM's **Thumbnail**, ROM name and datetime. Reachable at any time; while it is shown a running machine is paused, and clicking a tile loads that tile's ROM or **Save State**.
+The `nes_gui` view that replaces the frame area with two tabs, Recent Games and **Recent Save States**, each a tile grid of a ROM's **Thumbnail**, ROM name and datetime. Reachable at any time; while it is shown a running machine is paused, and clicking a tile loads that tile's ROM or **Save State**. A tile whose file was moved or deleted stays listed (clicking it reports the load failure) until its Remove control deletes the entry and its **Thumbnail** — never the ROM or save file itself.
 _Avoid_: launcher, library (the view is not a ROM collection manager)
 
 **Thumbnail**:
