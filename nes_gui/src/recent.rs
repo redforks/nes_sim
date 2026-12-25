@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::autosave::AutoSaves;
 use crate::config::config_dir;
 use crate::thumbnails::Thumbnails;
 
@@ -31,6 +32,9 @@ pub(crate) struct RecentRoms {
     /// production) so eviction, removal, and clearing can delete
     /// them; `None` keeps thumbnails unmanaged (in-memory lists).
     thumbs_dir: Option<PathBuf>,
+    /// Where entry Auto Save slots live (`<store dir>/autosaves`),
+    /// deleted alongside thumbnails; `None` keeps them unmanaged.
+    autosaves_dir: Option<PathBuf>,
 }
 
 impl Default for RecentRoms {
@@ -41,6 +45,7 @@ impl Default for RecentRoms {
             entries: Vec::new(),
             store: None,
             thumbs_dir: None,
+            autosaves_dir: None,
         }
     }
 }
@@ -63,10 +68,15 @@ impl RecentRoms {
             .as_deref()
             .and_then(Path::parent)
             .map(|dir| dir.join("thumbs"));
+        let autosaves_dir = store
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|dir| dir.join("autosaves"));
         Self {
             entries,
             store,
             thumbs_dir,
+            autosaves_dir,
         }
     }
 
@@ -76,6 +86,14 @@ impl RecentRoms {
     fn delete_thumb(&self, rom_path: &Path) {
         if let Some(dir) = &self.thumbs_dir {
             Thumbnails::remove_in(dir, rom_path);
+        }
+    }
+
+    /// Delete one ROM's stored Auto Save slot, when this list
+    /// manages them. Failures log inside the store.
+    fn delete_autosave(&self, rom_path: &Path) {
+        if let Some(dir) = &self.autosaves_dir {
+            AutoSaves::remove_in(dir, rom_path);
         }
     }
 
@@ -118,6 +136,7 @@ impl RecentRoms {
         self.entries.truncate(MAX_RECENT_ROMS);
         for evicted_path in &evicted {
             self.delete_thumb(evicted_path);
+            self.delete_autosave(evicted_path);
         }
         self.save();
     }
@@ -129,6 +148,7 @@ impl RecentRoms {
         self.entries.retain(|known| known.path != path);
         if self.entries.len() != before {
             self.delete_thumb(path);
+            self.delete_autosave(path);
             self.save();
         }
     }
@@ -147,6 +167,7 @@ impl RecentRoms {
         self.entries.clear();
         for removed_path in &removed {
             self.delete_thumb(removed_path);
+            self.delete_autosave(removed_path);
         }
         self.save();
     }
@@ -215,7 +236,7 @@ fn parse_entry(line: &str) -> Option<RecentRomEntry> {
 }
 
 /// The current Unix time in seconds; `None` only before the epoch.
-fn now_unix_seconds() -> Option<u64> {
+pub(crate) fn now_unix_seconds() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -370,6 +391,24 @@ mod tests {
             .unwrap()
     }
 
+    fn write_autosave(store: &Path, rom: &Path) {
+        let dir = store.parent().unwrap().join("autosaves");
+        let saves = crate::autosave::AutoSaves::at(Some(dir));
+        let save = crate::autosave::AutoSave {
+            rom_path: rom.to_string_lossy().into_owned(),
+            rom_sha256: "hash".to_owned(),
+            captured_at: 99,
+            snapshot: serde_json::json!({"format_version": 1}),
+        };
+        assert!(saves.store(rom, &save));
+    }
+
+    fn autosave_path(store: &Path, rom: &Path) -> PathBuf {
+        crate::autosave::AutoSaves::at(Some(store.parent().unwrap().join("autosaves")))
+            .path_for(rom)
+            .unwrap()
+    }
+
     #[test]
     fn eviction_deletes_the_evicted_thumbnail() {
         let store = temp_store("evictthumb");
@@ -378,6 +417,7 @@ mod tests {
             let rom = path(&format!("game{index}"));
             recent.record_at(&rom, Some(1));
             write_thumb(&store, &rom);
+            write_autosave(&store, &rom);
         }
 
         assert_eq!(recent.entries().len(), MAX_RECENT_ROMS);
@@ -388,6 +428,14 @@ mod tests {
         assert!(
             thumb_path(&store, &path("game10")).exists(),
             "the survivor keeps its thumbnail"
+        );
+        assert!(
+            !autosave_path(&store, &path("game0")).exists(),
+            "the evicted game's auto save is gone"
+        );
+        assert!(
+            autosave_path(&store, &path("game10")).exists(),
+            "the survivor keeps its auto save"
         );
         std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
@@ -400,13 +448,18 @@ mod tests {
         recent.record_at(&path("b"), Some(2));
         write_thumb(&store, &path("a"));
         write_thumb(&store, &path("b"));
+        write_autosave(&store, &path("a"));
+        write_autosave(&store, &path("b"));
 
         recent.remove(&path("a"));
         assert!(!thumb_path(&store, &path("a")).exists());
         assert!(thumb_path(&store, &path("b")).exists());
+        assert!(!autosave_path(&store, &path("a")).exists());
+        assert!(autosave_path(&store, &path("b")).exists());
 
         recent.clear();
         assert!(!thumb_path(&store, &path("b")).exists());
+        assert!(!autosave_path(&store, &path("b")).exists());
         std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 }
