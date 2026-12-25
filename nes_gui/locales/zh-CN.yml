@@ -55,6 +55,7 @@ menu.control.soft_reset: "软复位"
 home.back: "返回"
 home.tab.recent_games: "最近玩过的游戏"
 home.tab.recent_saves: "最近保存的状态"
+home.remove: "移除"
 home.empty.games: "暂无玩过的游戏。加载 ROM 后会出现在这里。"
 home.empty.saves: "暂无最近保存的状态。保存或读取状态后会出现在这里。"
 # Shared banners.

@@ -55,6 +55,7 @@ menu.control.soft_reset: "Soft Reset"
 home.back: "Back"
 home.tab.recent_games: "Recent Games"
 home.tab.recent_saves: "Recent Save States"
+home.remove: "Remove"
 home.empty.games: "No games played yet. Load a ROM to see it here."
 home.empty.saves: "No recent save states. Save or load one first."
 # Shared banners.
