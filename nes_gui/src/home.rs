@@ -4,11 +4,10 @@
 //! The app (`lib.rs`) owns entering/leaving and the pause it implies;
 //! this module owns the view state and the tile widgets.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use eframe::egui::{Image, Sense, TextureHandle, Ui, Vec2};
-
-use crate::session::rom_display_name;
 
 /// Which Home View tab is showing. The app starts on Recent Games.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,16 +52,26 @@ pub(crate) const TILE_WIDTH: f32 = 168.0;
 
 /// Tile image height: [`TILE_WIDTH`] at the 256x240 frame aspect.
 const TILE_IMAGE_HEIGHT: f32 = TILE_WIDTH * 240.0 / 256.0;
-/// One Recent Games tile: the thumbnail (a placeholder until capture
-/// lands) over the ROM's file name, plus the last-loaded datetime as
-/// a `YYYY-MM-DD HH:MM` local-time line when one is known. The image
-/// and the name are both click targets; returns whether either was
-/// clicked this pass.
-pub(crate) fn game_tile(
+/// What a clicked Home tile asks the app to load. The app keeps the
+/// load seams (and their pause/registration side-effects); this view
+/// only reports the choice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HomeChoice {
+    Rom(PathBuf),
+    Save(PathBuf),
+}
+
+/// One Home tile: the thumbnail (a placeholder until capture lands)
+/// over its title, plus the datetime as a `YYYY-MM-DD HH:MM`
+/// local-time line when one is known — the last-loaded stamp on
+/// Recent Games tiles, the save file's mtime on Recent Save States
+/// tiles. The image and the title are both click targets; returns
+/// whether either was clicked this pass.
+pub(crate) fn tile(
     ui: &mut Ui,
     thumbnail: &TextureHandle,
-    path: &Path,
-    loaded_at: Option<u64>,
+    title: &str,
+    stamp: Option<u64>,
 ) -> bool {
     let mut clicked = false;
     ui.vertical(|ui| {
@@ -73,14 +82,26 @@ pub(crate) fn game_tile(
         if ui.add(image).clicked() {
             clicked = true;
         }
-        if ui.button(rom_display_name(path)).clicked() {
+        if ui.button(title).clicked() {
             clicked = true;
         }
-        if let Some(text) = loaded_at.and_then(format_local_datetime) {
+        if let Some(text) = stamp.and_then(format_local_datetime) {
             ui.label(text);
         }
     });
     clicked
+}
+
+/// A save file's modification time in Unix seconds, when the
+/// filesystem reports one. Recent Save States datetimes only:
+/// Recent Games stamps come from the successful-load record, never
+/// from the ROM file's mtime.
+pub(crate) fn file_mtime_secs(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    modified
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
 }
 
 /// Format `unix_secs` as `YYYY-MM-DD HH:MM` at a fixed UTC offset,
