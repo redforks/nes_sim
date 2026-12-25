@@ -374,6 +374,14 @@ _Avoid_: palette (for colour mapping), shader (alone), post-process (alone)
 The persisted choice of Video Filter: one `[video] filter` string in the shared `settings.toml`, either `off` or a stable kebab-case filter ID (`scanlines`, `crt-lite`, `crt-arcade`, `lcd-grid`, `scale2x`, `scale3x`, `scale4x`, `scalefx`, `hq2x`, `hq3x`, `hq4x`, `xbr`, `super-xbr`, `xbr-hybrid`, `2xsai`, `super-2xsai`, `super-eagle`), defaulting to `off`. An unknown saved ID is kept on disk while the picture falls back to the unfiltered frame; a malformed value also falls back without rewriting it. A variant in the same family (for example a different native scale) is a separate Filter Selection ID.
 _Avoid_: filter setting, current filter (for the saved text)
 
+**Adapter**:
+One wgpu adapter enumerated for the host: a physical GPU seen through one backend, or a CPU software device. The same physical GPU can appear as several Adapters (one per backend), so an Adapter is not a GPU.
+_Avoid_: GPU (ambiguous: physical device vs enumerated entry), device (the wgpu Device built on an Adapter)
+
+**Adapter Selection**:
+The persisted choice of Adapter for the `nes_gui` Eframe Front End: either Automatic (the wgpu/eframe default) or one specific Adapter, saved in the shared `settings.toml` and applied at startup only, never live. A saved Adapter that is absent at the next launch is kept on disk while that launch falls back to Automatic.
+_Avoid_: GPU selection, graphics setting, current GPU (for the saved text)
+
 **Fullscreen**:
 The `nes_gui` transient presentation mode that puts the window into OS fullscreen on the monitor that already holds it. The menu bar and status bar are hidden and the NES frame fills the viewport. Toggled from Config > Fullscreen or the `Fullscreen` hotkey (F11 by default), and left by Escape, which never enters it. It is never persisted: the app always starts windowed. The state mirrors the egui viewport, so an OS- or window-manager-initiated exit restores the chrome without extra bookkeeping. Window Zoom still applies (see above).
 _Avoid_: maximized (a window state, not OS fullscreen), borderless window
