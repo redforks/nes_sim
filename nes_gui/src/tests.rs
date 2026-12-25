@@ -5352,6 +5352,90 @@ fn a_successful_app_load_records_the_save_state() {
 }
 
 #[test]
+fn a_successful_app_save_stores_the_presented_frame_as_its_thumbnail() {
+    let dir = temp_save_dir("appsavethumb");
+    let rom_path = dir.join("game.nes");
+    std::fs::write(&rom_path, test_rom_image()).unwrap();
+    let mut configs = loaded_configs_for_test();
+    configs.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
+    let mut app = NesGuiApp::with_loaded(configs);
+    app.load = running_state_at(&rom_path);
+    run_frames(&mut app.load, 12);
+    let target = dir.join("game.state");
+    let LoadState::Running { frame_rgba, .. } = &app.load else {
+        panic!("expected a running machine");
+    };
+    let presented = frame_rgba.clone();
+
+    app.save_state(&target);
+
+    assert_eq!(
+        app.thumbnails.load_rgba(&target),
+        Some(presented),
+        "the thumbnail is the presented frame at the save moment"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn loading_a_save_state_does_not_manufacture_a_thumbnail() {
+    let dir = temp_save_dir("apploadnothumb");
+    let rom_path = dir.join("game.nes");
+    std::fs::write(&rom_path, test_rom_image()).unwrap();
+    let mut donor = running_state_at(&rom_path);
+    run_frames(&mut donor, 12);
+    let target = dir.join("game.state");
+    assert!(donor.save_state_to(&target));
+    let mut configs = loaded_configs_for_test();
+    configs.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
+    let mut app = NesGuiApp::with_loaded(configs);
+    app.load = running_state_at(&rom_path);
+    run_frames(&mut app.load, 12);
+
+    app.load_state(&Context::default(), &target);
+
+    assert_eq!(
+        app.recent_saves.entries().len(),
+        1,
+        "the load still records"
+    );
+    assert_eq!(
+        app.thumbnails.load_rgba(&target),
+        None,
+        "a load-only entry keeps the placeholder: no thumbnail is manufactured"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_thumbnail_write_failure_never_fails_the_save() {
+    let dir = temp_save_dir("appsaveblockedthumb");
+    let rom_path = dir.join("game.nes");
+    std::fs::write(&rom_path, test_rom_image()).unwrap();
+    // A regular file where the thumbs directory's parent should be:
+    // thumbnail writes fail, the save itself must still succeed.
+    let blocker = dir.join("blocked");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let mut configs = loaded_configs_for_test();
+    configs.thumbnails = Thumbnails::at(Some(blocker.join("thumbs")));
+    let mut app = NesGuiApp::with_loaded(configs);
+    app.load = running_state_at(&rom_path);
+    run_frames(&mut app.load, 12);
+    let target = dir.join("game.state");
+
+    app.save_state(&target);
+
+    assert!(target.exists(), "the save file was written");
+    assert_eq!(app.recent_saves.entries().len(), 1, "the registry recorded");
+    assert_eq!(
+        app.thumbnails.load_rgba(&target),
+        None,
+        "only the thumbnail failed"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_refused_app_switching_load_leaves_pause_turbo_and_recent_untouched() {
     let dir = temp_save_dir("apprefusedswitch");
     let (target, canonical) = alt_envelope(&dir);
