@@ -1164,11 +1164,28 @@ impl NesGuiApp {
     /// refuses without a loaded ROM path, so a recorded save always
     /// has the ROM name its tile shows.
     fn save_state(&mut self, target: &Path) {
-        if self.load.save_state_to(target)
-            && let Some(rom_name) = self.loaded_rom_name()
-        {
+        if !self.load.save_state_to(target) {
+            return;
+        }
+        if let Some(rom_name) = self.loaded_rom_name() {
             self.recent_saves.record(target, &rom_name);
         }
+        self.capture_save_thumbnail(target);
+    }
+
+    /// Capture the currently presented frame as `target`'s save
+    /// thumbnail: the exact moment the save returns to (a save made
+    /// while paused or halted captures the frozen frame, which is
+    /// that moment). A write failure logs inside the store and
+    /// leaves the placeholder; it never affects the save's outcome.
+    /// Load State never calls this: a load-only entry keeps the
+    /// placeholder until it is saved again from this GUI.
+    fn capture_save_thumbnail(&mut self, target: &Path) {
+        let LoadState::Running { frame_rgba, .. } = &self.load else {
+            return;
+        };
+        let frame = frame_rgba.clone();
+        self.thumbnails.store(target, &frame);
     }
 
     /// The display name of the ROM the machine is running, when one
@@ -1488,9 +1505,10 @@ impl NesGuiApp {
         self.thumbnails.store(&rom_path, &frame);
     }
 
-    /// The texture for a Recent Games tile: the ROM's stored
-    /// thumbnail decoded once for this Home session, or the shared
-    /// placeholder when none exists (or fails to decode).
+    /// The texture for a Home tile: the entry's stored thumbnail
+    /// decoded once for this Home session, or the shared placeholder
+    /// when none exists (or fails to decode). Keyed the same way for
+    /// ROM and save paths; they live in one store.
     fn home_thumb_texture(&mut self, ui: &Ui, rom_path: &Path) -> TextureHandle {
         if let Some(texture) = self.home_thumb_cache.get(rom_path) {
             return texture.clone();
@@ -2273,7 +2291,6 @@ impl NesGuiApp {
     /// caller loads it after the panel closes. Back leaves and
     /// resumes a Home-caused pause; a tab switch just re-renders.
     fn show_home(&mut self, ui: &mut Ui) -> Option<home::HomeChoice> {
-        let placeholder = self.home_placeholder_texture(ui);
         let mut tab = self.home.as_ref().map_or(HomeTab::RecentGames, |h| h.tab);
         let mut chosen: Option<home::HomeChoice> = None;
         let mut back = false;
@@ -2328,11 +2345,23 @@ impl NesGuiApp {
                     if self.recent_saves.is_empty() {
                         ui.label(t!("home.empty.saves"));
                     } else {
+                        let tiles: Vec<(PathBuf, String, Option<u64>)> = self
+                            .recent_saves
+                            .entries()
+                            .iter()
+                            .map(|entry| {
+                                (
+                                    entry.path.clone(),
+                                    entry.rom_name.clone(),
+                                    home::file_mtime_secs(&entry.path),
+                                )
+                            })
+                            .collect();
                         ui.horizontal_wrapped(|ui| {
-                            for entry in self.recent_saves.entries() {
-                                let stamp = home::file_mtime_secs(&entry.path);
-                                if home::tile(ui, &placeholder, &entry.rom_name, stamp) {
-                                    chosen = Some(home::HomeChoice::Save(entry.path.clone()));
+                            for (path, title, stamp) in tiles {
+                                let texture = self.home_thumb_texture(ui, &path);
+                                if home::tile(ui, &texture, &title, stamp) {
+                                    chosen = Some(home::HomeChoice::Save(path));
                                 }
                             }
                         });
