@@ -64,6 +64,12 @@
 //!   in their body, so that label is their close control. The modal
 //!   config windows (Input/Hotkeys/Rewind) close via their body
 //!   `Close` button, and Font via `Accept`/`Cancel`.
+//! - Home View is open at construction (on Recent Games) and pauses a
+//!   running machine for as long as it is shown, so a test that
+//!   injects a running `LoadState` directly must clear `home` (or
+//!   leave via Back) before driving input, and frame assertions must
+//!   leave Home View first. The status bar still renders `No ROM
+//!   loaded` while Home View covers an empty load.
 //! - Opening the Font window scans the host font list. Assert the
 //!   filter text and size/accept/cancel behaviour only, never the
 //!   family list contents.
@@ -276,6 +282,11 @@ fn the_menu_bar_renders_and_a_menu_opens() {
         "the no-ROM status text should render at rest"
     );
 
+    // Leave Home View (open at rest) so its "Recent Save States" tab
+    // cannot shadow the File menu queries below.
+    click_by_label(&h, "Back");
+    h.run_steps(2);
+
     click_by_label_contains(&h, "File");
     h.run();
     assert!(
@@ -347,6 +358,11 @@ fn typing_into_a_text_input_reaches_the_app() {
 fn file_menu_items_are_present_and_gated_without_a_rom() {
     let mut h = harness();
     h.run();
+
+    // Leave Home View (open at rest) so its "Recent Save States" tab
+    // cannot shadow the File menu queries below.
+    click_by_label(&h, "Back");
+    h.run_steps(2);
 
     open_menu(&mut h, "File");
     // `Load` is the exact label; a contains query would also match
@@ -1817,6 +1833,9 @@ fn controller_input_reaches_the_machine_while_the_gpu_window_is_open() {
             )
         },
     );
+    // Home View is open from construction and pauses a running
+    // machine while shown; this test drives the machine directly.
+    h.state_mut().home = None;
     open_gpu_window(&mut h);
     assert!(h.state().gpu_window_open, "the GPU window should be open");
     assert!(
@@ -1870,4 +1889,105 @@ fn controller_input_reaches_the_machine_while_the_gpu_window_is_open() {
         !port_a_held(h.state_mut()),
         "release should reach the machine while the GPU window is open"
     );
+}
+
+/// Inject a synthetic running ROM the way the GPU-window input test
+/// does, so Home View pause semantics can be driven through widgets.
+fn load_synthetic_rom(h: &mut Harness) {
+    let mut image = vec![0x4e, 0x45, 0x53, 0x1a, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    image.extend(std::iter::repeat_n(0u8, 16 * 1024));
+    let ines = INesFile::new(image).expect("minimal test ROM is valid");
+    h.state_mut().load = LoadState::empty().with_load_input(
+        LoadInput::Chosen {
+            file_name: "game.nes".to_owned(),
+            rom_path: None,
+            rom: Ok(ines),
+        },
+        crate::audio::DEFAULT_SAMPLE_RATE,
+        || {
+            egui::Context::default().load_texture(
+                "test",
+                egui::ColorImage::filled([1, 1], egui::Color32::BLACK),
+                egui::TextureOptions::NEAREST,
+            )
+        },
+    );
+}
+#[test]
+fn home_view_is_open_at_startup_with_both_tabs_and_the_empty_games_text() {
+    let mut h = harness();
+    h.run();
+    assert!(h.state().home.is_some(), "Home View greets a fresh app");
+    for label in ["Recent Games", "Recent Save States", "Back"] {
+        assert!(
+            h.query_by_label_contains(label).is_some(),
+            "Home View should render {label} at rest"
+        );
+    }
+    assert!(
+        h.query_by_label_contains("No games played yet").is_some(),
+        "the empty Recent Games tab explains itself"
+    );
+    click_by_label_contains(&h, "Recent Save States");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().home.expect("Home View open").tab,
+        crate::home::HomeTab::RecentSaves
+    );
+    assert!(
+        h.query_by_label_contains("No recent save states").is_some(),
+        "the empty Recent Save States tab explains itself"
+    );
+}
+
+#[test]
+fn file_menu_home_entry_opens_home_view() {
+    let mut h = harness();
+    h.run_steps(2);
+    click_by_label(&h, "Back");
+    h.run_steps(2);
+    assert!(h.state().home.is_none(), "Back leaves Home View");
+    open_menu(&mut h, "File");
+    click_by_label_contains(&h, "Home");
+    h.run_steps(3);
+    assert!(h.state().home.is_some(), "File > Home opens Home View");
+}
+#[test]
+fn home_view_pauses_a_running_game_and_back_resumes_it() {
+    let mut h = harness();
+    load_synthetic_rom(&mut h);
+    h.run_steps(2);
+    assert!(
+        h.state().load.is_paused(),
+        "a running machine is paused while Home View is shown"
+    );
+    click_by_label(&h, "Back");
+    h.run_steps(2);
+    assert!(h.state().home.is_none());
+    assert!(
+        !h.state().load.is_paused(),
+        "Back resumes the pause Home View caused"
+    );
+}
+
+#[test]
+fn clicking_a_recent_game_tile_loads_it_and_leaves_home_view() {
+    let dir = std::env::temp_dir().join(format!("nes_gui_home_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rom_path = dir.join("home_game.nes");
+    let mut image = vec![0x4e, 0x45, 0x53, 0x1a, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    image.extend(std::iter::repeat_n(0u8, 16 * 1024));
+    std::fs::write(&rom_path, &image).unwrap();
+    let mut configs = loaded_configs_for_test();
+    configs.recent.record(&rom_path);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    h.run_steps(2);
+    click_by_label(&h, "home_game.nes");
+    h.run_steps(3);
+    assert!(
+        matches!(h.state().load, LoadState::Running { .. }),
+        "the tile loads its ROM"
+    );
+    assert!(h.state().home.is_none(), "loading leaves Home View");
+    std::fs::remove_dir_all(&dir).ok();
 }
