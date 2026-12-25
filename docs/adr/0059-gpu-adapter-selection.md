@@ -113,6 +113,19 @@ or one specific Adapter. This is a `nes_gui`-only feature under spec
 - Changing the selection has no visible effect until the user
   restarts `nes_gui` manually; there is no live swap to surprise a
   running session.
+- The in-selector Automatic fallback ranks adapters by hand
+  (`automatic_adapter_index`): egui-wgpu's native selector receives
+  only the enumerated adapters and the surface, offers no way to
+  delegate to its own `request_adapter`/power-preference path, and
+  returning `Err` aborts startup, so there is no safe delegation.
+  The hand ranking mirrors wgpu-core's `get_order` (discrete before
+  integrated under high-performance, swapped under low-power, then
+  other/virtual/cpu, stable within a rank). That coupling must be
+  re-checked on every wgpu upgrade: the ranking unit tests pin the
+  order, and the ignored real-hardware test
+  `automatic_pick_matches_request_adapter_on_real_hardware`
+  (`cargo test -p nes_gui --lib adapter -- --ignored`) checks the
+  pick against wgpu itself.
 - `nescli` is unchanged: its wgpu sink keeps the current default
   adapter path, with no selection UI or flag.
 
