@@ -6145,6 +6145,62 @@ fn continue_switches_to_the_stored_rom_when_another_is_loaded() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn continuing_a_noncanonical_entry_moves_the_clicked_entry_to_front() {
+    let (mut app, rom_path, dir) = autosave_app("continuenoncanonical");
+    let link_dir = dir.join("link");
+    std::os::unix::fs::symlink(&dir, &link_dir).unwrap();
+    let linked = link_dir.join("game.nes");
+    assert_ne!(
+        linked,
+        std::fs::canonicalize(&rom_path).unwrap(),
+        "the symlinked spelling really differs from the canonical path"
+    );
+    // The Recent entry carries the symlinked spelling (as a load via
+    // the link would record it), while the loaded machine knows the
+    // real spelling. The capture must key the slot by the entry, so
+    // Continue on the clicked entry finds it.
+    app.recent.record_at(&linked, Some(60));
+    let other = dir.join("other.nes");
+    app.recent.record_at(&other, Some(50));
+    run_frames(&mut app.load, 12);
+    let saved_clock = machine_clock(&app.load);
+    app.capture_autosave_at(1_700_000_100);
+    assert!(
+        app.autosaves.read(&linked).is_some(),
+        "the capture is keyed by the clicked entry, not the loaded spelling"
+    );
+
+    run_frames(&mut app.load, 24);
+    assert_ne!(machine_clock(&app.load), saved_clock);
+    assert!(app.toggle_pause());
+    app.home = Some(HomeState::new());
+
+    assert!(app.continue_autosave(&Context::default(), &linked));
+
+    assert_eq!(machine_clock(&app.load), saved_clock, "Continue landed");
+    let entries = app.recent.entries();
+    assert_eq!(entries.len(), 2, "no duplicate canonical entry");
+    assert_eq!(
+        entries[0].path, linked,
+        "the clicked entry moves to the front, keeping its spelling"
+    );
+    assert!(
+        entries[0].loaded_at.is_some_and(|stamp| stamp > 60),
+        "the clicked entry is restamped"
+    );
+    // A later leaving capture still hits the clicked entry's slot.
+    run_frames(&mut app.load, 12);
+    app.capture_autosave_at(1_700_000_200);
+    assert_eq!(
+        app.autosaves.read(&linked).map(|save| save.captured_at),
+        Some(1_700_000_200),
+        "slot lookup by the clicked entry hits after Continue"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Assert a refused Continue changed nothing: machine clock,
 /// Pause, Home View, Recent list, and the Auto Save slot all stay.
 fn assert_continue_refused(app: &NesGuiApp, clock: u64, slot_path: &std::path::Path) {
@@ -6300,6 +6356,22 @@ fn set_presented_frame(app: &mut NesGuiApp, value: u8) {
     }
 }
 
+/// The live machine's framebuffer bytes, independent of any
+/// presented/preview frame the session currently shows.
+fn live_frame_bytes(state: &LoadState) -> Vec<u8> {
+    match state {
+        LoadState::Running { machine, .. } => machine
+            .mcu()
+            .ppu()
+            .frame_pixels()
+            .iter()
+            .flatten()
+            .copied()
+            .collect(),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+}
+
 #[test]
 fn app_exit_captures_the_live_machine_and_its_presented_frame() {
     let (mut app, rom_path, dir) = autosave_app("exitcapture");
@@ -6355,12 +6427,13 @@ fn window_close_captures_once_and_a_second_exit_signal_changes_nothing() {
 }
 
 #[test]
-fn exiting_mid_rewind_captures_the_live_machine_and_keeps_the_thumbnail() {
+fn exiting_mid_rewind_captures_live_state_and_refreshes_the_live_thumbnail() {
     use eframe::App as _;
 
     let (mut app, rom_path, dir) = autosave_app("exitrewind");
     run_frames(&mut app.load, 240);
     let live_clock = machine_clock(&app.load);
+    let live_frame = live_frame_bytes(&app.load);
     let sentinel = vec![7u8; FRAME_WIDTH * FRAME_HEIGHT * 4];
     assert!(app.thumbnails.store(&rom_path, &sentinel));
     assert!(app.load.enter_rewind(), "Rewind Mode entered");
@@ -6376,8 +6449,36 @@ fn exiting_mid_rewind_captures_the_live_machine_and_keeps_the_thumbnail() {
     );
     assert_eq!(
         app.thumbnails.load_rgba(&rom_path),
-        Some(sentinel),
-        "the preview pixels never become the thumbnail"
+        Some(live_frame),
+        "exit mid-Rewind refreshes the thumbnail from the live frame, never the preview"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replacing_a_rom_mid_rewind_captures_live_state_and_the_live_thumbnail() {
+    let (mut app, rom_path, dir) = autosave_app("loadrewind");
+    let alt_path = dir.join("alt.nes");
+    std::fs::write(&alt_path, alt_rom_image()).unwrap();
+    run_frames(&mut app.load, 240);
+    let live_clock = machine_clock(&app.load);
+    let live_frame = live_frame_bytes(&app.load);
+    let sentinel = vec![7u8; FRAME_WIDTH * FRAME_HEIGHT * 4];
+    assert!(app.thumbnails.store(&rom_path, &sentinel));
+    assert!(app.load.enter_rewind(), "Rewind Mode entered");
+    assert!(app.load.step_rewind(), "the preview cursor stepped back");
+
+    assert!(app.load_path(&Context::default(), &alt_path));
+
+    assert_eq!(
+        slot_restored_clock(&app, &rom_path, &dir),
+        live_clock,
+        "replacement mid-Rewind captures the live machine"
+    );
+    assert_eq!(
+        app.thumbnails.load_rgba(&rom_path),
+        Some(live_frame),
+        "replacement mid-Rewind refreshes the thumbnail from the live frame"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -6479,6 +6580,24 @@ fn reloading_the_same_rom_fresh_captures_nothing() {
     run_frames(&mut app.load, 24);
 
     assert!(app.load_path(&Context::default(), &rom_path));
+
+    assert_slot_unchanged(&app, &rom_path, &before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn reloading_the_same_rom_via_another_spelling_captures_nothing() {
+    let (mut app, rom_path, dir) = autosave_app("loadsamealias");
+    let link_dir = dir.join("link");
+    std::os::unix::fs::symlink(&dir, &link_dir).unwrap();
+    let linked = link_dir.join("game.nes");
+    run_frames(&mut app.load, 12);
+    seed_slot(&mut app, &rom_path);
+    let before = app.autosaves.read(&rom_path).unwrap();
+    run_frames(&mut app.load, 24);
+
+    assert!(app.load_path(&Context::default(), &linked));
 
     assert_slot_unchanged(&app, &rom_path, &before);
     let _ = std::fs::remove_dir_all(&dir);

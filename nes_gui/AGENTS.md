@@ -70,7 +70,8 @@ thumbnail from the same presented frame, logging-only on write
 failure; the triggers are entering Home (running, paused, or
 halted), app exit (File > Exit, the Exit hotkey, or window close,
 over any open surface — a mid-Rewind exit captures the live
-machine but refreshes no thumbnail from the preview), and
+machine and refreshes the thumbnail from its live frame, never
+the preview), and
 immediately before a successful load replaces it (another ROM
 fresh-loaded, or a switching Save State load — committed only
 when the switch lands). Pause, resets, a same-ROM reload or

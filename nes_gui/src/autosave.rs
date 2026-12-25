@@ -57,16 +57,22 @@ impl AutoSave {
     }
 }
 
-/// The stored Auto Save file name for an entry path: a stable
-/// FNV-1a hash of the path string the Recent ROMs entry carries
-/// (the same keying the thumbnail store uses).
-pub(crate) fn autosave_file_name(entry_path: &Path) -> String {
+/// The shared per-entry store file name: a stable FNV-1a hash of
+/// the path string the Recent ROMs entry carries, plus `extension`.
+/// Auto Save slots and thumbnails key their files alike, so the
+/// hash loop lives here once for both stores.
+pub(crate) fn hashed_file_name(path: &Path, extension: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in entry_path.to_string_lossy().bytes() {
+    for byte in path.to_string_lossy().bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("{hash:016x}.autosave")
+    format!("{hash:016x}.{extension}")
+}
+
+/// The stored Auto Save file name for an entry path.
+pub(crate) fn autosave_file_name(entry_path: &Path) -> String {
+    hashed_file_name(entry_path, "autosave")
 }
 
 /// Where Auto Save slots live, and their store/read/remove
