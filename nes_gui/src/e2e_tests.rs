@@ -2264,6 +2264,330 @@ fn a_missing_save_tile_stays_listed_and_reports_the_failure() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A Recent Games fixture for the Continue/Replay buttons (#411): a
+/// game tile listed behind another entry, optionally with a valid
+/// Auto Save captured after the donor machine ran some frames. The
+/// game path is canonical everywhere (Recent entry, Auto Save slot
+/// key, and the wrapper's stored ROM path agree), and the returned
+/// clock is the donor's at capture time. The other entry starts in
+/// front so a successful load can be seen moving the game to the
+/// front and restamping it. No Auto Save is stored when
+/// `with_auto_save` is false.
+fn continue_replay_fixture(
+    tag: &str,
+    with_auto_save: bool,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    u64,
+    LoadedConfigs,
+) {
+    let dir = std::env::temp_dir().join(format!(
+        "nes_gui_home_continue_replay_{tag}_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let make_image = || {
+        let mut image = vec![0x4e, 0x45, 0x53, 0x1a, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        image.extend(std::iter::repeat_n(0u8, 16 * 1024));
+        image
+    };
+    let rom_file = dir.join("game.nes");
+    std::fs::write(&rom_file, make_image()).unwrap();
+    let other_path = dir.join("other.nes");
+    std::fs::write(&other_path, make_image()).unwrap();
+    let rom_path = std::fs::canonicalize(&rom_file).unwrap();
+    let mut configs = loaded_configs_for_test();
+    configs.autosaves = AutoSaves::at(Some(dir.join("autosaves")));
+    let mut saved_clock = 0;
+    if with_auto_save {
+        let ines = INesFile::new(make_image()).expect("minimal test ROM is valid");
+        let rom_hash = crate::session::sha256_hex(&nes_core::snapshot::rom_sha256(&ines));
+        let mut donor = LoadState::empty().with_load_input(
+            LoadInput::Chosen {
+                file_name: "game.nes".to_owned(),
+                rom_path: Some(rom_path.clone()),
+                rom: Ok(ines),
+            },
+            crate::audio::DEFAULT_SAMPLE_RATE,
+            || {
+                egui::Context::default().load_texture(
+                    "test",
+                    egui::ColorImage::filled([1, 1], egui::Color32::BLACK),
+                    egui::TextureOptions::NEAREST,
+                )
+            },
+        );
+        // A save is only valid at a frame boundary, so run the donor first.
+        let mut monitor = ApuMonitor::new();
+        for _ in 0..12 {
+            donor.step_frame_with_capture(None, &mut monitor, 1.0, true);
+        }
+        let (clock, snapshot_text) = match &donor {
+            LoadState::Running { machine, .. } => (
+                machine.clock_cycles(),
+                nes_core::snapshot::save_state_json(machine).expect("the donor machine snapshots"),
+            ),
+            LoadState::Empty { .. } => panic!("the donor is running"),
+        };
+        saved_clock = clock;
+        let save = AutoSave {
+            rom_path: rom_path.to_string_lossy().into_owned(),
+            rom_sha256: rom_hash,
+            captured_at: 1_700_000_100,
+            snapshot: serde_json::from_str(&snapshot_text).unwrap(),
+        };
+        assert!(configs.autosaves.store(&rom_path, &save));
+    }
+    configs.recent.record_at(&rom_path, Some(60));
+    configs.recent.record_at(&other_path, Some(50));
+    (dir, rom_path, other_path, saved_clock, configs)
+}
+
+fn harness_machine_clock(state: &LoadState) -> u64 {
+    match state {
+        LoadState::Running { machine, .. } => machine.clock_cycles(),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+}
+
+#[test]
+fn an_auto_save_tile_shows_continue_and_replay_and_continue_restores_it() {
+    let (dir, rom_path, _other_path, saved_clock, configs) =
+        continue_replay_fixture("continue", true);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    h.run_steps(2);
+    assert!(
+        h.query_by_label("Continue").is_some(),
+        "a tile with an Auto Save shows Continue"
+    );
+    assert!(
+        h.query_all_by_label("Replay").count() >= 1,
+        "a tile with an Auto Save also shows Replay"
+    );
+
+    click_by_label(&h, "Continue");
+    h.run_steps(3);
+
+    assert!(
+        matches!(h.state().load, LoadState::Running { .. }),
+        "Continue loads a machine: {}",
+        h.state().load.status_text()
+    );
+    assert!(h.state().home.is_none(), "Continue leaves Home View");
+    assert!(
+        h.state().load.status_text().starts_with("Loaded state: "),
+        "Continue restores the captured state: {}",
+        h.state().load.status_text()
+    );
+    assert!(
+        harness_machine_clock(&h.state().load) >= saved_clock,
+        "Continue returns to at least the captured moment"
+    );
+    let entries = h.state().recent.entries();
+    assert_eq!(entries.len(), 2, "no duplicate entry");
+    assert_eq!(
+        entries[0].path, rom_path,
+        "Continue moves the entry to the front"
+    );
+    assert!(
+        entries[0].loaded_at.is_some_and(|stamp| stamp > 60),
+        "Continue restamps the last-loaded time"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Click the Replay button of the `game.nes` tile. Every Recent
+/// Games tile with no Auto Save also shows Replay, so the exact
+/// label is ambiguous in a multi-tile grid; the game's own Replay
+/// is the one nearest its title button.
+fn click_game_tile_replay(h: &Harness) {
+    let title_center = h.get_by_label("game.nes").rect().center();
+    let distance = |node: &egui_kittest::Node<'_>| {
+        let center = node.rect().center();
+        (center.x - title_center.x).powi(2) + (center.y - title_center.y).powi(2)
+    };
+    let replay = h
+        .query_all_by_label("Replay")
+        .min_by(|a, b| {
+            distance(a)
+                .partial_cmp(&distance(b))
+                .expect("finite distances")
+        })
+        .expect("the game tile shows Replay");
+    replay.click();
+}
+
+#[test]
+fn replay_on_an_auto_save_tile_fresh_loads_the_rom() {
+    let (dir, rom_path, _other_path, saved_clock, configs) =
+        continue_replay_fixture("replayautosave", true);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    h.run_steps(2);
+    assert!(
+        h.query_all_by_label("Continue").count() == 1,
+        "the Auto Save tile shows Continue"
+    );
+
+    click_game_tile_replay(&h);
+    h.run_steps(3);
+
+    assert!(
+        matches!(h.state().load, LoadState::Running { .. }),
+        "Replay loads a machine: {}",
+        h.state().load.status_text()
+    );
+    assert!(h.state().home.is_none(), "Replay leaves Home View");
+    assert_eq!(
+        h.state().load.status_text(),
+        "Loaded: game.nes",
+        "Replay is a fresh power-on load, not a state restore"
+    );
+    assert!(
+        harness_machine_clock(&h.state().load) < saved_clock,
+        "Replay starts before the captured moment"
+    );
+    let entries = h.state().recent.entries();
+    assert_eq!(entries.len(), 2, "no duplicate entry");
+    assert_eq!(
+        entries[0].path, rom_path,
+        "Replay moves the entry to the front"
+    );
+    assert!(
+        entries[0].loaded_at.is_some_and(|stamp| stamp > 60),
+        "Replay restamps the last-loaded time"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_tile_without_an_auto_save_shows_only_replay_and_replay_fresh_loads_it() {
+    let (dir, rom_path, _other_path, _saved_clock, configs) =
+        continue_replay_fixture("replayonly", false);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    h.run_steps(2);
+    assert_eq!(
+        h.query_all_by_label("Continue").count(),
+        0,
+        "no Auto Save anywhere: no Continue control at all"
+    );
+    assert!(
+        h.query_all_by_label("Replay").count() >= 1,
+        "a tile with no Auto Save still shows Replay"
+    );
+
+    click_game_tile_replay(&h);
+    h.run_steps(3);
+
+    assert!(
+        matches!(h.state().load, LoadState::Running { .. }),
+        "Replay loads a machine: {}",
+        h.state().load.status_text()
+    );
+    assert!(h.state().home.is_none(), "Replay leaves Home View");
+    assert_eq!(h.state().load.status_text(), "Loaded: game.nes");
+    let entries = h.state().recent.entries();
+    assert_eq!(entries.len(), 2, "no duplicate entry");
+    assert_eq!(
+        entries[0].path, rom_path,
+        "Replay moves the entry to the front"
+    );
+    assert!(
+        entries[0].loaded_at.is_some_and(|stamp| stamp > 60),
+        "Replay restamps the last-loaded time"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_refused_continue_records_nothing_and_replay_still_fresh_loads() {
+    let (dir, rom_path, _other_path, _saved_clock, configs) =
+        continue_replay_fixture("refusedcontinue", true);
+    std::fs::write(configs.autosaves.path_for(&rom_path).unwrap(), b"not json").unwrap();
+    let recent_before = configs.recent.entries().to_vec();
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    h.run_steps(2);
+    assert_eq!(
+        h.query_all_by_label("Continue").count(),
+        1,
+        "a corrupt Auto Save still offers Continue (it refuses, never fresh-loads)"
+    );
+
+    click_by_label(&h, "Continue");
+    h.run_steps(3);
+
+    assert!(
+        h.state().home.is_some(),
+        "a refused Continue leaves Home View open"
+    );
+    assert!(
+        h.state().load.status_text().contains("Load state failed"),
+        "the load-failure status shows: {}",
+        h.state().load.status_text()
+    );
+    assert_eq!(
+        h.state().recent.entries(),
+        recent_before.as_slice(),
+        "a refused Continue records nothing"
+    );
+    assert!(
+        h.query_all_by_label("Replay").count() >= 1,
+        "Replay is still offered after the refusal"
+    );
+
+    click_game_tile_replay(&h);
+    h.run_steps(3);
+
+    assert!(
+        matches!(h.state().load, LoadState::Running { .. }),
+        "Replay after a refusal fresh-loads: {}",
+        h.state().load.status_text()
+    );
+    assert_eq!(h.state().load.status_text(), "Loaded: game.nes");
+    assert!(h.state().home.is_none(), "Replay leaves Home View");
+    let entries = h.state().recent.entries();
+    assert_eq!(
+        entries[0].path, rom_path,
+        "the successful Replay records the entry"
+    );
+    assert!(
+        entries[0].loaded_at.is_some_and(|stamp| stamp > 60),
+        "the successful Replay restamps the last-loaded time"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_refused_replay_records_nothing() {
+    let (dir, rom_path, _other_path, _saved_clock, configs) =
+        continue_replay_fixture("refusedreplay", false);
+    std::fs::remove_file(&rom_path).unwrap();
+    let recent_before = configs.recent.entries().to_vec();
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    h.run_steps(2);
+
+    click_game_tile_replay(&h);
+    h.run_steps(3);
+
+    assert!(
+        h.state().home.is_some(),
+        "a refused Replay leaves Home View open"
+    );
+    assert!(
+        h.state().load.status_text().contains("Failed to load"),
+        "the load-failure status shows: {}",
+        h.state().load.status_text()
+    );
+    assert_eq!(
+        h.state().recent.entries(),
+        recent_before.as_slice(),
+        "a refused Replay records nothing and keeps the tile"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn empty_tabs_show_explanatory_text() {
     let mut h = harness();
