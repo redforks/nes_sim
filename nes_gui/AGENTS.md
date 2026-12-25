@@ -56,14 +56,25 @@ canonical contract — see it for the full decision.
 File > Home (also the startup view when nothing is loaded) replaces
 the frame area with Recent Games / Recent Save States tile tabs:
 `home.rs` owns the view state and tiles, `recent.rs` and
-`recent_saves.rs` own the persisted MRU lists, and `thumbnails.rs`
-owns the shared PNG store under `<config_dir>/thumbs/`; ADR 0061
-records the file formats and settlements. Opening Home pauses a
-running machine with user-pause semantics and Back resumes only a
-Home-caused pause; a tile click loads through the normal seams (a
-failed Home load keeps the tile, unlike File > Recent ROMs which
-drops the entry). Each tile's Remove deletes only the entry and its
-thumbnail, never the ROM or save file.
+`recent_saves.rs` own the persisted MRU lists, `thumbnails.rs`
+owns the shared PNG store under `<config_dir>/thumbs/`, and
+`autosave.rs` owns the per-entry Auto Save slots under
+`<config_dir>/autosaves/`; ADR 0061 records the file formats and
+settlements. Opening Home pauses a running machine with user-pause
+semantics and Back resumes only a Home-caused pause; entering Home
+with a ROM loaded (running, paused, or halted) also captures that
+entry's Auto Save and refreshes its thumbnail from the same
+presented frame, logging-only on write failure. A Recent Games
+tile whose entry has an Auto Save slot Continues it (in place, or
+by switching to the stored ROM) instead of fresh-loading the ROM;
+Continue validates the slot and the ROM file's current contents
+before restoring and refuses on the status line otherwise. A
+tile's datetime is its Auto Save capture time when readable, else
+its last-loaded time. A tile click otherwise loads through the
+normal seams (a failed Home load keeps the tile, unlike File >
+Recent ROMs which drops the entry). Each tile's Remove deletes
+only the entry, its thumbnail, and its Auto Save slot, never the
+ROM or save file.
 
 ## Adapter Selection
 
