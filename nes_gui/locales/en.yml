@@ -43,12 +43,21 @@ menu.file.load_state: "Load State"
 menu.file.recent_roms: "Recent ROMs"
 menu.file.clear_recent: "Clear Recent"
 menu.file.exit: "Exit"
+menu.file.home: "Home"
 menu.control: "Control"
 menu.control.pause: "Pause"
 menu.control.resume: "Resume"
 menu.control.mute: "Mute"
 menu.control.hard_reset: "Hard Reset"
 menu.control.soft_reset: "Soft Reset"
+
+# Home View (ticket #402).
+home.back: "Back"
+home.tab.recent_games: "Recent Games"
+home.tab.recent_saves: "Recent Save States"
+home.remove: "Remove"
+home.empty.games: "No games played yet. Load a ROM to see it here."
+home.empty.saves: "No recent save states. Save or load one first."
 # Shared banners.
 common.precedence_banner: "Controller Bindings win for unmodified keys; keys with Ctrl, Alt, Shift or Cmd are reserved for hotkeys and are not sent to the controller."
 

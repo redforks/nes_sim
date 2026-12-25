@@ -5267,10 +5267,11 @@ fn a_successful_app_switching_load_applies_rom_load_side_effects() {
     );
     assert_eq!(app.monitor.mixed().len(), 0, "monitor history clears");
     assert_eq!(
-        app.recent.paths(),
-        [canonical.as_path()],
+        app.recent.entries().len(),
+        1,
         "the ROM is recorded in Recent ROMs"
     );
+    assert_eq!(app.recent.entries()[0].path, canonical);
     assert_eq!(
         machine_apu_rate(&app.load),
         22_050,
@@ -5298,6 +5299,167 @@ fn a_successful_app_switching_load_applies_rom_load_side_effects() {
         "the active palette reaches the switched machine"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_successful_app_save_records_the_save_state_under_its_rom_name() {
+    let dir = temp_save_dir("appsave");
+    let rom_path = dir.join("game.nes");
+    std::fs::write(&rom_path, test_rom_image()).unwrap();
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state_at(&rom_path);
+    run_frames(&mut app.load, 12);
+    let target = dir.join("game.state");
+
+    app.save_state(&target);
+
+    assert_eq!(app.recent_saves.entries().len(), 1);
+    assert_eq!(app.recent_saves.entries()[0].path, target);
+    assert_eq!(app.recent_saves.entries()[0].rom_name, "game.nes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_refused_app_save_records_nothing() {
+    let dir = temp_save_dir("apprefused");
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    // No ROM loaded: the session seam refuses and the registry stays empty.
+    app.save_state(&dir.join("game.state"));
+
+    assert!(app.recent_saves.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_successful_app_load_records_the_save_state() {
+    let dir = temp_save_dir("appload");
+    let rom_path = dir.join("game.nes");
+    std::fs::write(&rom_path, test_rom_image()).unwrap();
+    let mut donor = running_state_at(&rom_path);
+    run_frames(&mut donor, 12);
+    let target = dir.join("game.state");
+    assert!(donor.save_state_to(&target));
+
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state_at(&rom_path);
+    run_frames(&mut app.load, 12);
+    app.load_state(&Context::default(), &target);
+
+    assert_eq!(app.recent_saves.entries().len(), 1);
+    assert_eq!(app.recent_saves.entries()[0].path, target);
+    assert_eq!(app.recent_saves.entries()[0].rom_name, "game.nes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_successful_app_save_stores_the_presented_frame_as_its_thumbnail() {
+    let dir = temp_save_dir("appsavethumb");
+    let rom_path = dir.join("game.nes");
+    std::fs::write(&rom_path, test_rom_image()).unwrap();
+    let mut configs = loaded_configs_for_test();
+    configs.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
+    let mut app = NesGuiApp::with_loaded(configs);
+    app.load = running_state_at(&rom_path);
+    run_frames(&mut app.load, 12);
+    let target = dir.join("game.state");
+    let LoadState::Running { frame_rgba, .. } = &app.load else {
+        panic!("expected a running machine");
+    };
+    let presented = frame_rgba.clone();
+
+    app.save_state(&target);
+
+    assert_eq!(
+        app.thumbnails.load_rgba(&target),
+        Some(presented),
+        "the thumbnail is the presented frame at the save moment"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn loading_a_save_state_does_not_manufacture_a_thumbnail() {
+    let dir = temp_save_dir("apploadnothumb");
+    let rom_path = dir.join("game.nes");
+    std::fs::write(&rom_path, test_rom_image()).unwrap();
+    let mut donor = running_state_at(&rom_path);
+    run_frames(&mut donor, 12);
+    let target = dir.join("game.state");
+    assert!(donor.save_state_to(&target));
+    let mut configs = loaded_configs_for_test();
+    configs.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
+    let mut app = NesGuiApp::with_loaded(configs);
+    app.load = running_state_at(&rom_path);
+    run_frames(&mut app.load, 12);
+
+    app.load_state(&Context::default(), &target);
+
+    assert_eq!(
+        app.recent_saves.entries().len(),
+        1,
+        "the load still records"
+    );
+    assert_eq!(
+        app.thumbnails.load_rgba(&target),
+        None,
+        "a load-only entry keeps the placeholder: no thumbnail is manufactured"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_thumbnail_write_failure_never_fails_the_save() {
+    let dir = temp_save_dir("appsaveblockedthumb");
+    let rom_path = dir.join("game.nes");
+    std::fs::write(&rom_path, test_rom_image()).unwrap();
+    // A regular file where the thumbs directory's parent should be:
+    // thumbnail writes fail, the save itself must still succeed.
+    let blocker = dir.join("blocked");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let mut configs = loaded_configs_for_test();
+    configs.thumbnails = Thumbnails::at(Some(blocker.join("thumbs")));
+    let mut app = NesGuiApp::with_loaded(configs);
+    app.load = running_state_at(&rom_path);
+    run_frames(&mut app.load, 12);
+    let target = dir.join("game.state");
+
+    app.save_state(&target);
+
+    assert!(target.exists(), "the save file was written");
+    assert_eq!(app.recent_saves.entries().len(), 1, "the registry recorded");
+    assert_eq!(
+        app.thumbnails.load_rgba(&target),
+        None,
+        "only the thumbnail failed"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_home_load_keeps_the_recent_entry() {
+    // Home View semantics: a tile whose ROM file is gone stays listed
+    // (with the load-failure status) until manually removed.
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    let missing = Path::new("definitely_missing_rom.nes");
+    app.recent.record_at(missing, Some(1_700_000_000));
+
+    assert!(!app.load_path_from_home(&Context::default(), missing));
+
+    assert_eq!(app.recent.entries().len(), 1, "the entry is kept");
+    assert_eq!(app.recent.entries()[0].path, missing);
+}
+
+#[test]
+fn a_failed_file_menu_load_drops_the_recent_entry() {
+    // File > Recent ROMs semantics stay as they were: a path that
+    // fails to load is dropped from the list.
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    let missing = Path::new("definitely_missing_rom.nes");
+    app.recent.record_at(missing, Some(1_700_000_000));
+
+    assert!(!app.load_path(&Context::default(), missing));
+
+    assert!(app.recent.is_empty(), "the entry is dropped");
 }
 
 #[test]
@@ -5413,6 +5575,11 @@ fn probe_menus_open_and_mute_toggles() {
         h.query_all_by_label_contains("No ROM loaded").count()
     );
     assert!(h.query_all_by_label_contains("No ROM loaded").count() >= 1);
+
+    // Leave Home View (open at rest) so its "Recent Save States" tab
+    // cannot shadow the "Save State" menu query below.
+    probe_click_contains(&h, "Back");
+    h.run_steps(2);
 
     probe_click_contains(&h, "File");
     h.run();
@@ -5771,4 +5938,60 @@ fn probe_language_submenu_glyph_policy() {
     h.run_steps(3);
     assert_eq!(h.state().language, Language::English);
     eprintln!("locale after English click={:?}", &*rust_i18n::locale());
+}
+
+#[test]
+fn home_is_open_at_startup_on_recent_games() {
+    let app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    let home = app.home.expect("Home View opens at startup");
+    assert_eq!(home.tab, HomeTab::RecentGames);
+    assert!(!home.paused_by_home);
+}
+
+#[test]
+fn opening_home_pauses_a_running_game_and_leaving_resumes_it() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.home = None;
+    app.open_home();
+    assert!(app.load.is_paused(), "Home View pauses a running machine");
+    assert!(
+        app.home.expect("Home View open").paused_by_home,
+        "the pause is Home View's to undo"
+    );
+    app.close_home(true);
+    assert!(!app.load.is_paused(), "leaving resumes a Home-caused pause");
+    assert!(app.home.is_none());
+}
+#[test]
+fn opening_home_over_a_user_pause_leaves_the_pause_alone() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.home = None;
+    assert!(app.toggle_pause(), "the user Pause engages");
+    app.open_home();
+    assert!(app.load.is_paused());
+    assert!(
+        !app.home.expect("Home View open").paused_by_home,
+        "a pre-existing pause is not Home View's"
+    );
+    app.close_home(true);
+    assert!(
+        app.load.is_paused(),
+        "Back must not resume a pause it did not cause"
+    );
+}
+
+#[test]
+fn opening_home_is_refused_during_rewind_mode() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    app.home = None;
+    run_frames(&mut app.load, 120);
+    assert!(app.load.enter_rewind(), "Rewind Mode entered");
+    app.open_home();
+    assert!(
+        app.home.is_none(),
+        "Home View is unreachable while rewinding"
+    );
 }
