@@ -161,27 +161,32 @@ fn a_gone_pointer_hides_the_menu_bar() {
 
 #[test]
 fn escape_leaves_fullscreen_when_nothing_consumed_it() {
-    assert!(escape_leaves_fullscreen(true, false, false, false));
+    assert!(escape_leaves_fullscreen(true, false, false, false, false));
 }
 
 #[test]
 fn escape_never_enters_fullscreen() {
-    assert!(!escape_leaves_fullscreen(false, false, false, false));
+    assert!(!escape_leaves_fullscreen(false, false, false, false, false));
 }
 
 #[test]
 fn escape_that_closed_the_attribution_modal_does_not_leave_fullscreen() {
-    assert!(!escape_leaves_fullscreen(true, true, false, false));
+    assert!(!escape_leaves_fullscreen(true, true, false, false, false));
 }
 
 #[test]
 fn escape_that_closed_a_menu_popup_does_not_leave_fullscreen() {
-    assert!(!escape_leaves_fullscreen(true, false, true, false));
+    assert!(!escape_leaves_fullscreen(true, false, true, false, false));
 }
 
 #[test]
 fn escape_consumed_by_a_config_surface_does_not_leave_fullscreen() {
-    assert!(!escape_leaves_fullscreen(true, false, false, true));
+    assert!(!escape_leaves_fullscreen(true, false, false, true, false));
+}
+
+#[test]
+fn escape_that_cancels_a_home_removal_confirmation_does_not_leave_fullscreen() {
+    assert!(!escape_leaves_fullscreen(true, false, false, false, true));
 }
 
 #[test]
@@ -5883,7 +5888,7 @@ fn probe_language_submenu_glyph_policy() {
 #[test]
 fn home_is_open_at_startup_on_recent_games() {
     let app = NesGuiApp::with_loaded(loaded_configs_for_test());
-    let home = app.home.expect("Home View opens at startup");
+    let home = app.home.as_ref().expect("Home View opens at startup");
     assert!(!home.paused_by_home);
 }
 
@@ -5895,7 +5900,7 @@ fn opening_home_pauses_a_running_game_and_leaving_resumes_it() {
     app.open_home();
     assert!(app.load.is_paused(), "Home View pauses a running machine");
     assert!(
-        app.home.expect("Home View open").paused_by_home,
+        app.home.as_ref().expect("Home View open").paused_by_home,
         "the pause is Home View's to undo"
     );
     app.close_home(true);
@@ -5911,7 +5916,7 @@ fn opening_home_over_a_user_pause_leaves_the_pause_alone() {
     app.open_home();
     assert!(app.load.is_paused());
     assert!(
-        !app.home.expect("Home View open").paused_by_home,
+        !app.home.as_ref().expect("Home View open").paused_by_home,
         "a pre-existing pause is not Home View's"
     );
     app.close_home(true);

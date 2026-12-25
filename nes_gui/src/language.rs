@@ -497,6 +497,58 @@ mod tests {
     }
 
     #[test]
+    fn home_removal_labels_resolve_in_both_languages() {
+        // The corner icon's tooltip (#413) and the confirmation dialog
+        // naming the game and sparing its ROM file, in both catalogs.
+        assert_eq!(
+            rust_i18n::t!("home.remove_tooltip", locale = "en"),
+            "Remove from Recent Games"
+        );
+        assert_eq!(
+            rust_i18n::t!("home.remove_tooltip", locale = "zh-CN"),
+            "从最近游戏中移除"
+        );
+        assert_eq!(
+            rust_i18n::t!(
+                "home.remove_confirm.title",
+                name = "game.nes",
+                locale = "en"
+            ),
+            "Remove game.nes?"
+        );
+        assert_eq!(
+            rust_i18n::t!(
+                "home.remove_confirm.title",
+                name = "game.nes",
+                locale = "zh-CN"
+            ),
+            "移除 game.nes？"
+        );
+        assert_eq!(
+            rust_i18n::t!("home.remove_confirm.body", name = "game.nes", locale = "en"),
+            "game.nes's Continue point will be deleted. The ROM file itself will not be deleted."
+        );
+        assert_eq!(
+            rust_i18n::t!(
+                "home.remove_confirm.body",
+                name = "game.nes",
+                locale = "zh-CN"
+            ),
+            "game.nes 的继续点将被删除，但 ROM 文件本身不会被删除。"
+        );
+        assert_eq!(rust_i18n::t!("home.remove", locale = "en"), "Remove");
+        assert_eq!(rust_i18n::t!("home.remove", locale = "zh-CN"), "移除");
+        assert_eq!(
+            rust_i18n::t!("home.remove_confirm.cancel", locale = "en"),
+            "Cancel"
+        );
+        assert_eq!(
+            rust_i18n::t!("home.remove_confirm.cancel", locale = "zh-CN"),
+            "取消"
+        );
+    }
+
+    #[test]
     fn home_continue_and_replay_labels_resolve_in_both_languages() {
         // The explicit tile buttons (#411): Replay is a fresh
         // power-on load, so its Chinese is 重新开始, not a movie

@@ -210,7 +210,8 @@ fn queues_zoom_resize(zoom: Zoom, fullscreen: bool) -> bool {
 
 /// Whether an `Escape` press this pass should leave fullscreen. It never
 /// enters it, and it only leaves when nothing else consumed the press first:
-/// the attribution modal closes on `Escape`, a menu popup closes on it, and an
+/// the attribution modal closes on `Escape`, a menu popup closes on it, an
+/// open Home removal confirmation cancels on it, and an
 /// open config surface may consume it (see
 /// [`ConfigWindowState::consumes_escape`]). An Input or Rewind window that is
 /// not capturing does not consume it, so `Escape` still leaves fullscreen.
@@ -219,8 +220,13 @@ fn escape_leaves_fullscreen(
     attribution_open: bool,
     popup_was_open: bool,
     escape_consumed_by_config: bool,
+    home_remove_open: bool,
 ) -> bool {
-    fullscreen && !attribution_open && !popup_was_open && !escape_consumed_by_config
+    fullscreen
+        && !attribution_open
+        && !popup_was_open
+        && !escape_consumed_by_config
+        && !home_remove_open
 }
 
 /// Remembers the windowed size across a fullscreen excursion so leaving
@@ -2072,6 +2078,9 @@ impl NesGuiApp {
             self.attribution.is_open(),
             popup_was_open,
             escape_consumed_by_config,
+            self.home
+                .as_ref()
+                .is_some_and(|home| home.pending_remove.is_some()),
         ) {
             return;
         }
@@ -2487,8 +2496,15 @@ impl NesGuiApp {
     fn show_home(&mut self, ui: &mut Ui) -> Option<home::HomeChoice> {
         let mut chosen: Option<home::HomeChoice> = None;
         let mut back = false;
+        // While a removal confirmation is up, nothing behind the
+        // modal acts: the modal's backdrop should already swallow
+        // those clicks, and this gate keeps that true regardless.
+        let remove_pending = self
+            .home
+            .as_ref()
+            .is_some_and(|home| home.pending_remove.is_some());
         ui.vertical(|ui| {
-            if ui.button(t!("home.back")).clicked() {
+            if ui.button(t!("home.back")).clicked() && !remove_pending {
                 back = true;
             }
             ui.separator();
@@ -2496,6 +2512,7 @@ impl NesGuiApp {
                 chosen = self.show_recent_games(ui);
             });
         });
+        self.show_remove_confirmation(ui);
         if back {
             self.close_home(true);
             return None;
@@ -2503,9 +2520,63 @@ impl NesGuiApp {
         chosen
     }
 
+    /// The modal confirmation for a pended tile removal (#413): it
+    /// names the game and states that its Continue point will be
+    /// deleted while the ROM file itself will not, offering Cancel
+    /// and Remove. `Escape` (and a click on the backdrop) cancels;
+    /// confirming deletes only the Recent ROMs entry, its Auto
+    /// Save, and its Thumbnail — never the ROM file. At most one
+    /// confirmation exists at a time (see
+    /// [`home::HomeState::request_remove`]); nothing behind the
+    /// modal is clickable.
+    fn show_remove_confirmation(&mut self, ui: &mut Ui) {
+        let Some(pending) = self
+            .home
+            .as_ref()
+            .and_then(|home| home.pending_remove.clone())
+        else {
+            return;
+        };
+        let mut cancel = false;
+        let mut remove = false;
+        let response =
+            egui::Modal::new(egui::Id::unique("home_remove_confirmation")).show(ui.ctx(), |ui| {
+                ui.set_max_width(420.0);
+                ui.heading(t!("home.remove_confirm.title", name = &pending.title));
+                ui.separator();
+                ui.label(t!("home.remove_confirm.body", name = &pending.title));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(t!("home.remove_confirm.cancel")).clicked() {
+                        cancel = true;
+                    }
+                    if ui.button(t!("home.remove")).clicked() {
+                        remove = true;
+                    }
+                });
+            });
+        let escape = ui.ctx().input(|input| input.key_pressed(egui::Key::Escape));
+        if cancel || escape || response.backdrop_response.clicked() {
+            if let Some(home) = &mut self.home {
+                home.cancel_remove();
+            }
+        } else if remove {
+            let Some(pending) = self
+                .home
+                .as_mut()
+                .and_then(home::HomeState::take_pending_remove)
+            else {
+                return;
+            };
+            self.recent.remove(&pending.path);
+            self.home_thumb_cache.remove(&pending.path);
+        }
+    }
+
     /// The Recent Games grid: one tile per Recent ROMs entry, or the
     /// empty-grid text. A clicked tile is returned for the caller to
-    /// load; Remove deletes the entry (and its thumbnail) at once.
+    /// load; a tile's ✕ pends a removal confirmation (see
+    /// [`Self::show_remove_confirmation`]) instead of deleting at once.
     fn show_recent_games(&mut self, ui: &mut Ui) -> Option<home::HomeChoice> {
         if self.recent.is_empty() {
             ui.label(t!("home.empty.games"));
@@ -2536,11 +2607,21 @@ impl NesGuiApp {
                 )
             })
             .collect();
+        // While a removal confirmation is pending, tiles behind
+        // the modal act on nothing (see `show_home`).
+        let remove_pending = self
+            .home
+            .as_ref()
+            .is_some_and(|home| home.pending_remove.is_some());
         let mut chosen = None;
         ui.horizontal_wrapped(|ui| {
             for (path, title, loaded_at, buttons) in tiles {
                 let texture = self.home_thumb_texture(ui, &path);
-                match home::tile(ui, &texture, &title, loaded_at, buttons) {
+                let action = home::tile(ui, &texture, &title, loaded_at, buttons);
+                if remove_pending {
+                    continue;
+                }
+                match action {
                     Some(home::TileAction::Open) => {
                         chosen = Some(self.tile_primary_choice(&path));
                     }
@@ -2553,8 +2634,9 @@ impl NesGuiApp {
                         chosen = Some(home::HomeChoice::Rom(path));
                     }
                     Some(home::TileAction::Remove) => {
-                        self.recent.remove(&path);
-                        self.home_thumb_cache.remove(&path);
+                        if let Some(home) = &mut self.home {
+                            home.request_remove(path, title);
+                        }
                     }
                     None => {}
                 }
