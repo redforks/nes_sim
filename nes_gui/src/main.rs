@@ -1,5 +1,9 @@
 //! Entry point for the eframe NES front end.
 
+// Windows GUI subsystem: launch without a console window (stderr logging
+// is discarded on Windows). Non-Windows builds are unchanged.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use eframe::egui;
 use nes_gui::NesGuiApp;
 
