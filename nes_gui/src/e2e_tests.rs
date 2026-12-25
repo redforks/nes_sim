@@ -282,8 +282,8 @@ fn the_menu_bar_renders_and_a_menu_opens() {
         "the no-ROM status text should render at rest"
     );
 
-    // Leave Home View (open at rest) so its "Recent Save States" tab
-    // cannot shadow the File menu queries below.
+    // Leave Home View (open at rest) so its tiles cannot shadow the
+    // File menu queries below.
     click_by_label(&h, "Back");
     h.run_steps(2);
 
@@ -359,8 +359,8 @@ fn file_menu_items_are_present_and_gated_without_a_rom() {
     let mut h = harness();
     h.run();
 
-    // Leave Home View (open at rest) so its "Recent Save States" tab
-    // cannot shadow the File menu queries below.
+    // Leave Home View (open at rest) so its tiles cannot shadow the
+    // File menu queries below.
     click_by_label(&h, "Back");
     h.run_steps(2);
 
@@ -1914,29 +1914,28 @@ fn load_synthetic_rom(h: &mut Harness) {
     );
 }
 #[test]
-fn home_view_is_open_at_startup_with_both_tabs_and_the_empty_games_text() {
+fn home_view_is_open_at_startup_with_only_the_recent_games_grid() {
     let mut h = harness();
     h.run();
     assert!(h.state().home.is_some(), "Home View greets a fresh app");
-    for label in ["Recent Games", "Recent Save States", "Back"] {
-        assert!(
-            h.query_by_label_contains(label).is_some(),
-            "Home View should render {label} at rest"
-        );
-    }
+    assert!(
+        h.query_by_label_contains("Back").is_some(),
+        "Home View should render Back at rest"
+    );
     assert!(
         h.query_by_label_contains("No games played yet").is_some(),
-        "the empty Recent Games tab explains itself"
+        "the empty Recent Games grid explains itself"
     );
-    click_by_label_contains(&h, "Recent Save States");
-    h.run_steps(3);
-    assert_eq!(
-        h.state().home.expect("Home View open").tab,
-        crate::home::HomeTab::RecentSaves
+    // The Recent Save States tab is deleted (#412): no tab strip and
+    // no save surface exists for a pre-existing registry file to
+    // resurrect.
+    assert!(
+        h.query_by_label_contains("Recent Save States").is_none(),
+        "no Recent Save States surface exists"
     );
     assert!(
-        h.query_by_label_contains("No recent save states").is_some(),
-        "the empty Recent Save States tab explains itself"
+        h.query_by_label_contains("No recent save states").is_none(),
+        "no Recent Save States empty state exists"
     );
 }
 
@@ -2046,74 +2045,6 @@ fn recent_game_tile_resolves_its_stored_thumbnail() {
 }
 
 #[test]
-fn recent_save_state_tiles_render_and_load_their_save() {
-    let dir = std::env::temp_dir().join(format!("nes_gui_home_save_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let rom_path = dir.join("game.nes");
-    let mut image = vec![0x4e, 0x45, 0x53, 0x1a, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    image.extend(std::iter::repeat_n(0u8, 16 * 1024));
-    std::fs::write(&rom_path, &image).unwrap();
-    let canonical = std::fs::canonicalize(&rom_path).unwrap();
-    let ines = INesFile::new(image).expect("minimal test ROM is valid");
-    let mut donor = LoadState::empty().with_load_input(
-        LoadInput::Chosen {
-            file_name: "game.nes".to_owned(),
-            rom_path: Some(canonical),
-            rom: Ok(ines),
-        },
-        crate::audio::DEFAULT_SAMPLE_RATE,
-        || {
-            egui::Context::default().load_texture(
-                "test",
-                egui::ColorImage::filled([1, 1], egui::Color32::BLACK),
-                egui::TextureOptions::NEAREST,
-            )
-        },
-    );
-    // A save is only valid at a frame boundary, so run the donor first.
-    let mut monitor = ApuMonitor::new();
-    for _ in 0..12 {
-        donor.step_frame_with_capture(None, &mut monitor, 1.0, true);
-    }
-    let save_path = dir.join("game.state");
-    assert!(donor.save_state_to(&save_path), "the donor save is written");
-    let mut configs = loaded_configs_for_test();
-    configs.recent_saves.record(&save_path, "game.nes");
-    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
-    h.run_steps(2);
-    click_by_label_contains(&h, "Recent Save States");
-    h.run_steps(2);
-    assert!(
-        h.query_by_label_contains("game.nes").is_some(),
-        "the save tile shows its ROM name"
-    );
-    // The save file was just written, so its mtime line renders too.
-    let mtime = crate::home::file_mtime_secs(&save_path).expect("fresh save has an mtime");
-    let expected = crate::home::format_local_datetime(mtime).expect("representable instant");
-    assert!(
-        h.query_by_label_contains(&expected).is_some(),
-        "the save tile shows the save mtime {expected}"
-    );
-    click_by_label(&h, "game.nes");
-    h.run_steps(3);
-    assert!(
-        matches!(h.state().load, LoadState::Running { .. }),
-        "the tile loads its save (switching ROMs from Empty): status={:?} failure={:?} home_open={} saves={}",
-        h.state().load.status_text(),
-        h.state().load.failure_text(),
-        h.state().home.is_some(),
-        h.state().recent_saves.entries().len(),
-    );
-    assert!(h.state().home.is_none(), "loading leaves Home View");
-    assert_eq!(
-        h.state().recent_saves.entries()[0].path,
-        save_path,
-        "the load re-records the save at the front"
-    );
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
 fn removing_a_recent_game_tile_deletes_only_its_entry_and_thumbnail() {
     let dir = std::env::temp_dir().join(format!("nes_gui_home_remove_game_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -2159,45 +2090,6 @@ fn removing_a_recent_game_tile_deletes_only_its_entry_and_thumbnail() {
 }
 
 #[test]
-fn removing_a_recent_save_tile_never_deletes_the_save_file() {
-    let dir = std::env::temp_dir().join(format!("nes_gui_home_remove_save_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let save_path = dir.join("keep.state");
-    std::fs::write(&save_path, b"save bytes stay").unwrap();
-    let mut configs = loaded_configs_for_test();
-    configs.recent_saves = RecentSaves::load_from(Some(dir.join("recent_saves.txt")));
-    configs.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
-    assert!(
-        configs
-            .thumbnails
-            .store(&save_path, &vec![64u8; 256 * 240 * 4])
-    );
-    configs.recent_saves.record(&save_path, "game.nes");
-    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
-    h.run_steps(2);
-    click_by_label(&h, "Recent Save States");
-    h.run_steps(1);
-    assert!(h.query_by_label("game.nes").is_some(), "the tile renders");
-
-    click_by_label(&h, "Remove");
-    h.run_steps(2);
-
-    assert!(h.state().recent_saves.is_empty(), "the entry is gone");
-    assert!(h.query_by_label("game.nes").is_none(), "the tile is gone");
-    assert_eq!(
-        std::fs::read(&save_path).unwrap(),
-        b"save bytes stay",
-        "the save file is untouched"
-    );
-    assert_eq!(
-        h.state().thumbnails.load_rgba(&save_path),
-        None,
-        "the thumbnail is gone"
-    );
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
 fn a_missing_game_tile_stays_listed_and_reports_the_failure() {
     let dir =
         std::env::temp_dir().join(format!("nes_gui_home_missing_game_{}", std::process::id()));
@@ -2227,40 +2119,6 @@ fn a_missing_game_tile_stays_listed_and_reports_the_failure() {
         "the tile is kept until manually removed (unlike the File menu)"
     );
     assert!(h.query_by_label("missing.nes").is_some(), "still listed");
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn a_missing_save_tile_stays_listed_and_reports_the_failure() {
-    let dir =
-        std::env::temp_dir().join(format!("nes_gui_home_missing_save_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let save_path = dir.join("missing.state"); // deliberately never written
-    let mut configs = loaded_configs_for_test();
-    configs.recent_saves.record(&save_path, "missing_game.nes");
-    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
-    h.run_steps(2);
-    click_by_label(&h, "Recent Save States");
-    h.run_steps(1);
-    assert!(
-        h.query_by_label("missing_game.nes").is_some(),
-        "the tile stays visible with its known ROM name"
-    );
-
-    click_by_label(&h, "missing_game.nes");
-    h.run_steps(2);
-
-    assert!(
-        h.state().load.status_text().contains("Load state failed"),
-        "the existing load-failure status shows: {}",
-        h.state().load.status_text()
-    );
-    assert!(h.state().home.is_some(), "Home View stays open");
-    assert_eq!(
-        h.state().recent_saves.entries().len(),
-        1,
-        "the tile is kept until manually removed"
-    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -2589,19 +2447,17 @@ fn a_refused_replay_records_nothing() {
 }
 
 #[test]
-fn empty_tabs_show_explanatory_text() {
+fn the_empty_games_grid_shows_explanatory_text() {
     let mut h = harness();
     h.run_steps(2);
     assert!(
         h.query_by_label("No games played yet. Load a ROM to see it here.")
             .is_some(),
-        "the empty Recent Games tab explains itself instead of a blank grid"
+        "the empty Recent Games grid explains itself instead of a blank grid"
     );
-    click_by_label(&h, "Recent Save States");
-    h.run_steps(1);
     assert!(
         h.query_by_label("No recent save states. Save or load one first.")
-            .is_some(),
-        "the empty Recent Save States tab explains itself"
+            .is_none(),
+        "the deleted Recent Save States empty state is gone"
     );
 }

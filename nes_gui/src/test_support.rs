@@ -15,7 +15,6 @@ use crate::input::InputConfig;
 use crate::language::{Language, LanguageConfig};
 use crate::palette::PaletteState;
 use crate::recent::RecentRoms;
-use crate::recent_saves::RecentSaves;
 use crate::rewind_settings::RewindConfig;
 use crate::thumbnails::Thumbnails;
 use crate::video_filter::VideoFilterConfig;
@@ -50,7 +49,6 @@ pub(crate) fn cleanup(store: &Path) {
 pub(crate) fn loaded_configs_for_test() -> LoadedConfigs {
     LoadedConfigs {
         recent: RecentRoms::default(),
-        recent_saves: RecentSaves::default(),
         thumbnails: Thumbnails::default(),
         autosaves: AutoSaves::default(),
         input: InputConfig::default(),

@@ -54,9 +54,12 @@ canonical contract — see it for the full decision.
 ## Home View
 
 File > Home (also the startup view when nothing is loaded) replaces
-the frame area with Recent Games / Recent Save States tile tabs:
-`home.rs` owns the view state and tiles, `recent.rs` and
-`recent_saves.rs` own the persisted MRU lists, `thumbnails.rs`
+the frame area with the single Recent Games tile grid (the Recent
+Save States tab and registry were deleted in #412; a pre-existing
+`recent_saves.txt` in the config dir is orphaned and ignored — never
+read, never deleted):
+`home.rs` owns the view state and tiles, `recent.rs` owns the
+persisted MRU list, `thumbnails.rs`
 owns the shared PNG store under `<config_dir>/thumbs/`, and
 `autosave.rs` owns the per-entry Auto Save slots under
 `<config_dir>/autosaves/`; ADR 0061 records the file formats and

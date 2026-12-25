@@ -20,7 +20,6 @@ mod language;
 mod monitor;
 mod palette;
 mod recent;
-mod recent_saves;
 mod rewind;
 mod rewind_settings;
 mod routing;
@@ -62,7 +61,7 @@ use audio::{AudioConfig, OFFERED_SAMPLE_RATES};
 use font::{FontConfig, FontWindow};
 use frame_gpu::{FrameCallback, FrameGpu};
 use gamepad::{ConnectedPad, Gamepads};
-use home::{HomeState, HomeTab};
+use home::HomeState;
 use hotkeys::{
     DispatchGates, Hotkey, HotkeyCaptureResult, HotkeyCommand, HotkeysConfig, captured_hotkey,
     dispatch,
@@ -78,7 +77,6 @@ use language::{Language, LanguageConfig};
 use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
 use palette::{AttributionDialog, BuiltinPalette, PaletteSelection, PaletteState};
 use recent::RecentRoms;
-use recent_saves::RecentSaves;
 use rewind::{RewindCommand, RewindInput};
 use rewind_settings::{MAX_DEPTH_SECONDS, MIN_DEPTH_SECONDS, RewindCaptureResult, RewindConfig};
 use routing::{HeldKeys, KeyInput};
@@ -583,7 +581,6 @@ enum CjkFallback {
 /// the OS locale, or the GPU again.
 struct LoadedConfigs {
     recent: RecentRoms,
-    recent_saves: RecentSaves,
     thumbnails: Thumbnails,
     autosaves: AutoSaves,
     input: InputConfig,
@@ -617,8 +614,6 @@ pub struct NesGuiApp {
     load: LoadState,
     /// File > Recent ROMs, newest first, persisted across runs.
     recent: RecentRoms,
-    /// Home View Recent Save States, newest first, persisted across runs.
-    recent_saves: RecentSaves,
     /// Recent Games thumbnails, stored beside the Recent ROMs list.
     thumbnails: Thumbnails,
     /// Per-entry Auto Save slots, stored beside the thumbnails.
@@ -849,7 +844,6 @@ impl NesGuiApp {
             (Vec::new(), None);
         let mut app = Self::with_loaded(LoadedConfigs {
             recent: RecentRoms::load(),
-            recent_saves: RecentSaves::load(),
             thumbnails: Thumbnails::load(),
             autosaves: AutoSaves::load(),
             input: InputConfig::load(),
@@ -880,7 +874,6 @@ impl NesGuiApp {
     fn with_loaded(loaded: LoadedConfigs) -> Self {
         let LoadedConfigs {
             recent,
-            recent_saves,
             thumbnails,
             autosaves,
             input,
@@ -903,7 +896,6 @@ impl NesGuiApp {
         Self {
             load: LoadState::empty(),
             recent,
-            recent_saves,
             thumbnails,
             autosaves,
             exit_captured: false,
@@ -1258,8 +1250,7 @@ impl NesGuiApp {
             StateLoadOutcome::Inert | StateLoadOutcome::Refused => return false,
         }
         // A successful Continue leaves Home View and clears Pause
-        // exactly like a save-state load; unlike one it does not
-        // join the Recent Save States registry.
+        // exactly like a save-state load.
         self.home = None;
         self.turbo = TurboState::default();
         self.clear_speed();
@@ -1311,13 +1302,6 @@ impl NesGuiApp {
             StateLoadOutcome::LoadedInPlace => {}
             StateLoadOutcome::Inert | StateLoadOutcome::Refused => return,
         }
-        // Every successful GUI load (dialog-picked included) joins
-        // the Recent Save States registry under its ROM's name: the
-        // loaded ROM at save time is the envelope's stored ROM here
-        // on both the in-place and the switching outcome.
-        if let Some(rom_name) = self.loaded_rom_name() {
-            self.recent_saves.record(target, &rom_name);
-        }
         // A successful load leaves Home View, exactly like a ROM load.
         self.home = None;
         self.turbo = TurboState::default();
@@ -1329,46 +1313,13 @@ impl NesGuiApp {
         self.pacer = FramePacer::new(Instant::now());
     }
 
-    /// Save the running machine's state to `target` through the session
-    /// seam. A successful save joins the Recent Save States registry;
-    /// a refused one changes nothing, registry included. The seam
-    /// refuses without a loaded ROM path, so a recorded save always
-    /// has the ROM name its tile shows.
+    /// Save the running machine's state to the user-chosen `target`
+    /// through the session seam. A refused save changes nothing.
+    /// Manual saves record nothing and capture no thumbnail: the
+    /// Recent Save States registry is deleted (#412), and File >
+    /// Save State / Load State work on user files only.
     fn save_state(&mut self, target: &Path) {
-        if !self.load.save_state_to(target) {
-            return;
-        }
-        if let Some(rom_name) = self.loaded_rom_name() {
-            self.recent_saves.record(target, &rom_name);
-        }
-        self.capture_save_thumbnail(target);
-    }
-
-    /// Capture the currently presented frame as `target`'s save
-    /// thumbnail: the exact moment the save returns to (a save made
-    /// while paused or halted captures the frozen frame, which is
-    /// that moment). A write failure logs inside the store and
-    /// leaves the placeholder; it never affects the save's outcome.
-    /// Load State never calls this: a load-only entry keeps the
-    /// placeholder until it is saved again from this GUI.
-    fn capture_save_thumbnail(&mut self, target: &Path) {
-        let LoadState::Running { frame_rgba, .. } = &self.load else {
-            return;
-        };
-        let frame = frame_rgba.clone();
-        self.thumbnails.store(target, &frame);
-    }
-
-    /// The display name of the ROM the machine is running, when one
-    /// is loaded: the name Recent Save States tiles carry.
-    fn loaded_rom_name(&self) -> Option<String> {
-        match &self.load {
-            LoadState::Running {
-                rom_path: Some(path),
-                ..
-            } => Some(rom_display_name(path)),
-            _ => None,
-        }
+        self.load.save_state_to(target);
     }
 
     /// The one Save State action behind File > Save State and the
@@ -2506,9 +2457,6 @@ impl NesGuiApp {
                 home::HomeChoice::Rom(path) => {
                     self.load_path_from_home(ui.ctx(), &path);
                 }
-                home::HomeChoice::Save(path) => {
-                    self.load_state(ui.ctx(), &path);
-                }
                 home::HomeChoice::Continue(path) => {
                     self.continue_autosave(ui.ctx(), &path);
                 }
@@ -2532,49 +2480,31 @@ impl NesGuiApp {
         texture
     }
 
-    /// Home View in the frame area: Back at the top left, the two tabs
-    /// centred under it, and the showing tab's tile grid scrolling
-    /// below. Returns a clicked tile, if any; the caller loads it
-    /// after the panel closes. Back leaves and resumes a
-    /// Home-caused pause; a tab switch just re-renders.
+    /// Home View in the frame area: Back at the top left and the
+    /// Recent Games tile grid scrolling below it. Returns a clicked
+    /// tile, if any; the caller loads it after the panel closes.
+    /// Back leaves and resumes a Home-caused pause.
     fn show_home(&mut self, ui: &mut Ui) -> Option<home::HomeChoice> {
-        let mut tab = self.home.as_ref().map_or(HomeTab::RecentGames, |h| h.tab);
         let mut chosen: Option<home::HomeChoice> = None;
         let mut back = false;
         ui.vertical(|ui| {
             if ui.button(t!("home.back")).clicked() {
                 back = true;
             }
-            ui.vertical_centered(|ui| {
-                ui.horizontal(|ui| {
-                    for candidate in HomeTab::ALL {
-                        if ui
-                            .selectable_label(tab == candidate, t!(candidate.label_key()))
-                            .clicked()
-                        {
-                            tab = candidate;
-                        }
-                    }
-                });
-            });
             ui.separator();
-            egui::ScrollArea::vertical().show(ui, |ui| match tab {
-                HomeTab::RecentGames => chosen = self.show_recent_games(ui),
-                HomeTab::RecentSaves => chosen = self.show_recent_saves(ui),
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                chosen = self.show_recent_games(ui);
             });
         });
         if back {
             self.close_home(true);
             return None;
         }
-        if let Some(home) = &mut self.home {
-            home.tab = tab;
-        }
         chosen
     }
 
-    /// The Recent Games tab: one tile per Recent ROMs entry, or the
-    /// empty-tab text. A clicked tile is returned for the caller to
+    /// The Recent Games grid: one tile per Recent ROMs entry, or the
+    /// empty-grid text. A clicked tile is returned for the caller to
     /// load; Remove deletes the entry (and its thumbnail) at once.
     fn show_recent_games(&mut self, ui: &mut Ui) -> Option<home::HomeChoice> {
         if self.recent.is_empty() {
@@ -2624,55 +2554,6 @@ impl NesGuiApp {
                     }
                     Some(home::TileAction::Remove) => {
                         self.recent.remove(&path);
-                        self.home_thumb_cache.remove(&path);
-                    }
-                    None => {}
-                }
-            }
-        });
-        chosen
-    }
-
-    /// The Recent Save States tab: one tile per registry entry (ROM
-    /// name plus the save file's mtime), or the empty-tab text. A
-    /// clicked tile is returned for the caller to load; Remove
-    /// deletes the entry (and its thumbnail) at once.
-    fn show_recent_saves(&mut self, ui: &mut Ui) -> Option<home::HomeChoice> {
-        if self.recent_saves.is_empty() {
-            ui.label(t!("home.empty.saves"));
-            return None;
-        }
-        let tiles: Vec<(PathBuf, String, Option<u64>)> = self
-            .recent_saves
-            .entries()
-            .iter()
-            .map(|entry| {
-                (
-                    entry.path.clone(),
-                    entry.rom_name.clone(),
-                    home::file_mtime_secs(&entry.path),
-                )
-            })
-            .collect();
-        let mut chosen = None;
-        ui.horizontal_wrapped(|ui| {
-            for (path, title, stamp) in tiles {
-                let texture = self.home_thumb_texture(ui, &path);
-                match home::tile(
-                    ui,
-                    &texture,
-                    &title,
-                    stamp,
-                    home::ContinueReplayButtons::Hidden,
-                ) {
-                    Some(home::TileAction::Open) => {
-                        chosen = Some(home::HomeChoice::Save(path));
-                    }
-                    // Save tiles hide both buttons, so the tile never
-                    // returns these actions for them.
-                    Some(home::TileAction::Continue | home::TileAction::Replay) => {}
-                    Some(home::TileAction::Remove) => {
-                        self.recent_saves.remove(&path);
                         self.home_thumb_cache.remove(&path);
                     }
                     None => {}
