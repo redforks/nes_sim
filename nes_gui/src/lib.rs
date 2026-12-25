@@ -11,6 +11,7 @@ mod config;
 mod font;
 mod frame_gpu;
 mod gamepad;
+mod home;
 mod hotkeys;
 mod idle;
 mod input;
@@ -18,12 +19,14 @@ mod language;
 mod monitor;
 mod palette;
 mod recent;
+mod recent_saves;
 mod rewind;
 mod rewind_settings;
 mod routing;
 mod session;
 #[cfg(test)]
 mod test_support;
+mod thumbnails;
 mod video_filter;
 mod zoom;
 
@@ -33,13 +36,14 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 use rust_i18n::t;
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::App;
 use eframe::egui::{
-    self, CentralPanel, Color32, ColorImage, Image, MenuBar, Panel, TextureOptions, Ui,
-    ViewportCommand,
+    self, CentralPanel, Color32, ColorImage, Image, MenuBar, Panel, TextureHandle, TextureOptions,
+    Ui, ViewportCommand,
 };
 use eframe::egui_wgpu;
 use nes_audio::{MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
@@ -53,6 +57,7 @@ use audio::{AudioConfig, OFFERED_SAMPLE_RATES};
 use font::{FontConfig, FontWindow};
 use frame_gpu::{FrameCallback, FrameGpu};
 use gamepad::{ConnectedPad, Gamepads};
+use home::{HomeState, HomeTab};
 use hotkeys::{
     DispatchGates, Hotkey, HotkeyCaptureResult, HotkeyCommand, HotkeysConfig, captured_hotkey,
     dispatch,
@@ -68,6 +73,7 @@ use language::{Language, LanguageConfig};
 use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
 use palette::{AttributionDialog, BuiltinPalette, PaletteSelection, PaletteState};
 use recent::RecentRoms;
+use recent_saves::RecentSaves;
 use rewind::{RewindCommand, RewindInput};
 use rewind_settings::{MAX_DEPTH_SECONDS, MIN_DEPTH_SECONDS, RewindCaptureResult, RewindConfig};
 use routing::{HeldKeys, KeyInput};
@@ -78,6 +84,7 @@ use session::{
     open_cpal_audio, palette_status, reset_machine_and_monitor, rom_display_name, sync_apu_trace,
     toggle_pause,
 };
+use thumbnails::{ThumbCapture, Thumbnails};
 use video_filter::{VideoFilter, VideoFilterConfig};
 use zoom::{Zoom, ZoomConfig};
 
@@ -571,6 +578,8 @@ enum CjkFallback {
 /// the OS locale, or the GPU again.
 struct LoadedConfigs {
     recent: RecentRoms,
+    recent_saves: RecentSaves,
+    thumbnails: Thumbnails,
     input: InputConfig,
     hotkeys: HotkeysConfig,
     audio_config: AudioConfig,
@@ -602,6 +611,17 @@ pub struct NesGuiApp {
     load: LoadState,
     /// File > Recent ROMs, newest first, persisted across runs.
     recent: RecentRoms,
+    /// Home View Recent Save States, newest first, persisted across runs.
+    recent_saves: RecentSaves,
+    /// Recent Games thumbnails, stored beside the Recent ROMs list.
+    thumbnails: Thumbnails,
+    /// The thumbnail capture clock's running-time accumulator.
+    thumb_capture: ThumbCapture,
+    /// When the thumbnail capture clock last ticked.
+    thumb_clock: Instant,
+    /// Decoded Home tile thumbnails, valid for the current Home
+    /// session only (cleared when Home View opens).
+    home_thumb_cache: HashMap<PathBuf, TextureHandle>,
     /// One live output stream for the app's lifetime, opened after the first
     /// successful ROM load.
     audio: GuiAudio,
@@ -718,6 +738,12 @@ pub struct NesGuiApp {
     /// The floating fullscreen menu bar's rect from the last pass, so a
     /// pointer resting on the revealed bar keeps it visible.
     menu_bar_rect: Option<egui::Rect>,
+    /// Home View, open at startup (nothing is loaded yet) and whenever
+    /// File > Home opened it since. While it is shown the frame area is
+    /// the tile grid and a running machine is paused (see `ui`).
+    home: Option<HomeState>,
+    /// The shared placeholder tile image, created on first Home pass.
+    home_placeholder: Option<TextureHandle>,
 }
 
 /// The wgpu configuration for startup, honoring the persisted Adapter
@@ -799,6 +825,8 @@ impl NesGuiApp {
             (Vec::new(), None);
         let mut app = Self::with_loaded(LoadedConfigs {
             recent: RecentRoms::load(),
+            recent_saves: RecentSaves::load(),
+            thumbnails: Thumbnails::load(),
             input: InputConfig::load(),
             hotkeys: HotkeysConfig::load(),
             audio_config: AudioConfig::load(),
@@ -827,6 +855,8 @@ impl NesGuiApp {
     fn with_loaded(loaded: LoadedConfigs) -> Self {
         let LoadedConfigs {
             recent,
+            recent_saves,
+            thumbnails,
             input,
             hotkeys,
             audio_config,
@@ -847,6 +877,11 @@ impl NesGuiApp {
         Self {
             load: LoadState::empty(),
             recent,
+            recent_saves,
+            thumbnails,
+            thumb_capture: ThumbCapture::new(),
+            thumb_clock: Instant::now(),
+            home_thumb_cache: HashMap::new(),
             audio: GuiAudio::new(),
             pacer: FramePacer::new(Instant::now()),
             idle: IdleGuard::new(SystemInhibitor),
@@ -890,6 +925,8 @@ impl NesGuiApp {
             gamepads,
             gamepad_error,
             menu_bar_rect: None,
+            home: Some(HomeState::new()),
+            home_placeholder: None,
         }
     }
 
@@ -1034,8 +1071,12 @@ impl NesGuiApp {
             )
         });
         // A failed load never opens or feeds a device; a successful one opens
-        // the stream once and keeps it across later reloads and halts.
+        // the stream once and keeps it across later reloads and halts, and
+        // leaves Home View (a load shows the game, never the grid). The
+        // fresh machine is unpaused; the per-frame backstop finishes any
+        // input freeze a Home View pause left behind.
         if loaded {
+            self.home = None;
             self.apply_fresh_machine_side_effects(sample_rate);
             // A load is a fresh start: the machine is replaced, so a Turbo
             // release edge has no one to reach and the whole resolver resets.
@@ -1049,7 +1090,27 @@ impl NesGuiApp {
 
     /// Load `path` and keep the recent list honest: a successful load moves
     /// it to the front, a failed one drops it.
-    fn load_path(&mut self, ctx: &egui::Context, path: &Path) {
+    /// Load the ROM at `path` (the File-menu seam): a failed load
+    /// drops the path from Recent ROMs.
+    fn load_path(&mut self, ctx: &egui::Context, path: &Path) -> bool {
+        self.load_path_inner(ctx, path, true)
+    }
+
+    /// Load the ROM at `path` from a Home tile: a failed load keeps
+    /// the tile listed (the missing file may return; removal is the
+    /// user's explicit Remove button). The two surfaces intentionally
+    /// differ here: File > Recent ROMs drops a path it cannot load,
+    /// Home View keeps its tiles until removed.
+    fn load_path_from_home(&mut self, ctx: &egui::Context, path: &Path) -> bool {
+        self.load_path_inner(ctx, path, false)
+    }
+
+    fn load_path_inner(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        remove_on_failure: bool,
+    ) -> bool {
         let rom = load_ines_file(path);
         let loaded = rom.is_ok();
         let input = LoadInput::Chosen {
@@ -1060,9 +1121,10 @@ impl NesGuiApp {
         self.load_rom(ctx, input);
         if loaded {
             self.recent.record(path);
-        } else {
+        } else if remove_on_failure {
             self.recent.remove(path);
         }
+        loaded
     }
 
     /// Load the save state at `target` through the session seam. The
@@ -1098,6 +1160,15 @@ impl NesGuiApp {
             StateLoadOutcome::LoadedInPlace => {}
             StateLoadOutcome::Inert | StateLoadOutcome::Refused => return,
         }
+        // Every successful GUI load (dialog-picked included) joins
+        // the Recent Save States registry under its ROM's name: the
+        // loaded ROM at save time is the envelope's stored ROM here
+        // on both the in-place and the switching outcome.
+        if let Some(rom_name) = self.loaded_rom_name() {
+            self.recent_saves.record(target, &rom_name);
+        }
+        // A successful load leaves Home View, exactly like a ROM load.
+        self.home = None;
         self.turbo = TurboState::default();
         self.clear_speed();
         self.held_keys = HeldKeys::default();
@@ -1108,9 +1179,45 @@ impl NesGuiApp {
     }
 
     /// Save the running machine's state to `target` through the session
-    /// seam; no app-layer state changes on either outcome.
+    /// seam. A successful save joins the Recent Save States registry;
+    /// a refused one changes nothing, registry included. The seam
+    /// refuses without a loaded ROM path, so a recorded save always
+    /// has the ROM name its tile shows.
     fn save_state(&mut self, target: &Path) {
-        self.load.save_state_to(target);
+        if !self.load.save_state_to(target) {
+            return;
+        }
+        if let Some(rom_name) = self.loaded_rom_name() {
+            self.recent_saves.record(target, &rom_name);
+        }
+        self.capture_save_thumbnail(target);
+    }
+
+    /// Capture the currently presented frame as `target`'s save
+    /// thumbnail: the exact moment the save returns to (a save made
+    /// while paused or halted captures the frozen frame, which is
+    /// that moment). A write failure logs inside the store and
+    /// leaves the placeholder; it never affects the save's outcome.
+    /// Load State never calls this: a load-only entry keeps the
+    /// placeholder until it is saved again from this GUI.
+    fn capture_save_thumbnail(&mut self, target: &Path) {
+        let LoadState::Running { frame_rgba, .. } = &self.load else {
+            return;
+        };
+        let frame = frame_rgba.clone();
+        self.thumbnails.store(target, &frame);
+    }
+
+    /// The display name of the ROM the machine is running, when one
+    /// is loaded: the name Recent Save States tiles carry.
+    fn loaded_rom_name(&self) -> Option<String> {
+        match &self.load {
+            LoadState::Running {
+                rom_path: Some(path),
+                ..
+            } => Some(rom_display_name(path)),
+            _ => None,
+        }
     }
 
     /// The one Save State action behind File > Save State and the
@@ -1384,6 +1491,61 @@ impl NesGuiApp {
     /// resumes normal sample pushes with no backlog to drain. At 4x only
     /// the last stepped frame of the batch is presented; Rewind capture
     /// stays per emulated frame.
+    /// Capture the presented frame as the running ROM's thumbnail
+    /// when the capture clock comes due. Never while paused,
+    /// halted, rewinding, in Home View, or behind a config window:
+    /// those passes only tick the clock (the tick capped, so a long
+    /// suspension cannot burst-capture on resume), and suspended
+    /// wall time never counts toward the interval. The frame read
+    /// is the presented one (`frame_rgba` after stepping), and any
+    /// store failure logs inside the store, keeping the previous
+    /// thumbnail.
+    fn maybe_capture_thumbnail(&mut self) {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.thumb_clock).as_secs_f64().min(1.0);
+        self.thumb_clock = now;
+        let running = self.home.is_none()
+            && !self.config.is_open()
+            && !self.load.is_paused()
+            && !self.load.is_halted()
+            && !self.load.rewind_active();
+        if !self.thumb_capture.advance(running, elapsed) {
+            return;
+        }
+        let LoadState::Running {
+            rom_path: Some(rom_path),
+            frame_rgba,
+            ..
+        } = &self.load
+        else {
+            return;
+        };
+        let rom_path = rom_path.clone();
+        let frame = frame_rgba.clone();
+        self.thumbnails.store(&rom_path, &frame);
+    }
+
+    /// The texture for a Home tile: the entry's stored thumbnail
+    /// decoded once for this Home session, or the shared placeholder
+    /// when none exists (or fails to decode). Keyed the same way for
+    /// ROM and save paths; they live in one store.
+    fn home_thumb_texture(&mut self, ui: &Ui, rom_path: &Path) -> TextureHandle {
+        if let Some(texture) = self.home_thumb_cache.get(rom_path) {
+            return texture.clone();
+        }
+        let texture = match self.thumbnails.load_rgba(rom_path) {
+            Some(rgba) => ui.ctx().load_texture(
+                format!("home_thumb_{}", thumbnails::thumb_file_name(rom_path)),
+                ColorImage::from_rgba_unmultiplied([FRAME_WIDTH, FRAME_HEIGHT], &rgba),
+                TextureOptions::NEAREST,
+            ),
+            None => self.home_placeholder_texture(ui),
+        };
+        self.home_thumb_cache
+            .insert(rom_path.to_path_buf(), texture.clone());
+        texture
+    }
+
     fn step_frames(&mut self, due: u32, speed: PlaybackSpeed) {
         if speed != self.last_stepped_speed {
             if speed.is_modified() && !self.last_stepped_speed.is_modified() {
@@ -1502,6 +1664,39 @@ impl NesGuiApp {
             self.begin_pause();
         }
         true
+    }
+
+    /// Open Home View over the frame area. Entering pauses a running
+    /// machine with the ordinary user-Pause path and remembers that
+    /// Home View caused it, so leaving can resume exactly that pause
+    /// and no other. A machine already paused stays paused (and is
+    /// not Home View's to resume); a halted or empty one has nothing
+    /// to pause. Inert when already open or during Rewind Mode.
+    fn open_home(&mut self) {
+        if self.home.is_some() || self.load.rewind_active() {
+            return;
+        }
+        // Thumbnails may have been recaptured or evicted since the
+        // last Home session; decode fresh ones for this session.
+        self.home_thumb_cache.clear();
+        let mut state = HomeState::new();
+        if !self.load.is_paused() && self.load.can_toggle_pause() && self.toggle_pause() {
+            state.paused_by_home = true;
+        }
+        self.home = Some(state);
+    }
+
+    /// Leave Home View. With `resume`, a pause Home View itself caused
+    /// is undone through the same central path; any other pause (the
+    /// user's own, including one entered from the Control menu while
+    /// Home View was open) is left exactly as it is.
+    fn close_home(&mut self, resume: bool) {
+        let Some(state) = self.home.take() else {
+            return;
+        };
+        if resume && state.paused_by_home && self.load.is_paused() {
+            self.toggle_pause();
+        }
     }
 
     /// Enter a user Pause: suspend keyboard and gamepad holds, preserve
@@ -1768,19 +1963,30 @@ impl NesGuiApp {
                     .add_filter("NES ROM", &["nes"])
                     .pick_file();
                 match picked {
-                    Some(path) => self.load_path(ui.ctx(), &path),
+                    Some(path) => {
+                        self.load_path(ui.ctx(), &path);
+                    }
                     // A cancelled dialog is a no-op in the load seam.
                     None => self.load_rom(ui.ctx(), LoadInput::Cancelled),
                 }
                 ui.close();
             }
 
+            // Home View lives in the shared menu contents, so the
+            // fullscreen floating bar offers it too. Rewind Mode is
+            // modal over the pad, so Home is unreachable while it runs.
+            let home_enabled = !self.load.rewind_active();
+            if command_button(ui, &t!("menu.file.home"), None, home_enabled).clicked() {
+                self.open_home();
+                ui.close();
+            }
+
             if !self.recent.is_empty() {
                 let mut chosen = None;
                 ui.menu_button(t!("menu.file.recent_roms"), |ui| {
-                    for path in self.recent.paths() {
-                        if ui.button(rom_display_name(path)).clicked() {
-                            chosen = Some(path.clone());
+                    for entry in self.recent.entries() {
+                        if ui.button(rom_display_name(&entry.path)).clicked() {
+                            chosen = Some(entry.path.clone());
                             ui.close();
                         }
                     }
@@ -2005,8 +2211,13 @@ impl NesGuiApp {
         let failure = self.load.failure_text();
         let overlay = fullscreen_overlay(fullscreen, &line, failure.as_deref());
         let mut frame_area = egui::Rect::ZERO;
+        let mut chosen_home: Option<home::HomeChoice> = None;
         panel.show(ui, |ui| {
             frame_area = ui.available_rect_before_wrap();
+            if self.home.is_some() {
+                chosen_home = self.show_home(ui);
+                return;
+            }
             match &self.load {
                 LoadState::Running {
                     texture,
@@ -2062,7 +2273,159 @@ impl NesGuiApp {
                 }
             }
         });
+        if let Some(choice) = chosen_home {
+            // A successful load closes Home View inside the load
+            // seams; a failed one leaves it open, with the failure on
+            // the status bar and the tile still listed: Home tiles
+            // are removed only by their Remove button (see
+            // load_path_from_home).
+            match choice {
+                home::HomeChoice::Rom(path) => {
+                    self.load_path_from_home(ui.ctx(), &path);
+                }
+                home::HomeChoice::Save(path) => {
+                    self.load_state(ui.ctx(), &path);
+                }
+            }
+        }
         self.apply_pending_zoom_resize(ui.ctx(), frame_area);
+    }
+
+    /// The one placeholder tile image, created lazily on the first Home
+    /// View pass and shared by every tile that has no capture yet.
+    fn home_placeholder_texture(&mut self, ui: &Ui) -> TextureHandle {
+        if let Some(texture) = &self.home_placeholder {
+            return texture.clone();
+        }
+        let texture = ui.ctx().load_texture(
+            "home_placeholder",
+            ColorImage::filled([FRAME_WIDTH, FRAME_HEIGHT], Color32::from_gray(64)),
+            TextureOptions::NEAREST,
+        );
+        self.home_placeholder = Some(texture.clone());
+        texture
+    }
+
+    /// Home View in the frame area: Back at the top left, the two tabs
+    /// centred under it, and the showing tab's tile grid scrolling
+    /// below. Returns a clicked tile, if any; the caller loads it
+    /// after the panel closes. Back leaves and resumes a
+    /// Home-caused pause; a tab switch just re-renders.
+    fn show_home(&mut self, ui: &mut Ui) -> Option<home::HomeChoice> {
+        let mut tab = self.home.as_ref().map_or(HomeTab::RecentGames, |h| h.tab);
+        let mut chosen: Option<home::HomeChoice> = None;
+        let mut back = false;
+        ui.vertical(|ui| {
+            if ui.button(t!("home.back")).clicked() {
+                back = true;
+            }
+            ui.vertical_centered(|ui| {
+                ui.horizontal(|ui| {
+                    for candidate in HomeTab::ALL {
+                        if ui
+                            .selectable_label(tab == candidate, t!(candidate.label_key()))
+                            .clicked()
+                        {
+                            tab = candidate;
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| match tab {
+                HomeTab::RecentGames => chosen = self.show_recent_games(ui),
+                HomeTab::RecentSaves => chosen = self.show_recent_saves(ui),
+            });
+        });
+        if back {
+            self.close_home(true);
+            return None;
+        }
+        if let Some(home) = &mut self.home {
+            home.tab = tab;
+        }
+        chosen
+    }
+
+    /// The Recent Games tab: one tile per Recent ROMs entry, or the
+    /// empty-tab text. A clicked tile is returned for the caller to
+    /// load; Remove deletes the entry (and its thumbnail) at once.
+    fn show_recent_games(&mut self, ui: &mut Ui) -> Option<home::HomeChoice> {
+        if self.recent.is_empty() {
+            ui.label(t!("home.empty.games"));
+            return None;
+        }
+        // Resolve the tiles before rendering: the thumbnail cache
+        // is app state a borrow of the entries would block.
+        let tiles: Vec<(PathBuf, String, Option<u64>)> = self
+            .recent
+            .entries()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.path.clone(),
+                    rom_display_name(&entry.path),
+                    entry.loaded_at,
+                )
+            })
+            .collect();
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            for (path, title, loaded_at) in tiles {
+                let texture = self.home_thumb_texture(ui, &path);
+                match home::tile(ui, &texture, &title, loaded_at) {
+                    Some(home::TileAction::Open) => {
+                        chosen = Some(home::HomeChoice::Rom(path));
+                    }
+                    Some(home::TileAction::Remove) => {
+                        self.recent.remove(&path);
+                        self.home_thumb_cache.remove(&path);
+                    }
+                    None => {}
+                }
+            }
+        });
+        chosen
+    }
+
+    /// The Recent Save States tab: one tile per registry entry (ROM
+    /// name plus the save file's mtime), or the empty-tab text. A
+    /// clicked tile is returned for the caller to load; Remove
+    /// deletes the entry (and its thumbnail) at once.
+    fn show_recent_saves(&mut self, ui: &mut Ui) -> Option<home::HomeChoice> {
+        if self.recent_saves.is_empty() {
+            ui.label(t!("home.empty.saves"));
+            return None;
+        }
+        let tiles: Vec<(PathBuf, String, Option<u64>)> = self
+            .recent_saves
+            .entries()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.path.clone(),
+                    entry.rom_name.clone(),
+                    home::file_mtime_secs(&entry.path),
+                )
+            })
+            .collect();
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            for (path, title, stamp) in tiles {
+                let texture = self.home_thumb_texture(ui, &path);
+                match home::tile(ui, &texture, &title, stamp) {
+                    Some(home::TileAction::Open) => {
+                        chosen = Some(home::HomeChoice::Save(path));
+                    }
+                    Some(home::TileAction::Remove) => {
+                        self.recent_saves.remove(&path);
+                        self.home_thumb_cache.remove(&path);
+                    }
+                    None => {}
+                }
+            }
+        });
+        chosen
     }
 
     /// Grow the window to hold the selected fixed Window Zoom plus the menu
@@ -3196,6 +3559,19 @@ impl App for NesGuiApp {
             self.finish_pause();
         }
 
+        // Home View invariant: while it is shown a running machine is
+        // paused. Entering already paused it (`open_home`); this covers
+        // a machine that appeared by another path (or was resumed from
+        // the Control menu) while Home View stayed open.
+        if self.home.is_some()
+            && !self.load.is_paused()
+            && self.load.can_toggle_pause()
+            && self.toggle_pause()
+            && let Some(home) = &mut self.home
+        {
+            home.paused_by_home = true;
+        }
+
         // Opening a config window clears every Turbo latch and ends every
         // keyboard hold: the releases are trusted now because no later event
         // will deliver them while the window swallows input. Feed them through
@@ -3383,6 +3759,7 @@ impl App for NesGuiApp {
                 self.step_frames(due, speed);
             }
         }
+        self.maybe_capture_thumbnail();
 
         // A freeze (Rewind Mode or user Pause) released held keys. Once
         // every freeze and any config pause are over, re-press the ones
