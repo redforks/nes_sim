@@ -500,4 +500,15 @@ mod tests {
             "暂无最近保存的状态。保存或读取状态后会出现在这里。"
         );
     }
+
+    #[test]
+    fn home_continue_and_replay_labels_resolve_in_both_languages() {
+        // The explicit tile buttons (#411): Replay is a fresh
+        // power-on load, so its Chinese is 重新开始, not a movie
+        // replay. Explicit locales keep this parallel-safe.
+        assert_eq!(rust_i18n::t!("home.continue", locale = "en"), "Continue");
+        assert_eq!(rust_i18n::t!("home.replay", locale = "en"), "Replay");
+        assert_eq!(rust_i18n::t!("home.continue", locale = "zh-CN"), "继续");
+        assert_eq!(rust_i18n::t!("home.replay", locale = "zh-CN"), "重新开始");
+    }
 }

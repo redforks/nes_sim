@@ -68,7 +68,10 @@ presented frame, logging-only on write failure. A Recent Games
 tile whose entry has an Auto Save slot Continues it (in place, or
 by switching to the stored ROM) instead of fresh-loading the ROM;
 Continue validates the slot and the ROM file's current contents
-before restoring and refuses on the status line otherwise. A
+before restoring and refuses on the status line otherwise. Below
+its datetime such a tile also carries explicit Continue and Replay
+buttons — Replay fresh-loads the ROM from power-on — while a tile
+with no Auto Save shows Replay only. A
 tile's datetime is its Auto Save capture time when readable, else
 its last-loaded time. A tile click otherwise loads through the
 normal seams (a failed Home load keeps the tile, unlike File >
