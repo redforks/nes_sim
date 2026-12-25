@@ -17,6 +17,9 @@ fn main() -> eframe::Result {
             .with_title("nes_gui")
             .with_inner_size([768.0, 800.0])
             .with_min_inner_size([320.0, 240.0]),
+        // The persisted Adapter Selection, applied before device
+        // creation; Automatic leaves the default choice untouched.
+        wgpu_options: nes_gui::wgpu_configuration(),
         ..Default::default()
     };
 
