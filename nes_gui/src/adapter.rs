@@ -212,8 +212,6 @@ impl AdapterSelectionConfig {
     /// Choose a selection and persist it: an explicit Adapter writes
     /// every identity field under `[gpu.adapter]`; Automatic removes
     /// the table (an absent table is Automatic).
-    // Consumed by the Config > GPU window (#395); startup only reads.
-    #[allow(dead_code)]
     pub(crate) fn set(&mut self, selection: AdapterSelection) {
         self.selection = selection.clone();
         match &selection {
@@ -280,7 +278,6 @@ impl PersistedAdapter {
     }
 
     /// The table persisting `identity`, every field present.
-    #[allow(dead_code)] // via `AdapterSelectionConfig::set` (see there)
     fn from_identity(identity: &AdapterIdentity) -> Self {
         Self {
             backend: Some(identity.backend.to_str().to_owned()),
@@ -309,7 +306,6 @@ fn parse_backend(word: &str) -> Option<wgpu::Backend> {
 
 /// The saved word for a device type: kebab-case, as hand-edited settings
 /// elsewhere in the file are spelled.
-#[allow(dead_code)] // via `PersistedAdapter::from_identity` (see there)
 fn device_type_str(device_type: wgpu::DeviceType) -> &'static str {
     match device_type {
         wgpu::DeviceType::Other => "other",
@@ -317,6 +313,63 @@ fn device_type_str(device_type: wgpu::DeviceType) -> &'static str {
         wgpu::DeviceType::DiscreteGpu => "discrete-gpu",
         wgpu::DeviceType::VirtualGpu => "virtual-gpu",
         wgpu::DeviceType::Cpu => "cpu",
+    }
+}
+
+/// The i18n catalog key for a device type's display label, in the
+/// `gpu.device_type.*` namespace: the GPU window looks the word up
+/// with `t!` where the runtime translation is available.
+pub(crate) fn device_type_label_key(device_type: wgpu::DeviceType) -> &'static str {
+    match device_type {
+        wgpu::DeviceType::Other => "gpu.device_type.other",
+        wgpu::DeviceType::IntegratedGpu => "gpu.device_type.integrated-gpu",
+        wgpu::DeviceType::DiscreteGpu => "gpu.device_type.discrete-gpu",
+        wgpu::DeviceType::VirtualGpu => "gpu.device_type.virtual-gpu",
+        wgpu::DeviceType::Cpu => "gpu.device_type.cpu",
+    }
+}
+
+/// The power preference Automatic honours at startup: the
+/// `WGPU_POWER_PREFERENCE` environment variable, else high-performance.
+pub(crate) fn automatic_power_preference() -> wgpu::PowerPreference {
+    wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance)
+}
+
+/// Whether `selection` would render on a different Adapter than the
+/// one in use now (`in_use`), so the GPU window must show its
+/// restart-required note. An explicit selection differs exactly when
+/// it is not the in-use Adapter. Automatic differs when the Adapter
+/// Automatic would pick next launch (see [`automatic_adapter_index`]
+/// under `power_preference`) is not the in-use one — normally it is
+/// the in-use Adapter, because Automatic launched this device. The
+/// enumerated list carries no surface answers at construction, so
+/// every listed Adapter counts as presentable, as
+/// [`surface_compatible`] does with no surface.
+pub(crate) fn restart_required(
+    selection: &AdapterSelection,
+    adapters: &[AdapterIdentity],
+    in_use: Option<&AdapterIdentity>,
+    power_preference: wgpu::PowerPreference,
+) -> bool {
+    let effective = match selection {
+        AdapterSelection::Explicit(identity) => Some(identity.clone()),
+        AdapterSelection::Automatic => {
+            let enumerated: Vec<EnumeratedAdapter> = adapters
+                .iter()
+                .cloned()
+                .map(|identity| EnumeratedAdapter {
+                    identity,
+                    surface_compatible: true,
+                })
+                .collect();
+            automatic_adapter_index(&enumerated, power_preference)
+                .map(|index| adapters[index].clone())
+        }
+    };
+    match (&effective, in_use) {
+        (Some(effective), Some(in_use)) => effective != in_use,
+        (None, None) => false,
+        _ => true,
     }
 }
 
@@ -349,8 +402,7 @@ pub(crate) fn wgpu_configuration(selection: &AdapterSelection) -> WgpuConfigurat
         // The preference Automatic honours today; the selector uses it
         // only to rank its own fallback, and egui-wgpu ignores it while
         // a selector is installed (the explicit Adapter wins).
-        let power_preference =
-            wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance);
+        let power_preference = automatic_power_preference();
         configuration.wgpu_setup =
             WgpuSetup::CreateNew(selector_setup(identity.clone(), power_preference));
     }
@@ -763,5 +815,102 @@ mod tests {
         assert!(!has_selector(&wgpu_configuration(
             &AdapterSelection::Automatic
         )));
+    }
+
+    #[test]
+    fn restart_is_required_exactly_when_the_selection_differs_from_the_in_use_adapter() {
+        let integrated = identity(wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu);
+        let discrete_adapter = discrete();
+        let adapters = [integrated.clone(), discrete_adapter.clone()];
+        let high = wgpu::PowerPreference::HighPerformance;
+
+        // Explicit: the in-use Adapter itself needs no restart,
+        // any other Adapter does.
+        assert!(!restart_required(
+            &AdapterSelection::Explicit(discrete_adapter.clone()),
+            &adapters,
+            Some(&discrete_adapter),
+            high,
+        ));
+        assert!(restart_required(
+            &AdapterSelection::Explicit(integrated.clone()),
+            &adapters,
+            Some(&discrete_adapter),
+            high,
+        ));
+        assert!(restart_required(
+            &AdapterSelection::Explicit(discrete_adapter.clone()),
+            &adapters,
+            None,
+            high,
+        ));
+
+        // Automatic resolves to the Adapter it would pick: discrete
+        // under high-performance, integrated under low-power.
+        assert!(!restart_required(
+            &AdapterSelection::Automatic,
+            &adapters,
+            Some(&discrete_adapter),
+            high,
+        ));
+        assert!(restart_required(
+            &AdapterSelection::Automatic,
+            &adapters,
+            Some(&integrated),
+            high,
+        ));
+        assert!(!restart_required(
+            &AdapterSelection::Automatic,
+            &adapters,
+            Some(&integrated),
+            wgpu::PowerPreference::LowPower,
+        ));
+
+        // No enumerated adapters and nothing in use (headless):
+        // Automatic is what is in use, so no note.
+        assert!(!restart_required(
+            &AdapterSelection::Automatic,
+            &[],
+            None,
+            high,
+        ));
+    }
+
+    #[test]
+    fn device_type_label_keys_cover_every_device_type() {
+        assert_eq!(
+            device_type_label_key(wgpu::DeviceType::DiscreteGpu),
+            "gpu.device_type.discrete-gpu"
+        );
+        assert_eq!(
+            device_type_label_key(wgpu::DeviceType::IntegratedGpu),
+            "gpu.device_type.integrated-gpu"
+        );
+        assert_eq!(
+            device_type_label_key(wgpu::DeviceType::Cpu),
+            "gpu.device_type.cpu"
+        );
+        assert_eq!(
+            device_type_label_key(wgpu::DeviceType::VirtualGpu),
+            "gpu.device_type.virtual-gpu"
+        );
+        assert_eq!(
+            device_type_label_key(wgpu::DeviceType::Other),
+            "gpu.device_type.other"
+        );
+        for device_type in [
+            wgpu::DeviceType::Other,
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::DeviceType::VirtualGpu,
+            wgpu::DeviceType::Cpu,
+        ] {
+            // The catalog key suffix is the saved word (see
+            // `device_type_str`), so the two spellings cannot drift.
+            assert!(
+                device_type_label_key(device_type).ends_with(device_type_str(device_type)),
+                "{device_type:?}"
+            );
+        }
     }
 }
