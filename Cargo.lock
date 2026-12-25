@@ -2924,6 +2924,7 @@ dependencies = [
  "env_logger",
  "fontdb",
  "gilrs",
+ "image",
  "jiff",
  "keepawake",
  "log",

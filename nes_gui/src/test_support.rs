@@ -16,6 +16,7 @@ use crate::palette::PaletteState;
 use crate::recent::RecentRoms;
 use crate::recent_saves::RecentSaves;
 use crate::rewind_settings::RewindConfig;
+use crate::thumbnails::Thumbnails;
 use crate::video_filter::VideoFilterConfig;
 use crate::zoom::ZoomConfig;
 
@@ -49,6 +50,7 @@ pub(crate) fn loaded_configs_for_test() -> LoadedConfigs {
     LoadedConfigs {
         recent: RecentRoms::default(),
         recent_saves: RecentSaves::default(),
+        thumbnails: Thumbnails::default(),
         input: InputConfig::default(),
         hotkeys: HotkeysConfig::default(),
         audio_config: AudioConfig::default(),
