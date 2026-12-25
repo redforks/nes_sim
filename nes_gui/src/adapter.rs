@@ -122,9 +122,17 @@ pub(crate) fn automatic_adapter_index(
     adapters: &[EnumeratedAdapter],
     power_preference: wgpu::PowerPreference,
 ) -> Option<usize> {
-    // wgpu-core's device-type ordering for `request_adapter`, stable by
-    // enumeration order within a rank: the explicit (rank, index) key
-    // keeps the first enumerated adapter of the best rank.
+    // Hand-ranked to mirror wgpu-core's `get_order` (instance.rs,
+    // wgpu-core 30.0.2) behind `request_adapter`, stable by enumeration
+    // order within a rank: the explicit (rank, index) key keeps the
+    // first enumerated adapter of the best rank. The native selector
+    // API offers no delegation to that `request_adapter` path: it
+    // hands us the enumerated adapters plus the surface, and returning
+    // an error aborts startup, so the fallback must rank this list
+    // itself. Coupling obligation: on a wgpu upgrade, re-check
+    // `get_order` and update these ranks, the pinned ranking tests
+    // (`automatic_ranking_*` below) and the ignored real-hardware test
+    // together.
     fn rank(device_type: wgpu::DeviceType, prefer_integrated: bool) -> u8 {
         match device_type {
             wgpu::DeviceType::IntegratedGpu if prefer_integrated => 1,
@@ -318,15 +326,11 @@ fn device_type_str(device_type: wgpu::DeviceType) -> &'static str {
 
 /// The i18n catalog key for a device type's display label, in the
 /// `gpu.device_type.*` namespace: the GPU window looks the word up
-/// with `t!` where the runtime translation is available.
-pub(crate) fn device_type_label_key(device_type: wgpu::DeviceType) -> &'static str {
-    match device_type {
-        wgpu::DeviceType::Other => "gpu.device_type.other",
-        wgpu::DeviceType::IntegratedGpu => "gpu.device_type.integrated-gpu",
-        wgpu::DeviceType::DiscreteGpu => "gpu.device_type.discrete-gpu",
-        wgpu::DeviceType::VirtualGpu => "gpu.device_type.virtual-gpu",
-        wgpu::DeviceType::Cpu => "gpu.device_type.cpu",
-    }
+/// with `t!` where the runtime translation is available. Derived
+/// from the saved word ([`device_type_str`]) so the two spellings
+/// have a single source and cannot drift.
+pub(crate) fn device_type_label_key(device_type: wgpu::DeviceType) -> String {
+    format!("gpu.device_type.{}", device_type_str(device_type))
 }
 
 /// The power preference Automatic honours at startup: the
@@ -339,32 +343,23 @@ pub(crate) fn automatic_power_preference() -> wgpu::PowerPreference {
 /// one in use now (`in_use`), so the GPU window must show its
 /// restart-required note. An explicit selection differs exactly when
 /// it is not the in-use Adapter. Automatic differs when the Adapter
-/// Automatic would pick next launch (see [`automatic_adapter_index`]
-/// under `power_preference`) is not the in-use one — normally it is
-/// the in-use Adapter, because Automatic launched this device. The
-/// enumerated list carries no surface answers at construction, so
-/// every listed Adapter counts as presentable, as
-/// [`surface_compatible`] does with no surface.
+/// Automatic would pick next launch is not the in-use one —
+/// normally it is the in-use Adapter, because Automatic launched
+/// this device. Automatic resolution uses the same ranking inputs
+/// as the startup selector ([`automatic_adapter_index`] over the
+/// enumerated adapters' `surface_compatible` flags), so a
+/// higher-ranked Adapter that cannot present to the surface does
+/// not manufacture a restart note.
 pub(crate) fn restart_required(
     selection: &AdapterSelection,
-    adapters: &[AdapterIdentity],
+    adapters: &[EnumeratedAdapter],
     in_use: Option<&AdapterIdentity>,
     power_preference: wgpu::PowerPreference,
 ) -> bool {
     let effective = match selection {
         AdapterSelection::Explicit(identity) => Some(identity.clone()),
-        AdapterSelection::Automatic => {
-            let enumerated: Vec<EnumeratedAdapter> = adapters
-                .iter()
-                .cloned()
-                .map(|identity| EnumeratedAdapter {
-                    identity,
-                    surface_compatible: true,
-                })
-                .collect();
-            automatic_adapter_index(&enumerated, power_preference)
-                .map(|index| adapters[index].clone())
-        }
+        AdapterSelection::Automatic => automatic_adapter_index(adapters, power_preference)
+            .map(|index| adapters[index].identity.clone()),
     };
     match (&effective, in_use) {
         (Some(effective), Some(in_use)) => effective != in_use,
@@ -411,7 +406,10 @@ pub(crate) fn wgpu_configuration(selection: &AdapterSelection) -> WgpuConfigurat
 
 /// Whether `adapter` can present to `surface` (see
 /// [`surface_compatible`]), as an [`EnumeratedAdapter`].
-fn enumerated(adapter: &wgpu::Adapter, surface: Option<&wgpu::Surface<'_>>) -> EnumeratedAdapter {
+fn enumerated_adapter(
+    adapter: &wgpu::Adapter,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> EnumeratedAdapter {
     EnumeratedAdapter {
         identity: AdapterIdentity::from_info(&adapter.get_info()),
         surface_compatible: surface_compatible(adapter, surface),
@@ -421,7 +419,7 @@ fn enumerated(adapter: &wgpu::Adapter, surface: Option<&wgpu::Surface<'_>>) -> E
 /// The Automatic fallback inside the native selector: the adapter
 /// Automatic would pick under `power_preference`, or the startup error
 /// egui-wgpu would have produced for no suitable adapter at all.
-fn automatic(
+fn automatic_fallback_adapter(
     adapters: &[wgpu::Adapter],
     listed: &[EnumeratedAdapter],
     power_preference: wgpu::PowerPreference,
@@ -457,7 +455,7 @@ fn native_selector(
     Arc::new(move |adapters, surface| {
         let listed: Vec<EnumeratedAdapter> = adapters
             .iter()
-            .map(|adapter| enumerated(adapter, surface))
+            .map(|adapter| enumerated_adapter(adapter, surface))
             .collect();
         let selection = AdapterSelection::Explicit(identity.clone());
         match select_adapter(&selection, &listed) {
@@ -477,7 +475,7 @@ fn native_selector(
                     identity.name,
                     adapters.len()
                 );
-                automatic(adapters, &listed, power_preference)
+                automatic_fallback_adapter(adapters, &listed, power_preference)
             }
             SelectionOutcome::Incompatible(index) => {
                 let info = adapters[index].get_info();
@@ -485,11 +483,13 @@ fn native_selector(
                     "saved Adapter Selection {} cannot present to the window; using Automatic for this launch",
                     info.name
                 );
-                automatic(adapters, &listed, power_preference)
+                automatic_fallback_adapter(adapters, &listed, power_preference)
             }
             // An explicit selection never selects Automatic here; the
             // arm keeps the fallback total if that ever changes.
-            SelectionOutcome::Automatic => automatic(adapters, &listed, power_preference),
+            SelectionOutcome::Automatic => {
+                automatic_fallback_adapter(adapters, &listed, power_preference)
+            }
         }
     })
 }
@@ -821,7 +821,11 @@ mod tests {
     fn restart_is_required_exactly_when_the_selection_differs_from_the_in_use_adapter() {
         let integrated = identity(wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu);
         let discrete_adapter = discrete();
-        let adapters = [integrated.clone(), discrete_adapter.clone()];
+        // Both presentable: Automatic resolves by device-type rank.
+        let adapters = [
+            adapter(integrated.clone(), true),
+            adapter(discrete_adapter.clone(), true),
+        ];
         let high = wgpu::PowerPreference::HighPerformance;
 
         // Explicit: the in-use Adapter itself needs no restart,
@@ -866,8 +870,9 @@ mod tests {
             wgpu::PowerPreference::LowPower,
         ));
 
-        // No enumerated adapters and nothing in use (headless):
-        // Automatic is what is in use, so no note.
+        // No enumerated adapters and nothing in use (headless, and
+        // web where no enumeration is exposed): Automatic is what
+        // is in use, so no note.
         assert!(!restart_required(
             &AdapterSelection::Automatic,
             &[],
@@ -877,7 +882,39 @@ mod tests {
     }
 
     #[test]
+    fn automatic_restart_note_ignores_a_higher_ranked_incompatible_adapter() {
+        // Regression: Automatic used to resolve assuming every
+        // enumerated Adapter could present, so a top-ranked discrete
+        // Adapter that cannot present manufactured a restart note
+        // even though Automatic at the next launch picks the in-use
+        // integrated Adapter.
+        let integrated = identity(wgpu::Backend::Vulkan, wgpu::DeviceType::IntegratedGpu);
+        let adapters = [
+            adapter(discrete(), false),
+            adapter(integrated.clone(), true),
+        ];
+
+        assert!(!restart_required(
+            &AdapterSelection::Automatic,
+            &adapters,
+            Some(&integrated),
+            wgpu::PowerPreference::HighPerformance,
+        ));
+        // The compatible discrete Adapter still wins the resolution
+        // when it can present.
+        let adapters = [adapter(discrete(), true), adapter(integrated.clone(), true)];
+        assert!(restart_required(
+            &AdapterSelection::Automatic,
+            &adapters,
+            Some(&integrated),
+            wgpu::PowerPreference::HighPerformance,
+        ));
+    }
+
+    #[test]
     fn device_type_label_keys_cover_every_device_type() {
+        // Explicit catalog keys: the derivation from `device_type_str`
+        // is pinned by these spellings, not by a parity loop.
         assert_eq!(
             device_type_label_key(wgpu::DeviceType::DiscreteGpu),
             "gpu.device_type.discrete-gpu"
@@ -898,19 +935,145 @@ mod tests {
             device_type_label_key(wgpu::DeviceType::Other),
             "gpu.device_type.other"
         );
-        for device_type in [
-            wgpu::DeviceType::Other,
-            wgpu::DeviceType::IntegratedGpu,
-            wgpu::DeviceType::DiscreteGpu,
-            wgpu::DeviceType::VirtualGpu,
-            wgpu::DeviceType::Cpu,
+    }
+
+    /// Drain `adapters` by repeatedly taking the Automatic pick:
+    /// the names in pick order, pinning the full ranking.
+    fn automatic_pick_order(
+        adapters: &[EnumeratedAdapter],
+        power_preference: wgpu::PowerPreference,
+    ) -> Vec<String> {
+        let mut remaining: Vec<EnumeratedAdapter> = adapters.to_vec();
+        let mut order = Vec::new();
+        while let Some(index) = automatic_adapter_index(&remaining, power_preference) {
+            order.push(remaining.remove(index).identity.name);
+        }
+        order
+    }
+
+    fn named_adapter(
+        name: &str,
+        device_type: wgpu::DeviceType,
+        compatible: bool,
+    ) -> EnumeratedAdapter {
+        let mut named = identity(wgpu::Backend::Vulkan, device_type);
+        named.name = name.to_owned();
+        adapter(named, compatible)
+    }
+
+    #[test]
+    fn automatic_ranking_pins_device_type_order_under_each_preference() {
+        // Enumeration order deliberately scrambled (worst first) so
+        // only the rank key can produce these orders. This pins the
+        // hand-ranked mirror of wgpu-core's `get_order` (see the
+        // coupling comment on `automatic_adapter_index`): update
+        // ranks and these expectations together on a wgpu upgrade.
+        let adapters = [
+            named_adapter("cpu", wgpu::DeviceType::Cpu, true),
+            named_adapter("virtual", wgpu::DeviceType::VirtualGpu, true),
+            named_adapter("other", wgpu::DeviceType::Other, true),
+            named_adapter("integrated", wgpu::DeviceType::IntegratedGpu, true),
+            named_adapter("discrete", wgpu::DeviceType::DiscreteGpu, true),
+        ];
+
+        assert_eq!(
+            automatic_pick_order(&adapters, wgpu::PowerPreference::HighPerformance),
+            ["discrete", "integrated", "other", "virtual", "cpu"],
+            "high-performance: discrete, integrated, other, virtual, cpu"
+        );
+        assert_eq!(
+            automatic_pick_order(&adapters, wgpu::PowerPreference::LowPower),
+            ["integrated", "discrete", "other", "virtual", "cpu"],
+            "low-power swaps only discrete/integrated"
+        );
+        assert_eq!(
+            automatic_pick_order(&adapters, wgpu::PowerPreference::None),
+            ["cpu", "virtual", "other", "integrated", "discrete"],
+            "no preference keeps enumeration order"
+        );
+    }
+
+    #[test]
+    fn automatic_ranking_is_stable_within_a_rank_and_skips_incompatible() {
+        let adapters = [
+            named_adapter("discrete-b", wgpu::DeviceType::DiscreteGpu, true),
+            named_adapter("discrete-a", wgpu::DeviceType::DiscreteGpu, true),
+            named_adapter("integrated-b", wgpu::DeviceType::IntegratedGpu, true),
+            named_adapter("integrated-a", wgpu::DeviceType::IntegratedGpu, true),
+        ];
+        // Stable: within a rank the earliest enumerated wins, under
+        // both orientations of the discrete/integrated swap.
+        assert_eq!(
+            automatic_pick_order(&adapters, wgpu::PowerPreference::HighPerformance),
+            ["discrete-b", "discrete-a", "integrated-b", "integrated-a"]
+        );
+        assert_eq!(
+            automatic_pick_order(&adapters, wgpu::PowerPreference::LowPower),
+            ["integrated-b", "integrated-a", "discrete-b", "discrete-a"]
+        );
+
+        // Surface filter: an incompatible Adapter is skipped even
+        // when it outranks every compatible one.
+        let adapters = [
+            named_adapter("discrete-off", wgpu::DeviceType::DiscreteGpu, false),
+            named_adapter("integrated-on", wgpu::DeviceType::IntegratedGpu, true),
+            named_adapter("discrete-on", wgpu::DeviceType::DiscreteGpu, true),
+        ];
+        assert_eq!(
+            automatic_adapter_index(&adapters, wgpu::PowerPreference::HighPerformance),
+            Some(2),
+            "the incompatible discrete Adapter must not win"
+        );
+        assert_eq!(
+            automatic_pick_order(&adapters, wgpu::PowerPreference::HighPerformance),
+            ["discrete-on", "integrated-on"]
+        );
+    }
+
+    /// Opt-in real-hardware smoke (the ignored-GPU-test pattern used
+    /// by the video-filter GPU tests in `tests.rs`): the hand-ranked
+    /// Automatic pick must agree with wgpu's own `request_adapter`
+    /// on the machine it runs on. Run with:
+    /// `cargo test -p nes_gui --lib adapter -- --ignored`
+    #[test]
+    #[ignore = "needs a wgpu adapter; run with: cargo test -p nes_gui --lib adapter -- --ignored"]
+    fn automatic_pick_matches_request_adapter_on_real_hardware() {
+        let instance = wgpu::Instance::default();
+        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        assert!(
+            !adapters.is_empty(),
+            "enumeration found no adapters on this machine"
+        );
+        let listed: Vec<EnumeratedAdapter> = adapters
+            .iter()
+            .map(|a| enumerated_adapter(a, None))
+            .collect();
+        for power_preference in [
+            wgpu::PowerPreference::HighPerformance,
+            wgpu::PowerPreference::LowPower,
         ] {
-            // The catalog key suffix is the saved word (see
-            // `device_type_str`), so the two spellings cannot drift.
-            assert!(
-                device_type_label_key(device_type).ends_with(device_type_str(device_type)),
-                "{device_type:?}"
+            let pick = automatic_adapter_index(&listed, power_preference)
+                .expect("a compatible adapter exists");
+            let requested =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference,
+                    force_fallback_adapter: false,
+                    compatible_surface: None,
+                    apply_limit_buckets: false,
+                }))
+                .expect("wgpu to grant an adapter");
+            assert_eq!(
+                AdapterIdentity::from_info(&requested.get_info()),
+                listed[pick].identity,
+                "hand-ranked Automatic pick must match request_adapter under {power_preference:?}"
             );
         }
+        // Selection smoke on the same live enumeration: the second
+        // enumerated Adapter (or the only one) selects exactly.
+        let saved = listed[0].identity.clone();
+        assert_eq!(
+            select_adapter(&AdapterSelection::Explicit(saved), &listed),
+            SelectionOutcome::Selected(0)
+        );
     }
 }
