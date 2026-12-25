@@ -54,16 +54,47 @@ canonical contract — see it for the full decision.
 ## Home View
 
 File > Home (also the startup view when nothing is loaded) replaces
-the frame area with Recent Games / Recent Save States tile tabs:
-`home.rs` owns the view state and tiles, `recent.rs` and
-`recent_saves.rs` own the persisted MRU lists, and `thumbnails.rs`
-owns the shared PNG store under `<config_dir>/thumbs/`; ADR 0061
-records the file formats and settlements. Opening Home pauses a
-running machine with user-pause semantics and Back resumes only a
-Home-caused pause; a tile click loads through the normal seams (a
-failed Home load keeps the tile, unlike File > Recent ROMs which
-drops the entry). Each tile's Remove deletes only the entry and its
-thumbnail, never the ROM or save file.
+the frame area with the single Recent Games tile grid (the Recent
+Save States tab and registry were deleted in #412; a pre-existing
+`recent_saves.txt` in the config dir is orphaned and ignored — never
+read, never deleted):
+`home.rs` owns the view state and tiles, `recent.rs` owns the
+persisted MRU list, `thumbnails.rs`
+owns the shared PNG store under `<config_dir>/thumbs/`, and
+`autosave.rs` owns the per-entry Auto Save slots under
+`<config_dir>/autosaves/`; ADR 0061 records the file formats and
+settlements. Opening Home pauses a running machine with user-pause
+semantics and Back resumes only a Home-caused pause. Leaving a
+loaded game captures that entry's Auto Save and refreshes its
+thumbnail from the same presented frame, logging-only on write
+failure; the triggers are entering Home (running, paused, or
+halted), app exit (File > Exit, the Exit hotkey, or window close,
+over any open surface — a mid-Rewind exit captures the live
+machine and refreshes the thumbnail from its live frame, never
+the preview), and
+immediately before a successful load replaces it (another ROM
+fresh-loaded, or a switching Save State load — committed only
+when the switch lands). Pause, resets, a same-ROM reload or
+Save/Load, and any failed load capture nothing, and thumbnails
+have no periodic capture. A Recent Games
+tile whose entry has an Auto Save slot Continues it (in place, or
+by switching to the stored ROM) instead of fresh-loading the ROM;
+Continue validates the slot and the ROM file's current contents
+before restoring and refuses on the status line otherwise. Below
+its datetime such a tile also carries explicit Continue and Replay
+buttons — Replay fresh-loads the ROM from power-on — while a tile
+with no Auto Save shows Replay only. A
+tile's datetime is its Auto Save capture time when readable, else
+its last-loaded time. A tile click otherwise loads through the
+normal seams (a failed Home load keeps the tile, unlike File >
+Recent ROMs which drops the entry). Tile images render at exactly
+256x240 points (the native frame size, placeholder included) at
+every window size and zoom. Each tile carries an always-visible
+corner ✕ over its thumbnail (localized tooltip, click isolated
+from the primary action) that opens a modal confirmation naming
+the game; confirming deletes only the entry, its thumbnail, and
+its Auto Save slot, never the ROM or save file, and Escape or
+Cancel leaves everything untouched.
 
 ## Adapter Selection
 

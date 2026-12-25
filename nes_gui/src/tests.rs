@@ -161,27 +161,32 @@ fn a_gone_pointer_hides_the_menu_bar() {
 
 #[test]
 fn escape_leaves_fullscreen_when_nothing_consumed_it() {
-    assert!(escape_leaves_fullscreen(true, false, false, false));
+    assert!(escape_leaves_fullscreen(true, false, false, false, false));
 }
 
 #[test]
 fn escape_never_enters_fullscreen() {
-    assert!(!escape_leaves_fullscreen(false, false, false, false));
+    assert!(!escape_leaves_fullscreen(false, false, false, false, false));
 }
 
 #[test]
 fn escape_that_closed_the_attribution_modal_does_not_leave_fullscreen() {
-    assert!(!escape_leaves_fullscreen(true, true, false, false));
+    assert!(!escape_leaves_fullscreen(true, true, false, false, false));
 }
 
 #[test]
 fn escape_that_closed_a_menu_popup_does_not_leave_fullscreen() {
-    assert!(!escape_leaves_fullscreen(true, false, true, false));
+    assert!(!escape_leaves_fullscreen(true, false, true, false, false));
 }
 
 #[test]
 fn escape_consumed_by_a_config_surface_does_not_leave_fullscreen() {
-    assert!(!escape_leaves_fullscreen(true, false, false, true));
+    assert!(!escape_leaves_fullscreen(true, false, false, true, false));
+}
+
+#[test]
+fn escape_that_cancels_a_home_removal_confirmation_does_not_leave_fullscreen() {
+    assert!(!escape_leaves_fullscreen(true, false, false, false, true));
 }
 
 #[test]
@@ -447,6 +452,19 @@ fn machine_clock(state: &LoadState) -> u64 {
     match state {
         LoadState::Running { machine, .. } => machine.clock_cycles(),
         LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+}
+
+/// The display name of the ROM the machine is running, when one is
+/// loaded (test-local replacement for the deleted app helper, whose
+/// only production caller was the Recent Save States registry).
+fn loaded_rom_name(app: &NesGuiApp) -> Option<String> {
+    match &app.load {
+        LoadState::Running {
+            rom_path: Some(path),
+            ..
+        } => Some(rom_display_name(path)),
+        _ => None,
     }
 }
 
@@ -5302,136 +5320,63 @@ fn a_successful_app_switching_load_applies_rom_load_side_effects() {
 }
 
 #[test]
-fn a_successful_app_save_records_the_save_state_under_its_rom_name() {
+fn a_successful_app_save_writes_the_manual_save_file_without_a_thumbnail() {
     let dir = temp_save_dir("appsave");
     let rom_path = dir.join("game.nes");
     std::fs::write(&rom_path, test_rom_image()).unwrap();
-    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    let mut configs = loaded_configs_for_test();
+    configs.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
+    let mut app = NesGuiApp::with_loaded(configs);
     app.load = running_state_at(&rom_path);
     run_frames(&mut app.load, 12);
     let target = dir.join("game.state");
 
     app.save_state(&target);
 
-    assert_eq!(app.recent_saves.entries().len(), 1);
-    assert_eq!(app.recent_saves.entries()[0].path, target);
-    assert_eq!(app.recent_saves.entries()[0].rom_name, "game.nes");
+    assert!(target.exists(), "the manual save file was written");
+    assert_eq!(app.load.status_text(), "Saved state: game.state");
+    assert_eq!(
+        app.thumbnails.load_rgba(&target),
+        None,
+        "a manual save captures no save thumbnail (the registry is deleted)"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn a_refused_app_save_records_nothing() {
+fn a_refused_app_save_writes_no_file() {
     let dir = temp_save_dir("apprefused");
     let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
-    // No ROM loaded: the session seam refuses and the registry stays empty.
-    app.save_state(&dir.join("game.state"));
+    // No ROM loaded: the session seam refuses and writes nothing.
+    let target = dir.join("game.state");
+    app.save_state(&target);
 
-    assert!(app.recent_saves.is_empty());
+    assert!(!target.exists(), "a refused save creates no file");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn a_successful_app_load_records_the_save_state() {
+fn a_successful_app_load_restores_the_manual_save() {
     let dir = temp_save_dir("appload");
     let rom_path = dir.join("game.nes");
     std::fs::write(&rom_path, test_rom_image()).unwrap();
     let mut donor = running_state_at(&rom_path);
     run_frames(&mut donor, 12);
+    let donor_clock = machine_clock(&donor);
     let target = dir.join("game.state");
     assert!(donor.save_state_to(&target));
 
     let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
     app.load = running_state_at(&rom_path);
-    run_frames(&mut app.load, 12);
-    app.load_state(&Context::default(), &target);
-
-    assert_eq!(app.recent_saves.entries().len(), 1);
-    assert_eq!(app.recent_saves.entries()[0].path, target);
-    assert_eq!(app.recent_saves.entries()[0].rom_name, "game.nes");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_successful_app_save_stores_the_presented_frame_as_its_thumbnail() {
-    let dir = temp_save_dir("appsavethumb");
-    let rom_path = dir.join("game.nes");
-    std::fs::write(&rom_path, test_rom_image()).unwrap();
-    let mut configs = loaded_configs_for_test();
-    configs.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
-    let mut app = NesGuiApp::with_loaded(configs);
-    app.load = running_state_at(&rom_path);
-    run_frames(&mut app.load, 12);
-    let target = dir.join("game.state");
-    let LoadState::Running { frame_rgba, .. } = &app.load else {
-        panic!("expected a running machine");
-    };
-    let presented = frame_rgba.clone();
-
-    app.save_state(&target);
-
-    assert_eq!(
-        app.thumbnails.load_rgba(&target),
-        Some(presented),
-        "the thumbnail is the presented frame at the save moment"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn loading_a_save_state_does_not_manufacture_a_thumbnail() {
-    let dir = temp_save_dir("apploadnothumb");
-    let rom_path = dir.join("game.nes");
-    std::fs::write(&rom_path, test_rom_image()).unwrap();
-    let mut donor = running_state_at(&rom_path);
-    run_frames(&mut donor, 12);
-    let target = dir.join("game.state");
-    assert!(donor.save_state_to(&target));
-    let mut configs = loaded_configs_for_test();
-    configs.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
-    let mut app = NesGuiApp::with_loaded(configs);
-    app.load = running_state_at(&rom_path);
-    run_frames(&mut app.load, 12);
-
+    run_frames(&mut app.load, 24);
     app.load_state(&Context::default(), &target);
 
     assert_eq!(
-        app.recent_saves.entries().len(),
-        1,
-        "the load still records"
+        machine_clock(&app.load),
+        donor_clock,
+        "the manual save restores its exact moment"
     );
-    assert_eq!(
-        app.thumbnails.load_rgba(&target),
-        None,
-        "a load-only entry keeps the placeholder: no thumbnail is manufactured"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_thumbnail_write_failure_never_fails_the_save() {
-    let dir = temp_save_dir("appsaveblockedthumb");
-    let rom_path = dir.join("game.nes");
-    std::fs::write(&rom_path, test_rom_image()).unwrap();
-    // A regular file where the thumbs directory's parent should be:
-    // thumbnail writes fail, the save itself must still succeed.
-    let blocker = dir.join("blocked");
-    std::fs::write(&blocker, b"not a directory").unwrap();
-    let mut configs = loaded_configs_for_test();
-    configs.thumbnails = Thumbnails::at(Some(blocker.join("thumbs")));
-    let mut app = NesGuiApp::with_loaded(configs);
-    app.load = running_state_at(&rom_path);
-    run_frames(&mut app.load, 12);
-    let target = dir.join("game.state");
-
-    app.save_state(&target);
-
-    assert!(target.exists(), "the save file was written");
-    assert_eq!(app.recent_saves.entries().len(), 1, "the registry recorded");
-    assert_eq!(
-        app.thumbnails.load_rgba(&target),
-        None,
-        "only the thumbnail failed"
-    );
+    assert_eq!(app.load.status_text(), "Loaded state: game.state");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5576,8 +5521,8 @@ fn probe_menus_open_and_mute_toggles() {
     );
     assert!(h.query_all_by_label_contains("No ROM loaded").count() >= 1);
 
-    // Leave Home View (open at rest) so its "Recent Save States" tab
-    // cannot shadow the "Save State" menu query below.
+    // Leave Home View (open at rest) so its tiles cannot shadow the
+    // "Save State" menu query below.
     probe_click_contains(&h, "Back");
     h.run_steps(2);
 
@@ -5943,8 +5888,7 @@ fn probe_language_submenu_glyph_policy() {
 #[test]
 fn home_is_open_at_startup_on_recent_games() {
     let app = NesGuiApp::with_loaded(loaded_configs_for_test());
-    let home = app.home.expect("Home View opens at startup");
-    assert_eq!(home.tab, HomeTab::RecentGames);
+    let home = app.home.as_ref().expect("Home View opens at startup");
     assert!(!home.paused_by_home);
 }
 
@@ -5956,7 +5900,7 @@ fn opening_home_pauses_a_running_game_and_leaving_resumes_it() {
     app.open_home();
     assert!(app.load.is_paused(), "Home View pauses a running machine");
     assert!(
-        app.home.expect("Home View open").paused_by_home,
+        app.home.as_ref().expect("Home View open").paused_by_home,
         "the pause is Home View's to undo"
     );
     app.close_home(true);
@@ -5972,7 +5916,7 @@ fn opening_home_over_a_user_pause_leaves_the_pause_alone() {
     app.open_home();
     assert!(app.load.is_paused());
     assert!(
-        !app.home.expect("Home View open").paused_by_home,
+        !app.home.as_ref().expect("Home View open").paused_by_home,
         "a pre-existing pause is not Home View's"
     );
     app.close_home(true);
@@ -5980,6 +5924,396 @@ fn opening_home_over_a_user_pause_leaves_the_pause_alone() {
         app.load.is_paused(),
         "Back must not resume a pause it did not cause"
     );
+}
+
+/// An app with its Auto Save and thumbnail stores under a temp dir,
+/// a real ROM file loaded from it, and Home View not yet open.
+fn autosave_app(tag: &str) -> (NesGuiApp, std::path::PathBuf, std::path::PathBuf) {
+    let dir = temp_save_dir(tag);
+    let rom_path = dir.join("game.nes");
+    std::fs::write(&rom_path, test_rom_image()).unwrap();
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.autosaves = AutoSaves::at(Some(dir.join("autosaves")));
+    app.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
+    app.load = running_state_at(&rom_path);
+    app.home = None;
+    (app, rom_path, dir)
+}
+
+#[test]
+fn entering_home_captures_an_auto_save_and_refreshes_the_thumbnail() {
+    let (mut app, rom_path, dir) = autosave_app("capture");
+    run_frames(&mut app.load, 12);
+    let presented = vec![9u8; FRAME_WIDTH * FRAME_HEIGHT * 4];
+    if let LoadState::Running { frame_rgba, .. } = &mut app.load {
+        *frame_rgba = presented.clone();
+    }
+
+    app.open_home();
+
+    assert!(app.home.is_some(), "Home View opened");
+    let save = app
+        .autosaves
+        .read(&rom_path)
+        .expect("entering Home captured an Auto Save");
+    assert!(save.captured_at > 0, "capture is stamped");
+    assert_eq!(
+        std::path::PathBuf::from(&save.rom_path),
+        std::fs::canonicalize(&rom_path).unwrap(),
+        "the wrapper carries the canonical ROM path"
+    );
+    let expected_hash = sha256_hex(&rom_sha256(&test_ines()));
+    assert_eq!(save.rom_sha256, expected_hash, "capture-time content hash");
+    assert_eq!(
+        save.snapshot.get("rom_sha256").and_then(|v| v.as_str()),
+        Some(expected_hash.as_str()),
+        "the Snapshot DTO is stored unchanged alongside the hash"
+    );
+    assert_eq!(
+        app.thumbnails.load_rgba(&rom_path),
+        Some(presented),
+        "the thumbnail refreshes from the same presented frame"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn entering_home_captures_an_auto_save_while_paused() {
+    let (mut app, rom_path, dir) = autosave_app("capturepaused");
+    assert!(app.toggle_pause(), "the user Pause engages");
+
+    app.open_home();
+
+    assert!(app.home.is_some());
+    assert!(
+        app.autosaves.read(&rom_path).is_some(),
+        "a paused machine still captures"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn entering_home_captures_an_auto_save_while_halted() {
+    let (mut app, rom_path, dir) = autosave_app("capturehalted");
+    app.load.record_frame_result(ExecuteResult::Halt);
+    assert!(app.load.is_halted());
+
+    app.open_home();
+
+    assert!(app.home.is_some());
+    assert!(
+        app.autosaves.read(&rom_path).is_some(),
+        "a halted machine still captures"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn entering_home_with_nothing_loaded_captures_nothing() {
+    let (mut app, rom_path, dir) = autosave_app("capturenone");
+    app.load = LoadState::empty();
+
+    app.open_home();
+
+    assert!(app.home.is_some(), "Home View still opens");
+    assert_eq!(app.autosaves.read(&rom_path), None);
+    assert!(!app.autosaves.exists(&rom_path));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_capture_write_keeps_the_previous_auto_save_and_home_opens() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (mut app, rom_path, dir) = autosave_app("capturefail");
+    let previous = AutoSave {
+        rom_path: rom_path.to_string_lossy().into_owned(),
+        rom_sha256: "previous".to_owned(),
+        captured_at: 123,
+        snapshot: serde_json::json!({"format_version": 1}),
+    };
+    assert!(app.autosaves.store(&rom_path, &previous));
+    let autosaves_dir = dir.join("autosaves");
+    std::fs::set_permissions(&autosaves_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    app.open_home();
+
+    std::fs::set_permissions(&autosaves_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(app.home.is_some(), "the failed write never blocks Home");
+    assert_eq!(
+        app.autosaves.read(&rom_path).map(|save| save.captured_at),
+        Some(123),
+        "the previous Auto Save survives"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Capture an Auto Save for the app's loaded ROM at a fixed time,
+/// the way entering Home would, and return the machine clock that
+/// capture froze.
+fn capture_saved_clock(app: &mut NesGuiApp, rom_path: &std::path::Path) -> u64 {
+    run_frames(&mut app.load, 12);
+    let clock = machine_clock(&app.load);
+    app.capture_autosave_at(1_700_000_100);
+    assert!(
+        app.autosaves.read(rom_path).is_some(),
+        "the fixture captured an Auto Save"
+    );
+    clock
+}
+
+#[test]
+fn continue_restores_in_place_and_moves_the_entry_to_front() {
+    let (mut app, rom_path, dir) = autosave_app("continueinplace");
+    let saved_clock = capture_saved_clock(&mut app, &rom_path);
+    let canonical = std::fs::canonicalize(&rom_path).unwrap();
+    app.recent.record_at(&canonical, Some(60));
+    let other = dir.join("other.nes");
+    app.recent.record_at(&other, Some(50));
+    // Play on past the capture and Pause, as a user returning to
+    // the game would leave it.
+    run_frames(&mut app.load, 24);
+    assert_ne!(machine_clock(&app.load), saved_clock);
+    assert!(app.toggle_pause());
+    app.home = Some(HomeState::new());
+
+    assert!(app.continue_autosave(&Context::default(), &rom_path));
+
+    assert!(app.home.is_none(), "a successful Continue leaves Home");
+    assert!(!app.load.is_paused(), "Continue clears Pause like a load");
+    assert_eq!(
+        machine_clock(&app.load),
+        saved_clock,
+        "the captured machine is back"
+    );
+    assert!(
+        app.load.status_text().starts_with("Loaded state: "),
+        "{}",
+        app.load.status_text()
+    );
+    let entries = app.recent.entries();
+    assert_eq!(entries.len(), 2, "no duplicate entry");
+    assert_eq!(
+        entries[0].path, canonical,
+        "the continued entry moves to the front"
+    );
+    assert!(
+        entries[0].loaded_at.is_some_and(|stamp| stamp > 60),
+        "the continued entry is restamped to now"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn continue_switches_to_the_stored_rom_when_another_is_loaded() {
+    let dir = temp_save_dir("continueswitch");
+    let alt_path = dir.join("alt.nes");
+    std::fs::write(&alt_path, alt_rom_image()).unwrap();
+    let game_path = dir.join("game.nes");
+    std::fs::write(&game_path, test_rom_image()).unwrap();
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.autosaves = AutoSaves::at(Some(dir.join("autosaves")));
+    app.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
+    app.load = running_state_with(
+        &alt_path,
+        INesFile::new(alt_rom_image()).expect("alt ROM is valid"),
+    );
+    let saved_clock = capture_saved_clock(&mut app, &alt_path);
+    let canonical = std::fs::canonicalize(&alt_path).unwrap();
+    app.recent.record_at(&canonical, Some(60));
+
+    app.load = running_state_at(&game_path);
+    run_frames(&mut app.load, 24);
+    app.home = Some(HomeState::new());
+
+    assert!(app.continue_autosave(&Context::default(), &alt_path));
+
+    assert!(app.home.is_none());
+    assert_eq!(
+        machine_clock(&app.load),
+        saved_clock,
+        "the alt machine is restored"
+    );
+    assert_eq!(loaded_rom_name(&app).as_deref(), Some("alt.nes"));
+    assert_eq!(
+        app.recent.entries()[0].path,
+        canonical,
+        "the switched entry is recorded"
+    );
+    assert!(!app.load.is_paused());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn continuing_a_noncanonical_entry_moves_the_clicked_entry_to_front() {
+    let (mut app, rom_path, dir) = autosave_app("continuenoncanonical");
+    let link_dir = dir.join("link");
+    std::os::unix::fs::symlink(&dir, &link_dir).unwrap();
+    let linked = link_dir.join("game.nes");
+    assert_ne!(
+        linked,
+        std::fs::canonicalize(&rom_path).unwrap(),
+        "the symlinked spelling really differs from the canonical path"
+    );
+    // The Recent entry carries the symlinked spelling (as a load via
+    // the link would record it), while the loaded machine knows the
+    // real spelling. The capture must key the slot by the entry, so
+    // Continue on the clicked entry finds it.
+    app.recent.record_at(&linked, Some(60));
+    let other = dir.join("other.nes");
+    app.recent.record_at(&other, Some(50));
+    run_frames(&mut app.load, 12);
+    let saved_clock = machine_clock(&app.load);
+    app.capture_autosave_at(1_700_000_100);
+    assert!(
+        app.autosaves.read(&linked).is_some(),
+        "the capture is keyed by the clicked entry, not the loaded spelling"
+    );
+
+    run_frames(&mut app.load, 24);
+    assert_ne!(machine_clock(&app.load), saved_clock);
+    assert!(app.toggle_pause());
+    app.home = Some(HomeState::new());
+
+    assert!(app.continue_autosave(&Context::default(), &linked));
+
+    assert_eq!(machine_clock(&app.load), saved_clock, "Continue landed");
+    let entries = app.recent.entries();
+    assert_eq!(entries.len(), 2, "no duplicate canonical entry");
+    assert_eq!(
+        entries[0].path, linked,
+        "the clicked entry moves to the front, keeping its spelling"
+    );
+    assert!(
+        entries[0].loaded_at.is_some_and(|stamp| stamp > 60),
+        "the clicked entry is restamped"
+    );
+    // A later leaving capture still hits the clicked entry's slot.
+    run_frames(&mut app.load, 12);
+    app.capture_autosave_at(1_700_000_200);
+    assert_eq!(
+        app.autosaves.read(&linked).map(|save| save.captured_at),
+        Some(1_700_000_200),
+        "slot lookup by the clicked entry hits after Continue"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Assert a refused Continue changed nothing: machine clock,
+/// Pause, Home View, Recent list, and the Auto Save slot all stay.
+fn assert_continue_refused(app: &NesGuiApp, clock: u64, slot_path: &std::path::Path) {
+    assert_eq!(machine_clock(&app.load), clock, "machine untouched");
+    assert!(app.load.is_paused(), "Pause untouched");
+    assert!(app.home.is_some(), "Home View stays open");
+    assert!(
+        app.load.status_text().starts_with("Load state failed: "),
+        "{}",
+        app.load.status_text()
+    );
+    assert!(
+        app.autosaves.exists(slot_path),
+        "the Auto Save slot is retained"
+    );
+}
+
+fn refused_continue_app(tag: &str) -> (NesGuiApp, std::path::PathBuf, std::path::PathBuf) {
+    let (mut app, rom_path, dir) = autosave_app(tag);
+    capture_saved_clock(&mut app, &rom_path);
+    app.recent.record_at(&rom_path, Some(60));
+    run_frames(&mut app.load, 24);
+    assert!(app.toggle_pause());
+    app.home = Some(HomeState::new());
+    (app, rom_path, dir)
+}
+
+#[test]
+fn continue_refuses_a_corrupt_auto_save_and_changes_nothing() {
+    let (mut app, rom_path, dir) = refused_continue_app("continuecorrupt");
+    let clock = machine_clock(&app.load);
+    let recent_before = app.recent.entries().to_vec();
+    std::fs::write(app.autosaves.path_for(&rom_path).unwrap(), b"not json").unwrap();
+
+    assert!(!app.continue_autosave(&Context::default(), &rom_path));
+
+    assert_continue_refused(&app, clock, &rom_path);
+    assert_eq!(
+        app.recent.entries(),
+        recent_before.as_slice(),
+        "nothing is recorded"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn continue_refuses_a_snapshot_with_an_unacceptable_format_version() {
+    let (mut app, rom_path, dir) = refused_continue_app("continueversion");
+    let clock = machine_clock(&app.load);
+    let recent_before = app.recent.entries().to_vec();
+    let mut save = app.autosaves.read(&rom_path).unwrap();
+    save.snapshot["format_version"] = serde_json::json!(999_999);
+    assert!(app.autosaves.store(&rom_path, &save));
+
+    assert!(!app.continue_autosave(&Context::default(), &rom_path));
+
+    assert_continue_refused(&app, clock, &rom_path);
+    assert_eq!(app.recent.entries(), recent_before.as_slice());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn continue_refuses_when_the_rom_file_content_changed_since_capture() {
+    let (mut app, rom_path, dir) = refused_continue_app("continuechanged");
+    let clock = machine_clock(&app.load);
+    let recent_before = app.recent.entries().to_vec();
+    std::fs::write(&rom_path, alt_rom_image()).unwrap();
+
+    assert!(!app.continue_autosave(&Context::default(), &rom_path));
+
+    assert_continue_refused(&app, clock, &rom_path);
+    assert_eq!(app.recent.entries(), recent_before.as_slice());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn continue_refuses_when_the_rom_file_is_missing() {
+    let (mut app, rom_path, dir) = refused_continue_app("continuemissing");
+    let clock = machine_clock(&app.load);
+    let recent_before = app.recent.entries().to_vec();
+    std::fs::remove_file(&rom_path).unwrap();
+
+    assert!(!app.continue_autosave(&Context::default(), &rom_path));
+
+    assert_continue_refused(&app, clock, &rom_path);
+    assert_eq!(app.recent.entries(), recent_before.as_slice());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_tile_with_an_auto_save_continues_and_one_without_loads_the_rom() {
+    let (mut app, rom_path, dir) = autosave_app("tilechoice");
+    let plain = dir.join("plain.nes");
+    assert_eq!(
+        app.tile_primary_choice(&plain),
+        home::HomeChoice::Rom(plain.clone()),
+        "no Auto Save: a fresh ROM load"
+    );
+
+    capture_saved_clock(&mut app, &rom_path);
+    assert_eq!(
+        app.tile_primary_choice(&rom_path),
+        home::HomeChoice::Continue(rom_path.clone()),
+        "an Auto Save slot makes the tile Continue"
+    );
+
+    std::fs::write(app.autosaves.path_for(&rom_path).unwrap(), b"junk").unwrap();
+    assert_eq!(
+        app.tile_primary_choice(&rom_path),
+        home::HomeChoice::Continue(rom_path.clone()),
+        "even a corrupt slot Continues (and refuses), never fresh-loads"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -5994,4 +6328,406 @@ fn opening_home_is_refused_during_rewind_mode() {
         app.home.is_none(),
         "Home View is unreachable while rewinding"
     );
+}
+
+/// The machine clock a stored Auto Save restores to, read back
+/// through the ordinary envelope load seam.
+fn slot_restored_clock(app: &NesGuiApp, rom_path: &std::path::Path, dir: &std::path::Path) -> u64 {
+    let save = app.autosaves.read(rom_path).expect("Auto Save slot exists");
+    let envelope = serde_json::json!({
+        "rom_path": save.rom_path,
+        "snapshot": save.snapshot,
+    });
+    let target = dir.join("slot_restore.state");
+    std::fs::write(&target, envelope.to_string()).unwrap();
+    let mut fresh = running_state_at(rom_path);
+    assert!(
+        fresh
+            .load_state_from(&target, audio::DEFAULT_SAMPLE_RATE, test_texture)
+            .is_loaded(),
+        "the captured Auto Save restores"
+    );
+    machine_clock(&fresh)
+}
+
+fn set_presented_frame(app: &mut NesGuiApp, value: u8) {
+    if let LoadState::Running { frame_rgba, .. } = &mut app.load {
+        *frame_rgba = vec![value; FRAME_WIDTH * FRAME_HEIGHT * 4];
+    }
+}
+
+/// The live machine's framebuffer bytes, independent of any
+/// presented/preview frame the session currently shows.
+fn live_frame_bytes(state: &LoadState) -> Vec<u8> {
+    match state {
+        LoadState::Running { machine, .. } => machine
+            .mcu()
+            .ppu()
+            .frame_pixels()
+            .iter()
+            .flatten()
+            .copied()
+            .collect(),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+}
+
+#[test]
+fn app_exit_captures_the_live_machine_and_its_presented_frame() {
+    let (mut app, rom_path, dir) = autosave_app("exitcapture");
+    run_frames(&mut app.load, 12);
+    let live_clock = machine_clock(&app.load);
+    set_presented_frame(&mut app, 9);
+
+    app.request_exit(&Context::default());
+
+    let save = app
+        .autosaves
+        .read(&rom_path)
+        .expect("exiting captured an Auto Save");
+    assert!(save.captured_at > 0, "the exit capture is stamped");
+    assert_eq!(
+        slot_restored_clock(&app, &rom_path, &dir),
+        live_clock,
+        "the capture holds the live machine at exit"
+    );
+    assert_eq!(
+        app.thumbnails.load_rgba(&rom_path),
+        Some(vec![9u8; FRAME_WIDTH * FRAME_HEIGHT * 4]),
+        "the thumbnail refreshes from the presented frame"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn window_close_captures_once_and_a_second_exit_signal_changes_nothing() {
+    use eframe::App as _;
+
+    let (mut app, rom_path, dir) = autosave_app("exitonce");
+    run_frames(&mut app.load, 12);
+    set_presented_frame(&mut app, 9);
+    app.on_exit();
+    let captured = app.autosaves.read(&rom_path).expect("close captured");
+    let thumb = app.thumbnails.load_rgba(&rom_path);
+
+    // The machine cannot step after the window starts closing, but a
+    // second exit signal must still never recapture over the first.
+    run_frames(&mut app.load, 24);
+    set_presented_frame(&mut app, 7);
+    app.on_exit();
+    app.request_exit(&Context::default());
+
+    assert_eq!(
+        app.autosaves.read(&rom_path),
+        Some(captured),
+        "the first exit capture stands"
+    );
+    assert_eq!(app.thumbnails.load_rgba(&rom_path), thumb);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exiting_mid_rewind_captures_live_state_and_refreshes_the_live_thumbnail() {
+    use eframe::App as _;
+
+    let (mut app, rom_path, dir) = autosave_app("exitrewind");
+    run_frames(&mut app.load, 240);
+    let live_clock = machine_clock(&app.load);
+    let live_frame = live_frame_bytes(&app.load);
+    let sentinel = vec![7u8; FRAME_WIDTH * FRAME_HEIGHT * 4];
+    assert!(app.thumbnails.store(&rom_path, &sentinel));
+    assert!(app.load.enter_rewind(), "Rewind Mode entered");
+    assert!(app.load.step_rewind(), "the preview cursor stepped back");
+    assert!(app.load.rewind_active());
+
+    app.on_exit();
+
+    assert_eq!(
+        slot_restored_clock(&app, &rom_path, &dir),
+        live_clock,
+        "exit captures the live machine, not the preview cursor's"
+    );
+    assert_eq!(
+        app.thumbnails.load_rgba(&rom_path),
+        Some(live_frame),
+        "exit mid-Rewind refreshes the thumbnail from the live frame, never the preview"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replacing_a_rom_mid_rewind_captures_live_state_and_the_live_thumbnail() {
+    let (mut app, rom_path, dir) = autosave_app("loadrewind");
+    let alt_path = dir.join("alt.nes");
+    std::fs::write(&alt_path, alt_rom_image()).unwrap();
+    run_frames(&mut app.load, 240);
+    let live_clock = machine_clock(&app.load);
+    let live_frame = live_frame_bytes(&app.load);
+    let sentinel = vec![7u8; FRAME_WIDTH * FRAME_HEIGHT * 4];
+    assert!(app.thumbnails.store(&rom_path, &sentinel));
+    assert!(app.load.enter_rewind(), "Rewind Mode entered");
+    assert!(app.load.step_rewind(), "the preview cursor stepped back");
+
+    assert!(app.load_path(&Context::default(), &alt_path));
+
+    assert_eq!(
+        slot_restored_clock(&app, &rom_path, &dir),
+        live_clock,
+        "replacement mid-Rewind captures the live machine"
+    );
+    assert_eq!(
+        app.thumbnails.load_rgba(&rom_path),
+        Some(live_frame),
+        "replacement mid-Rewind refreshes the thumbnail from the live frame"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A save-state envelope for `rom_path`'s image, written by a
+/// throwaway session, plus the machine clock it froze.
+fn envelope_for(
+    dir: &std::path::Path,
+    name: &str,
+    rom_path: &std::path::Path,
+    image: Vec<u8>,
+) -> (std::path::PathBuf, u64) {
+    let mut state = running_state_with(rom_path, INesFile::new(image).expect("test ROM is valid"));
+    run_frames(&mut state, 12);
+    let clock = machine_clock(&state);
+    let target = dir.join(name);
+    assert!(state.save_state_to(&target));
+    (target, clock)
+}
+
+/// Seed the loaded ROM's Auto Save and thumbnail at a fixed stamp,
+/// so a later capture (or its absence) is observable.
+fn seed_slot(app: &mut NesGuiApp, rom_path: &std::path::Path) {
+    set_presented_frame(app, 9);
+    app.capture_autosave_at(111);
+    assert_eq!(
+        app.autosaves.read(rom_path).map(|save| save.captured_at),
+        Some(111),
+        "the fixture seeded the slot"
+    );
+}
+
+/// Assert the Auto Save and thumbnail are byte-for-byte the seeded
+/// ones: no capture fired.
+fn assert_slot_unchanged(app: &NesGuiApp, rom_path: &std::path::Path, before: &AutoSave) {
+    assert_eq!(
+        app.autosaves.read(rom_path).as_ref(),
+        Some(before),
+        "no capture overwrote the Auto Save slot"
+    );
+    assert_eq!(
+        app.thumbnails.load_rgba(rom_path),
+        Some(vec![9u8; FRAME_WIDTH * FRAME_HEIGHT * 4]),
+        "no capture refreshed the thumbnail"
+    );
+}
+
+#[test]
+fn loading_another_rom_captures_the_outgoing_game_first() {
+    let (mut app, rom_path, dir) = autosave_app("loadcapture");
+    let alt_path = dir.join("alt.nes");
+    std::fs::write(&alt_path, alt_rom_image()).unwrap();
+    run_frames(&mut app.load, 12);
+    let live_clock = machine_clock(&app.load);
+    set_presented_frame(&mut app, 9);
+
+    assert!(app.load_path(&Context::default(), &alt_path));
+
+    assert_eq!(loaded_rom_name(&app).as_deref(), Some("alt.nes"));
+    assert_eq!(
+        slot_restored_clock(&app, &rom_path, &dir),
+        live_clock,
+        "the outgoing game was captured before the transition"
+    );
+    assert_eq!(
+        app.thumbnails.load_rgba(&rom_path),
+        Some(vec![9u8; FRAME_WIDTH * FRAME_HEIGHT * 4])
+    );
+    assert_eq!(
+        app.autosaves.read(&alt_path),
+        None,
+        "the incoming game is not captured"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_fresh_load_captures_nothing() {
+    let (mut app, rom_path, dir) = autosave_app("loadfail");
+    run_frames(&mut app.load, 12);
+    seed_slot(&mut app, &rom_path);
+    let before = app.autosaves.read(&rom_path).unwrap();
+    run_frames(&mut app.load, 24);
+    let bad_path = dir.join("bad.nes");
+    std::fs::write(&bad_path, b"not a rom").unwrap();
+
+    assert!(!app.load_path(&Context::default(), &bad_path));
+
+    assert_slot_unchanged(&app, &rom_path, &before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reloading_the_same_rom_fresh_captures_nothing() {
+    let (mut app, rom_path, dir) = autosave_app("loadsame");
+    run_frames(&mut app.load, 12);
+    seed_slot(&mut app, &rom_path);
+    let before = app.autosaves.read(&rom_path).unwrap();
+    run_frames(&mut app.load, 24);
+
+    assert!(app.load_path(&Context::default(), &rom_path));
+
+    assert_slot_unchanged(&app, &rom_path, &before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn reloading_the_same_rom_via_another_spelling_captures_nothing() {
+    let (mut app, rom_path, dir) = autosave_app("loadsamealias");
+    let link_dir = dir.join("link");
+    std::os::unix::fs::symlink(&dir, &link_dir).unwrap();
+    let linked = link_dir.join("game.nes");
+    run_frames(&mut app.load, 12);
+    seed_slot(&mut app, &rom_path);
+    let before = app.autosaves.read(&rom_path).unwrap();
+    run_frames(&mut app.load, 24);
+
+    assert!(app.load_path(&Context::default(), &linked));
+
+    assert_slot_unchanged(&app, &rom_path, &before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_switching_save_load_captures_the_outgoing_game_first() {
+    let (mut app, rom_path, dir) = autosave_app("switchcapture");
+    let alt_path = dir.join("alt.nes");
+    std::fs::write(&alt_path, alt_rom_image()).unwrap();
+    let (target, _) = envelope_for(&dir, "alt.state", &alt_path, alt_rom_image());
+    run_frames(&mut app.load, 12);
+    seed_slot(&mut app, &rom_path);
+    run_frames(&mut app.load, 24);
+    let live_clock = machine_clock(&app.load);
+    set_presented_frame(&mut app, 5);
+
+    app.load_state(&Context::default(), &target);
+
+    assert_eq!(loaded_rom_name(&app).as_deref(), Some("alt.nes"));
+    assert_eq!(
+        slot_restored_clock(&app, &rom_path, &dir),
+        live_clock,
+        "the outgoing game was captured before the switch"
+    );
+    let save = app.autosaves.read(&rom_path).unwrap();
+    assert_ne!(save.captured_at, 111, "the slot was recaptured");
+    assert_eq!(
+        app.thumbnails.load_rgba(&rom_path),
+        Some(vec![5u8; FRAME_WIDTH * FRAME_HEIGHT * 4]),
+        "the thumbnail refreshed from the outgoing presented frame"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_in_place_save_load_captures_nothing() {
+    let (mut app, rom_path, dir) = autosave_app("inplacecapture");
+    let (target, saved_clock) = envelope_for(&dir, "game.state", &rom_path, test_rom_image());
+    run_frames(&mut app.load, 12);
+    seed_slot(&mut app, &rom_path);
+    let before = app.autosaves.read(&rom_path).unwrap();
+    run_frames(&mut app.load, 24);
+
+    app.load_state(&Context::default(), &target);
+
+    assert_eq!(
+        machine_clock(&app.load),
+        saved_clock,
+        "the in-place load really happened"
+    );
+    assert_slot_unchanged(&app, &rom_path, &before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_refused_save_load_captures_nothing() {
+    let (mut app, rom_path, dir) = autosave_app("refusedcapture");
+    run_frames(&mut app.load, 12);
+    seed_slot(&mut app, &rom_path);
+    let before = app.autosaves.read(&rom_path).unwrap();
+    let target = dir.join("junk.state");
+    std::fs::write(&target, b"not an envelope").unwrap();
+    run_frames(&mut app.load, 24);
+
+    app.load_state(&Context::default(), &target);
+
+    assert_slot_unchanged(&app, &rom_path, &before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pause_resets_and_same_rom_save_load_are_not_capture_triggers() {
+    let (mut app, rom_path, dir) = autosave_app("nontriggers");
+    run_frames(&mut app.load, 12);
+    seed_slot(&mut app, &rom_path);
+    let before = app.autosaves.read(&rom_path).unwrap();
+
+    assert!(app.toggle_pause(), "Pause engages");
+    assert!(app.toggle_pause(), "Pause resumes");
+    reset_machine_and_monitor(&mut app.load, &mut app.monitor, ResetKind::Hard);
+    reset_machine_and_monitor(&mut app.load, &mut app.monitor, ResetKind::Soft);
+    let target = dir.join("manual.state");
+    app.save_state(&target);
+    app.load_state(&Context::default(), &target);
+
+    assert_slot_unchanged(&app, &rom_path, &before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn continuing_another_games_auto_save_captures_the_outgoing_game() {
+    let dir = temp_save_dir("continueswitchcapture");
+    let alt_path = dir.join("alt.nes");
+    std::fs::write(&alt_path, alt_rom_image()).unwrap();
+    let game_path = dir.join("game.nes");
+    std::fs::write(&game_path, test_rom_image()).unwrap();
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.autosaves = AutoSaves::at(Some(dir.join("autosaves")));
+    app.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
+    app.load = running_state_with(
+        &alt_path,
+        INesFile::new(alt_rom_image()).expect("alt ROM is valid"),
+    );
+    let saved_clock = capture_saved_clock(&mut app, &alt_path);
+
+    app.load = running_state_at(&game_path);
+    run_frames(&mut app.load, 12);
+    seed_slot(&mut app, &game_path);
+    run_frames(&mut app.load, 24);
+    let live_clock = machine_clock(&app.load);
+    set_presented_frame(&mut app, 5);
+    app.home = Some(HomeState::new());
+
+    assert!(app.continue_autosave(&Context::default(), &alt_path));
+
+    assert_eq!(machine_clock(&app.load), saved_clock, "Continue landed");
+    assert_eq!(
+        slot_restored_clock(&app, &game_path, &dir),
+        live_clock,
+        "the outgoing game was captured before the switch"
+    );
+    assert_ne!(
+        app.autosaves.read(&game_path).unwrap().captured_at,
+        111,
+        "the outgoing slot was recaptured"
+    );
+    assert_eq!(
+        app.thumbnails.load_rgba(&game_path),
+        Some(vec![5u8; FRAME_WIDTH * FRAME_HEIGHT * 4])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
