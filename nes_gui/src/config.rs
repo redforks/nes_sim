@@ -12,8 +12,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, Value};
 
 /// The platform app config dir, when the platform has one. Every GUI setting
-/// lives here, in the shared [`SETTINGS_FILE`], beside the Recent ROMs list's
-/// own text file.
+/// lives here, in the shared [`SETTINGS_FILE`], beside the Recent ROMs and
+/// Recent Save States lists' own text files and the thumbnail store
+/// (ADR 0061).
 pub(crate) fn config_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "nes_gui").map(|dirs| dirs.config_dir().to_path_buf())
 }
