@@ -51,6 +51,14 @@
 //!   item's label, which wants the same glyph-tolerant variant on
 //!   hosts whose fonts lack that glyph; reopening Control while
 //!   muted therefore uses [`harness_allowing_missing_glyphs`] too.
+//! - A Home tile's corner remove icon renders `✕` (U+2715), which
+//!   some host proportional fonts lack (this suite's host does).
+//!   Every harness built over a non-empty Recent Games grid
+//!   therefore passes `allow_missing_glyphs = true`; production
+//!   epaint falls back to tofu for a missing glyph rather than
+//!   panicking, so this is a test-harness policy, not an app
+//!   requirement. The removal confirmation modal is open while
+//!   driving it, so those tests settle with `run_steps` only.
 //! - The Audio window's sample-rate `ComboBox` has no accessible
 //!   name, so a settling `run()` panics in the accessibility check
 //!   while that window is open. Drive Audio with `run_steps` (or an
@@ -1979,7 +1987,7 @@ fn clicking_a_recent_game_tile_loads_it_and_leaves_home_view() {
     std::fs::write(&rom_path, &image).unwrap();
     let mut configs = loaded_configs_for_test();
     configs.recent.record(&rom_path);
-    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
     click_by_label(&h, "home_game.nes");
     h.run_steps(3);
@@ -2007,7 +2015,7 @@ fn recent_game_tiles_show_the_last_loaded_datetime_when_stamped() {
     let mut configs = loaded_configs_for_test();
     configs.recent.record_at(&legacy_path, None);
     configs.recent.record_at(&stamped_path, Some(stamp));
-    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
     let expected = crate::home::format_local_datetime(stamp).expect("representable instant");
     assert!(
@@ -2035,7 +2043,7 @@ fn recent_game_tile_resolves_its_stored_thumbnail() {
         "the thumbnail is stored"
     );
     configs.recent.record_at(&rom_path, Some(1_700_000_000));
-    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
     assert!(
         h.state().home_thumb_cache.contains_key(&rom_path),
@@ -2044,15 +2052,19 @@ fn recent_game_tile_resolves_its_stored_thumbnail() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-#[test]
-fn removing_a_recent_game_tile_deletes_only_its_entry_and_thumbnail() {
-    let dir = std::env::temp_dir().join(format!("nes_gui_home_remove_game_{}", std::process::id()));
+/// A one-tile Recent Games fixture for the corner-remove
+/// confirmation (#413): the ROM file on disk, a stored Thumbnail,
+/// and a stored Auto Save slot for its entry. The list is built
+/// through `load_from` (as in production) so it manages the same
+/// thumbs/autosaves directories the app decodes from.
+fn removal_fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, LoadedConfigs) {
+    let dir =
+        std::env::temp_dir().join(format!("nes_gui_home_remove_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let rom_path = dir.join("removed_game.nes");
     std::fs::write(&rom_path, b"rom bytes stay").unwrap();
     let mut configs = loaded_configs_for_test();
-    // Through load_from (as in production) so the list manages the
-    // same thumbs directory the app decodes from.
     configs.recent = RecentRoms::load_from(Some(dir.join("recent_roms.txt")));
     configs.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
     assert!(
@@ -2060,16 +2072,82 @@ fn removing_a_recent_game_tile_deletes_only_its_entry_and_thumbnail() {
             .thumbnails
             .store(&rom_path, &vec![64u8; 256 * 240 * 4])
     );
+    configs.autosaves = AutoSaves::at(Some(dir.join("autosaves")));
+    assert!(configs.autosaves.store(
+        &rom_path,
+        &AutoSave {
+            rom_path: rom_path.to_string_lossy().into_owned(),
+            rom_sha256: "0".repeat(64),
+            captured_at: 1_700_000_000,
+            snapshot: serde_json::json!({}),
+        }
+    ));
     configs.recent.record_at(&rom_path, Some(1_700_000_000));
-    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    (dir, rom_path, configs)
+}
+
+fn removal_harness(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, Harness) {
+    let (dir, rom_path, configs) = removal_fixture(tag);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
     assert!(
         h.query_by_label("removed_game.nes").is_some(),
         "the tile renders"
     );
+    assert!(
+        h.query_by_label("Remove").is_none(),
+        "the old below-the-date Remove text button no longer exists"
+    );
+    (dir, rom_path, h)
+}
+
+/// Click the tile's corner icon and step the confirmation open.
+/// A modal is up afterwards, so settling (`run()`) is never used
+/// while it is open — only `run_steps`.
+fn open_remove_confirmation(h: &mut Harness) {
+    click_by_label(h, "\u{2715}");
+    h.run_steps(3);
+    assert!(
+        h.query_by_label_contains("Remove removed_game.nes?")
+            .is_some(),
+        "the confirmation names the game"
+    );
+    assert!(
+        h.query_by_label_contains("Continue point will be deleted")
+            .is_some(),
+        "the confirmation states the Continue point will be deleted"
+    );
+    assert!(
+        h.query_by_label_contains("ROM file itself will not be deleted")
+            .is_some(),
+        "the confirmation states the ROM file itself will not be deleted"
+    );
+    assert!(
+        h.state()
+            .home
+            .as_ref()
+            .is_some_and(|home| home.pending_remove.is_some()),
+        "the icon pended exactly one confirmation without loading the tile"
+    );
+}
+
+#[test]
+fn confirming_corner_removal_deletes_entry_auto_save_and_thumbnail_but_spares_the_rom() {
+    let (dir, rom_path, mut h) = removal_harness("confirm");
+    let icon_rect = h.get_by_label("\u{2715}").rect();
+    assert!(
+        icon_rect.width() >= 28.0 && icon_rect.height() >= 28.0,
+        "the corner icon has a comfortable hit target, got {icon_rect:?}"
+    );
+    open_remove_confirmation(&mut h);
+    assert!(h.state().home.is_some(), "Home View stays open");
+    assert!(
+        !h.state().recent.is_empty(),
+        "opening the confirmation deletes nothing"
+    );
 
     click_by_label(&h, "Remove");
-    h.run_steps(2);
+    h.run_steps(3);
 
     assert!(h.state().recent.is_empty(), "the entry is gone");
     assert!(
@@ -2079,12 +2157,120 @@ fn removing_a_recent_game_tile_deletes_only_its_entry_and_thumbnail() {
     assert_eq!(
         std::fs::read(&rom_path).unwrap(),
         b"rom bytes stay",
-        "the ROM file is untouched"
+        "the ROM file is untouched and loadable afterward"
     );
     assert_eq!(
         h.state().thumbnails.load_rgba(&rom_path),
         None,
         "the thumbnail is gone"
+    );
+    let autosave_path = h
+        .state()
+        .autosaves
+        .path_for(&rom_path)
+        .expect("the Auto Save slot path");
+    assert!(!autosave_path.exists(), "the Auto Save slot is gone");
+    assert!(
+        h.state()
+            .home
+            .as_ref()
+            .is_some_and(|home| home.pending_remove.is_none()),
+        "the confirmation is dismissed"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn cancelling_the_removal_confirmation_keeps_everything() {
+    let (dir, rom_path, mut h) = removal_harness("cancel");
+    open_remove_confirmation(&mut h);
+
+    click_by_label(&h, "Cancel");
+    h.run_steps(3);
+
+    assert!(!h.state().recent.is_empty(), "the entry remains");
+    assert!(
+        h.query_by_label("removed_game.nes").is_some(),
+        "the tile remains"
+    );
+    assert_eq!(
+        std::fs::read(&rom_path).unwrap(),
+        b"rom bytes stay",
+        "the ROM file is untouched"
+    );
+    assert!(
+        h.state().thumbnails.load_rgba(&rom_path).is_some(),
+        "the thumbnail remains"
+    );
+    let autosave_path = h
+        .state()
+        .autosaves
+        .path_for(&rom_path)
+        .expect("the Auto Save slot path");
+    assert!(autosave_path.exists(), "the Auto Save slot remains");
+    assert!(
+        h.state()
+            .home
+            .as_ref()
+            .is_some_and(|home| home.pending_remove.is_none()),
+        "the confirmation is dismissed"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn escape_cancels_the_removal_confirmation_and_keeps_everything() {
+    let (dir, rom_path, mut h) = removal_harness("escape");
+    open_remove_confirmation(&mut h);
+
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+
+    assert!(h.state().home.is_some(), "Home View stays open");
+    assert!(!h.state().recent.is_empty(), "the entry remains");
+    assert!(
+        h.query_by_label("removed_game.nes").is_some(),
+        "the tile remains"
+    );
+    assert_eq!(
+        std::fs::read(&rom_path).unwrap(),
+        b"rom bytes stay",
+        "the ROM file is untouched"
+    );
+    assert!(
+        h.state().thumbnails.load_rgba(&rom_path).is_some(),
+        "the thumbnail remains"
+    );
+    assert!(
+        h.state()
+            .home
+            .as_ref()
+            .is_some_and(|home| home.pending_remove.is_none()),
+        "Escape cancelled the confirmation"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn clicking_behind_the_removal_confirmation_does_not_load_the_tile() {
+    let (dir, rom_path, mut h) = removal_harness("behind");
+    open_remove_confirmation(&mut h);
+
+    // The tile's title sits behind the modal: clicking it must
+    // never trigger its primary action.
+    click_by_label(&h, "removed_game.nes");
+    h.run_steps(3);
+
+    assert!(h.state().home.is_some(), "Home View stays open");
+    assert!(
+        matches!(h.state().load, LoadState::Empty { .. }),
+        "the tile behind the modal was not loaded"
+    );
+    assert!(!h.state().recent.is_empty(), "the entry remains");
+    assert_eq!(
+        std::fs::read(&rom_path).unwrap(),
+        b"rom bytes stay",
+        "the ROM file is untouched"
     );
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -2097,7 +2283,7 @@ fn a_missing_game_tile_stays_listed_and_reports_the_failure() {
     let rom_path = dir.join("missing.nes"); // deliberately never written
     let mut configs = loaded_configs_for_test();
     configs.recent.record_at(&rom_path, Some(1_700_000_000));
-    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
     assert!(
         h.query_by_label("missing.nes").is_some(),
@@ -2215,7 +2401,7 @@ fn harness_machine_clock(state: &LoadState) -> u64 {
 fn an_auto_save_tile_shows_continue_and_replay_and_continue_restores_it() {
     let (dir, rom_path, _other_path, saved_clock, configs) =
         continue_replay_fixture("continue", true);
-    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
     assert!(
         h.query_by_label("Continue").is_some(),
@@ -2282,7 +2468,7 @@ fn click_game_tile_replay(h: &Harness) {
 fn replay_on_an_auto_save_tile_fresh_loads_the_rom() {
     let (dir, rom_path, _other_path, saved_clock, configs) =
         continue_replay_fixture("replayautosave", true);
-    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
     assert!(
         h.query_all_by_label("Continue").count() == 1,
@@ -2324,7 +2510,7 @@ fn replay_on_an_auto_save_tile_fresh_loads_the_rom() {
 fn a_tile_without_an_auto_save_shows_only_replay_and_replay_fresh_loads_it() {
     let (dir, rom_path, _other_path, _saved_clock, configs) =
         continue_replay_fixture("replayonly", false);
-    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
     assert_eq!(
         h.query_all_by_label("Continue").count(),
@@ -2365,7 +2551,7 @@ fn a_refused_continue_records_nothing_and_replay_still_fresh_loads() {
         continue_replay_fixture("refusedcontinue", true);
     std::fs::write(configs.autosaves.path_for(&rom_path).unwrap(), b"not json").unwrap();
     let recent_before = configs.recent.entries().to_vec();
-    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
     assert_eq!(
         h.query_all_by_label("Continue").count(),
@@ -2423,7 +2609,7 @@ fn a_refused_replay_records_nothing() {
         continue_replay_fixture("refusedreplay", false);
     std::fs::remove_file(&rom_path).unwrap();
     let recent_before = configs.recent.entries().to_vec();
-    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
 
     click_game_tile_replay(&h);
