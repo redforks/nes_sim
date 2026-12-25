@@ -1836,9 +1836,9 @@ impl NesGuiApp {
             if !self.recent.is_empty() {
                 let mut chosen = None;
                 ui.menu_button(t!("menu.file.recent_roms"), |ui| {
-                    for path in self.recent.paths() {
-                        if ui.button(rom_display_name(path)).clicked() {
-                            chosen = Some(path.clone());
+                    for entry in self.recent.entries() {
+                        if ui.button(rom_display_name(&entry.path)).clicked() {
+                            chosen = Some(entry.path.clone());
                             ui.close();
                         }
                     }
@@ -2182,9 +2182,9 @@ impl NesGuiApp {
                         ui.label(t!("home.empty.games"));
                     } else {
                         ui.horizontal_wrapped(|ui| {
-                            for path in self.recent.paths() {
-                                if home::game_tile(ui, &placeholder, path) {
-                                    chosen = Some(path.clone());
+                            for entry in self.recent.entries() {
+                                if home::game_tile(ui, &placeholder, &entry.path, entry.loaded_at) {
+                                    chosen = Some(entry.path.clone());
                                 }
                             }
                         });

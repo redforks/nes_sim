@@ -2,6 +2,7 @@
 //! the platform app config dir.
 
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::config_dir;
 
@@ -11,9 +12,18 @@ const MAX_RECENT_ROMS: usize = 10;
 /// File name under the app config dir.
 const RECENT_ROMS_FILE: &str = "recent_roms.txt";
 
-/// Most-recently-used ROM paths, newest first, mirrored to a text file.
+/// One Recent ROMs entry: the ROM path and the Unix-seconds time it
+/// was last successfully loaded, when known. Legacy path-only entries
+/// have no datetime until their ROM is played again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecentRomEntry {
+    pub(crate) path: PathBuf,
+    pub(crate) loaded_at: Option<u64>,
+}
+
+/// Most-recently-used ROM entries, newest first, mirrored to a text file.
 pub(crate) struct RecentRoms {
-    paths: Vec<PathBuf>,
+    entries: Vec<RecentRomEntry>,
     /// Where the list persists; `None` keeps it in memory only.
     store: Option<PathBuf>,
 }
@@ -23,7 +33,7 @@ impl Default for RecentRoms {
     /// when no list was saved.
     fn default() -> Self {
         Self {
-            paths: Vec::new(),
+            entries: Vec::new(),
             store: None,
         }
     }
@@ -41,49 +51,65 @@ impl RecentRoms {
 
     /// The test seam behind [`Self::load`].
     fn load_from(store: Option<PathBuf>) -> Self {
-        let mut paths = store.as_deref().map(read_paths).unwrap_or_default();
-        paths.truncate(MAX_RECENT_ROMS);
-        Self { paths, store }
+        let mut entries = store.as_deref().map(read_entries).unwrap_or_default();
+        entries.truncate(MAX_RECENT_ROMS);
+        Self { entries, store }
     }
 
-    /// The paths to list, newest first.
-    pub(crate) fn paths(&self) -> &[PathBuf] {
-        &self.paths
+    /// The entries to list, newest first.
+    pub(crate) fn entries(&self) -> &[RecentRomEntry] {
+        &self.entries
     }
 
     /// Whether there is anything to list.
     pub(crate) fn is_empty(&self) -> bool {
-        self.paths.is_empty()
+        self.entries.is_empty()
     }
 
-    /// Move `path` to the front, cap the list, and persist it.
+    /// Move `path` to the front stamped with now, cap the list, and
+    /// persist it. Callers record only successful loads, so the stamp
+    /// is always the last successful load time.
     pub(crate) fn record(&mut self, path: &Path) {
-        self.paths.retain(|known| known != path);
-        self.paths.insert(0, path.to_path_buf());
-        self.paths.truncate(MAX_RECENT_ROMS);
+        self.record_at(path, now_unix_seconds());
+    }
+
+    /// [`Self::record`] with an explicit stamp: the test seam behind
+    /// it, and the only way to place an unstamped entry in tests.
+    pub(crate) fn record_at(&mut self, path: &Path, loaded_at: Option<u64>) {
+        self.entries.retain(|known| known.path != path);
+        self.entries.insert(
+            0,
+            RecentRomEntry {
+                path: path.to_path_buf(),
+                loaded_at,
+            },
+        );
+        self.entries.truncate(MAX_RECENT_ROMS);
         self.save();
     }
 
     /// Drop `path` if present and persist the change.
     pub(crate) fn remove(&mut self, path: &Path) {
-        let before = self.paths.len();
-        self.paths.retain(|known| known != path);
-        if self.paths.len() != before {
+        let before = self.entries.len();
+        self.entries.retain(|known| known.path != path);
+        if self.entries.len() != before {
             self.save();
         }
     }
 
     /// Drop every entry and persist the empty list.
     pub(crate) fn clear(&mut self) {
-        if self.paths.is_empty() {
+        if self.entries.is_empty() {
             return;
         }
-        self.paths.clear();
+        self.entries.clear();
         self.save();
     }
 
-    /// Write the list back, one path per line. Failures are logged, not
-    /// surfaced: losing the recent list on exit is minor.
+    /// Write the list back, one entry per line: `<unix-seconds>\t<path>`
+    /// when a load stamp is known, the bare path for legacy unstamped
+    /// entries. Failures are logged, not surfaced: losing the recent
+    /// list on exit is minor.
     fn save(&self) {
         let Some(store) = &self.store else {
             return;
@@ -98,9 +124,12 @@ impl RecentRoms {
             return;
         }
         let body: String = self
-            .paths
+            .entries
             .iter()
-            .map(|path| format!("{}\n", path.display()))
+            .map(|entry| match entry.loaded_at {
+                Some(secs) => format!("{secs}\t{}\n", entry.path.display()),
+                None => format!("{}\n", entry.path.display()),
+            })
             .collect();
         if let Err(error) = std::fs::write(store, body) {
             log::warn!("cannot write recent ROMs {}: {error}", store.display());
@@ -108,16 +137,44 @@ impl RecentRoms {
     }
 }
 
-/// Read one path per line, ignoring blank lines.
-fn read_paths(store: &Path) -> Vec<PathBuf> {
+/// Read one entry per line, ignoring blank lines. A line is either
+/// the extended `<unix-seconds>\t<path>` form or a legacy bare path
+/// (no stamp). A path that literally begins with `<digits>\t` would
+/// parse as stamped; that shape cannot arise from our own writes of
+/// unstamped entries beyond such a pathological ROM path.
+fn read_entries(store: &Path) -> Vec<RecentRomEntry> {
     let Ok(body) = std::fs::read_to_string(store) else {
         return Vec::new();
     };
-    body.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(PathBuf::from)
-        .collect()
+    body.lines().filter_map(parse_entry).collect()
+}
+
+fn parse_entry(line: &str) -> Option<RecentRomEntry> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    if let Some((stamp, path)) = line.split_once('\t')
+        && let Ok(secs) = stamp.trim().parse::<u64>()
+        && !path.trim().is_empty()
+    {
+        return Some(RecentRomEntry {
+            path: PathBuf::from(path.trim()),
+            loaded_at: Some(secs),
+        });
+    }
+    Some(RecentRomEntry {
+        path: PathBuf::from(line),
+        loaded_at: None,
+    })
+}
+
+/// The current Unix time in seconds; `None` only before the epoch.
+fn now_unix_seconds() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
 }
 
 #[cfg(test)]
@@ -135,6 +192,14 @@ mod tests {
         PathBuf::from(format!("/roms/{name}.nes"))
     }
 
+    fn entry_paths(recent: &RecentRoms) -> Vec<PathBuf> {
+        recent
+            .entries()
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
     #[test]
     fn record_keeps_newest_first_without_duplicates() {
         let mut recent = RecentRoms::load_from(None);
@@ -143,7 +208,13 @@ mod tests {
         recent.record(&path("b"));
         recent.record(&path("a"));
 
-        assert_eq!(recent.paths(), [path("a"), path("b")]);
+        assert_eq!(entry_paths(&recent), [path("a"), path("b")]);
+        assert!(
+            recent
+                .entries()
+                .iter()
+                .all(|entry| entry.loaded_at.is_some())
+        );
     }
 
     #[test]
@@ -153,8 +224,8 @@ mod tests {
             recent.record(&path(&format!("game{index}")));
         }
 
-        assert_eq!(recent.paths().len(), MAX_RECENT_ROMS);
-        assert_eq!(recent.paths()[0], path("game11"));
+        assert_eq!(recent.entries().len(), MAX_RECENT_ROMS);
+        assert_eq!(recent.entries()[0].path, path("game11"));
     }
 
     #[test]
@@ -164,7 +235,7 @@ mod tests {
         recent.record(&path("b"));
 
         recent.remove(&path("a"));
-        assert_eq!(recent.paths(), [path("b")]);
+        assert_eq!(entry_paths(&recent), [path("b")]);
 
         recent.clear();
         assert!(recent.is_empty());
@@ -179,7 +250,7 @@ mod tests {
 
         let reloaded = RecentRoms::load_from(Some(store.clone()));
 
-        assert_eq!(reloaded.paths(), [path("b"), path("a")]);
+        assert_eq!(entry_paths(&reloaded), [path("b"), path("a")]);
         std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 
@@ -191,7 +262,54 @@ mod tests {
 
         let recent = RecentRoms::load_from(Some(store.clone()));
 
-        assert_eq!(recent.paths(), [path("a"), path("b")]);
+        assert_eq!(entry_paths(&recent), [path("a"), path("b")]);
         std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn legacy_path_only_entries_migrate_in_order_without_datetimes() {
+        let store = temp_store("legacy");
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(&store, "/roms/a.nes\n/roms/b.nes\n").unwrap();
+
+        let recent = RecentRoms::load_from(Some(store.clone()));
+
+        assert_eq!(entry_paths(&recent), [path("a"), path("b")]);
+        assert!(
+            recent
+                .entries()
+                .iter()
+                .all(|entry| entry.loaded_at.is_none()),
+            "legacy entries carry no datetime until replayed"
+        );
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn stamped_and_legacy_lines_round_trip() {
+        let store = temp_store("stamped");
+        let mut recent = RecentRoms::load_from(Some(store.clone()));
+        recent.record_at(&path("a"), Some(1_700_000_000));
+        recent.record_at(&path("b"), None);
+
+        let reloaded = RecentRoms::load_from(Some(store.clone()));
+
+        assert_eq!(reloaded.entries()[0].path, path("b"));
+        assert_eq!(reloaded.entries()[0].loaded_at, None);
+        assert_eq!(reloaded.entries()[1].path, path("a"));
+        assert_eq!(reloaded.entries()[1].loaded_at, Some(1_700_000_000));
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn recording_again_restamps_the_entry() {
+        let mut recent = RecentRoms::load_from(None);
+        recent.record_at(&path("a"), Some(10));
+        recent.record_at(&path("b"), Some(20));
+        recent.record_at(&path("a"), Some(30));
+
+        assert_eq!(recent.entries().len(), 2);
+        assert_eq!(recent.entries()[0].path, path("a"));
+        assert_eq!(recent.entries()[0].loaded_at, Some(30));
     }
 }

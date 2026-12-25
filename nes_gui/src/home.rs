@@ -54,9 +54,16 @@ pub(crate) const TILE_WIDTH: f32 = 168.0;
 /// Tile image height: [`TILE_WIDTH`] at the 256x240 frame aspect.
 const TILE_IMAGE_HEIGHT: f32 = TILE_WIDTH * 240.0 / 256.0;
 /// One Recent Games tile: the thumbnail (a placeholder until capture
-/// lands) over the ROM's file name. The image and the name are both
-/// click targets; returns whether either was clicked this pass.
-pub(crate) fn game_tile(ui: &mut Ui, thumbnail: &TextureHandle, path: &Path) -> bool {
+/// lands) over the ROM's file name, plus the last-loaded datetime as
+/// a `YYYY-MM-DD HH:MM` local-time line when one is known. The image
+/// and the name are both click targets; returns whether either was
+/// clicked this pass.
+pub(crate) fn game_tile(
+    ui: &mut Ui,
+    thumbnail: &TextureHandle,
+    path: &Path,
+    loaded_at: Option<u64>,
+) -> bool {
     let mut clicked = false;
     ui.vertical(|ui| {
         ui.set_width(TILE_WIDTH);
@@ -69,8 +76,55 @@ pub(crate) fn game_tile(ui: &mut Ui, thumbnail: &TextureHandle, path: &Path) -> 
         if ui.button(rom_display_name(path)).clicked() {
             clicked = true;
         }
+        if let Some(text) = loaded_at.and_then(format_local_datetime) {
+            ui.label(text);
+        }
     });
     clicked
+}
+
+/// Format `unix_secs` as `YYYY-MM-DD HH:MM` at a fixed UTC offset,
+/// dropping seconds: the Home View date line. Pure and host-timezone
+/// independent so the calendar arithmetic is unit-testable at day,
+/// month, and year boundaries.
+pub(crate) fn format_datetime(unix_secs: u64, utc_offset_secs: i32) -> String {
+    let shifted = unix_secs as i64 + i64::from(utc_offset_secs);
+    let days = shifted.div_euclid(86_400);
+    let secs_of_day = shifted.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        secs_of_day / 3_600,
+        (secs_of_day % 3_600) / 60,
+    )
+}
+
+/// [`format_datetime`] at the system timezone's offset at that
+/// instant; `None` only when the instant cannot be represented.
+pub(crate) fn format_local_datetime(unix_secs: u64) -> Option<String> {
+    Some(format_datetime(unix_secs, local_offset_secs(unix_secs)?))
+}
+
+/// The system timezone's UTC offset, in seconds, at `unix_secs`.
+fn local_offset_secs(unix_secs: u64) -> Option<i32> {
+    let timestamp = jiff::Timestamp::from_second(i64::try_from(unix_secs).ok()?).ok()?;
+    let zoned = timestamp.to_zoned(jiff::tz::TimeZone::system());
+    Some(zoned.offset().seconds())
+}
+
+/// Days since 1970-01-01 to a `(year, month, day)` civil date
+/// (Howard Hinnant's algorithm); correct for negative day counts too.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 #[cfg(test)]
@@ -82,6 +136,27 @@ mod tests {
         let state = HomeState::new();
         assert_eq!(state.tab, HomeTab::RecentGames);
         assert!(!state.paused_by_home);
+    }
+
+    #[test]
+    fn datetime_drops_seconds_and_applies_the_offset() {
+        assert_eq!(format_datetime(0, 0), "1970-01-01 00:00");
+        assert_eq!(format_datetime(61, 0), "1970-01-01 00:01");
+        assert_eq!(format_datetime(0, 8 * 3_600), "1970-01-01 08:00");
+        assert_eq!(format_datetime(0, -5 * 3_600), "1969-12-31 19:00");
+    }
+
+    #[test]
+    fn datetime_crosses_month_and_year_boundaries() {
+        // 2026-01-01 00:30 UTC is still 2025 locally at UTC-5.
+        assert_eq!(
+            format_datetime(1_767_227_400, -5 * 3_600),
+            "2025-12-31 19:30"
+        );
+        // 2026-03-01 00:00 UTC is still February at UTC-1 (2026 is
+        // not a leap year, so February ends on the 28th).
+        assert_eq!(format_datetime(1_772_323_200, -3_600), "2026-02-28 23:00");
+        assert_eq!(format_datetime(1_772_323_200, 0), "2026-03-01 00:00");
     }
 
     #[test]
