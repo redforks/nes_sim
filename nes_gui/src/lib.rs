@@ -26,6 +26,7 @@ mod routing;
 mod session;
 #[cfg(test)]
 mod test_support;
+mod thumbnails;
 mod video_filter;
 mod zoom;
 
@@ -35,7 +36,8 @@ rust_i18n::i18n!("locales", fallback = "en");
 
 use rust_i18n::t;
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::App;
@@ -82,6 +84,7 @@ use session::{
     open_cpal_audio, palette_status, reset_machine_and_monitor, rom_display_name, sync_apu_trace,
     toggle_pause,
 };
+use thumbnails::{ThumbCapture, Thumbnails};
 use video_filter::{VideoFilter, VideoFilterConfig};
 use zoom::{Zoom, ZoomConfig};
 
@@ -576,6 +579,7 @@ enum CjkFallback {
 struct LoadedConfigs {
     recent: RecentRoms,
     recent_saves: RecentSaves,
+    thumbnails: Thumbnails,
     input: InputConfig,
     hotkeys: HotkeysConfig,
     audio_config: AudioConfig,
@@ -609,6 +613,15 @@ pub struct NesGuiApp {
     recent: RecentRoms,
     /// Home View Recent Save States, newest first, persisted across runs.
     recent_saves: RecentSaves,
+    /// Recent Games thumbnails, stored beside the Recent ROMs list.
+    thumbnails: Thumbnails,
+    /// The thumbnail capture clock's running-time accumulator.
+    thumb_capture: ThumbCapture,
+    /// When the thumbnail capture clock last ticked.
+    thumb_clock: Instant,
+    /// Decoded Home tile thumbnails, valid for the current Home
+    /// session only (cleared when Home View opens).
+    home_thumb_cache: HashMap<PathBuf, TextureHandle>,
     /// One live output stream for the app's lifetime, opened after the first
     /// successful ROM load.
     audio: GuiAudio,
@@ -813,6 +826,7 @@ impl NesGuiApp {
         let mut app = Self::with_loaded(LoadedConfigs {
             recent: RecentRoms::load(),
             recent_saves: RecentSaves::load(),
+            thumbnails: Thumbnails::load(),
             input: InputConfig::load(),
             hotkeys: HotkeysConfig::load(),
             audio_config: AudioConfig::load(),
@@ -842,6 +856,7 @@ impl NesGuiApp {
         let LoadedConfigs {
             recent,
             recent_saves,
+            thumbnails,
             input,
             hotkeys,
             audio_config,
@@ -863,6 +878,10 @@ impl NesGuiApp {
             load: LoadState::empty(),
             recent,
             recent_saves,
+            thumbnails,
+            thumb_capture: ThumbCapture::new(),
+            thumb_clock: Instant::now(),
+            home_thumb_cache: HashMap::new(),
             audio: GuiAudio::new(),
             pacer: FramePacer::new(Instant::now()),
             idle: IdleGuard::new(SystemInhibitor),
@@ -1435,6 +1454,60 @@ impl NesGuiApp {
     /// resumes normal sample pushes with no backlog to drain. At 4x only
     /// the last stepped frame of the batch is presented; Rewind capture
     /// stays per emulated frame.
+    /// Capture the presented frame as the running ROM's thumbnail
+    /// when the capture clock comes due. Never while paused,
+    /// halted, rewinding, in Home View, or behind a config window:
+    /// those passes only tick the clock (the tick capped, so a long
+    /// suspension cannot burst-capture on resume), and suspended
+    /// wall time never counts toward the interval. The frame read
+    /// is the presented one (`frame_rgba` after stepping), and any
+    /// store failure logs inside the store, keeping the previous
+    /// thumbnail.
+    fn maybe_capture_thumbnail(&mut self) {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.thumb_clock).as_secs_f64().min(1.0);
+        self.thumb_clock = now;
+        let running = self.home.is_none()
+            && !self.config.is_open()
+            && !self.load.is_paused()
+            && !self.load.is_halted()
+            && !self.load.rewind_active();
+        if !self.thumb_capture.advance(running, elapsed) {
+            return;
+        }
+        let LoadState::Running {
+            rom_path: Some(rom_path),
+            frame_rgba,
+            ..
+        } = &self.load
+        else {
+            return;
+        };
+        let rom_path = rom_path.clone();
+        let frame = frame_rgba.clone();
+        self.thumbnails.store(&rom_path, &frame);
+    }
+
+    /// The texture for a Recent Games tile: the ROM's stored
+    /// thumbnail decoded once for this Home session, or the shared
+    /// placeholder when none exists (or fails to decode).
+    fn home_thumb_texture(&mut self, ui: &Ui, rom_path: &Path) -> TextureHandle {
+        if let Some(texture) = self.home_thumb_cache.get(rom_path) {
+            return texture.clone();
+        }
+        let texture = match self.thumbnails.load_rgba(rom_path) {
+            Some(rgba) => ui.ctx().load_texture(
+                format!("home_thumb_{}", thumbnails::thumb_file_name(rom_path)),
+                ColorImage::from_rgba_unmultiplied([FRAME_WIDTH, FRAME_HEIGHT], &rgba),
+                TextureOptions::NEAREST,
+            ),
+            None => self.home_placeholder_texture(ui),
+        };
+        self.home_thumb_cache
+            .insert(rom_path.to_path_buf(), texture.clone());
+        texture
+    }
+
     fn step_frames(&mut self, due: u32, speed: PlaybackSpeed) {
         if speed != self.last_stepped_speed {
             if speed.is_modified() && !self.last_stepped_speed.is_modified() {
@@ -1565,6 +1638,9 @@ impl NesGuiApp {
         if self.home.is_some() || self.load.rewind_active() {
             return;
         }
+        // Thumbnails may have been recaptured or evicted since the
+        // last Home session; decode fresh ones for this session.
+        self.home_thumb_cache.clear();
         let mut state = HomeState::new();
         if !self.load.is_paused() && self.load.can_toggle_pause() && self.toggle_pause() {
             state.paused_by_home = true;
@@ -2223,11 +2299,26 @@ impl NesGuiApp {
                     if self.recent.is_empty() {
                         ui.label(t!("home.empty.games"));
                     } else {
+                        // Resolve the tiles before rendering: the
+                        // thumbnail cache is app state a borrow of
+                        // the entries would block.
+                        let tiles: Vec<(PathBuf, String, Option<u64>)> = self
+                            .recent
+                            .entries()
+                            .iter()
+                            .map(|entry| {
+                                (
+                                    entry.path.clone(),
+                                    rom_display_name(&entry.path),
+                                    entry.loaded_at,
+                                )
+                            })
+                            .collect();
                         ui.horizontal_wrapped(|ui| {
-                            for entry in self.recent.entries() {
-                                let title = rom_display_name(&entry.path);
-                                if home::tile(ui, &placeholder, &title, entry.loaded_at) {
-                                    chosen = Some(home::HomeChoice::Rom(entry.path.clone()));
+                            for (path, title, loaded_at) in tiles {
+                                let texture = self.home_thumb_texture(ui, &path);
+                                if home::tile(ui, &texture, &title, loaded_at) {
+                                    chosen = Some(home::HomeChoice::Rom(path));
                                 }
                             }
                         });
@@ -3590,6 +3681,7 @@ impl App for NesGuiApp {
                 self.step_frames(due, speed);
             }
         }
+        self.maybe_capture_thumbnail();
 
         // A freeze (Rewind Mode or user Pause) released held keys. Once
         // every freeze and any config pause are over, re-press the ones

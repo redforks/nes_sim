@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::config_dir;
+use crate::thumbnails::Thumbnails;
 
 /// How many recent ROM paths the list keeps.
 const MAX_RECENT_ROMS: usize = 10;
@@ -26,6 +27,10 @@ pub(crate) struct RecentRoms {
     entries: Vec<RecentRomEntry>,
     /// Where the list persists; `None` keeps it in memory only.
     store: Option<PathBuf>,
+    /// Where entry thumbnails live (`<store dir>/thumbs` in
+    /// production) so eviction, removal, and clearing can delete
+    /// them; `None` keeps thumbnails unmanaged (in-memory lists).
+    thumbs_dir: Option<PathBuf>,
 }
 
 impl Default for RecentRoms {
@@ -35,6 +40,7 @@ impl Default for RecentRoms {
         Self {
             entries: Vec::new(),
             store: None,
+            thumbs_dir: None,
         }
     }
 }
@@ -53,7 +59,24 @@ impl RecentRoms {
     fn load_from(store: Option<PathBuf>) -> Self {
         let mut entries = store.as_deref().map(read_entries).unwrap_or_default();
         entries.truncate(MAX_RECENT_ROMS);
-        Self { entries, store }
+        let thumbs_dir = store
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|dir| dir.join("thumbs"));
+        Self {
+            entries,
+            store,
+            thumbs_dir,
+        }
+    }
+
+    /// Delete one ROM's stored thumbnail, when this list manages
+    /// thumbnails. Failures log inside the store; cleanup is never
+    /// allowed to disturb the list operation itself.
+    fn delete_thumb(&self, rom_path: &Path) {
+        if let Some(dir) = &self.thumbs_dir {
+            Thumbnails::remove_in(dir, rom_path);
+        }
     }
 
     /// The entries to list, newest first.
@@ -84,25 +107,47 @@ impl RecentRoms {
                 loaded_at,
             },
         );
+        // Entries pushed past the cap are evicted; their stored
+        // thumbnails go with them.
+        let evicted: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .skip(MAX_RECENT_ROMS)
+            .map(|entry| entry.path.clone())
+            .collect();
         self.entries.truncate(MAX_RECENT_ROMS);
+        for evicted_path in &evicted {
+            self.delete_thumb(evicted_path);
+        }
         self.save();
     }
 
-    /// Drop `path` if present and persist the change.
+    /// Drop `path` if present and persist the change; its stored
+    /// thumbnail goes with it.
     pub(crate) fn remove(&mut self, path: &Path) {
         let before = self.entries.len();
         self.entries.retain(|known| known.path != path);
         if self.entries.len() != before {
+            self.delete_thumb(path);
             self.save();
         }
     }
 
-    /// Drop every entry and persist the empty list.
+    /// Drop every entry and persist the empty list; every stored
+    /// thumbnail goes with them.
     pub(crate) fn clear(&mut self) {
         if self.entries.is_empty() {
             return;
         }
+        let removed: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
         self.entries.clear();
+        for removed_path in &removed {
+            self.delete_thumb(removed_path);
+        }
         self.save();
     }
 
@@ -311,5 +356,57 @@ mod tests {
         assert_eq!(recent.entries().len(), 2);
         assert_eq!(recent.entries()[0].path, path("a"));
         assert_eq!(recent.entries()[0].loaded_at, Some(30));
+    }
+
+    fn write_thumb(store: &Path, rom: &Path) {
+        let dir = store.parent().unwrap().join("thumbs");
+        let thumbs = Thumbnails::at(Some(dir));
+        assert!(thumbs.store(rom, &vec![7u8; 256 * 240 * 4]));
+    }
+
+    fn thumb_path(store: &Path, rom: &Path) -> PathBuf {
+        Thumbnails::at(Some(store.parent().unwrap().join("thumbs")))
+            .path_for(rom)
+            .unwrap()
+    }
+
+    #[test]
+    fn eviction_deletes_the_evicted_thumbnail() {
+        let store = temp_store("evictthumb");
+        let mut recent = RecentRoms::load_from(Some(store.clone()));
+        for index in 0..11 {
+            let rom = path(&format!("game{index}"));
+            recent.record_at(&rom, Some(1));
+            write_thumb(&store, &rom);
+        }
+
+        assert_eq!(recent.entries().len(), MAX_RECENT_ROMS);
+        assert!(
+            !thumb_path(&store, &path("game0")).exists(),
+            "the evicted game's thumbnail is gone"
+        );
+        assert!(
+            thumb_path(&store, &path("game10")).exists(),
+            "the survivor keeps its thumbnail"
+        );
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn remove_and_clear_delete_thumbnails() {
+        let store = temp_store("removethumb");
+        let mut recent = RecentRoms::load_from(Some(store.clone()));
+        recent.record_at(&path("a"), Some(1));
+        recent.record_at(&path("b"), Some(2));
+        write_thumb(&store, &path("a"));
+        write_thumb(&store, &path("b"));
+
+        recent.remove(&path("a"));
+        assert!(!thumb_path(&store, &path("a")).exists());
+        assert!(thumb_path(&store, &path("b")).exists());
+
+        recent.clear();
+        assert!(!thumb_path(&store, &path("b")).exists());
+        std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     }
 }
