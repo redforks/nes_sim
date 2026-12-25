@@ -51,6 +51,22 @@ the stored ROM path (hard failure if missing), swapping in only on
 success; every failure leaves the machine untouched. ADR 0056 is the
 canonical contract — see it for the full decision.
 
+## Adapter Selection
+
+The persisted GPU Adapter Selection lives in `[gpu.adapter]` in the
+shared settings file: one field per Adapter identity component
+(`backend`, `vendor`, `device`, `device_type`, `pci_bus_id`, `name`;
+driver name/info are excluded by design). `AdapterSelectionConfig`
+in `nes_gui/src/adapter.rs` reads it at startup; absent means
+Automatic (no native adapter selector installed, so egui-wgpu keeps
+its environment/high-performance choice), and malformed, partial,
+missing, or surface-incompatible selections fall back to Automatic
+for that launch with a warning, leaving the saved text untouched.
+An explicit selection installs egui-wgpu's native adapter selector
+before device creation and overrides the environment power
+preference. A changed selection applies on the next launch. See
+`docs/adr/0059-gpu-adapter-selection.md`.
+
 ## GUI e2e tests
 
 Headless widget-driving tests live in `nes_gui/src/e2e_tests.rs`:

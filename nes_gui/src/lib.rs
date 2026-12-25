@@ -5,6 +5,7 @@
 //! presentation. All emulation policy stays in `nes_core`; this crate only
 //! drives it.
 
+mod adapter;
 mod audio;
 mod config;
 mod font;
@@ -689,6 +690,14 @@ pub struct NesGuiApp {
     /// The floating fullscreen menu bar's rect from the last pass, so a
     /// pointer resting on the revealed bar keeps it visible.
     menu_bar_rect: Option<egui::Rect>,
+}
+
+/// The wgpu configuration for startup, honoring the persisted Adapter
+/// Selection in the shared `settings.toml` (ADR 0059): Automatic keeps
+/// egui-wgpu's default adapter choice, an explicit selection installs
+/// the native adapter selector before the device is created.
+pub fn wgpu_configuration() -> eframe::egui_wgpu::WgpuConfiguration {
+    adapter::wgpu_configuration(adapter::AdapterSelectionConfig::load().selection())
 }
 
 impl NesGuiApp {
