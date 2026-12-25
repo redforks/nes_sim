@@ -5267,10 +5267,11 @@ fn a_successful_app_switching_load_applies_rom_load_side_effects() {
     );
     assert_eq!(app.monitor.mixed().len(), 0, "monitor history clears");
     assert_eq!(
-        app.recent.paths(),
-        [canonical.as_path()],
+        app.recent.entries().len(),
+        1,
         "the ROM is recorded in Recent ROMs"
     );
+    assert_eq!(app.recent.entries()[0].path, canonical);
     assert_eq!(
         machine_apu_rate(&app.load),
         22_050,
