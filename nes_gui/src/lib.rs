@@ -1090,7 +1090,27 @@ impl NesGuiApp {
 
     /// Load `path` and keep the recent list honest: a successful load moves
     /// it to the front, a failed one drops it.
+    /// Load the ROM at `path` (the File-menu seam): a failed load
+    /// drops the path from Recent ROMs.
     fn load_path(&mut self, ctx: &egui::Context, path: &Path) -> bool {
+        self.load_path_inner(ctx, path, true)
+    }
+
+    /// Load the ROM at `path` from a Home tile: a failed load keeps
+    /// the tile listed (the missing file may return; removal is the
+    /// user's explicit Remove button). The two surfaces intentionally
+    /// differ here: File > Recent ROMs drops a path it cannot load,
+    /// Home View keeps its tiles until removed.
+    fn load_path_from_home(&mut self, ctx: &egui::Context, path: &Path) -> bool {
+        self.load_path_inner(ctx, path, false)
+    }
+
+    fn load_path_inner(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        remove_on_failure: bool,
+    ) -> bool {
         let rom = load_ines_file(path);
         let loaded = rom.is_ok();
         let input = LoadInput::Chosen {
@@ -1101,7 +1121,7 @@ impl NesGuiApp {
         self.load_rom(ctx, input);
         if loaded {
             self.recent.record(path);
-        } else {
+        } else if remove_on_failure {
             self.recent.remove(path);
         }
         loaded
@@ -2256,11 +2276,12 @@ impl NesGuiApp {
         if let Some(choice) = chosen_home {
             // A successful load closes Home View inside the load
             // seams; a failed one leaves it open, with the failure on
-            // the status bar (and, for ROMs, the entry dropped, as
-            // every failed load path is).
+            // the status bar and the tile still listed: Home tiles
+            // are removed only by their Remove button (see
+            // load_path_from_home).
             match choice {
                 home::HomeChoice::Rom(path) => {
-                    self.load_path(ui.ctx(), &path);
+                    self.load_path_from_home(ui.ctx(), &path);
                 }
                 home::HomeChoice::Save(path) => {
                     self.load_state(ui.ctx(), &path);
@@ -2334,8 +2355,15 @@ impl NesGuiApp {
                         ui.horizontal_wrapped(|ui| {
                             for (path, title, loaded_at) in tiles {
                                 let texture = self.home_thumb_texture(ui, &path);
-                                if home::tile(ui, &texture, &title, loaded_at) {
-                                    chosen = Some(home::HomeChoice::Rom(path));
+                                match home::tile(ui, &texture, &title, loaded_at) {
+                                    Some(home::TileAction::Open) => {
+                                        chosen = Some(home::HomeChoice::Rom(path));
+                                    }
+                                    Some(home::TileAction::Remove) => {
+                                        self.recent.remove(&path);
+                                        self.home_thumb_cache.remove(&path);
+                                    }
+                                    None => {}
                                 }
                             }
                         });
@@ -2360,8 +2388,15 @@ impl NesGuiApp {
                         ui.horizontal_wrapped(|ui| {
                             for (path, title, stamp) in tiles {
                                 let texture = self.home_thumb_texture(ui, &path);
-                                if home::tile(ui, &texture, &title, stamp) {
-                                    chosen = Some(home::HomeChoice::Save(path));
+                                match home::tile(ui, &texture, &title, stamp) {
+                                    Some(home::TileAction::Open) => {
+                                        chosen = Some(home::HomeChoice::Save(path));
+                                    }
+                                    Some(home::TileAction::Remove) => {
+                                        self.recent_saves.remove(&path);
+                                        self.home_thumb_cache.remove(&path);
+                                    }
+                                    None => {}
                                 }
                             }
                         });

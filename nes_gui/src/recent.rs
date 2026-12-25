@@ -56,7 +56,7 @@ impl RecentRoms {
     }
 
     /// The test seam behind [`Self::load`].
-    fn load_from(store: Option<PathBuf>) -> Self {
+    pub(crate) fn load_from(store: Option<PathBuf>) -> Self {
         let mut entries = store.as_deref().map(read_entries).unwrap_or_default();
         entries.truncate(MAX_RECENT_ROMS);
         let thumbs_dir = store

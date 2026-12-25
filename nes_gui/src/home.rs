@@ -61,35 +61,52 @@ pub(crate) enum HomeChoice {
     Save(PathBuf),
 }
 
-/// One Home tile: the thumbnail (a placeholder until capture lands)
-/// over its title, plus the datetime as a `YYYY-MM-DD HH:MM`
-/// local-time line when one is known — the last-loaded stamp on
-/// Recent Games tiles, the save file's mtime on Recent Save States
-/// tiles. The image and the title are both click targets; returns
-/// whether either was clicked this pass.
+/// What the user asked for on one Home tile this pass. The app
+/// owns acting on it (loading, removing the entry); this view only
+/// reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TileAction {
+    /// Load this tile's ROM or Save State.
+    Open,
+    /// Remove this tile's list entry (and its thumbnail). The
+    /// underlying ROM or save file is never touched.
+    Remove,
+}
+
+/// One Home tile: the thumbnail over its title, plus the datetime
+/// as a `YYYY-MM-DD HH:MM` local-time line when one is known — the
+/// last-loaded stamp on Recent Games tiles, the save file's mtime
+/// on Recent Save States tiles — and a small always-visible Remove
+/// button. The image and the title are both open targets. Returns
+/// the action requested this pass, if any. Removal is a plain
+/// visible button (not hover-only or a context menu) so it is
+/// discoverable and directly clickable.
 pub(crate) fn tile(
     ui: &mut Ui,
     thumbnail: &TextureHandle,
     title: &str,
     stamp: Option<u64>,
-) -> bool {
-    let mut clicked = false;
+) -> Option<TileAction> {
+    let mut action = None;
     ui.vertical(|ui| {
         ui.set_width(TILE_WIDTH);
         let image = Image::from_texture(thumbnail)
             .fit_to_exact_size(Vec2::new(TILE_WIDTH, TILE_IMAGE_HEIGHT))
             .sense(Sense::click());
         if ui.add(image).clicked() {
-            clicked = true;
+            action = Some(TileAction::Open);
         }
         if ui.button(title).clicked() {
-            clicked = true;
+            action = Some(TileAction::Open);
         }
         if let Some(text) = stamp.and_then(format_local_datetime) {
             ui.label(text);
         }
+        if ui.small_button(rust_i18n::t!("home.remove")).clicked() {
+            action = Some(TileAction::Remove);
+        }
     });
-    clicked
+    action
 }
 
 /// A save file's modification time in Unix seconds, when the

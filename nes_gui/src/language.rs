@@ -476,4 +476,28 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn home_empty_tab_text_resolves_in_both_languages() {
+        // The empty-tab wording (issue #407): resolving with an
+        // explicit locale never touches the process-global locale,
+        // so this is parallel-safe alongside the English e2e suite.
+        for key in ["home.empty.games", "home.empty.saves"] {
+            for locale in ["en", "zh-CN"] {
+                let resolved = rust_i18n::t!(key, locale = locale);
+                assert_ne!(
+                    resolved, key,
+                    "{key} has no {locale} catalog entry (the raw key reaches the UI)"
+                );
+            }
+        }
+        assert_eq!(
+            rust_i18n::t!("home.empty.games", locale = "zh-CN"),
+            "暂无玩过的游戏。加载 ROM 后会出现在这里。"
+        );
+        assert_eq!(
+            rust_i18n::t!("home.empty.saves", locale = "zh-CN"),
+            "暂无最近保存的状态。保存或读取状态后会出现在这里。"
+        );
+    }
 }
