@@ -2308,9 +2308,9 @@ impl NesGuiApp {
 
     /// Home View in the frame area: Back at the top left, the two tabs
     /// centred under it, and the showing tab's tile grid scrolling
-    /// below. Returns a clicked game tile's ROM path, if any; the
-    /// caller loads it after the panel closes. Back leaves and
-    /// resumes a Home-caused pause; a tab switch just re-renders.
+    /// below. Returns a clicked tile, if any; the caller loads it
+    /// after the panel closes. Back leaves and resumes a
+    /// Home-caused pause; a tab switch just re-renders.
     fn show_home(&mut self, ui: &mut Ui) -> Option<home::HomeChoice> {
         let mut tab = self.home.as_ref().map_or(HomeTab::RecentGames, |h| h.tab);
         let mut chosen: Option<home::HomeChoice> = None;
@@ -2333,75 +2333,8 @@ impl NesGuiApp {
             });
             ui.separator();
             egui::ScrollArea::vertical().show(ui, |ui| match tab {
-                HomeTab::RecentGames => {
-                    if self.recent.is_empty() {
-                        ui.label(t!("home.empty.games"));
-                    } else {
-                        // Resolve the tiles before rendering: the
-                        // thumbnail cache is app state a borrow of
-                        // the entries would block.
-                        let tiles: Vec<(PathBuf, String, Option<u64>)> = self
-                            .recent
-                            .entries()
-                            .iter()
-                            .map(|entry| {
-                                (
-                                    entry.path.clone(),
-                                    rom_display_name(&entry.path),
-                                    entry.loaded_at,
-                                )
-                            })
-                            .collect();
-                        ui.horizontal_wrapped(|ui| {
-                            for (path, title, loaded_at) in tiles {
-                                let texture = self.home_thumb_texture(ui, &path);
-                                match home::tile(ui, &texture, &title, loaded_at) {
-                                    Some(home::TileAction::Open) => {
-                                        chosen = Some(home::HomeChoice::Rom(path));
-                                    }
-                                    Some(home::TileAction::Remove) => {
-                                        self.recent.remove(&path);
-                                        self.home_thumb_cache.remove(&path);
-                                    }
-                                    None => {}
-                                }
-                            }
-                        });
-                    }
-                }
-                HomeTab::RecentSaves => {
-                    if self.recent_saves.is_empty() {
-                        ui.label(t!("home.empty.saves"));
-                    } else {
-                        let tiles: Vec<(PathBuf, String, Option<u64>)> = self
-                            .recent_saves
-                            .entries()
-                            .iter()
-                            .map(|entry| {
-                                (
-                                    entry.path.clone(),
-                                    entry.rom_name.clone(),
-                                    home::file_mtime_secs(&entry.path),
-                                )
-                            })
-                            .collect();
-                        ui.horizontal_wrapped(|ui| {
-                            for (path, title, stamp) in tiles {
-                                let texture = self.home_thumb_texture(ui, &path);
-                                match home::tile(ui, &texture, &title, stamp) {
-                                    Some(home::TileAction::Open) => {
-                                        chosen = Some(home::HomeChoice::Save(path));
-                                    }
-                                    Some(home::TileAction::Remove) => {
-                                        self.recent_saves.remove(&path);
-                                        self.home_thumb_cache.remove(&path);
-                                    }
-                                    None => {}
-                                }
-                            }
-                        });
-                    }
-                }
+                HomeTab::RecentGames => chosen = self.show_recent_games(ui),
+                HomeTab::RecentSaves => chosen = self.show_recent_saves(ui),
             });
         });
         if back {
@@ -2411,6 +2344,87 @@ impl NesGuiApp {
         if let Some(home) = &mut self.home {
             home.tab = tab;
         }
+        chosen
+    }
+
+    /// The Recent Games tab: one tile per Recent ROMs entry, or the
+    /// empty-tab text. A clicked tile is returned for the caller to
+    /// load; Remove deletes the entry (and its thumbnail) at once.
+    fn show_recent_games(&mut self, ui: &mut Ui) -> Option<home::HomeChoice> {
+        if self.recent.is_empty() {
+            ui.label(t!("home.empty.games"));
+            return None;
+        }
+        // Resolve the tiles before rendering: the thumbnail cache
+        // is app state a borrow of the entries would block.
+        let tiles: Vec<(PathBuf, String, Option<u64>)> = self
+            .recent
+            .entries()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.path.clone(),
+                    rom_display_name(&entry.path),
+                    entry.loaded_at,
+                )
+            })
+            .collect();
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            for (path, title, loaded_at) in tiles {
+                let texture = self.home_thumb_texture(ui, &path);
+                match home::tile(ui, &texture, &title, loaded_at) {
+                    Some(home::TileAction::Open) => {
+                        chosen = Some(home::HomeChoice::Rom(path));
+                    }
+                    Some(home::TileAction::Remove) => {
+                        self.recent.remove(&path);
+                        self.home_thumb_cache.remove(&path);
+                    }
+                    None => {}
+                }
+            }
+        });
+        chosen
+    }
+
+    /// The Recent Save States tab: one tile per registry entry (ROM
+    /// name plus the save file's mtime), or the empty-tab text. A
+    /// clicked tile is returned for the caller to load; Remove
+    /// deletes the entry (and its thumbnail) at once.
+    fn show_recent_saves(&mut self, ui: &mut Ui) -> Option<home::HomeChoice> {
+        if self.recent_saves.is_empty() {
+            ui.label(t!("home.empty.saves"));
+            return None;
+        }
+        let tiles: Vec<(PathBuf, String, Option<u64>)> = self
+            .recent_saves
+            .entries()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.path.clone(),
+                    entry.rom_name.clone(),
+                    home::file_mtime_secs(&entry.path),
+                )
+            })
+            .collect();
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            for (path, title, stamp) in tiles {
+                let texture = self.home_thumb_texture(ui, &path);
+                match home::tile(ui, &texture, &title, stamp) {
+                    Some(home::TileAction::Open) => {
+                        chosen = Some(home::HomeChoice::Save(path));
+                    }
+                    Some(home::TileAction::Remove) => {
+                        self.recent_saves.remove(&path);
+                        self.home_thumb_cache.remove(&path);
+                    }
+                    None => {}
+                }
+            }
+        });
         chosen
     }
 

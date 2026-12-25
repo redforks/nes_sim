@@ -51,6 +51,20 @@ the stored ROM path (hard failure if missing), swapping in only on
 success; every failure leaves the machine untouched. ADR 0056 is the
 canonical contract — see it for the full decision.
 
+## Home View
+
+File > Home (also the startup view when nothing is loaded) replaces
+the frame area with Recent Games / Recent Save States tile tabs:
+`home.rs` owns the view state and tiles, `recent.rs` and
+`recent_saves.rs` own the persisted MRU lists, and `thumbnails.rs`
+owns the shared PNG store under `<config_dir>/thumbs/`; ADR 0061
+records the file formats and settlements. Opening Home pauses a
+running machine with user-pause semantics and Back resumes only a
+Home-caused pause; a tile click loads through the normal seams (a
+failed Home load keeps the tile, unlike File > Recent ROMs which
+drops the entry). Each tile's Remove deletes only the entry and its
+thumbnail, never the ROM or save file.
+
 ## Adapter Selection
 
 The persisted GPU Adapter Selection lives in `[gpu.adapter]` in the
