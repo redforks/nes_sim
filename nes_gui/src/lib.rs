@@ -5,6 +5,7 @@
 //! presentation. All emulation policy stays in `nes_core`; this crate only
 //! drives it.
 
+mod adapter;
 mod audio;
 mod config;
 mod font;
@@ -44,6 +45,10 @@ use eframe::egui_wgpu;
 use nes_audio::{MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
 use nes_core::{nes::apu::ApuTraceChannel, snapshot::load_state_json};
 
+use adapter::{
+    AdapterIdentity, AdapterSelection, AdapterSelectionConfig, EnumeratedAdapter,
+    device_type_label_key, restart_required,
+};
 use audio::{AudioConfig, OFFERED_SAMPLE_RATES};
 use font::{FontConfig, FontWindow};
 use frame_gpu::{FrameCallback, FrameGpu};
@@ -576,6 +581,18 @@ struct LoadedConfigs {
     rewind_config: RewindConfig,
     zoom: ZoomConfig,
     video_filter: VideoFilterConfig,
+    /// The persisted Adapter Selection (which live list it names is
+    /// checked against `adapters` at startup, not here).
+    adapter_selection: AdapterSelectionConfig,
+    /// Every enumerated Adapter from the live render state, with
+    /// its presentation compatibility as far as construction can
+    /// prove it (see `NesGuiApp::new`); empty with no render state
+    /// (headless/test construction) or on web, where egui-wgpu
+    /// exposes no enumeration.
+    adapters: Vec<EnumeratedAdapter>,
+    /// The Adapter in use now, from the live render state; `None`
+    /// with no render state.
+    adapter_in_use: Option<AdapterIdentity>,
     gamepads: Option<Gamepads>,
     gamepad_error: Option<String>,
 }
@@ -606,6 +623,18 @@ pub struct NesGuiApp {
     /// Config > Audio... is showing. Runtime-only and independent of the
     /// modal config windows and the APU Monitor.
     audio_window_open: bool,
+    /// Config > GPU... is showing. Runtime-only and independent of the
+    /// modal config windows, like the Audio window.
+    gpu_window_open: bool,
+    /// The persisted Adapter Selection, changed by the GPU window.
+    adapter_selection: AdapterSelectionConfig,
+    /// Every enumerated Adapter from the live render state at
+    /// construction; empty in headless/test construction and on
+    /// web (no enumeration exposed there).
+    adapters: Vec<EnumeratedAdapter>,
+    /// The Adapter in use now, read from the live render state at
+    /// construction; `None` in headless/test construction.
+    adapter_in_use: Option<AdapterIdentity>,
     /// Config > APU Monitor... window state and the GUI-owned mixed ring.
     /// Runtime-only, like the config window's open flag.
     monitor: ApuMonitor,
@@ -691,6 +720,14 @@ pub struct NesGuiApp {
     menu_bar_rect: Option<egui::Rect>,
 }
 
+/// The wgpu configuration for startup, honoring the persisted Adapter
+/// Selection in the shared `settings.toml` (ADR 0059): Automatic keeps
+/// egui-wgpu's default adapter choice, an explicit selection installs
+/// the native adapter selector before the device is created.
+pub fn wgpu_configuration() -> eframe::egui_wgpu::WgpuConfiguration {
+    adapter::wgpu_configuration(adapter::AdapterSelectionConfig::load().selection())
+}
+
 impl NesGuiApp {
     /// Build the app. No texture is created until the first ROM loads, and no
     /// audio device is opened until the first load succeeds.
@@ -719,6 +756,47 @@ impl NesGuiApp {
         {
             render_state.renderer.write().callback_resources.insert(gpu);
         }
+        // The enumerated list and the Adapter in use now come from the
+        // live render state; with none (headless construction) both
+        // stay empty, and the GPU window shows only Automatic.
+        // The pair is kept consistent: either both halves come from
+        // a live render state, or both are absent. On web egui-wgpu
+        // exposes no enumeration and its selector path is not used,
+        // so the list is empty and nothing is recorded as in use —
+        // keeping an in-use Adapter beside an empty list would
+        // manufacture a restart note for Automatic.
+        #[cfg(not(target_arch = "wasm32"))]
+        let (adapters, adapter_in_use) = match &cc.wgpu_render_state {
+            Some(render_state) => {
+                let in_use = AdapterIdentity::from_info(&render_state.adapter.get_info());
+                // `RenderState` exposes no surface here, so surface
+                // compatibility cannot be probed for the enumerated
+                // Adapters. The one Adapter in use is proven
+                // presentable (its device was created for the window
+                // surface) and is the only one marked so; the flag's
+                // only use here is resolving Automatic for the
+                // restart-required note, where treating the rest as
+                // unproven avoids claiming Automatic would move to
+                // an Adapter it cannot present on. The next launch
+                // re-derives true compatibility in the selector.
+                let adapters = render_state
+                    .available_adapters
+                    .iter()
+                    .map(|adapter| {
+                        let identity = AdapterIdentity::from_info(&adapter.get_info());
+                        EnumeratedAdapter {
+                            surface_compatible: identity == in_use,
+                            identity,
+                        }
+                    })
+                    .collect();
+                (adapters, Some(in_use))
+            }
+            None => (Vec::new(), None),
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (adapters, adapter_in_use): (Vec<EnumeratedAdapter>, Option<AdapterIdentity>) =
+            (Vec::new(), None);
         let mut app = Self::with_loaded(LoadedConfigs {
             recent: RecentRoms::load(),
             input: InputConfig::load(),
@@ -731,6 +809,9 @@ impl NesGuiApp {
             rewind_config: RewindConfig::load(),
             zoom: ZoomConfig::load(),
             video_filter: VideoFilterConfig::load(),
+            adapter_selection: AdapterSelectionConfig::load(),
+            adapters,
+            adapter_in_use,
             gamepads,
             gamepad_error,
         });
@@ -756,6 +837,9 @@ impl NesGuiApp {
             rewind_config,
             zoom,
             video_filter,
+            adapter_selection,
+            adapters,
+            adapter_in_use,
             gamepads,
             gamepad_error,
         } = loaded;
@@ -771,6 +855,10 @@ impl NesGuiApp {
             config: ConfigWindowState::default(),
             audio_config,
             audio_window_open: false,
+            gpu_window_open: false,
+            adapter_selection,
+            adapters,
+            adapter_in_use,
             monitor: ApuMonitor::new(),
             palette,
             attribution: AttributionDialog::default(),
@@ -1868,6 +1956,10 @@ impl NesGuiApp {
                 self.audio_window_open = true;
                 ui.close();
             }
+            if ui.button(t!("menu.config.gpu")).clicked() {
+                self.gpu_window_open = true;
+                ui.close();
+            }
             let mut monitor_open = self.monitor.is_open();
             if ui
                 .checkbox(&mut monitor_open, t!("menu.config.apu_monitor"))
@@ -2698,6 +2790,94 @@ impl NesGuiApp {
         }
     }
 
+    /// The display label of one enumerated Adapter: name, backend and
+    /// device type, plus the PCI bus ID where the backend reports
+    /// one (two identical models are told apart by it).
+    fn adapter_label(identity: &AdapterIdentity) -> String {
+        let device_type_key = device_type_label_key(identity.device_type);
+        let mut label = format!(
+            "{} \u{2014} {:?} \u{2014} {}",
+            identity.name,
+            identity.backend,
+            t!(device_type_key.as_str())
+        );
+        if !identity.pci_bus_id.is_empty() {
+            label.push_str(&format!(" \u{2014} {}", identity.pci_bus_id));
+        }
+        label
+    }
+
+    /// The Config > GPU... window: the Adapter Selection, saved the
+    /// moment a row is clicked (there is no live preview to apply or
+    /// cancel, because the device is created once at startup). Like
+    /// the Audio window it is non-modal: it never pauses emulation
+    /// or suppresses controller input.
+    fn show_gpu_window(&mut self, ui: &mut Ui) {
+        if !self.gpu_window_open {
+            return;
+        }
+        let mut open = true;
+        let mut chosen: Option<AdapterSelection> = None;
+        egui::Window::new(t!("gpu_window.title"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_size([420.0, 300.0])
+            .show(ui.ctx(), |ui| {
+                match &self.adapter_in_use {
+                    Some(identity) => {
+                        ui.label(t!(
+                            "gpu_window.in_use",
+                            adapter = Self::adapter_label(identity)
+                        ));
+                    }
+                    None => {
+                        ui.label(t!("gpu_window.in_use_none"));
+                    }
+                }
+                ui.separator();
+                let current = self.adapter_selection.selection().clone();
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        if ui
+                            .radio(
+                                current == AdapterSelection::Automatic,
+                                t!("gpu_window.automatic"),
+                            )
+                            .clicked()
+                        {
+                            chosen = Some(AdapterSelection::Automatic);
+                        }
+                        for adapter in &self.adapters {
+                            let selection = AdapterSelection::Explicit(adapter.identity.clone());
+                            if ui
+                                .radio(current == selection, Self::adapter_label(&adapter.identity))
+                                .clicked()
+                            {
+                                chosen = Some(selection);
+                            }
+                        }
+                    });
+                let effective = chosen.clone().unwrap_or(current);
+                if restart_required(
+                    &effective,
+                    &self.adapters,
+                    self.adapter_in_use.as_ref(),
+                    adapter::automatic_power_preference(),
+                ) {
+                    ui.separator();
+                    ui.label(t!("gpu_window.restart_required"));
+                }
+            });
+        if !open {
+            self.gpu_window_open = false;
+        }
+        if let Some(selection) = chosen {
+            self.adapter_selection.set(selection);
+        }
+    }
+
     /// The Config > APU Monitor... window: a non-modal, live scope that
     /// keeps emulation running (unlike the Input window). Its open state is
     /// runtime-only; closing it drops the core trace and clears history.
@@ -3079,6 +3259,7 @@ impl App for NesGuiApp {
         }
         self.show_font_window(ui);
         self.show_audio_window(ui);
+        self.show_gpu_window(ui);
         self.show_apu_monitor(ui);
         // Enable the tap only while the monitor is open; enabling is
         // idempotent, closing drops the trace and its history.

@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::LoadedConfigs;
+use crate::adapter::AdapterSelectionConfig;
 use crate::audio::AudioConfig;
 use crate::font::FontConfig;
 use crate::hotkeys::HotkeysConfig;
@@ -56,6 +57,9 @@ pub(crate) fn loaded_configs_for_test() -> LoadedConfigs {
         rewind_config: RewindConfig::default(),
         zoom: ZoomConfig::default(),
         video_filter: VideoFilterConfig::default(),
+        adapter_selection: AdapterSelectionConfig::default(),
+        adapters: Vec::new(),
+        adapter_in_use: None,
         gamepads: None,
         gamepad_error: None,
     }

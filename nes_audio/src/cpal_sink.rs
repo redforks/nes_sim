@@ -635,7 +635,7 @@ impl SampleFeeder {
     ) -> Self {
         let input_rate = input_rate.max(1);
         let device_rate = device_rate.max(1);
-        let step = (device_rate != input_rate).then(|| input_rate as f64 / device_rate as f64);
+        let step = (device_rate != input_rate).then_some(input_rate as f64 / device_rate as f64);
         let seen_generation = generation.load(Ordering::Relaxed);
         Self {
             rx,
