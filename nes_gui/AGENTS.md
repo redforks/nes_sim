@@ -77,6 +77,19 @@ exactly when the selection resolves to a different Adapter than
 the one in use. Like the Audio window it is non-modal: opening it
 never pauses emulation or suppresses controller input.
 
+## Windows crossbuild
+
+From a Linux host, `just build-nes_gui-windows` cross-compiles `nes_gui`
+for `x86_64-pc-windows-gnu`; the artifact lands at
+`target/x86_64-pc-windows-gnu/<profile>/nes_gui.exe`. Prerequisites are
+probed fail-fast by the recipe — see the recipe comments in `justfile`
+for install hints and the full build/audit contract, and
+`docs/adr/0060-windows-gnu-crossbuild.md` for the decision (ABI choice,
+profile fallback, DLL/subsystem gates, podman/MSVC fallback trigger).
+A successful run proves the artifact's shape only — runtime smoke
+testing is manual on a real Windows machine (#400, human-only), not
+automated.
+
 ## GUI e2e tests
 
 Headless widget-driving tests live in `nes_gui/src/e2e_tests.rs`:
