@@ -95,6 +95,11 @@
 //!   stream is closed (an open stream would be reopened through
 //!   cpal); the Audio interaction tests assert the stream stays
 //!   closed.
+//! - A wrapped `Label` exposes its text as the node *value*, not
+//!   the label, and may expose one node per line: union the rects
+//!   of every match for the label's full geometry. Guard with
+//!   `bounding_box().is_some()` before `rect()`, which panics on
+//!   rect-less nodes.
 
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
@@ -292,8 +297,7 @@ fn the_menu_bar_renders_and_a_menu_opens() {
 
     // Leave Home View (open at rest, no Back with nothing loaded)
     // so its tiles cannot shadow the File menu queries below.
-    h.state_mut().home = None;
-    h.run_steps(2);
+    leave_home_view(&mut h);
 
     click_by_label_contains(&h, "File");
     h.run();
@@ -369,8 +373,7 @@ fn file_menu_items_are_present_and_gated_without_a_rom() {
 
     // Leave Home View (open at rest, no Back with nothing loaded)
     // so its tiles cannot shadow the File menu queries below.
-    h.state_mut().home = None;
-    h.run_steps(2);
+    leave_home_view(&mut h);
 
     open_menu(&mut h, "File");
     // `Load` is the exact label; a contains query would also match
@@ -1897,6 +1900,14 @@ fn controller_input_reaches_the_machine_while_the_gpu_window_is_open() {
         !port_a_held(h.state_mut()),
         "release should reach the machine while the GPU window is open"
     );
+}
+
+/// Leave Home View directly and settle: with nothing loaded there
+/// is no Back button to click, so at-rest tests clear the view
+/// state instead.
+fn leave_home_view(h: &mut Harness) {
+    h.state_mut().home = None;
+    h.run_steps(2);
 }
 
 /// Inject a synthetic running ROM the way the GPU-window input test
