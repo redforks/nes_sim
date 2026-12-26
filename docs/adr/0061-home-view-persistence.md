@@ -76,9 +76,11 @@ the status line, or a placeholder — never a failed load or save.
   ride these same leaving triggers. Write failures at any trigger
   are logged only, keep the previous artifacts, and never block
   entering Home View, a replacement load, or app exit.
-- **Continue and Replay (#409/#411).** A tile's image/title primary
+- **Continue and Replay (#409/#411).** A tile's image primary
   action is Continue when an Auto Save slot exists (even a corrupt
-  one), a fresh ROM load otherwise. Below the datetime a tile with
+  one), a fresh ROM load otherwise (the ROM name below the
+  thumbnail is plain text, not a target). Below the datetime a
+  tile with
   an Auto Save carries explicit Continue and Replay buttons; one
   with none carries Replay only — never a dead Continue. Both reuse
   the existing load seams: Replay is the normal ROM load, Continue
