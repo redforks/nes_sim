@@ -16,6 +16,7 @@ mod home;
 mod hotkeys;
 mod idle;
 mod input;
+mod interface_theme;
 mod language;
 mod monitor;
 mod palette;
@@ -596,6 +597,7 @@ struct LoadedConfigs {
     font: FontConfig,
     language: Language,
     language_config: LanguageConfig,
+    interface_theme_config: interface_theme::InterfaceThemeConfig,
     rewind_config: RewindConfig,
     zoom: ZoomConfig,
     video_filter: VideoFilterConfig,
@@ -692,6 +694,8 @@ pub struct NesGuiApp {
     language: Language,
     /// Persisted language choice, in the shared `settings.toml`.
     language_config: LanguageConfig,
+    /// Persisted Interface Theme choice, in the shared `settings.toml`.
+    interface_theme_config: interface_theme::InterfaceThemeConfig,
     /// The discovered CJK fallback face, cached while Chinese is active.
     cjk_fallback: CjkFallback,
     /// Why the last capture was refused, shown beside its cell.
@@ -796,6 +800,10 @@ impl NesGuiApp {
         };
         let font = FontConfig::load();
         font::apply(&cc.egui_ctx, font.base_size());
+        // Loaded here and applied to the context once the app is
+        // assembled (below); loading writes nothing (no resolved OS
+        // value is frozen into a saved choice).
+        let interface_theme_config = interface_theme::InterfaceThemeConfig::load();
         // The saved choice wins; on first run the OS locale decides and the
         // detected choice is saved once.
         let mut language_config = LanguageConfig::load();
@@ -861,6 +869,7 @@ impl NesGuiApp {
             font,
             language,
             language_config,
+            interface_theme_config,
             rewind_config: RewindConfig::load(),
             zoom: ZoomConfig::load(),
             video_filter: VideoFilterConfig::load(),
@@ -870,6 +879,9 @@ impl NesGuiApp {
             gamepads,
             gamepad_error,
         });
+        // Startup-only application of the persisted Interface Theme,
+        // from the config the app now carries.
+        interface_theme::apply_to_context(&cc.egui_ctx, app.interface_theme_config.choice());
         // Restore the saved family (the only way to know whether it is still
         // installed) and install the CJK fallback when Chinese is active.
         app.sync_preview_font(&cc.egui_ctx);
@@ -891,6 +903,7 @@ impl NesGuiApp {
             font,
             language,
             language_config,
+            interface_theme_config,
             rewind_config,
             zoom,
             video_filter,
@@ -931,6 +944,7 @@ impl NesGuiApp {
             applied_cjk: false,
             language,
             language_config,
+            interface_theme_config,
             cjk_fallback: CjkFallback::NotLookedUp,
             capture_notice: None,
             hotkey_notice: None,
@@ -1052,6 +1066,23 @@ impl NesGuiApp {
         // The CJK need changed, so the preview sync reinstalls the definitions
         // even when the family did not.
         self.sync_preview_font(ctx);
+    }
+
+    /// Switch Interface Theme live: persist the pick and apply it to
+    /// the running app (no restart, no pause to emulation). There is
+    /// deliberately no early return for the already-current choice:
+    /// an explicit System pick when nothing was previously saved
+    /// must still persist an explicit `"system"` value.
+    fn set_interface_theme_preference(
+        &mut self,
+        ctx: &egui::Context,
+        choice: egui::ThemePreference,
+    ) {
+        // A refused save (ADR 0062's malformed-file exception) still
+        // applies session-only; there is no reusable notice slot for
+        // the menu, so the report is deliberately not surfaced here.
+        let _ = self.interface_theme_config.set(choice);
+        interface_theme::apply_to_context(ctx, choice);
     }
 
     /// The side-effects a fresh machine needs, shared by a ROM load and
@@ -2312,6 +2343,28 @@ impl NesGuiApp {
                         .clicked()
                     {
                         self.set_language(ui.ctx(), language);
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button(t!("menu.config.interface_theme"), |ui| {
+                let current = self.interface_theme_config.choice();
+                for choice in interface_theme::CHOICES {
+                    let response =
+                        ui.radio(current == choice, t!(interface_theme::label_key(choice)));
+                    // The System row keeps its plain stable label; the
+                    // currently resolved OS appearance (dark/light/
+                    // unknown) is shown only in its hover text,
+                    // following the framework's system-hover convention.
+                    let response = if choice == egui::ThemePreference::System {
+                        response.on_hover_text(t!(interface_theme::system_hover_key(
+                            ui.ctx().system_theme()
+                        )))
+                    } else {
+                        response
+                    };
+                    if response.clicked() {
+                        self.set_interface_theme_preference(ui.ctx(), choice);
                         ui.close();
                     }
                 }
