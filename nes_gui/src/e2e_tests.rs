@@ -206,6 +206,23 @@ fn harness_with_gpu(
     build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false)
 }
 
+/// A harness whose app carries the given persisted Interface Theme
+/// config, explicitly applied to the harness context. The harness
+/// builder pins its initial theme (`with_theme(Dark)`) when it
+/// creates the context — after the eframe creation closure runs —
+/// and `with_loaded` does not apply theme configs itself, so a
+/// seeded preference must be set explicitly here (as this helper
+/// does, mirroring `NesGuiApp::new`'s startup apply) rather than
+/// assumed from the pinned default.
+fn harness_with_theme_config(theme_config: crate::theme::ThemeConfig) -> Harness {
+    let preference = theme_config.preference();
+    let mut configs = loaded_configs_for_test();
+    configs.theme_config = theme_config;
+    let h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
+    crate::theme::apply(&h.ctx, preference);
+    h
+}
+
 /// Open the Config > GPU... window and step it open.
 fn open_gpu_window(h: &mut Harness) {
     open_menu(h, "Config");
@@ -469,6 +486,7 @@ fn config_menu_lists_every_item() {
         "Rewind...",
         "Font...",
         "Language",
+        "Theme",
         "Palette",
         "Zoom",
         "Video Filter",
@@ -671,6 +689,187 @@ fn language_submenu_presents_choices_without_switching_locale() {
         h.query_by_label_contains("English").is_none(),
         "clicking a language should close the Language submenu"
     );
+}
+
+#[test]
+fn theme_submenu_choices_apply_and_persist() {
+    use egui::ThemePreference;
+
+    // Seed an explicit Light choice in a real settings store, so
+    // persistence to the file is observable after a click (the
+    // default in-memory fixture config saves nowhere).
+    let dir = std::env::temp_dir().join(format!("nes_gui_theme_e2e_{}", std::process::id()));
+    let store = dir.join("settings.toml");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&store, "[theme]\npreference = \"light\"\n").unwrap();
+    let theme_config = crate::theme::ThemeConfig::load_from(Some(store.clone()));
+    assert_eq!(theme_config.saved(), Some(ThemePreference::Light));
+
+    let mut h = harness_with_theme_config(theme_config);
+    h.run();
+    // The seeded Light overrides the harness-pinned Dark theme.
+    assert_eq!(
+        h.ctx.options(|o| o.theme_preference),
+        ThemePreference::Light,
+        "the seeded preference should be applied to the context"
+    );
+    assert_eq!(
+        h.state().theme_config.preference(),
+        ThemePreference::Light,
+        "the app should carry the seeded preference"
+    );
+
+    // The Theme submenu sits directly after Language in the Config
+    // menu (above Palette): assert the vertical order.
+    open_menu(&mut h, "Config");
+    let language_y = h.get_by_label_contains("Language").rect().min.y;
+    let theme_y = h.get_by_label_contains("Theme").rect().min.y;
+    let palette_y = h.get_by_label_contains("Palette").rect().min.y;
+    assert!(
+        language_y < theme_y && theme_y < palette_y,
+        "Theme should sit directly after Language and before Palette \
+         (language y={language_y}, theme y={theme_y}, palette y={palette_y})"
+    );
+
+    // Every choice, in menu order, with the seeded choice marked.
+    open_config_submenu(&mut h, "Theme");
+    for label in ["System", "Dark", "Light"] {
+        assert!(
+            h.query_by_label(label).is_some(),
+            "the Theme submenu should offer {label}"
+        );
+    }
+    assert_eq!(
+        h.get_by_label("Light").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "the seeded Light choice should render as selected"
+    );
+    assert_eq!(
+        h.get_by_label("Dark").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False),
+        "Dark should start unselected"
+    );
+
+    // Clicking Dark applies it to the running app, persists it, and
+    // closes the menu.
+    click_by_label(&h, "Dark");
+    h.run_steps(3);
+    assert_eq!(
+        h.ctx.options(|o| o.theme_preference),
+        ThemePreference::Dark,
+        "clicking Dark should apply it to the context immediately"
+    );
+    assert_eq!(
+        h.state().theme_config.saved(),
+        Some(ThemePreference::Dark),
+        "clicking Dark should record the choice"
+    );
+    assert!(
+        std::fs::read_to_string(&store)
+            .unwrap()
+            .contains("preference = \"dark\""),
+        "clicking Dark should persist dark to the settings store"
+    );
+    assert!(
+        h.query_by_label("Dark").is_none(),
+        "clicking a theme row should close the Theme submenu"
+    );
+
+    // Clicking System likewise applies and persists System.
+    open_config_submenu(&mut h, "Theme");
+    click_by_label(&h, "System");
+    h.run_steps(3);
+    assert_eq!(
+        h.ctx.options(|o| o.theme_preference),
+        ThemePreference::System,
+        "clicking System should apply it to the context immediately"
+    );
+    assert_eq!(
+        h.state().theme_config.saved(),
+        Some(ThemePreference::System),
+        "clicking System should record the choice"
+    );
+    assert!(
+        std::fs::read_to_string(&store)
+            .unwrap()
+            .contains("preference = \"system\""),
+        "clicking System should persist system to the settings store"
+    );
+    assert!(
+        h.query_by_label("System").is_none(),
+        "clicking System should close the Theme submenu"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn theme_submenu_explicit_system_pick_persists_when_nothing_was_saved() {
+    use egui::ThemePreference;
+
+    // Nothing saved: the store path does not exist yet, so the
+    // launched preference is the System default and no file is
+    // written at startup. Picking the already-selected System row
+    // must still persist an explicit "system" value.
+    let dir = std::env::temp_dir().join(format!("nes_gui_theme_system_e2e_{}", std::process::id()));
+    let store = dir.join("settings.toml");
+    let theme_config = crate::theme::ThemeConfig::load_from(Some(store.clone()));
+    assert_eq!(theme_config.saved(), None);
+    assert!(!store.exists(), "startup must write nothing");
+
+    let mut h = harness_with_theme_config(theme_config);
+    h.run();
+    assert_eq!(
+        h.ctx.options(|o| o.theme_preference),
+        ThemePreference::System
+    );
+    assert!(!store.exists(), "startup must write nothing");
+
+    open_config_submenu(&mut h, "Theme");
+    assert_eq!(
+        h.get_by_label("System").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "the default System choice should render as selected"
+    );
+    // Hovering the System row names the resolved OS appearance;
+    // the harness context detects none, so it states unknown. The
+    // row's own label stays the plain stable "System".
+    let system_centre = h.get_by_label("System").rect().center();
+    h.hover_at(system_centre);
+    h.run_steps(30);
+    assert!(
+        h.query_by_label_contains("Follow the system theme preference.")
+            .is_some(),
+        "hovering System should show the system-theme hover text"
+    );
+    assert!(
+        h.query_by_label_contains("The system theme is unknown.")
+            .is_some(),
+        "hovering System should state that the OS appearance is unknown"
+    );
+    click_by_label(&h, "System");
+    h.run_steps(3);
+    assert_eq!(
+        h.ctx.options(|o| o.theme_preference),
+        ThemePreference::System
+    );
+    assert_eq!(
+        h.state().theme_config.saved(),
+        Some(ThemePreference::System),
+        "the explicit System pick should be recorded even though it was already current"
+    );
+    assert!(
+        std::fs::read_to_string(&store)
+            .unwrap()
+            .contains("preference = \"system\""),
+        "the explicit System pick when nothing was saved persists an explicit system value"
+    );
+    assert!(
+        h.query_by_label("System").is_none(),
+        "clicking System should close the Theme submenu"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
