@@ -536,6 +536,10 @@ _Avoid_: binding (that is controller-only), macro, global hotkey (these only wor
 The one global `nes_gui` UI text size and optional system font family, persisted as the `[font]` section of `settings.toml` in the app config directory. A single base size derives egui's text styles and applies them to both themes, so the menu bar, every window and the status bar share it; `pixels_per_point` is never touched, so the emulator image and layout do not scale. Config > Font... previews live; Cancel restores, Accept persists. See ADR 0039 for the size derivation and ADR 0040 for family discovery, fallback and persistence.
 _Avoid_: font scale, zoom (that would imply scaling the image too)
 
+**Interface Theme**:
+The `nes_gui` chrome appearance choice — System, Dark, or Light — governing menus, windows, the status bar, and native window decoration only. System follows the OS appearance live, with Dark as the fallback when the OS appearance is unknown; a pick applies immediately. It never changes the NES picture: the **Video Palette** (`ColorTheme`), video filter, and frame rendering are untouched.
+_Avoid_: theme (alone, ambiguous with the **Video Palette**'s `ColorTheme`), skin, color theme
+
 **Turbo**:
 Autofire for NES A or B on one **Pad Port** under that port's **Turbo Mode**, alternating the button on and off through the same per-frame resolver in both modes. A **Rewind Mode** session and a user **Pause** preserve Turbo state; a config window, pad loss, focus loss, halt or ROM load still clear it.
 _Avoid_: rapid fire, toggle (ambiguous without naming the mode)
