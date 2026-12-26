@@ -22,7 +22,12 @@ remain completely separate from the interface appearance setting. The
 glossary therefore gives the chrome concept its own canonical term,
 **Interface Theme**, and reserves `ColorTheme` vocabulary to the Video
 Palette; bare "theme" on its own is ambiguous between the two and is
-to be avoided.
+to be avoided. Internal identifiers, file names, locale keys, tests,
+and documentation therefore use Interface Theme / `interface_theme`
+naming. The explicit carve-out is the set of spellings this feature
+does not own: the `Config > Theme` menu label text, the `[theme]`
+`settings.toml` section, and the GUI framework's own `ThemePreference`
+API names remain exactly as mandated.
 
 ## Decision
 
@@ -59,18 +64,28 @@ to be avoided.
   existing one-time config warning; the saved text is left untouched
   and nothing is written at startup. Only an explicit user pick writes
   the section. A bad value can therefore never break startup or
-  silently destroy the user's file.
+  silently destroy the user's file. The one exception to "a pick
+  persists" belongs here too: on an unparseable `settings.toml`
+  persistence is refused (the same file-preservation invariant as
+  every other config module), the file is left untouched by design,
+  and the pick applies for that session only. The config's `set`
+  reports whether the pick persisted, so callers can tell the two
+  outcomes apart.
 - **Persisted spelling: `"system"`, not `"auto"`.** The choice is
   stored in the shared `settings.toml` as `[theme] preference = "..."`
   with the value exactly `"system"`, `"dark"`, or `"light"` — the
   framework's own `ThemePreference::name()` spellings, never a display
   name, a catalog label, or an enum debug name, so a label rename
-  cannot invalidate a saved choice. Reading tolerates surrounding
-  whitespace and letter case but only the canonical names count as
-  saved; saving always writes the canonical lowercase spelling. A
-  pick always persists the clicked value, including an explicit
-  System pick when nothing was previously saved, so the recorded
-  choice is distinguishable from "never chosen".
+  cannot invalidate a saved choice. Reading is exact: only the
+  three canonical lowercase spellings count as saved, and a variant
+  such as `"LIGHT"` or `" Dark "` is unrecognised (System for that
+  launch, one-time warning, text untouched); saving always writes
+  the canonical lowercase spelling. A pick persists the clicked
+  value — including an explicit System pick when nothing was
+  previously saved, so the recorded choice is distinguishable from
+  "never chosen" — except on an unparseable file, where persistence
+  is refused as described above and the pick applies session-only;
+  `set` reports whether it persisted.
 - **Live application, no restart.** The saved preference is applied at
   startup, and a pick from the menu applies immediately to the
   running app with no restart-required note: `Config > Theme` is a
@@ -122,6 +137,13 @@ to be avoided.
   `"light"`), so the file, the code, and the framework vocabulary
   agree. `"auto"` would be a second spelling for the same choice that
   nothing else recognises.
+- **Tolerant parsing (trim + case-folding).** Rejected: unlike
+  language tags, there are exactly three saved values, all lowercase
+  framework spellings the app itself writes. Accepting `"LIGHT"` or
+  `" Dark "` would give hand edits a second, undocumented spelling
+  family to reason about; exact matching keeps "what counts as
+  saved" a three-word list, and anything else falls back to System
+  with a one-time warning and its text untouched.
 - **Restart-required application.** Rejected: unlike Adapter
   Selection (ADR 0059), where the wgpu device is created once at
   startup and a changed selection can only apply on the next launch,
@@ -149,4 +171,6 @@ to be avoided.
   Video Palette entry in the glossary. The Interface Theme governs
   chrome only and leaves the picture, the palette, and the filter
   untouched; bare "theme" is ambiguous between the two concepts and
-  is avoided in docs and code.
+  is avoided in docs and code, apart from the mandated spellings
+  carved out in the Context above (`Config > Theme` label text,
+  `[theme]` section, framework `ThemePreference` API).

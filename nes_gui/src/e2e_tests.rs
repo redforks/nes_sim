@@ -214,12 +214,14 @@ fn harness_with_gpu(
 /// seeded preference must be set explicitly here (as this helper
 /// does, mirroring `NesGuiApp::new`'s startup apply) rather than
 /// assumed from the pinned default.
-fn harness_with_theme_config(theme_config: crate::theme::ThemeConfig) -> Harness {
-    let preference = theme_config.preference();
+fn harness_with_interface_theme_config(
+    interface_theme_config: crate::interface_theme::InterfaceThemeConfig,
+) -> Harness {
+    let choice = interface_theme_config.choice();
     let mut configs = loaded_configs_for_test();
-    configs.theme_config = theme_config;
+    configs.interface_theme_config = interface_theme_config;
     let h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
-    crate::theme::apply(&h.ctx, preference);
+    crate::interface_theme::apply_to_context(&h.ctx, choice);
     h
 }
 
@@ -692,20 +694,27 @@ fn language_submenu_presents_choices_without_switching_locale() {
 }
 
 #[test]
-fn theme_submenu_choices_apply_and_persist() {
+fn interface_theme_submenu_choices_apply_and_persist() {
     use egui::ThemePreference;
 
     // Seed an explicit Light choice in a real settings store, so
     // persistence to the file is observable after a click (the
     // default in-memory fixture config saves nowhere).
-    let dir = std::env::temp_dir().join(format!("nes_gui_theme_e2e_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "nes_gui_interface_theme_e2e_{}",
+        std::process::id()
+    ));
     let store = dir.join("settings.toml");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(&store, "[theme]\npreference = \"light\"\n").unwrap();
-    let theme_config = crate::theme::ThemeConfig::load_from(Some(store.clone()));
-    assert_eq!(theme_config.saved(), Some(ThemePreference::Light));
+    let interface_theme_config =
+        crate::interface_theme::InterfaceThemeConfig::load_from(Some(store.clone()));
+    assert_eq!(
+        interface_theme_config.saved_choice(),
+        Some(ThemePreference::Light)
+    );
 
-    let mut h = harness_with_theme_config(theme_config);
+    let mut h = harness_with_interface_theme_config(interface_theme_config);
     h.run();
     // The seeded Light overrides the harness-pinned Dark theme.
     assert_eq!(
@@ -714,7 +723,7 @@ fn theme_submenu_choices_apply_and_persist() {
         "the seeded preference should be applied to the context"
     );
     assert_eq!(
-        h.state().theme_config.preference(),
+        h.state().interface_theme_config.choice(),
         ThemePreference::Light,
         "the app should carry the seeded preference"
     );
@@ -760,7 +769,7 @@ fn theme_submenu_choices_apply_and_persist() {
         "clicking Dark should apply it to the context immediately"
     );
     assert_eq!(
-        h.state().theme_config.saved(),
+        h.state().interface_theme_config.saved_choice(),
         Some(ThemePreference::Dark),
         "clicking Dark should record the choice"
     );
@@ -785,7 +794,7 @@ fn theme_submenu_choices_apply_and_persist() {
         "clicking System should apply it to the context immediately"
     );
     assert_eq!(
-        h.state().theme_config.saved(),
+        h.state().interface_theme_config.saved_choice(),
         Some(ThemePreference::System),
         "clicking System should record the choice"
     );
@@ -804,20 +813,24 @@ fn theme_submenu_choices_apply_and_persist() {
 }
 
 #[test]
-fn theme_submenu_explicit_system_pick_persists_when_nothing_was_saved() {
+fn interface_theme_submenu_explicit_system_pick_persists_when_nothing_was_saved() {
     use egui::ThemePreference;
 
     // Nothing saved: the store path does not exist yet, so the
     // launched preference is the System default and no file is
     // written at startup. Picking the already-selected System row
     // must still persist an explicit "system" value.
-    let dir = std::env::temp_dir().join(format!("nes_gui_theme_system_e2e_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "nes_gui_interface_theme_system_e2e_{}",
+        std::process::id()
+    ));
     let store = dir.join("settings.toml");
-    let theme_config = crate::theme::ThemeConfig::load_from(Some(store.clone()));
-    assert_eq!(theme_config.saved(), None);
+    let interface_theme_config =
+        crate::interface_theme::InterfaceThemeConfig::load_from(Some(store.clone()));
+    assert_eq!(interface_theme_config.saved_choice(), None);
     assert!(!store.exists(), "startup must write nothing");
 
-    let mut h = harness_with_theme_config(theme_config);
+    let mut h = harness_with_interface_theme_config(interface_theme_config);
     h.run();
     assert_eq!(
         h.ctx.options(|o| o.theme_preference),
@@ -839,8 +852,8 @@ fn theme_submenu_explicit_system_pick_persists_when_nothing_was_saved() {
     h.run_steps(30);
     assert!(
         h.query_by_label_contains("Follow the system theme preference.")
-            .is_some(),
-        "hovering System should show the system-theme hover text"
+            .is_none(),
+        "hovering System should not add a generic hover line"
     );
     assert!(
         h.query_by_label_contains("The system theme is unknown.")
@@ -854,7 +867,7 @@ fn theme_submenu_explicit_system_pick_persists_when_nothing_was_saved() {
         ThemePreference::System
     );
     assert_eq!(
-        h.state().theme_config.saved(),
+        h.state().interface_theme_config.saved_choice(),
         Some(ThemePreference::System),
         "the explicit System pick should be recorded even though it was already current"
     );
