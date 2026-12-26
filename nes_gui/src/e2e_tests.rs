@@ -290,9 +290,9 @@ fn the_menu_bar_renders_and_a_menu_opens() {
         "the no-ROM status text should render at rest"
     );
 
-    // Leave Home View (open at rest) so its tiles cannot shadow the
-    // File menu queries below.
-    click_by_label(&h, "Back");
+    // Leave Home View (open at rest, no Back with nothing loaded)
+    // so its tiles cannot shadow the File menu queries below.
+    h.state_mut().home = None;
     h.run_steps(2);
 
     click_by_label_contains(&h, "File");
@@ -367,9 +367,9 @@ fn file_menu_items_are_present_and_gated_without_a_rom() {
     let mut h = harness();
     h.run();
 
-    // Leave Home View (open at rest) so its tiles cannot shadow the
-    // File menu queries below.
-    click_by_label(&h, "Back");
+    // Leave Home View (open at rest, no Back with nothing loaded)
+    // so its tiles cannot shadow the File menu queries below.
+    h.state_mut().home = None;
     h.run_steps(2);
 
     open_menu(&mut h, "File");
@@ -1927,8 +1927,8 @@ fn home_view_is_open_at_startup_with_only_the_recent_games_grid() {
     h.run();
     assert!(h.state().home.is_some(), "Home View greets a fresh app");
     assert!(
-        h.query_by_label_contains("Back").is_some(),
-        "Home View should render Back at rest"
+        h.query_by_label_contains("Back").is_none(),
+        "Home View hides Back while no ROM is loaded"
     );
     assert!(
         h.query_by_label_contains("No games played yet").is_some(),
@@ -1950,6 +1950,10 @@ fn home_view_is_open_at_startup_with_only_the_recent_games_grid() {
 #[test]
 fn file_menu_home_entry_opens_home_view() {
     let mut h = harness();
+    h.run_steps(2);
+    // Back exists only with a ROM loaded, so inject one to leave
+    // Home View through it before reopening from the File menu.
+    load_synthetic_rom(&mut h);
     h.run_steps(2);
     click_by_label(&h, "Back");
     h.run_steps(2);
@@ -1989,11 +1993,23 @@ fn clicking_a_recent_game_tile_loads_it_and_leaves_home_view() {
     configs.recent.record(&rom_path);
     let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
+    // The ROM name is plain text: clicking it loads nothing.
     click_by_label(&h, "home_game.nes");
     h.run_steps(3);
     assert!(
+        h.state().home.is_some(),
+        "clicking the ROM name leaves Home View open"
+    );
+    assert!(
+        !matches!(h.state().load, LoadState::Running { .. }),
+        "clicking the ROM name loads nothing"
+    );
+    // The thumbnail is the tile's primary-action target.
+    h.get_by_role(egui::accesskit::Role::Image).click();
+    h.run_steps(3);
+    assert!(
         matches!(h.state().load, LoadState::Running { .. }),
-        "the tile loads its ROM"
+        "clicking the thumbnail loads its ROM"
     );
     assert!(h.state().home.is_none(), "loading leaves Home View");
     std::fs::remove_dir_all(&dir).ok();
@@ -2256,9 +2272,9 @@ fn clicking_behind_the_removal_confirmation_does_not_load_the_tile() {
     let (dir, rom_path, mut h) = removal_harness("behind");
     open_remove_confirmation(&mut h);
 
-    // The tile's title sits behind the modal: clicking it must
+    // The tile's thumbnail sits behind the modal: clicking it must
     // never trigger its primary action.
-    click_by_label(&h, "removed_game.nes");
+    h.get_by_role(egui::accesskit::Role::Image).click();
     h.run_steps(3);
 
     assert!(h.state().home.is_some(), "Home View stays open");
@@ -2290,7 +2306,9 @@ fn a_missing_game_tile_stays_listed_and_reports_the_failure() {
         "the tile stays visible with its known name"
     );
 
-    click_by_label(&h, "missing.nes");
+    // The thumbnail is the tile's primary-action target (the ROM
+    // name below it is inert text).
+    h.get_by_role(egui::accesskit::Role::Image).click();
     h.run_steps(2);
 
     assert!(
@@ -2446,7 +2464,7 @@ fn an_auto_save_tile_shows_continue_and_replay_and_continue_restores_it() {
 /// Click the Replay button of the `game.nes` tile. Every Recent
 /// Games tile with no Auto Save also shows Replay, so the exact
 /// label is ambiguous in a multi-tile grid; the game's own Replay
-/// is the one nearest its title button.
+/// is the one nearest its title text.
 fn click_game_tile_replay(h: &Harness) {
     let title_center = h.get_by_label("game.nes").rect().center();
     let distance = |node: &egui_kittest::Node<'_>| {
@@ -2646,4 +2664,83 @@ fn the_empty_games_grid_shows_explanatory_text() {
             .is_none(),
         "the deleted Recent Save States empty state is gone"
     );
+}
+
+#[test]
+fn home_tile_name_datetime_and_buttons_sit_below_the_thumbnail() {
+    let (dir, _rom_path, h) = removal_harness("geometry");
+    let image = h.get_by_role(egui::accesskit::Role::Image).rect();
+    assert_eq!(
+        image.size(),
+        egui::vec2(256.0, 240.0),
+        "the thumbnail keeps the native frame size"
+    );
+    let title = h.get_by_label("removed_game.nes").rect();
+    assert!(
+        title.min.y >= image.max.y,
+        "the ROM name starts below the thumbnail: title {title:?}, image {image:?}"
+    );
+    let expected =
+        crate::home::format_local_datetime(1_700_000_000).expect("representable instant");
+    let datetime = h
+        .query_by_label_contains(&expected)
+        .expect("the tile shows its datetime")
+        .rect();
+    assert!(
+        datetime.min.y >= title.max.y,
+        "the datetime sits below the ROM name: datetime {datetime:?}, title {title:?}"
+    );
+    for label in ["Continue", "Replay"] {
+        let button = h.get_by_label(label).rect();
+        assert!(
+            button.min.y >= datetime.max.y,
+            "the {label} button sits below the datetime: button {button:?}, datetime {datetime:?}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_long_rom_name_wraps_within_the_tile_width() {
+    let dir = std::env::temp_dir().join(format!("nes_gui_home_long_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rom_path = dir.join("Castlevania - Dracula's Curse (USA) (Rev 1) [h1C].nes");
+    let mut image = vec![0x4e, 0x45, 0x53, 0x1a, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    image.extend(std::iter::repeat_n(0u8, 16 * 1024));
+    std::fs::write(&rom_path, &image).unwrap();
+    let mut configs = loaded_configs_for_test();
+    configs.recent.record(&rom_path);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
+    h.run_steps(2);
+    let image = h.get_by_role(egui::accesskit::Role::Image).rect();
+    // A label exposes its text as the node value; a wrapped one
+    // may expose one node per line, so union every match.
+    let mut name_rect: Option<egui::Rect> = None;
+    for node in h.root().children_recursive() {
+        let acc = node.accesskit_node();
+        if acc.bounding_box().is_some()
+            && acc
+                .value()
+                .is_some_and(|value| value.contains("Castlevania"))
+        {
+            name_rect = Some(match name_rect {
+                Some(rect) => rect.union(node.rect()),
+                None => node.rect(),
+            });
+        }
+    }
+    let name_rect = name_rect.expect("the tile shows the long ROM name");
+    assert!(
+        name_rect.min.y >= image.max.y,
+        "the long ROM name sits below the thumbnail: name {name_rect:?}, image {image:?}"
+    );
+    assert!(
+        name_rect.min.x >= image.min.x && name_rect.max.x <= image.max.x,
+        "the long ROM name stays within the tile width: name {name_rect:?}, image {image:?}"
+    );
+    assert!(
+        name_rect.height() > 24.0,
+        "the long ROM name wraps onto more than one line, got {name_rect:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }

@@ -2525,10 +2525,12 @@ impl NesGuiApp {
         texture
     }
 
-    /// Home View in the frame area: Back at the top left and the
-    /// Recent Games tile grid scrolling below it. Returns a clicked
-    /// tile, if any; the caller loads it after the panel closes.
-    /// Back leaves and resumes a Home-caused pause.
+    /// Home View in the frame area: Back at the top left (only
+    /// while a ROM is loaded — with nothing loaded there is nowhere
+    /// to go back to) and the Recent Games tile grid scrolling
+    /// below it. Returns a clicked tile, if any; the caller loads
+    /// it after the panel closes. Back leaves and resumes a
+    /// Home-caused pause.
     fn show_home(&mut self, ui: &mut Ui) -> Option<home::HomeChoice> {
         let mut chosen: Option<home::HomeChoice> = None;
         let mut back = false;
@@ -2540,10 +2542,12 @@ impl NesGuiApp {
             .as_ref()
             .is_some_and(|home| home.has_pending_remove());
         ui.vertical(|ui| {
-            if ui.button(t!("home.back")).clicked() && !remove_pending {
-                back = true;
+            if matches!(self.load, LoadState::Running { .. }) {
+                if ui.button(t!("home.back")).clicked() && !remove_pending {
+                    back = true;
+                }
+                ui.separator();
             }
-            ui.separator();
             egui::ScrollArea::vertical().show(ui, |ui| {
                 chosen = self.show_recent_games(ui);
             });
