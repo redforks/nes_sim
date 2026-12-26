@@ -533,7 +533,7 @@ A front-end shortcut in `nes_gui`: one `HotkeyCommand` (Mute, Pause, Hard Reset,
 _Avoid_: binding (that is controller-only), macro, global hotkey (these only work in the focused app window)
 
 **Font Setting**:
-The one global `nes_gui` UI text size and optional system font family, persisted as the `[font]` section of `settings.toml` in the app config directory. A single base size derives egui's text styles and applies them to both themes, so the menu bar, every window and the status bar share it; `pixels_per_point` is never touched, so the emulator image and layout do not scale. Config > Font... previews live; Cancel restores, Accept persists. See ADR 0039 for the size derivation and ADR 0040 for family discovery, fallback and persistence.
+The one global `nes_gui` UI text size and optional system font family, persisted as the `[font]` section of `settings.toml` in the app config directory. A single base size derives egui's text styles and applies them to both Interface Theme appearances (Dark and Light), so the menu bar, every window and the status bar share it; `pixels_per_point` is never touched, so the emulator image and layout do not scale. Config > Font... previews live; Cancel restores, Accept persists. See ADR 0039 for the size derivation and ADR 0040 for family discovery, fallback and persistence.
 _Avoid_: font scale, zoom (that would imply scaling the image too)
 
 **Interface Theme**:
