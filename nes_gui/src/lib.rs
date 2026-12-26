@@ -26,6 +26,7 @@ mod routing;
 mod session;
 #[cfg(test)]
 mod test_support;
+mod theme;
 mod thumbnails;
 mod video_filter;
 mod zoom;
@@ -596,6 +597,7 @@ struct LoadedConfigs {
     font: FontConfig,
     language: Language,
     language_config: LanguageConfig,
+    theme_config: theme::ThemeConfig,
     rewind_config: RewindConfig,
     zoom: ZoomConfig,
     video_filter: VideoFilterConfig,
@@ -692,6 +694,8 @@ pub struct NesGuiApp {
     language: Language,
     /// Persisted language choice, in the shared `settings.toml`.
     language_config: LanguageConfig,
+    /// Persisted Interface Theme choice, in the shared `settings.toml`.
+    theme_config: theme::ThemeConfig,
     /// The discovered CJK fallback face, cached while Chinese is active.
     cjk_fallback: CjkFallback,
     /// Why the last capture was refused, shown beside its cell.
@@ -796,6 +800,10 @@ impl NesGuiApp {
         };
         let font = FontConfig::load();
         font::apply(&cc.egui_ctx, font.base_size());
+        // Loaded here and applied to the context once the app is
+        // assembled (below); loading writes nothing (no resolved OS
+        // value is frozen into a saved choice).
+        let theme_config = theme::ThemeConfig::load();
         // The saved choice wins; on first run the OS locale decides and the
         // detected choice is saved once.
         let mut language_config = LanguageConfig::load();
@@ -861,6 +869,7 @@ impl NesGuiApp {
             font,
             language,
             language_config,
+            theme_config,
             rewind_config: RewindConfig::load(),
             zoom: ZoomConfig::load(),
             video_filter: VideoFilterConfig::load(),
@@ -870,6 +879,9 @@ impl NesGuiApp {
             gamepads,
             gamepad_error,
         });
+        // Startup-only application of the persisted Interface Theme,
+        // from the config the app now carries.
+        theme::apply(&cc.egui_ctx, app.theme_config.preference());
         // Restore the saved family (the only way to know whether it is still
         // installed) and install the CJK fallback when Chinese is active.
         app.sync_preview_font(&cc.egui_ctx);
@@ -891,6 +903,7 @@ impl NesGuiApp {
             font,
             language,
             language_config,
+            theme_config,
             rewind_config,
             zoom,
             video_filter,
@@ -931,6 +944,7 @@ impl NesGuiApp {
             applied_cjk: false,
             language,
             language_config,
+            theme_config,
             cjk_fallback: CjkFallback::NotLookedUp,
             capture_notice: None,
             hotkey_notice: None,

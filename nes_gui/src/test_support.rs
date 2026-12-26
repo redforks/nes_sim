@@ -16,6 +16,7 @@ use crate::language::{Language, LanguageConfig};
 use crate::palette::PaletteState;
 use crate::recent::RecentRoms;
 use crate::rewind_settings::RewindConfig;
+use crate::theme::ThemeConfig;
 use crate::thumbnails::Thumbnails;
 use crate::video_filter::VideoFilterConfig;
 use crate::zoom::ZoomConfig;
@@ -58,6 +59,7 @@ pub(crate) fn loaded_configs_for_test() -> LoadedConfigs {
         font: FontConfig::default(),
         language: Language::English,
         language_config: LanguageConfig::default(),
+        theme_config: ThemeConfig::default(),
         rewind_config: RewindConfig::default(),
         zoom: ZoomConfig::default(),
         video_filter: VideoFilterConfig::default(),
