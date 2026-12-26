@@ -269,6 +269,18 @@ impl Store {
         self.path.as_deref().unwrap_or_else(|| Path::new(""))
     }
 
+    /// Log `message` at most once per path per process, sharing the
+    /// whole-file warning gate ([`already_warned`]). A store with no
+    /// path has no identity to dedupe by, so it always logs.
+    pub(crate) fn warn_once(&self, message: String) {
+        if let Some(path) = self.path.as_ref()
+            && already_warned(path)
+        {
+            return;
+        }
+        log::warn!("{message}");
+    }
+
     /// The settings document, parsed. A missing file is [`SettingsDocument::Missing`]
     /// (an empty document to a save); an unreadable or unparseable one is
     /// [`SettingsDocument::Unusable`] after one warning, so every section can
@@ -281,23 +293,19 @@ impl Store {
             Ok(body) => match body.parse::<DocumentMut>() {
                 Ok(document) => SettingsDocument::Loaded(document),
                 Err(error) => {
-                    if !already_warned(path) {
-                        log::warn!(
-                            "cannot parse {name} {} ({error}); using defaults",
-                            path.display()
-                        );
-                    }
+                    self.warn_once(format!(
+                        "cannot parse {name} {} ({error}); using defaults",
+                        path.display()
+                    ));
                     SettingsDocument::Unusable
                 }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => SettingsDocument::Missing,
             Err(error) => {
-                if !already_warned(path) {
-                    log::warn!(
-                        "cannot read {name} {} ({error}); using defaults",
-                        path.display()
-                    );
-                }
+                self.warn_once(format!(
+                    "cannot read {name} {} ({error}); using defaults",
+                    path.display()
+                ));
                 SettingsDocument::Unusable
             }
         }
@@ -359,13 +367,18 @@ impl Store {
     /// warning, while the caller's in-memory value still applies. Write
     /// failures are only logged too. Nothing is written when the merged
     /// document is unchanged.
+    ///
+    /// Returns whether the value is persisted after the call: `true`
+    /// when the merged document was written or already matched (a
+    /// no-op), `false` when the save was refused or failed (no path,
+    /// an unusable file, a serialization error, or a write failure).
     pub(crate) fn update_section<T: Serialize + ?Sized>(
         &self,
         section: &[&str],
         value: &T,
         name: &str,
-    ) {
-        self.update_section_removing(section, value, &[], name);
+    ) -> bool {
+        self.update_section_removing(section, value, &[], name)
     }
 
     /// Merge `value` into the table at `section` like [`Self::update_section`],
@@ -384,9 +397,9 @@ impl Store {
         value: &T,
         remove: &[&[&str]],
         name: &str,
-    ) {
+    ) -> bool {
         let Some(path) = self.path.as_ref() else {
-            return;
+            return false;
         };
         let (mut document, original) = match self.settings(name) {
             SettingsDocument::Missing => (DocumentMut::new(), String::new()),
@@ -394,33 +407,34 @@ impl Store {
                 let original = document.to_string();
                 (document, original)
             }
-            SettingsDocument::Unusable => return,
+            SettingsDocument::Unusable => return false,
         };
         let mut incoming = match toml_edit::ser::to_document(value) {
             Ok(document) => document.into_table(),
             Err(error) => {
                 log::warn!("cannot serialize {name}: {error}");
-                return;
+                return false;
             }
         };
         normalize_tables(&mut incoming);
         if incoming.is_empty() && remove.is_empty() {
             // Nothing to merge or remove: an all-default value must not
             // create a section (or the file) just to write an empty table.
-            return;
+            // The document already matches, so it counts as persisted.
+            return true;
         }
         if incoming.is_empty() && !matches!(section_item(document.as_item(), section), Ok(Some(_)))
         {
             // A pure removal from a section that is not there changes
             // nothing, and must not create the section on the way.
-            return;
+            return true;
         }
         let Some(table) = section_table_mut(document.as_table_mut(), section) else {
             log::warn!(
                 "cannot update {name} {}: a parent section is not a table",
                 section.join(".")
             );
-            return;
+            return false;
         };
         // Remove first, then merge: a merge can insert a deliberately empty
         // table (an explicitly unbound group), and a removal of its last old
@@ -432,17 +446,19 @@ impl Store {
 
         let body = document.to_string();
         if body == original {
-            return;
+            return true;
         }
         if let Some(parent) = path.parent()
             && let Err(error) = std::fs::create_dir_all(parent)
         {
             log::warn!("cannot create {name} dir {}: {error}", parent.display());
-            return;
+            return false;
         }
         if let Err(error) = std::fs::write(path, body) {
             log::warn!("cannot write {name} {}: {error}", path.display());
+            return false;
         }
+        true
     }
 }
 
@@ -764,6 +780,75 @@ mod tests {
             .count();
         assert_eq!(warnings, 1, "one warning for the whole broken file");
         cleanup(&path);
+    }
+
+    #[test]
+    fn warn_once_fires_once_per_path() {
+        record_logs();
+        let path = write_store(
+            "interface-theme-warn-once-gate",
+            "[theme]\npreference = \"auto\"\n",
+        );
+        let other = write_store(
+            "interface-theme-warn-once-other",
+            "[theme]\npreference = \"auto\"\n",
+        );
+        let store = Store::at(Some(path.clone()));
+        let message = format!("probe warning for {}", path.display());
+
+        store.warn_once(message.clone());
+        store.warn_once(message);
+        Store::at(Some(other.clone())).warn_once(format!("probe warning for {}", other.display()));
+
+        let named = path.display().to_string();
+        let warnings = MESSAGES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|message| message.contains(&named))
+            .count();
+        assert_eq!(warnings, 1, "the same path warns only once");
+        let other_named = other.display().to_string();
+        let other_warnings = MESSAGES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|message| message.contains(&other_named))
+            .count();
+        assert_eq!(other_warnings, 1, "a different path warns independently");
+        cleanup(&path);
+        cleanup(&other);
+    }
+
+    #[test]
+    fn update_section_reports_whether_it_persisted() {
+        let store_path = temp_store("interface-theme-persist-report");
+        let value = Sample {
+            tag: Some("zh-CN".to_owned()),
+            size: None,
+        };
+        assert!(
+            Store::at(Some(store_path.clone())).update_section(
+                &["language"],
+                &value,
+                "test config"
+            ),
+            "a written update reports persisted"
+        );
+
+        let broken = "[language\ntag = \"en\"\n";
+        let broken_path = write_store("interface-theme-persist-refused", broken);
+        assert!(
+            !Store::at(Some(broken_path.clone())).update_section(
+                &["language"],
+                &value,
+                "test config"
+            ),
+            "a refused update reports not persisted"
+        );
+        assert_eq!(std::fs::read_to_string(&broken_path).unwrap(), broken);
+        cleanup(&store_path);
+        cleanup(&broken_path);
     }
 
     #[test]

@@ -130,20 +130,25 @@ The persisted Interface Theme — the GUI chrome appearance choice
 (System, Dark, or Light), never the NES picture, which the Video
 Palette (`ColorTheme`) owns — lives in `[theme] preference` in the
 shared settings file, spelled `"system"` / `"dark"` / `"light"`
-(never `"auto"`). `ThemeConfig` in `nes_gui/src/theme.rs` reads it at
+(never `"auto"`, and exact: a variant such as `"LIGHT"` or
+`" Dark "` is unrecognised). `InterfaceThemeConfig` in `nes_gui/src/interface_theme.rs` reads it at
 startup; absent or unusable (unrecognised, wrongly typed, or
-malformed) means System for that launch with a warning, leaving the
+malformed) means System for that launch with a once-per-path warning, leaving the
 saved text untouched and writing nothing at startup — the resolved OS
 appearance is never frozen into a saved Dark/Light choice, unlike
 language detection. Under System the OS appearance is followed live,
 with Dark as the fallback when it cannot be detected; an explicit
-pick always persists, including System. A pick applies immediately to
+pick persists, including System — except on an unparseable settings
+file, which is left untouched by design: the pick then applies
+session-only and `set` reports that it did not persist (see ADR 0062).
+A pick applies immediately to
 the running app (no restart note, no pause) and native window
 decoration stays in sync; stock framework visuals only. See
 `docs/adr/0062-gui-interface-theme.md`.
 
 `Config > Theme` (directly after Language) changes it: System / Dark /
-Light radio rows in that order; clicking a row applies, persists, and
+Light radio rows in that order; clicking a row applies, persists
+(session-only when the settings file is unparseable), and
 closes the menu. The System row's label stays plain and stable — the
 currently resolved OS appearance (dark, light, or unknown) appears
 only in its hover text, translated like the rows themselves. There is
