@@ -13,7 +13,7 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::ThemePreference;
+use eframe::egui::{Theme, ThemePreference};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{self, Store};
@@ -24,6 +24,30 @@ pub(crate) const ALL: [ThemePreference; 3] = [
     ThemePreference::Dark,
     ThemePreference::Light,
 ];
+
+/// The catalog key for a choice's menu label (translated in both
+/// catalogs; the persisted spelling is [`ThemePreference::name`],
+/// never this key's text).
+pub(crate) fn label_key(preference: ThemePreference) -> &'static str {
+    match preference {
+        ThemePreference::System => "menu.config.theme.system",
+        ThemePreference::Dark => "menu.config.theme.dark",
+        ThemePreference::Light => "menu.config.theme.light",
+    }
+}
+
+/// The catalog key naming the currently detected OS appearance for
+/// the System row's hover text, following the framework's own
+/// system-hover convention: dark, light, or unknown when the OS
+/// appearance cannot be detected. The row's label itself stays the
+/// plain stable System label.
+pub(crate) fn system_hover_key(system_theme: Option<Theme>) -> &'static str {
+    match system_theme {
+        Some(Theme::Dark) => "menu.config.theme.system_hover_dark",
+        Some(Theme::Light) => "menu.config.theme.system_hover_light",
+        None => "menu.config.theme.system_hover_unknown",
+    }
+}
 
 /// A saved name back to a choice. Spelling is tolerant like
 /// `Language::from_tag`: surrounding whitespace is trimmed and case
@@ -93,8 +117,6 @@ impl ThemeConfig {
 
     /// Choose a preference and persist it. Always writes, including an
     /// explicit System pick when nothing was previously saved.
-    // Wiring for the Config > Theme menu (#417); #416 has no caller yet.
-    #[allow(dead_code)]
     pub(crate) fn set(&mut self, preference: ThemePreference) {
         self.preference = Some(preference.name().to_owned());
         self.save();
@@ -105,8 +127,8 @@ impl ThemeConfig {
     }
 }
 
-/// Apply a preference to a context at startup (and, later, on a menu
-/// pick). System follows the OS appearance live with the framework's
+/// Apply a preference to a context at startup and on a menu pick.
+/// System follows the OS appearance live with the framework's
 /// Dark fallback (`Options::fallback_theme`) when the OS appearance
 /// is undetectable; native window decoration sync is the framework's
 /// `sync_window_theme`, left enabled.
@@ -153,6 +175,39 @@ mod tests {
         assert_eq!(from_name("auto"), None, "\"system\", not \"auto\"");
         assert_eq!(from_name(""), None);
         assert_eq!(from_name("blue"), None);
+    }
+
+    #[test]
+    fn label_and_system_hover_keys_name_each_choice_and_os_appearance() {
+        assert_eq!(
+            label_key(ThemePreference::System),
+            "menu.config.theme.system"
+        );
+        assert_eq!(label_key(ThemePreference::Dark), "menu.config.theme.dark");
+        assert_eq!(label_key(ThemePreference::Light), "menu.config.theme.light");
+        assert_eq!(
+            system_hover_key(Some(Theme::Dark)),
+            "menu.config.theme.system_hover_dark"
+        );
+        assert_eq!(
+            system_hover_key(Some(Theme::Light)),
+            "menu.config.theme.system_hover_light"
+        );
+        assert_eq!(
+            system_hover_key(None),
+            "menu.config.theme.system_hover_unknown"
+        );
+        // The catalogs resolve the menu and row labels to the
+        // spec's exact English and Simplified Chinese texts.
+        for (key, en, zh) in [
+            ("menu.config.theme", "Theme", "主题"),
+            ("menu.config.theme.system", "System", "跟随系统"),
+            ("menu.config.theme.dark", "Dark", "深色"),
+            ("menu.config.theme.light", "Light", "浅色"),
+        ] {
+            assert_eq!(rust_i18n::t!(key, locale = "en"), en, "{key} in en");
+            assert_eq!(rust_i18n::t!(key, locale = "zh-CN"), zh, "{key} in zh-CN");
+        }
     }
 
     #[test]
