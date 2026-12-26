@@ -12,11 +12,11 @@ use crate::autosave::AutoSaves;
 use crate::font::FontConfig;
 use crate::hotkeys::HotkeysConfig;
 use crate::input::InputConfig;
+use crate::interface_theme::InterfaceThemeConfig;
 use crate::language::{Language, LanguageConfig};
 use crate::palette::PaletteState;
 use crate::recent::RecentRoms;
 use crate::rewind_settings::RewindConfig;
-use crate::theme::ThemeConfig;
 use crate::thumbnails::Thumbnails;
 use crate::video_filter::VideoFilterConfig;
 use crate::zoom::ZoomConfig;
@@ -59,7 +59,7 @@ pub(crate) fn loaded_configs_for_test() -> LoadedConfigs {
         font: FontConfig::default(),
         language: Language::English,
         language_config: LanguageConfig::default(),
-        theme_config: ThemeConfig::default(),
+        interface_theme_config: InterfaceThemeConfig::default(),
         rewind_config: RewindConfig::default(),
         zoom: ZoomConfig::default(),
         video_filter: VideoFilterConfig::default(),

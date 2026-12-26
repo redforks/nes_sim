@@ -538,7 +538,7 @@ _Avoid_: font scale, zoom (that would imply scaling the image too)
 
 **Interface Theme**:
 The `nes_gui` chrome appearance choice — System, Dark, or Light — governing menus, windows, the status bar, and native window decoration only. System follows the OS appearance live, with Dark as the fallback when the OS appearance is unknown; a pick applies immediately. It never changes the NES picture: the **Video Palette** (`ColorTheme`), video filter, and frame rendering are untouched.
-_Avoid_: theme (alone, ambiguous with the **Video Palette**'s `ColorTheme`), skin, color theme
+_Avoid_: theme (alone, ambiguous with the **Video Palette**'s `ColorTheme`), skin, color theme — internal identifiers, file names, locale keys, and documentation use Interface Theme / `interface_theme` naming; the mandated spellings `Config > Theme` (menu label text), `[theme]` (settings section), and the framework's `ThemePreference` API are the explicit carve-out
 
 **Turbo**:
 Autofire for NES A or B on one **Pad Port** under that port's **Turbo Mode**, alternating the button on and off through the same per-frame resolver in both modes. A **Rewind Mode** session and a user **Pause** preserve Turbo state; a config window, pad loss, focus loss, halt or ROM load still clear it.
