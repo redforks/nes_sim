@@ -1068,6 +1068,16 @@ impl NesGuiApp {
         self.sync_preview_font(ctx);
     }
 
+    /// Switch Interface Theme live: persist the pick and apply it to
+    /// the running app (no restart, no pause to emulation). There is
+    /// deliberately no early return for the already-current choice:
+    /// an explicit System pick when nothing was previously saved
+    /// must still persist an explicit `"system"` value.
+    fn set_theme_preference(&mut self, ctx: &egui::Context, preference: egui::ThemePreference) {
+        self.theme_config.set(preference);
+        theme::apply(ctx, preference);
+    }
+
     /// The side-effects a fresh machine needs, shared by a ROM load and
     /// a switching save-state load (the one place a switched load differs
     /// is what the caller adds around this: Recent ROMs, plus the
@@ -2326,6 +2336,30 @@ impl NesGuiApp {
                         .clicked()
                     {
                         self.set_language(ui.ctx(), language);
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button(t!("menu.config.theme"), |ui| {
+                let current = self.theme_config.preference();
+                for preference in theme::ALL {
+                    let response =
+                        ui.radio(current == preference, t!(theme::label_key(preference)));
+                    // The System row keeps its plain stable label; the
+                    // currently resolved OS appearance (dark/light/
+                    // unknown) is shown only in its hover text,
+                    // following the framework's system-hover convention.
+                    let response = if preference == egui::ThemePreference::System {
+                        let system_theme = ui.ctx().system_theme();
+                        response.on_hover_ui(|ui| {
+                            ui.label(t!("menu.config.theme.system_hover"));
+                            ui.label(t!(theme::system_hover_key(system_theme)));
+                        })
+                    } else {
+                        response
+                    };
+                    if response.clicked() {
+                        self.set_theme_preference(ui.ctx(), preference);
                         ui.close();
                     }
                 }
