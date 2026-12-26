@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::{Button, Image, Rect, Sense, TextureHandle, Ui, Vec2, pos2};
+use eframe::egui::{Button, Image, Label, Rect, Sense, TextureHandle, Ui, UiBuilder, Vec2, pos2};
 
 /// The removal asking to be confirmed: the Recent ROMs entry's path
 /// and its display name (the dialog names the game). At most one
@@ -142,8 +142,9 @@ pub(crate) enum ContinueReplayButtons {
 /// with a localized tooltip): clicking it asks to remove this tile
 /// and must never trigger the primary action, so the icon is laid
 /// out after the image and wins whenever both report a click in
-/// the same pass. The image and the title are both primary-action
-/// targets. Returns the action requested this pass, if any;
+/// the same pass. The image is the primary-action target; the
+/// ROM name below it is plain wrapping text. Returns the action
+/// requested this pass, if any;
 /// acting on `Remove` (opening the confirmation) is the caller's.
 pub(crate) fn tile(
     ui: &mut Ui,
@@ -160,7 +161,12 @@ pub(crate) fn tile(
                 .fit_to_exact_size(TILE_IMAGE_SIZE)
                 .sense(Sense::click()),
         );
-        let remove_response = ui
+        // The icon overlays the image from a child `Ui` that
+        // allocates nothing in this parent: `put` on this `Ui`
+        // would advance the vertical cursor to just below the
+        // icon, drawing everything after it over the image.
+        let mut overlay = ui.new_child(UiBuilder::new().max_rect(image_response.rect));
+        let remove_response = overlay
             .put(
                 remove_icon_rect(image_response.rect),
                 Button::new(REMOVE_ICON).min_size(Vec2::splat(REMOVE_ICON_SIZE)),
@@ -171,9 +177,9 @@ pub(crate) fn tile(
         } else if image_response.clicked() {
             action = Some(TileAction::Open);
         }
-        if ui.button(title).clicked() {
-            action = Some(TileAction::Open);
-        }
+        // The ROM name is plain text, wrapping within the tile
+        // width; only the image above is the primary-action target.
+        ui.add(Label::new(title).wrap());
         if let Some(text) = stamp.and_then(format_local_datetime) {
             ui.label(text);
         }

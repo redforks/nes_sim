@@ -489,7 +489,7 @@ The most-recently-used list of successfully loaded ROM paths shown under File > 
 _Avoid_: recent files, history
 
 **Home View**:
-The `nes_gui` view that replaces the frame area with the Recent Games tiles — each a game's **Thumbnail** at native 256x240, ROM name and datetime, plus a Continue action (restoring its **Auto Save**) and Replay; a tile with no Auto Save shows Replay only. Reachable at any time; while it is shown a running machine is paused, Back leaves without loading, and a tile's primary action continues its Auto Save or loads the ROM fresh. A tile whose file was moved or deleted stays listed (activating it reports the load failure) until its confirmed Remove control deletes the entry, its **Thumbnail** and its **Auto Save** — never the ROM file itself.
+The `nes_gui` view that replaces the frame area with the Recent Games tiles — each a game's **Thumbnail** at native 256x240 with its ROM name (plain text) and datetime below it, plus a Continue action (restoring its **Auto Save**) and Replay; a tile with no Auto Save shows Replay only. Reachable at any time; while it is shown a running machine is paused, Back leaves without loading and is shown only while a ROM is loaded, and clicking a tile's **Thumbnail** continues its Auto Save or loads the ROM fresh. A tile whose file was moved or deleted stays listed (activating it reports the load failure) until its confirmed Remove control deletes the entry, its **Thumbnail** and its **Auto Save** — never the ROM file itself.
 _Avoid_: launcher, library (the view is not a ROM collection manager)
 
 **Thumbnail**:

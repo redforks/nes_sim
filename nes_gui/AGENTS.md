@@ -64,7 +64,8 @@ owns the shared PNG store under `<config_dir>/thumbs/`, and
 `autosave.rs` owns the per-entry Auto Save slots under
 `<config_dir>/autosaves/`; ADR 0061 records the file formats and
 settlements. Opening Home pauses a running machine with user-pause
-semantics and Back resumes only a Home-caused pause. Leaving a
+semantics and Back resumes only a Home-caused pause. Back is shown
+only while a ROM is loaded; with nothing loaded it is absent. Leaving a
 loaded game captures that entry's Auto Save and refreshes its
 thumbnail from the same presented frame, logging-only on write
 failure; the triggers are entering Home (running, paused, or
@@ -85,9 +86,10 @@ its datetime such a tile also carries explicit Continue and Replay
 buttons — Replay fresh-loads the ROM from power-on — while a tile
 with no Auto Save shows Replay only. A
 tile's datetime is its Auto Save capture time when readable, else
-its last-loaded time. A tile click otherwise loads through the
-normal seams (a failed Home load keeps the tile, unlike File >
-Recent ROMs which drops the entry). Tile images render at exactly
+its last-loaded time. Clicking a tile's thumbnail otherwise loads
+through the normal seams (a failed Home load keeps the tile, unlike
+File > Recent ROMs which drops the entry); the ROM name below the
+thumbnail is plain wrapping text, not a control. Tile images render at exactly
 256x240 points (the native frame size, placeholder included) at
 every window size and zoom. Each tile carries an always-visible
 corner ✕ over its thumbnail (localized tooltip, click isolated

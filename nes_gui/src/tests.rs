@@ -5521,9 +5521,9 @@ fn probe_menus_open_and_mute_toggles() {
     );
     assert!(h.query_all_by_label_contains("No ROM loaded").count() >= 1);
 
-    // Leave Home View (open at rest) so its tiles cannot shadow the
-    // "Save State" menu query below.
-    probe_click_contains(&h, "Back");
+    // Leave Home View (open at rest, no Back with nothing loaded)
+    // so its tiles cannot shadow the "Save State" menu query below.
+    h.state_mut().home = None;
     h.run_steps(2);
 
     probe_click_contains(&h, "File");
