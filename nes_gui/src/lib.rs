@@ -301,6 +301,120 @@ fn pointer_over_gui_surface(ctx: &egui::Context, pos: egui::Pos2) -> bool {
     matches!(ctx.layer_id_at(pos), Some(layer) if layer.order != egui::Order::Background)
 }
 
+/// The Zapper cursor's logical canvas edge, in points (ADR 0064): fixed
+/// across Window Zoom and fullscreen, scaled only by `pixels_per_point`
+/// into physical pixels.
+const ZAPPER_CURSOR_LOGICAL_SIZE: f32 = 32.0;
+/// Straight non-premultiplied RGBA for the Zapper cursor's light arms.
+const ZAPPER_CURSOR_LIGHT: [u8; 4] = [255, 255, 255, 255];
+/// Straight non-premultiplied RGBA for the Zapper cursor's dark outline.
+const ZAPPER_CURSOR_DARK: [u8; 4] = [0, 0, 0, 255];
+/// The transparent pixel the Zapper cursor's background and center gap
+/// share.
+const ZAPPER_CURSOR_CLEAR: [u8; 4] = [0, 0, 0, 0];
+
+/// Whether logical point `(x, y)` on the 32-point Zapper cursor canvas
+/// lies in `rect` (min inclusive, max exclusive, both in points).
+fn zapper_cursor_in_rect(x: f32, y: f32, rect: (f32, f32, f32, f32)) -> bool {
+    x >= rect.0 && x < rect.2 && y >= rect.1 && y < rect.3
+}
+
+/// The Zapper cursor pixel (straight non-premultiplied RGBA) whose center
+/// sits at logical point `(x, y)` on the 32-point canvas: light arms two
+/// points thick ending short of the edges, a one-point dark outline
+/// around them (end caps included), and a transparent 4-point center
+/// gap. The outline rects stop at the gap's edges, so the gap stays
+/// fully clear.
+fn zapper_cursor_logical_pixel(x: f32, y: f32) -> [u8; 4] {
+    // Light arms: horizontal rows y 15..17 (`x` 3..13 and 19..29) and
+    // vertical columns x 15..17 (`y` 3..13 and 19..29).
+    const LIGHT_RECTS: [(f32, f32, f32, f32); 4] = [
+        (3.0, 15.0, 13.0, 17.0),
+        (19.0, 15.0, 29.0, 17.0),
+        (15.0, 3.0, 17.0, 13.0),
+        (15.0, 19.0, 17.0, 29.0),
+    ];
+    // The same arms expanded by one point on every side.
+    const OUTLINE_RECTS: [(f32, f32, f32, f32); 4] = [
+        (2.0, 14.0, 14.0, 18.0),
+        (18.0, 14.0, 30.0, 18.0),
+        (14.0, 2.0, 18.0, 14.0),
+        (14.0, 18.0, 18.0, 30.0),
+    ];
+    if LIGHT_RECTS
+        .iter()
+        .any(|&rect| zapper_cursor_in_rect(x, y, rect))
+    {
+        ZAPPER_CURSOR_LIGHT
+    } else if OUTLINE_RECTS
+        .iter()
+        .any(|&rect| zapper_cursor_in_rect(x, y, rect))
+    {
+        ZAPPER_CURSOR_DARK
+    } else {
+        ZAPPER_CURSOR_CLEAR
+    }
+}
+
+/// Build the Zapper cursor bitmap for `pixels_per_point` (ADR 0064): a
+/// 32x32 logical-point crosshair (light arms, dark outline, center gap)
+/// scaled into physical pixels. The physical edge is
+/// `round(32 * scale)` (at least one pixel) and the hotspot is half the
+/// physical edge, the exact canvas center. Each physical pixel samples
+/// the logical canvas at its center, so arms keep their logical
+/// proportions at any scale. A non-positive or non-finite scale falls
+/// back to 1.0; egui-winit passes size and hotspot to winit verbatim as
+/// physical pixels, so the scaling belongs here.
+fn zapper_cursor_image(pixels_per_point: f32) -> egui::CustomCursorImage {
+    let scale = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let edge = (ZAPPER_CURSOR_LOGICAL_SIZE * scale).round().max(1.0) as u16;
+    let mut rgba = vec![0u8; usize::from(edge) * usize::from(edge) * 4];
+    for y in 0..edge {
+        for x in 0..edge {
+            let logical_x = (f32::from(x) + 0.5) / scale;
+            let logical_y = (f32::from(y) + 0.5) / scale;
+            let pixel = zapper_cursor_logical_pixel(logical_x, logical_y);
+            let index = (usize::from(y) * usize::from(edge) + usize::from(x)) * 4;
+            rgba[index..index + 4].copy_from_slice(&pixel);
+        }
+    }
+    egui::CustomCursorImage {
+        rgba: rgba.into(),
+        size: [edge, edge],
+        hotspot: [edge / 2, edge / 2],
+    }
+}
+
+/// The one cached Zapper cursor image: egui-winit dedupes cursor uploads
+/// by `Arc` pointer identity, so an unchanged `pixels_per_point` reuses
+/// the same image every frame while a scale change mints a new one for
+/// the backend to pick up.
+#[derive(Debug, Default)]
+struct ZapperCursorCache {
+    pixels_per_point: Option<f32>,
+    image: Option<egui::CustomCursorImage>,
+}
+
+impl ZapperCursorCache {
+    /// The Zapper cursor image for `pixels_per_point`, rebuilding only
+    /// when the scale changed since the cached image was minted.
+    fn image_for(&mut self, pixels_per_point: f32) -> egui::CustomCursorImage {
+        if self.pixels_per_point == Some(pixels_per_point)
+            && let Some(image) = &self.image
+        {
+            return image.clone();
+        }
+        let image = zapper_cursor_image(pixels_per_point);
+        self.pixels_per_point = Some(pixels_per_point);
+        self.image = Some(image.clone());
+        image
+    }
+}
+
 /// Height of one APU Monitor graph, in pixels.
 const MONITOR_GRAPH_HEIGHT: f32 = 70.0;
 /// A fixed Window Zoom may miss the fit by one window-system rounding step.
@@ -989,6 +1103,9 @@ pub struct NesGuiApp {
     /// instead of a stale or off-screen one.
     zapper_pointer: Option<egui::Pos2>,
     zapper_focused: bool,
+    /// The cached Zapper cursor bitmap, minted per `pixels_per_point`
+    /// and reused across frames at an unchanged scale (ADR 0064).
+    zapper_cursor_cache: ZapperCursorCache,
     /// The shared placeholder tile image, created on first Home pass.
     home_placeholder: Option<TextureHandle>,
 }
@@ -1209,6 +1326,7 @@ impl NesGuiApp {
             zapper_pointer_down: false,
             zapper_pointer: None,
             zapper_focused: false,
+            zapper_cursor_cache: ZapperCursorCache::default(),
             home_placeholder: None,
         }
     }
@@ -2972,6 +3090,12 @@ impl NesGuiApp {
         let zoom = self.zoom.zoom();
         let filter = self.video_filter.filter();
         let pixels_per_point = ui.ctx().pixels_per_point();
+        // The Zapper cursor for this pass's scale (a cache hit at an
+        // unchanged scale), and the per-frame clear every non-picture
+        // pass starts from: only the Running branch below re-requests
+        // the image, under the existing visibility predicate.
+        let zapper_cursor = self.zapper_cursor_cache.image_for(pixels_per_point);
+        ui.ctx().set_cursor_image(None);
         // Fullscreen is edge to edge: the default panel margin would leave an
         // 8-point border around the picture, so Fit could never fill the
         // monitor.
@@ -3034,20 +3158,27 @@ impl NesGuiApp {
                             Image::from_texture(texture).fit_to_exact_size(rect.size()),
                         )
                     };
-                    // The OS crosshair whenever the Zapper owns Port 2
-                    // and the pointer is over the picture (hover is
-                    // what `on_hover_cursor` keys on): paused, frozen,
-                    // and config-open states included, as long as the
-                    // pointer is over an uncovered part of the picture.
-                    // Over a GUI surface (a window, popup, or menu over
-                    // the picture) or with the Gamepad selected the
-                    // cursor stays normal. No capture or custom image.
+                    // The Zapper cursor (ADR 0064) whenever the Zapper
+                    // owns Port 2 and the pointer is over the uncovered
+                    // picture (hover is what `on_hover_cursor` keys on):
+                    // paused, frozen, and config-open states included, as
+                    // long as the pointer is over an uncovered part of
+                    // the picture. The custom OS cursor bitmap is
+                    // requested under that same predicate and explicitly
+                    // cleared otherwise (over a GUI surface, outside the
+                    // picture or in its letterbox, or with the Gamepad
+                    // selected), while the stock crosshair stays
+                    // requested as the unsupported-backend fallback. No
+                    // capture and no reticle is drawn into the picture.
                     let pointer_over_gui = ui
                         .ctx()
                         .pointer_hover_pos()
                         .is_some_and(|pos| pointer_over_gui_surface(ui.ctx(), pos));
-                    if self.port2_is_zapper() && !pointer_over_gui {
+                    if self.port2_is_zapper() && !pointer_over_gui && response.hovered() {
                         response = response.on_hover_cursor(egui::CursorIcon::Crosshair);
+                        ui.ctx().set_cursor_image(Some(zapper_cursor.clone()));
+                    } else {
+                        ui.ctx().set_cursor_image(None);
                     }
                     if self.rewind_config.overlay()
                         && let (Some(text), Some(timeline)) = (
