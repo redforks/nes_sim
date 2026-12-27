@@ -6,6 +6,10 @@ accepted (spec #425; Port 2 device selection #426, mouse aim #427,
 mouse trigger #428, snapshot/reapply contract #429, documentation
 close-out #430).
 
+Amended by [ADR 0064](0064-larger-zapper-cursor.md): the Zapper
+cursor is a larger app-supplied OS cursor bitmap; the host-state,
+input, snapshot and reapply contracts below stand.
+
 ## Context
 
 Port 2 could only ever be a standard gamepad: `nes_gui` mapped
@@ -112,13 +116,14 @@ across a save boundary.
   popup open at pass start, or the attribution modal) never fire, and
   a press made while frozen merely marks the button down — it is
   dropped, never queued across the freeze. The pointer is never
-  locked or captured and no custom reticle is drawn; the OS
-  crosshair cursor shows whenever the Zapper is selected and the
-  pointer is over the presented picture (paused/frozen included,
-  and including over an uncovered part of the picture while a
-  config window is open — the gate still keeps the aim off-screen
-  there), and the normal cursor shows over GUI surfaces/windows/
-  menus and whenever the Gamepad is selected.
+  locked or captured and no reticle is drawn into the picture; the
+  Zapper cursor (a larger app-supplied OS cursor bitmap, ADR 0064)
+  shows whenever the Zapper is selected and the pointer is over the
+  presented picture (paused/frozen included, and including over an
+  uncovered part of the picture while a config window is open — the
+  gate still keeps the aim off-screen there), and the normal OS
+  cursor shows over GUI surfaces/windows/menus and whenever the
+  Gamepad is selected.
 - **Connection and aim are excluded from snapshots; the trigger
   countdown is not.** `ControllerState` serializes only
   `zapper_trigger_cycles` (the core's in-flight hold); connection,
@@ -148,7 +153,8 @@ across a save boundary.
   the paths above.
 - **First cut, deliberately narrow.** No remappable Zapper bindings,
   no keyboard/gamepad Zapper controls, no extra mouse buttons or
-  wheel, no autofire, no pointer lock/capture or custom reticle, no
+  wheel, no autofire, no pointer lock/capture or drawn reticle (the
+  cursor is a fixed app-supplied OS cursor bitmap, ADR 0064), no
   quick-toggle hotkey, and no sensitivity/calibration settings. The
   mapping is exactly the displayed picture rect; widening any of these
   is a new decision, not an oversight to patch silently.
@@ -198,9 +204,9 @@ across a save boundary.
 - **Pointer lock/capture with a custom reticle.** Rejected for this
   cut: it would fight the egui window system (menus, config windows,
   focus loss) and hide the GUI cursor behaviour the freeze gates rely
-  on. The plain unlocked pointer plus the OS crosshair over the
-  picture is enough to aim, and every click remains visible to the
-  GUI's own hit-testing.
+  on. The plain unlocked pointer plus the Zapper cursor over the
+  picture (ADR 0064) is enough to aim, and every click remains
+  visible to the GUI's own hit-testing.
 - **Queueing a frozen click to fire on resume.** Rejected: input
   pressed during a freeze is dropped everywhere else in the GUI
   (Turbo, Playback Speed, pad edges); queueing the Zapper trigger

@@ -324,6 +324,10 @@ is suppressed while its stored settings are preserved). Persisted as
 `[input.port2] device`; an absent or unknown word loads as Gamepad.
 _Avoid_: controller type, port 2 mode
 
+**Zapper cursor**:
+The larger crosshair cursor shown while **Port 2 device** is the Zapper and the pointer is over the uncovered game picture (paused/frozen/config-open states included); the normal OS cursor shows elsewhere and when Gamepad is selected.
+_Avoid_: custom reticle, Zapper reticle, light-gun cursor
+
 **Off-screen aim**:
 The GUI's explicit Zapper aim `(1000, 1000)` used whenever no live
 pointer drives the aim (outside the picture or its letterbox, no
