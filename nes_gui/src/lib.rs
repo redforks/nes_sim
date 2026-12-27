@@ -107,38 +107,72 @@ const FRAME_DURATION: Duration = Duration::from_nanos(16_639_357);
 /// aperture, so the light sense always reads no-light. It must stay
 /// modest — the core adds the aperture radius to the aim in `u16`.
 const ZAPPER_OFFSCREEN_AIM: (u16, u16) = (1000, 1000);
+/// The Zapper aim in NES coordinates: a pointer over the displayed
+/// picture, or the explicit off-screen state. The off-screen aim is
+/// never `(256, 240)` (its aperture would bleed into the edge rows) nor
+/// `u16::MAX` (the core adds the aperture radius in `u16`); the one
+/// [`ZapperAim::core`] mapping below is the only place it becomes the
+/// sentinel pair the core seam takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZapperAim {
+    /// No light: the pointer is absent, outside the picture, over a GUI
+    /// surface, or the live gate is closed.
+    Offscreen,
+    /// The pointer over the picture, in logical 256x240 coordinates.
+    OnScreen { x: u16, y: u16 },
+}
+
+impl ZapperAim {
+    /// The `(x, y)` pair the core seam takes.
+    fn core(self) -> (u16, u16) {
+        match self {
+            Self::Offscreen => ZAPPER_OFFSCREEN_AIM,
+            Self::OnScreen { x, y } => (x, y),
+        }
+    }
+
+    /// Whether a pointer sits over the picture (the trigger's inside
+    /// test shares the aim mapping).
+    fn is_on_screen(self) -> bool {
+        matches!(self, Self::OnScreen { .. })
+    }
+}
+
 /// Map a pointer position through the displayed frame `rect` (the one
 /// source of truth shared with drawing, cached by `show_frame`) into
 /// logical 256x240 NES coordinates. A pointer outside the picture, in a
-/// letterbox bar, exactly on its far edge, or absent resolves to the
-/// off-screen sentinel, never `(256, 240)` (whose aperture would bleed
-/// into the edge rows) or `u16::MAX`.
-fn zapper_aim_for_pointer(rect: egui::Rect, pointer: Option<egui::Pos2>) -> (u16, u16) {
+/// letterbox bar, exactly on its far edge, or absent resolves
+/// [`ZapperAim::Offscreen`].
+fn zapper_aim_for_pointer(rect: egui::Rect, pointer: Option<egui::Pos2>) -> ZapperAim {
     let Some(pointer) = pointer else {
-        return ZAPPER_OFFSCREEN_AIM;
+        return ZapperAim::Offscreen;
     };
     let inside = pointer.x >= rect.min.x
         && pointer.x < rect.max.x
         && pointer.y >= rect.min.y
         && pointer.y < rect.max.y;
     if rect.width() <= 0.0 || rect.height() <= 0.0 || !inside {
-        return ZAPPER_OFFSCREEN_AIM;
+        return ZapperAim::Offscreen;
     }
     let x = ((pointer.x - rect.min.x) / rect.width() * FRAME_WIDTH as f32).floor();
     let y = ((pointer.y - rect.min.y) / rect.height() * FRAME_HEIGHT as f32).floor();
-    (
-        x.clamp(0.0, (FRAME_WIDTH - 1) as f32) as u16,
-        y.clamp(0.0, (FRAME_HEIGHT - 1) as f32) as u16,
-    )
+    ZapperAim::OnScreen {
+        x: x.clamp(0.0, (FRAME_WIDTH - 1) as f32) as u16,
+        y: y.clamp(0.0, (FRAME_HEIGHT - 1) as f32) as u16,
+    }
 }
 
-/// Whether the pointer may drive the Zapper aim live this pass: the
-/// Zapper is selected, the window is focused, a machine is running, and
-/// no freeze surface (config window, Home View, Pause, Rewind Mode) or
-/// halt holds the machine. Anything else aims off-screen, so no stale
-/// light survives a non-live state.
-#[allow(clippy::too_many_arguments)]
-fn zapper_aim_is_live(
+/// The one live gate every Zapper consumer derives from (aim, trigger,
+/// machine-replacement reapply): the pointer may drive the Zapper only
+/// while the Zapper is selected, the window is focused, a machine is
+/// running, and no freeze surface (config window, Home View, Pause,
+/// Rewind Mode), halt, or GUI surface over the picture holds it.
+/// Anything else aims off-screen, so no stale light survives a non-live
+/// state and no pointer over a menu, popup, or floating window senses
+/// light behind the GUI. Built once per pass from app state by
+/// `NesGuiApp::zapper_live_gate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ZapperLiveGate {
     zapper_selected: bool,
     focused: bool,
     config_open: bool,
@@ -147,15 +181,64 @@ fn zapper_aim_is_live(
     rewinding: bool,
     halted: bool,
     running: bool,
-) -> bool {
-    zapper_selected
-        && focused
-        && !config_open
-        && !home_open
-        && !paused
-        && !rewinding
-        && !halted
-        && running
+    /// The pointer sits on a GUI surface above the root layer (see
+    /// [`pointer_over_gui_surface`]), however small or non-modal.
+    pointer_over_gui: bool,
+}
+
+impl ZapperLiveGate {
+    /// Whether the pointer may drive the Zapper live under this gate.
+    fn is_live(self) -> bool {
+        self.zapper_selected
+            && self.focused
+            && !self.config_open
+            && !self.home_open
+            && !self.paused
+            && !self.rewinding
+            && !self.halted
+            && self.running
+            && !self.pointer_over_gui
+    }
+
+    /// The aim under this gate: the pointer mapped through `rect`
+    /// while live, else off-screen.
+    fn aim(self, rect: Option<egui::Rect>, pointer: Option<egui::Pos2>) -> ZapperAim {
+        if self.is_live() {
+            rect.map_or(ZapperAim::Offscreen, |rect| {
+                zapper_aim_for_pointer(rect, pointer)
+            })
+        } else {
+            ZapperAim::Offscreen
+        }
+    }
+}
+
+/// The geometry inputs deciding the presented frame rect (`frame_rect`:
+/// the available area inside the viewport, the Window Zoom, and the
+/// pixels-per-point). A cached rect is only trusted while these match
+/// the current pass, so a resize, zoom, fullscreen, or DPI change
+/// resolves off-screen/no-fire through the stale rect for the one pass
+/// until `show_frame` presents the new one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FrameGeometryStamp {
+    viewport: egui::Rect,
+    pixels_per_point: f32,
+    zoom: Zoom,
+    fullscreen: bool,
+}
+
+/// The cached presented rect while its geometry stamp is still the
+/// current one; a stamp change (or no rect presented yet) resolves to
+/// `None`, never a stale mapping.
+fn current_displayed_rect(
+    rect: Option<egui::Rect>,
+    presented_stamp: Option<FrameGeometryStamp>,
+    current_stamp: Option<FrameGeometryStamp>,
+) -> Option<egui::Rect> {
+    match (rect, presented_stamp, current_stamp) {
+        (Some(rect), Some(presented), Some(current)) if presented == current => Some(rect),
+        _ => None,
+    }
 }
 
 /// Decide one pass's Zapper trigger outcome from its pointer events:
@@ -168,7 +251,7 @@ fn zapper_aim_is_live(
 /// pass needs a new press after a release. The down state is tracked
 /// on every pass, frozen or not, so a release during a freeze is not
 /// forgotten. `can_fire` folds in the live gate
-/// ([`zapper_aim_is_live`]) and the GUI-consumption check; `rect` is
+/// ([`ZapperLiveGate`]) and the GUI-consumption check; `rect` is
 /// the last presented frame rect, so the inside test shares the aim
 /// mapping's one-pass lag (and its far-edge exclusion).
 fn zapper_trigger_for_pass(
@@ -192,9 +275,7 @@ fn zapper_trigger_for_pass(
         if *pressed {
             if !primary_down
                 && can_fire
-                && rect.is_some_and(|rect| {
-                    zapper_aim_for_pointer(rect, Some(*pos)) != ZAPPER_OFFSCREEN_AIM
-                })
+                && rect.is_some_and(|rect| zapper_aim_for_pointer(rect, Some(*pos)).is_on_screen())
             {
                 fire = true;
             }
@@ -879,6 +960,24 @@ pub struct NesGuiApp {
     /// same rect drawing used). `None` while Home View or nothing
     /// loaded is shown.
     displayed_frame_rect: Option<egui::Rect>,
+    /// The geometry inputs the cached rect was presented under, and
+    /// this pass's inputs: a mismatch means the cached rect is stale
+    /// (resize/zoom/fullscreen/DPI) and resolves off-screen/no-fire
+    /// until `show_frame` presents the new rect (see
+    /// [`current_displayed_rect`]).
+    displayed_frame_stamp: Option<FrameGeometryStamp>,
+    geometry_stamp: Option<FrameGeometryStamp>,
+    /// Whether this pass's pointer sits on a GUI surface above the
+    /// root layer, refreshed at the top of `ui` so the one live gate
+    /// aims off-screen/no-fire behind menus, popups, and windows.
+    zapper_pointer_over_gui: bool,
+    /// Port B gamepad Turbo engagements are suspended for the Zapper
+    /// (snapshot kept, polls silent), to resume on Gamepad selection
+    /// like a freeze rather than being cleared.
+    zapper_gamepad_turbo_suspended: bool,
+    /// A Zapper-to-Gamepad switch left suspended keyboard Hold
+    /// engagements to reconcile once a pass has physical key state.
+    pending_zapper_turbo_resume: bool,
     /// Whether the primary mouse button is currently down, tracked
     /// from pointer events on every pass (frozen or not) so a Zapper
     /// trigger fires only on a fresh press, never on a hold or a
@@ -1102,6 +1201,11 @@ impl NesGuiApp {
             menu_bar_rect: None,
             home: Some(HomeState::new()),
             displayed_frame_rect: None,
+            displayed_frame_stamp: None,
+            geometry_stamp: None,
+            zapper_pointer_over_gui: false,
+            zapper_gamepad_turbo_suspended: false,
+            pending_zapper_turbo_resume: false,
             zapper_pointer_down: false,
             zapper_pointer: None,
             zapper_focused: false,
@@ -1857,12 +1961,14 @@ impl NesGuiApp {
         }
         let mut dropped_len = 0;
         for index in 0..due {
-            // Belt and braces with the edge guards: a Port B Turbo slot
-            // preserved across a freeze must not fire into the Zapper.
+            // Belt and braces with the edge guards: while the Zapper
+            // owns Port 2 its Turbo slots are preserved but not
+            // stepped (phase frozen, no edges), exactly as a freeze
+            // suspends them; the press filter covers any stray edge.
             let zapper = self.port2_is_zapper();
             self.load.forward_pad_edges(
                 self.turbo
-                    .step_frame()
+                    .step_frame_excluding(if zapper { Some(PadPort::B) } else { None })
                     .into_iter()
                     .filter(|edge| !zapper || !matches!(edge, PadEdge::Press(PadPort::B, _))),
             );
@@ -2219,43 +2325,64 @@ impl NesGuiApp {
         port == PadPort::B && self.port2_is_zapper()
     }
 
-    /// The aim a machine replacement must restore right now: the
-    /// mapped live pointer while the aim gate is live (see
-    /// [`zapper_aim_is_live`], over the last presented rect cached by
-    /// `show_frame`), else the explicit off-screen sentinel. Never a
-    /// stale aim from the replaced machine.
-    fn current_zapper_aim(&self) -> (u16, u16) {
-        let running = matches!(self.load, LoadState::Running { .. });
-        let live = zapper_aim_is_live(
-            self.port2_is_zapper(),
-            self.zapper_focused,
-            self.config.is_open(),
-            self.home.is_some(),
-            self.load.is_paused(),
-            self.load.rewind_active(),
-            self.load.is_halted(),
-            running,
-        );
-        if live {
-            match self.displayed_frame_rect {
-                Some(rect) => zapper_aim_for_pointer(rect, self.zapper_pointer),
-                None => ZAPPER_OFFSCREEN_AIM,
-            }
-        } else {
-            ZAPPER_OFFSCREEN_AIM
+    /// The one live gate, built from current app state: the only way
+    /// aim, trigger, and machine-replacement reapply derive liveness.
+    /// `focused` is this pass's snapshot (see `ui`); the pointer-over-
+    /// GUI flag was refreshed at the top of the same pass.
+    fn zapper_live_gate(&self, focused: bool) -> ZapperLiveGate {
+        ZapperLiveGate {
+            zapper_selected: self.port2_is_zapper(),
+            focused,
+            config_open: self.config.is_open(),
+            home_open: self.home.is_some(),
+            paused: self.load.is_paused(),
+            rewinding: self.load.rewind_active(),
+            halted: self.load.is_halted(),
+            running: matches!(self.load, LoadState::Running { .. }),
+            pointer_over_gui: self.zapper_pointer_over_gui,
         }
     }
 
-    /// Push the persisted Port 2 device onto the running machine.
-    /// Selecting the Zapper first releases every held Port B button
-    /// and clears Port B Turbo (the core ORs pad B bits with the Zapper
-    /// bits at `$4017`, so a stranded press would keep reading), then
-    /// connects the Zapper at the current live aim (see
-    /// [`Self::current_zapper_aim`]) with no trigger. Selecting
-    /// Gamepad just disconnects it; the stored Port 2 bindings apply
-    /// again from the next input edge. Idempotent, so every path
-    /// that creates, swaps, restores or resets the machine re-applies
-    /// it afterwards (the connection/aim are not in a snapshot).
+    /// The last presented rect while its geometry stamp is current;
+    /// stale after a resize/zoom/fullscreen/DPI change until
+    /// `show_frame` presents the new rect (see
+    /// [`current_displayed_rect`]).
+    fn zapper_displayed_rect(&self) -> Option<egui::Rect> {
+        current_displayed_rect(
+            self.displayed_frame_rect,
+            self.displayed_frame_stamp,
+            self.geometry_stamp,
+        )
+    }
+
+    /// The aim a machine replacement must restore right now: the
+    /// mapped live pointer while the one gate is live (over the last
+    /// presented rect cached by `show_frame`), else off-screen. Never a
+    /// stale aim from the replaced machine.
+    fn current_zapper_aim(&self) -> ZapperAim {
+        self.zapper_live_gate(self.zapper_focused)
+            .aim(self.zapper_displayed_rect(), self.zapper_pointer)
+    }
+
+    /// Push the persisted Port 2 device onto the running machine: the
+    /// single seam every machine creation/replacement funnels through
+    /// (the connection/aim are host state, not in a snapshot; ADR 0063
+    /// enumerates the sites). Selecting the Zapper first releases
+    /// every held Port B button on the machine (the core ORs pad B bits
+    /// with the Zapper bits at `$4017`, so a stranded press would keep
+    /// reading) and suspends Port B Turbo exactly like a freeze
+    /// suspends a port: the resolver keeps its latch/Hold slots and
+    /// phase with normal/resolved forgotten, keyboard and gamepad Hold
+    /// engagements are snapshotted rather than cleared, and stored
+    /// bindings, Pad Pin, and Turbo settings are untouched. While the
+    /// Zapper owns the port, Port B Turbo presses/engagements are
+    /// dropped (`apply_turbo_edge`) and the resolver does not step Port
+    /// B (`step_frames`), so nothing fires and nothing is destroyed.
+    /// Selecting Gamepad disconnects the Zapper, resumes the suspended
+    /// gamepad engagements (a still-held trigger silently, a let-go
+    /// one disengages), and queues the keyboard reconcile for the next
+    /// pass with physical key state; the stored bindings apply again
+    /// from the next input edge. Idempotent.
     fn apply_port2_device(&mut self) {
         if self.port2_is_zapper() {
             self.load.forward_pad_edges(
@@ -2263,15 +2390,27 @@ impl NesGuiApp {
                     .into_iter()
                     .map(|button| PadEdge::Release(PadPort::B, button)),
             );
-            let releases = self.turbo.clear_port(PadPort::B);
-            self.load.forward_pad_edges(releases);
+            self.turbo.suspend_port(PadPort::B);
+            self.held_keys.suspend_port_turbo(PadPort::B);
             if let Some(gamepads) = &mut self.gamepads {
-                gamepads.clear_turbo_engagement(PadPort::B);
+                gamepads.suspend_turbo_port(PadPort::B);
             }
-            let aim = self.current_zapper_aim();
+            self.zapper_gamepad_turbo_suspended = true;
+            let aim = self.current_zapper_aim().core();
             self.load.set_zapper_connected(true, aim);
         } else {
             self.load.set_zapper_connected(false, ZAPPER_OFFSCREEN_AIM);
+            if self.zapper_gamepad_turbo_suspended {
+                self.zapper_gamepad_turbo_suspended = false;
+                self.pending_zapper_turbo_resume = true;
+                let mut immediate = Vec::new();
+                if let Some(gamepads) = &mut self.gamepads {
+                    for edge in gamepads.resume_turbo_port(PadPort::B) {
+                        self.apply_turbo_edge(edge, &mut immediate);
+                    }
+                }
+                self.load.forward_pad_edges(immediate);
+            }
         }
     }
 
@@ -2294,18 +2433,21 @@ impl NesGuiApp {
     }
 
     /// Drive the Zapper aim from the pointer for this pass, before any
-    /// frame steps: live only while [`zapper_aim_is_live`] holds, in
-    /// which case the pointer maps through the last presented frame
-    /// rect cached by `show_frame` (input runs before drawing in a
-    /// pass, so this pass's own rect does not exist yet). Every other
-    /// state aims off-screen. No-op when the Gamepad owns Port 2.
+    /// frame steps: live only while the one [`ZapperLiveGate`] holds
+    /// (a pointer over a GUI surface closes it too, so no light is
+    /// sensed behind a menu, popup, or floating window), in which
+    /// case the pointer maps through the last presented frame rect
+    /// cached by `show_frame` (input runs before drawing in a pass,
+    /// so this pass's own rect does not exist yet; a stale-geometry
+    /// rect resolves off-screen). Every other state aims off-screen.
+    /// No-op when the Gamepad owns Port 2.
     fn update_zapper_aim(&mut self, focused: bool, pointer: Option<egui::Pos2>) {
         self.zapper_pointer = pointer;
         self.zapper_focused = focused;
         if !self.port2_is_zapper() {
             return;
         }
-        let aim = self.current_zapper_aim();
+        let aim = self.current_zapper_aim().core();
         self.load.aim_zapper(aim);
     }
 
@@ -2337,17 +2479,9 @@ impl NesGuiApp {
             return;
         }
         let events = ctx.input(|state| state.events.clone());
-        let running = matches!(self.load, LoadState::Running { .. });
-        let live = zapper_aim_is_live(
-            self.port2_is_zapper(),
-            focused,
-            self.config.is_open(),
-            self.home.is_some(),
-            self.load.is_paused(),
-            self.load.rewind_active(),
-            self.load.is_halted(),
-            running,
-        ) && !self.attribution.is_open();
+        // The one live gate at pass start, plus the attribution modal,
+        // which overlays the picture without opening a config window.
+        let live = self.zapper_live_gate(focused).is_live() && !self.attribution.is_open();
         let first_press_pos = events.iter().find_map(|event| match event {
             egui::Event::PointerButton {
                 pos,
@@ -2361,7 +2495,7 @@ impl NesGuiApp {
         let can_fire = live && !popup_was_open && !press_over_gui;
         let (fire, primary_down) = zapper_trigger_for_pass(
             &events,
-            self.displayed_frame_rect,
+            self.zapper_displayed_rect(),
             can_fire,
             self.zapper_pointer_down,
         );
@@ -2871,6 +3005,7 @@ impl NesGuiApp {
                 } => {
                     let rect = frame_rect(frame_area, zoom, pixels_per_point);
                     self.displayed_frame_rect = Some(rect);
+                    self.displayed_frame_stamp = self.geometry_stamp;
                     // The wgpu passthrough owns its texture and samples it in
                     // this same pass (the upload precedes the callback); the
                     // egui texture is only the fallback when no callback is
@@ -2899,12 +3034,19 @@ impl NesGuiApp {
                             Image::from_texture(texture).fit_to_exact_size(rect.size()),
                         )
                     };
-                    // The OS crosshair while the Zapper owns Port 2
+                    // The OS crosshair whenever the Zapper owns Port 2
                     // and the pointer is over the picture (hover is
-                    // what `on_hover_cursor` keys on), paused and
-                    // frozen states included; a config window keeps
-                    // the normal cursor. No capture or custom image.
-                    if self.port2_is_zapper() && !self.config.is_open() {
+                    // what `on_hover_cursor` keys on): paused, frozen,
+                    // and config-open states included, as long as the
+                    // pointer is over an uncovered part of the picture.
+                    // Over a GUI surface (a window, popup, or menu over
+                    // the picture) or with the Gamepad selected the
+                    // cursor stays normal. No capture or custom image.
+                    let pointer_over_gui = ui
+                        .ctx()
+                        .pointer_hover_pos()
+                        .is_some_and(|pos| pointer_over_gui_surface(ui.ctx(), pos));
+                    if self.port2_is_zapper() && !pointer_over_gui {
                         response = response.on_hover_cursor(egui::CursorIcon::Crosshair);
                     }
                     if self.rewind_config.overlay()
@@ -4297,6 +4439,18 @@ impl App for NesGuiApp {
         // Fullscreen hides the chrome; an OS- or window-manager-initiated
         // exit flips the viewport flag and the next pass draws it again.
         let fullscreen = Self::is_fullscreen(ui.ctx());
+        // This pass's geometry and pointer-over-GUI snapshots: the
+        // cached presented rect is stale (off-screen/no-fire) while
+        // its stamp differs from this pass's, and the one live gate
+        // closes while the pointer rests on a GUI surface.
+        self.geometry_stamp = Some(FrameGeometryStamp {
+            viewport: ui.ctx().viewport_rect(),
+            pixels_per_point: ui.ctx().pixels_per_point(),
+            zoom: self.zoom.zoom(),
+            fullscreen,
+        });
+        self.zapper_pointer_over_gui =
+            pointer_pos.is_some_and(|pos| pointer_over_gui_surface(ui.ctx(), pos));
         // Leaving fullscreen puts back the windowed size tracked on earlier
         // windowed passes, however it was left. One pass later, so the
         // viewport has already left fullscreen when the size command lands.
@@ -4561,6 +4715,28 @@ impl App for NesGuiApp {
         {
             let down = ui.input(|state| state.keys_down.clone());
             self.resume_pending_keys(|key| down.contains(&key));
+        }
+        // Selecting the Gamepad back after the Zapper suspended Port
+        // B's keyboard Hold engagements: reconcile them against the
+        // physical keys like a freeze exit (still-down resumes
+        // silently, let-go disengages), once no freeze or config pause
+        // owns input.
+        if self.pending_zapper_turbo_resume
+            && !self.port2_is_zapper()
+            && !self.config.is_open()
+            && !self.load.rewind_active()
+            && !self.load.is_paused()
+        {
+            self.pending_zapper_turbo_resume = false;
+            let down = ui.input(|state| state.keys_down.clone());
+            let mut immediate = Vec::new();
+            for edge in self
+                .held_keys
+                .resume_port_turbo(PadPort::B, |key| down.contains(&key))
+            {
+                self.apply_turbo_edge(edge, &mut immediate);
+            }
+            self.load.forward_pad_edges(immediate);
         }
 
         // The status bar is drawn after stepping: a `Stop`/`Halt` result sets

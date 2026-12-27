@@ -617,6 +617,27 @@ impl Gamepads {
         }
     }
 
+    /// Snapshot one port's pad Turbo engagements for a device switch
+    /// (the Zapper owning Port 2), leaving every other port live:
+    /// polls then track that pad's trigger silently until
+    /// [`Self::resume_turbo_port`], exactly as a Rewind suspend does.
+    pub(crate) fn suspend_turbo_port(&mut self, port: PadPort) {
+        if let Some(slot) = &mut self.slots[port.index()] {
+            slot.turbo.suspend();
+        }
+    }
+
+    /// Reconcile one port's suspended Turbo engagements against the
+    /// trigger's physical state (the Zapper handing Port 2 back to the
+    /// Gamepad), returning the Disengage edges owed; a trigger still
+    /// held resumes silently because the resolver kept its count.
+    pub(crate) fn resume_turbo_port(&mut self, port: PadPort) -> Vec<TurboEdge> {
+        match &mut self.slots[port.index()] {
+            Some(slot) => slot.turbo.resume(port),
+            None => Vec::new(),
+        }
+    }
+
     /// Reconcile every pad's suspended Turbo engagements against the
     /// triggers' physical state at Rewind exit, returning the Disengage
     /// edges owed (a still-held trigger resumes silently).

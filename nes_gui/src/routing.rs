@@ -269,6 +269,51 @@ impl HeldKeys {
         resumed
     }
 
+    /// Suspend one port's Hold-mode Turbo engagements for a device
+    /// switch (the Zapper owning Port 2): they move to the suspended
+    /// set, where the resolver keeps their count and [`Self::route`]
+    /// will not re-engage them, until [`Self::resume_port_turbo`]
+    /// reconciles them. Other ports keep flowing.
+    pub(crate) fn suspend_port_turbo(&mut self, port: PadPort) {
+        let mut index = 0;
+        while index < self.turbo_held.len() {
+            if self.turbo_held[index].port == port {
+                let entry = self.turbo_held.remove(index);
+                if !self.suspended_turbo.contains(&entry) {
+                    self.suspended_turbo.push(entry);
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    /// Reconcile one port's suspended Hold engagements (see
+    /// [`Self::suspend_port_turbo`]) against the physical keys: a
+    /// still-down key resumes silently into the held set (the resolver
+    /// never dropped its count), a let-go key returns its Disengage.
+    pub(crate) fn resume_port_turbo(
+        &mut self,
+        port: PadPort,
+        is_down: impl Fn(Key) -> bool,
+    ) -> Vec<TurboEdge> {
+        let mut owed = Vec::new();
+        let mut index = 0;
+        while index < self.suspended_turbo.len() {
+            let entry = self.suspended_turbo[index];
+            if entry.port != port {
+                index += 1;
+            } else if is_down(entry.key) {
+                self.suspended_turbo.remove(index);
+                self.turbo_held.push(entry);
+            } else {
+                owed.push(entry.disengage());
+                self.suspended_turbo.remove(index);
+            }
+        }
+        owed
+    }
+
     /// Every release still owed to the controller, clearing the held sets.
     /// Used when the config window opens or focus is lost, where the real
     /// release may never arrive. A key still physically held across such a
@@ -787,6 +832,55 @@ mod tests {
             held.route(&[plain(Key::T, false)], &input, false).turbo,
             vec![TurboEdge::Disengage(PadPort::A, Button::A)],
             "its later real release disengages exactly once"
+        );
+    }
+
+    #[test]
+    fn suspending_one_port_turbo_preserves_its_keyboard_hold_until_resume() {
+        // The Zapper suspends Port B's Hold engagements like a freeze:
+        // a still-down key resumes silently (the resolver kept its
+        // count), a let-go key disengages on resume, and Port A's
+        // engagements are never touched.
+        let mut input = InputConfig::default();
+        input.set_turbo_mode(PadPort::A, TurboMode::Hold);
+        input.set_turbo_keyboard(PadPort::A, Button::A, Some(Key::T));
+        input.set_turbo_mode(PadPort::B, TurboMode::Hold);
+        input.set_turbo_keyboard(PadPort::B, Button::B, Some(Key::Y));
+        let mut held = HeldKeys::default();
+        held.route(&[plain(Key::T, true), plain(Key::Y, true)], &input, false);
+
+        held.suspend_port_turbo(PadPort::B);
+
+        // Pressing the suspended key again while suspended re-engages
+        // nothing (its engagement is already preserved).
+        let again = held.route(&[plain(Key::Y, true)], &input, false);
+        assert!(again.turbo.is_empty(), "no duplicate engagement");
+        // Resuming with the key still down is silent; Port A releases
+        // through its normal route the whole time.
+        assert!(
+            held.resume_port_turbo(PadPort::B, |key| key == Key::Y)
+                .is_empty(),
+            "still down resumes silently"
+        );
+        assert_eq!(
+            held.route(&[plain(Key::Y, false)], &input, false).turbo,
+            vec![TurboEdge::Disengage(PadPort::B, Button::B)],
+            "its later real release disengages exactly once"
+        );
+        assert_eq!(
+            held.route(&[plain(Key::T, false)], &input, false).turbo,
+            vec![TurboEdge::Disengage(PadPort::A, Button::A)],
+            "Port A was never suspended"
+        );
+
+        // Let go while suspended: resume owes the Disengage.
+        let mut held = HeldKeys::default();
+        held.route(&[plain(Key::Y, true)], &input, false);
+        held.suspend_port_turbo(PadPort::B);
+        assert_eq!(
+            held.resume_port_turbo(PadPort::B, |_| false),
+            vec![TurboEdge::Disengage(PadPort::B, Button::B)],
+            "a key let go during the suspension disengages on resume"
         );
     }
 
