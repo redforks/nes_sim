@@ -70,9 +70,9 @@ use hotkeys::{
 use idle::{IdleGuard, SystemInhibitor, should_inhibit};
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadPresses,
-    PadStatus, PadUuid, PlaybackSpeed, SpeedEdge, SpeedKind, SpeedState, TURBO_BUTTONS, TurboEdge,
-    TurboMode, TurboState, captured_key, captured_pad_button, gamepad_button_name, pad_status,
-    turbo_index,
+    PadStatus, PadUuid, PlaybackSpeed, Port2Device, SpeedEdge, SpeedKind, SpeedState,
+    TURBO_BUTTONS, TurboEdge, TurboMode, TurboState, captured_key, captured_pad_button,
+    gamepad_button_name, pad_status, turbo_index,
 };
 use language::{Language, LanguageConfig};
 use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
@@ -102,6 +102,11 @@ const FRAME_HEIGHT: usize = 240;
 /// 44 100 Hz; the GUI player may choose another), so the live audio queue
 /// neither drains nor overflows.
 const FRAME_DURATION: Duration = Duration::from_nanos(16_639_357);
+/// The Zapper aim while no pointer drives it (#426; mouse aiming is
+/// #427): far outside the visible frame and the core's edge-bleed
+/// aperture, so the light sense always reads no-light. It must stay
+/// modest — the core adds the aperture radius to the aim in `u16`.
+const ZAPPER_OFFSCREEN_AIM: (u16, u16) = (1000, 1000);
 /// Height of one APU Monitor graph, in pixels.
 const MONITOR_GRAPH_HEIGHT: f32 = 70.0;
 /// A fixed Window Zoom may miss the fit by one window-system rounding step.
@@ -1114,6 +1119,9 @@ impl NesGuiApp {
         // The new machine starts with the active palette, so a choice
         // made before the load carries over.
         apply_active_palette(&mut self.load, &self.palette);
+        // The Zapper connection is host state, not machine state: a
+        // fresh machine starts disconnected until re-applied here.
+        self.apply_port2_device();
     }
 
     fn load_rom(&mut self, ctx: &egui::Context, input: LoadInput) {
@@ -1356,6 +1364,10 @@ impl NesGuiApp {
     fn finish_successful_state_load(&mut self) {
         self.home = None;
         self.turbo = TurboState::default();
+        // A snapshot load keeps whatever connection the saved machine
+        // had; the persisted Port 2 device is authoritative, so
+        // re-apply it (idempotent) over the loaded state.
+        self.apply_port2_device();
         self.clear_speed();
         self.held_keys = HeldKeys::default();
         self.audio.discard();
@@ -1424,6 +1436,14 @@ impl NesGuiApp {
         immediate: &mut Vec<PadEdge>,
     ) {
         for edge in edges {
+            // While the Zapper owns Port 2, a Port B press never reaches
+            // the resolver or the machine, from the keyboard, a pad, or
+            // a resume drain. Releases pass through and clear state.
+            if let PadEdge::Press(port, _) = edge
+                && self.suppresses_port2(port)
+            {
+                continue;
+            }
             match edge {
                 PadEdge::Press(port, button) if turbo_index(button).is_some() => {
                     self.turbo.press(port, button);
@@ -1584,6 +1604,17 @@ impl NesGuiApp {
     /// Keyboard and gamepad sources for one slot count toward the same
     /// engagement, so the slot stays engaged until every source lets go.
     fn apply_turbo_edge(&mut self, edge: TurboEdge, immediate: &mut Vec<PadEdge>) {
+        // While the Zapper owns Port 2, Port B Turbo presses and
+        // engagements are dropped (their later releases/disengages
+        // still land and harmlessly saturate at zero).
+        match edge {
+            TurboEdge::Press(port, _) | TurboEdge::Engage(port, _)
+                if self.suppresses_port2(port) =>
+            {
+                return;
+            }
+            _ => {}
+        }
         match edge {
             TurboEdge::Press(port, button) => self.turbo.toggle(port, button),
             TurboEdge::Engage(port, button) => self.turbo.engage(port, button),
@@ -1674,7 +1705,15 @@ impl NesGuiApp {
         }
         let mut dropped_len = 0;
         for index in 0..due {
-            self.load.forward_pad_edges(self.turbo.step_frame());
+            // Belt and braces with the edge guards: a Port B Turbo slot
+            // preserved across a freeze must not fire into the Zapper.
+            let zapper = self.port2_is_zapper();
+            self.load.forward_pad_edges(
+                self.turbo
+                    .step_frame()
+                    .into_iter()
+                    .filter(|edge| !zapper || !matches!(edge, PadEdge::Press(PadPort::B, _))),
+            );
             let present = speed != PlaybackSpeed::Fast || index + 1 == due;
             dropped_len += self.load.step_frame_with_capture_at_speed(
                 self.audio.output_mut(),
@@ -2008,6 +2047,60 @@ impl NesGuiApp {
         if let Some(gamepads) = &mut self.gamepads {
             gamepads.clear_turbo_engagement(port);
         }
+    }
+
+    /// Whether Pad Port 2 currently presents the Zapper instead of a
+    /// gamepad: every standard Port 2 source is then suppressed.
+    fn port2_is_zapper(&self) -> bool {
+        self.input.port2_device() == Port2Device::Zapper
+    }
+
+    /// Whether a Port 2 edge must be suppressed because the Zapper owns
+    /// the port. Releases always pass: they only clear machine state.
+    fn suppresses_port2(&self, port: PadPort) -> bool {
+        port == PadPort::B && self.port2_is_zapper()
+    }
+
+    /// Push the persisted Port 2 device onto the running machine.
+    /// Selecting the Zapper first releases every held Port B button
+    /// and clears Port B Turbo (the core ORs pad B bits with the Zapper
+    /// bits at `$4017`, so a stranded press would keep reading), then
+    /// connects the Zapper at the off-screen aim with no trigger.
+    /// Selecting Gamepad just disconnects it; the stored Port 2
+    /// bindings apply again from the next input edge. Idempotent, so
+    /// fresh loads and save-state loads can re-apply it after the
+    /// machine is replaced (the connection is not in a snapshot).
+    fn apply_port2_device(&mut self) {
+        if self.port2_is_zapper() {
+            self.load.forward_pad_edges(
+                BUTTONS
+                    .into_iter()
+                    .map(|button| PadEdge::Release(PadPort::B, button)),
+            );
+            let releases = self.turbo.clear_port(PadPort::B);
+            self.load.forward_pad_edges(releases);
+            if let Some(gamepads) = &mut self.gamepads {
+                gamepads.clear_turbo_engagement(PadPort::B);
+            }
+            self.load.set_zapper_connected(true, ZAPPER_OFFSCREEN_AIM);
+        } else {
+            self.load.set_zapper_connected(false, ZAPPER_OFFSCREEN_AIM);
+        }
+    }
+
+    /// Choose the device Pad Port 2 presents (persisted by the input
+    /// config) and apply it live. Switching to the Zapper drops a
+    /// capture armed on a Port 2 cell, since those rows go disabled.
+    fn set_port2_device(&mut self, device: Port2Device) {
+        self.input.set_port2_device(device);
+        if device == Port2Device::Zapper
+            && let Some(CaptureRequest::Input(capture)) = self.config.capture
+            && capture.target.port() == PadPort::B
+        {
+            self.config.capture = None;
+            self.capture_notice = None;
+        }
+        self.apply_port2_device();
     }
 
     /// Choose a Video Palette: persist it and recolor the running machine.
@@ -3013,6 +3106,9 @@ impl NesGuiApp {
                 ui.horizontal(|ui| {
                     if ui.button(t!("input.reset_defaults")).clicked() {
                         app.input.reset_defaults();
+                        // Resetting restores the Gamepad device; push
+                        // that (or any restored state) onto the machine.
+                        app.apply_port2_device();
                         app.config.capture = None;
                         app.capture_notice = None;
                         app.pin_notice = None;
@@ -3027,7 +3123,9 @@ impl NesGuiApp {
 
     /// One controller's section in the Input window: heading, pad status and
     /// pin selector, normal and Turbo bindings, and Controller 1's Playback
-    /// Speed bindings.
+    /// Speed bindings. Controller 2's section leads with its device
+    /// selector; while the Zapper is selected its pad rows stay visible
+    /// but disabled (their stored bindings are preserved) under a hint.
     fn controller_section(
         &mut self,
         ui: &mut Ui,
@@ -3056,27 +3154,57 @@ impl NesGuiApp {
                 ui.weak(t!("input.no_gamepad"));
             }
         }
-        self.pin_selector(ui, port, connected_pads);
-        for button in BUTTONS {
-            self.binding_row(ui, BindingTarget::new(port, button), pad_names);
-        }
-        ui.add_space(4.0);
-        ui.label(t!("input.turbo"));
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                [96.0, 20.0],
-                egui::Label::new(t!("input.turbo_mode").to_string()),
-            );
-            let current = self.input.turbo_mode(port);
-            for mode in TurboMode::ALL {
-                if ui.selectable_label(mode == current, mode.label()).clicked() && mode != current {
-                    self.set_turbo_mode(port, mode);
+        if port == PadPort::B {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [96.0, 20.0],
+                    egui::Label::new(t!("input.device").to_string()),
+                );
+                let current = self.input.port2_device();
+                for device in Port2Device::ALL {
+                    if ui
+                        .selectable_label(device == current, device.label())
+                        .clicked()
+                        && device != current
+                    {
+                        self.set_port2_device(device);
+                    }
                 }
+            });
+            if self.port2_is_zapper() {
+                ui.weak(t!("input.zapper_hint"));
+            }
+        }
+        // While the Zapper owns Port 2 its pad rows are shown disabled:
+        // nothing there can be clicked, cleared or re-armed, and the
+        // stored bindings, Pad Pin and Turbo settings are preserved
+        // verbatim for the switch back to Gamepad.
+        let pad_rows_enabled = port == PadPort::A || !self.port2_is_zapper();
+        ui.add_enabled_ui(pad_rows_enabled, |ui| {
+            self.pin_selector(ui, port, connected_pads);
+            for button in BUTTONS {
+                self.binding_row(ui, BindingTarget::new(port, button), pad_names);
+            }
+            ui.add_space(4.0);
+            ui.label(t!("input.turbo"));
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [96.0, 20.0],
+                    egui::Label::new(t!("input.turbo_mode").to_string()),
+                );
+                let current = self.input.turbo_mode(port);
+                for mode in TurboMode::ALL {
+                    if ui.selectable_label(mode == current, mode.label()).clicked()
+                        && mode != current
+                    {
+                        self.set_turbo_mode(port, mode);
+                    }
+                }
+            });
+            for button in TURBO_BUTTONS {
+                self.binding_row(ui, BindingTarget::turbo(port, button), pad_names);
             }
         });
-        for button in TURBO_BUTTONS {
-            self.binding_row(ui, BindingTarget::turbo(port, button), pad_names);
-        }
         if port == PadPort::A {
             ui.add_space(4.0);
             ui.label(t!("input.speed"));

@@ -792,6 +792,18 @@ impl LoadState {
         }
     }
 
+    /// Connect or disconnect the Zapper on controller port 2. Connecting
+    /// also aims it at `aim`; callers that select the Zapper without a
+    /// pointer pass an off-screen aim so it can never sense light.
+    /// No-op unless a machine is running. The connection and aim are
+    /// host state: they are not part of a save-state snapshot.
+    pub(crate) fn set_zapper_connected(&mut self, connected: bool, aim: (u16, u16)) {
+        if let Self::Running { machine, .. } = self {
+            machine.connect_zapper(connected);
+            machine.aim_zapper(aim.0, aim.1);
+        }
+    }
+
     /// Step and present one frame, then record its result.
     ///
     /// No-op while nothing is loaded or the machine is halted or paused. A running
