@@ -63,10 +63,6 @@
 //!   name, so a settling `run()` panics in the accessibility check
 //!   while that window is open. Drive Audio with `run_steps` (or an
 //!   accessibility-check-off variant), never `run()`.
-//! - The Input window is taller than the fixture's 900px screen:
-//!   its Close button lands below the fold and a real pointer click
-//!   there never reaches egui. Input-window tests use
-//!   [`harness_tall`] (1200x1400) so the real click lands.
 //! - egui's title-bar close button is labelled `Close window`, not
 //!   `Close`: the Audio and APU Monitor windows have no Close button
 //!   in their body, so that label is their close control. The modal
@@ -129,14 +125,6 @@ fn harness() -> Harness {
 /// Chinese native label and the muted Mute item's checkmark.
 fn harness_allowing_missing_glyphs() -> Harness {
     build_harness(true)
-}
-
-/// Like [`harness`], but with a taller screen (1200x1400): the
-/// Input window's content is taller than the default 900px-tall
-/// fixture screen, putting its Close button below the fold where a
-/// real pointer click cannot reach it (see the module doc).
-fn harness_tall() -> Harness {
-    build_harness_with_size(egui::Vec2::new(1200.0, 1400.0), false)
 }
 
 fn build_harness(allow_missing_glyphs: bool) -> Harness {
@@ -958,7 +946,7 @@ fn apu_monitor_checkbox_toggles_the_monitor() {
 
 #[test]
 fn input_window_opens_shows_bindings_and_closes_via_close_button() {
-    let mut h = harness_tall();
+    let mut h = harness();
     h.run();
 
     open_menu(&mut h, "Config");
@@ -983,7 +971,7 @@ fn input_window_opens_shows_bindings_and_closes_via_close_button() {
 
 #[test]
 fn input_window_suppresses_hotkeys_until_it_closes() {
-    let mut h = harness_tall();
+    let mut h = harness();
     h.run();
     assert!(!h.state().audio.is_muted(), "audio starts unmuted");
 
@@ -1212,9 +1200,7 @@ fn apu_monitor_window_opens_and_closes_via_title_bar_close() {
 
 #[test]
 fn input_window_click_capture_rebinds_a_key_reset_restores_and_close_dismisses() {
-    // The tall harness: the Input window is taller than the default
-    // fixture screen (see the module doc).
-    let mut h = harness_tall();
+    let mut h = harness();
     h.run();
     assert_eq!(
         h.state().input.keyboard_binding(PadPort::A, Button::A),

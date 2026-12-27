@@ -2957,8 +2957,9 @@ impl NesGuiApp {
     }
 
     /// The Config > Input... window: one section per controller, one row per
-    /// NES button. Each port section names its connected pad and each row has
-    /// a keyboard and a gamepad cell.
+    /// NES button, shown side by side so the window stays short. Each port
+    /// section names its connected pad and each row has a keyboard and a
+    /// gamepad cell.
     fn show_input_window(&mut self, ui: &mut Ui) {
         let pad_names = self
             .gamepads
@@ -2979,62 +2980,36 @@ impl NesGuiApp {
                 // The same precedence banner heads the Hotkeys window.
                 ui.label(t!("common.precedence_banner"));
                 ui.separator();
-                for port in PadPort::ALL {
-                    ui.heading(t!("input.controller", port = port.number()));
-                    let pinned_name = app.input.pin(port).map(|pin| pin.name.clone());
-                    match pad_status(
-                        pad_names[port.index()].as_deref(),
-                        gamepad_error.as_deref(),
-                        pinned_name.as_deref(),
-                    ) {
-                        PadStatus::Unavailable(error) => {
-                            ui.colored_label(
-                                Color32::RED,
-                                t!("input.gamepad_unavailable", error = error),
+                ui.horizontal_top(|ui| {
+                    let mut column_height = 0.0;
+                    for (index, port) in PadPort::ALL.into_iter().enumerate() {
+                        if index > 0 {
+                            // A vertical separator sized to the previous column:
+                            // `ui.separator()` would stretch to the window's
+                            // available height inside an auto-sized window.
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(8.0, column_height),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().vline(
+                                rect.center().x,
+                                rect.y_range(),
+                                ui.visuals().widgets.noninteractive.bg_stroke,
                             );
                         }
-                        PadStatus::Connected(name) => {
-                            ui.label(t!("input.gamepad", name = name));
-                        }
-                        PadStatus::WaitingFor(name) => {
-                            ui.weak(t!("input.waiting_for", name = name));
-                        }
-                        PadStatus::Waiting => {
-                            ui.weak(t!("input.no_gamepad"));
-                        }
+                        let response = ui.vertical(|ui| {
+                            app.controller_section(
+                                ui,
+                                port,
+                                &pad_names,
+                                &connected_pads,
+                                gamepad_error.as_deref(),
+                            );
+                        });
+                        column_height = response.response.rect.height();
                     }
-                    app.pin_selector(ui, port, &connected_pads);
-                    for button in BUTTONS {
-                        app.binding_row(ui, BindingTarget::new(port, button), &pad_names);
-                    }
-                    ui.add_space(4.0);
-                    ui.label(t!("input.turbo"));
-                    ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [96.0, 20.0],
-                            egui::Label::new(t!("input.turbo_mode").to_string()),
-                        );
-                        let current = app.input.turbo_mode(port);
-                        for mode in TurboMode::ALL {
-                            if ui.selectable_label(mode == current, mode.label()).clicked()
-                                && mode != current
-                            {
-                                app.set_turbo_mode(port, mode);
-                            }
-                        }
-                    });
-                    for button in TURBO_BUTTONS {
-                        app.binding_row(ui, BindingTarget::turbo(port, button), &pad_names);
-                    }
-                    if port == PadPort::A {
-                        ui.add_space(4.0);
-                        ui.label(t!("input.speed"));
-                        for kind in SpeedKind::ALL {
-                            app.binding_row(ui, BindingTarget::speed(kind), &pad_names);
-                        }
-                    }
-                    ui.separator();
-                }
+                });
+                ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button(t!("input.reset_defaults")).clicked() {
                         app.input.reset_defaults();
@@ -3048,6 +3023,67 @@ impl NesGuiApp {
                 });
             },
         );
+    }
+
+    /// One controller's section in the Input window: heading, pad status and
+    /// pin selector, normal and Turbo bindings, and Controller 1's Playback
+    /// Speed bindings.
+    fn controller_section(
+        &mut self,
+        ui: &mut Ui,
+        port: PadPort,
+        pad_names: &[Option<String>; PadPort::ALL.len()],
+        connected_pads: &[ConnectedPad],
+        gamepad_error: Option<&str>,
+    ) {
+        ui.heading(t!("input.controller", port = port.number()));
+        let pinned_name = self.input.pin(port).map(|pin| pin.name.clone());
+        match pad_status(
+            pad_names[port.index()].as_deref(),
+            gamepad_error,
+            pinned_name.as_deref(),
+        ) {
+            PadStatus::Unavailable(error) => {
+                ui.colored_label(Color32::RED, t!("input.gamepad_unavailable", error = error));
+            }
+            PadStatus::Connected(name) => {
+                ui.label(t!("input.gamepad", name = name));
+            }
+            PadStatus::WaitingFor(name) => {
+                ui.weak(t!("input.waiting_for", name = name));
+            }
+            PadStatus::Waiting => {
+                ui.weak(t!("input.no_gamepad"));
+            }
+        }
+        self.pin_selector(ui, port, connected_pads);
+        for button in BUTTONS {
+            self.binding_row(ui, BindingTarget::new(port, button), pad_names);
+        }
+        ui.add_space(4.0);
+        ui.label(t!("input.turbo"));
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [96.0, 20.0],
+                egui::Label::new(t!("input.turbo_mode").to_string()),
+            );
+            let current = self.input.turbo_mode(port);
+            for mode in TurboMode::ALL {
+                if ui.selectable_label(mode == current, mode.label()).clicked() && mode != current {
+                    self.set_turbo_mode(port, mode);
+                }
+            }
+        });
+        for button in TURBO_BUTTONS {
+            self.binding_row(ui, BindingTarget::turbo(port, button), pad_names);
+        }
+        if port == PadPort::A {
+            ui.add_space(4.0);
+            ui.label(t!("input.speed"));
+            for kind in SpeedKind::ALL {
+                self.binding_row(ui, BindingTarget::speed(kind), pad_names);
+            }
+        }
     }
 
     /// The Config > Hotkeys... window: one row per command with a clickable
