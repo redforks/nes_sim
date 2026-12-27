@@ -12,7 +12,7 @@
 //!
 //! The owner decides *when* suspend, preserve, reconcile or clear
 //! happens; the operations themselves stay with their owners (the
-//! keyboard/gamepad adapters, the Turbo resolver, Playback Speed, the
+//! keyboard/gamepad adapters, the Turbo module, Playback Speed, the
 //! audio sink and the frame pacer), applied by `lib.rs` in the one
 //! established order when a transition is accepted. Binding
 //! resolution, PadPins, Turbo source counting and Zapper aim math do

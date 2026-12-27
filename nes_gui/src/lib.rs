@@ -31,6 +31,7 @@ mod session;
 #[cfg(test)]
 mod test_support;
 mod thumbnails;
+mod turbo;
 mod video_filter;
 mod zoom;
 
@@ -75,8 +76,8 @@ use idle::{IdleGuard, SystemInhibitor, should_inhibit};
 use input::{
     BUTTONS, BindingTarget, CaptureResult, InputConfig, PadEdge, PadPin, PadPort, PadPresses,
     PadStatus, PadUuid, PlaybackSpeed, Port2Device, SpeedEdge, SpeedKind, SpeedState,
-    TURBO_BUTTONS, TurboEdge, TurboMode, TurboState, captured_key, captured_pad_button,
-    gamepad_button_name, pad_status, turbo_index,
+    TURBO_BUTTONS, TurboMode, captured_key, captured_pad_button, gamepad_button_name, pad_status,
+    turbo_index,
 };
 use input_freeze::{EnterOutcome, FreezeSource, InputFreeze, LeaveOutcome};
 use language::{Language, LanguageConfig};
@@ -92,6 +93,7 @@ use session::{
     frozen_pass_repaints, leave_rewind_for_config, load_ines_file, open_cpal_audio, palette_status,
     reset_machine_and_monitor, rom_display_name, sha256_hex, sync_apu_trace, toggle_pause,
 };
+use turbo::{TurboHeldSnapshot, TurboSourceEdge, TurboState};
 use video_filter::{VideoFilter, VideoFilterConfig};
 use zoom::{Zoom, ZoomConfig};
 
@@ -1110,6 +1112,9 @@ pub struct NesGuiApp {
     /// A Zapper-to-Gamepad switch left suspended keyboard Hold
     /// engagements to reconcile once a pass has physical key state.
     pending_zapper_turbo_resume: bool,
+    /// A preserving freeze ended and the Turbo module's suspended ports
+    /// still await their snapshot resume (see `resume_pending_keys`).
+    pending_turbo_resume: bool,
     /// Whether the primary mouse button is currently down, tracked
     /// from pointer events on every pass (frozen or not) so a Zapper
     /// trigger fires only on a fresh press, never on a hold or a
@@ -1267,6 +1272,7 @@ impl NesGuiApp {
             gamepad_error,
         } = loaded;
         let pending_zoom_resize = zoom.zoom().fixed().is_some();
+        let turbo_modes = [input.turbo_mode(PadPort::A), input.turbo_mode(PadPort::B)];
         Self {
             load: LoadState::empty(),
             home_library,
@@ -1308,7 +1314,7 @@ impl NesGuiApp {
             video_filter,
             pending_zoom_resize,
             windowed_size: WindowedSize::default(),
-            turbo: TurboState::default(),
+            turbo: TurboState::new(turbo_modes),
             speed: SpeedState::default(),
             silence_pacing: SilencePacing::default(),
             last_stepped_speed: PlaybackSpeed::Normal,
@@ -1324,6 +1330,7 @@ impl NesGuiApp {
             zapper_pointer_over_gui: false,
             zapper_gamepad_turbo_suspended: false,
             pending_zapper_turbo_resume: false,
+            pending_turbo_resume: false,
             zapper_pointer_down: false,
             zapper_pointer: None,
             zapper_focused: false,
@@ -1555,7 +1562,10 @@ impl NesGuiApp {
             // A load is a fresh start: the machine is replaced, so a Turbo
             // release edge has no one to reach and the whole resolver resets.
             // The pacing gap since the last frame is not replayed either.
-            self.turbo = TurboState::default();
+            self.turbo = TurboState::new([
+                self.input.turbo_mode(PadPort::A),
+                self.input.turbo_mode(PadPort::B),
+            ]);
             self.clear_speed();
             self.held_keys = HeldKeys::default();
             self.pacer = FramePacer::new(Instant::now());
@@ -1807,7 +1817,10 @@ impl NesGuiApp {
             end_rewind_session(&mut self.load, &mut self.audio, &mut self.pacer);
         }
         self.freeze.clear_terminal();
-        self.turbo = TurboState::default();
+        self.turbo = TurboState::new([
+            self.input.turbo_mode(PadPort::A),
+            self.input.turbo_mode(PadPort::B),
+        ]);
         // A snapshot load keeps whatever connection the saved machine
         // had; the persisted Port 2 device is authoritative, so
         // re-apply it (idempotent) over the loaded state.
@@ -2012,7 +2025,7 @@ impl NesGuiApp {
     fn drain_key_input(&mut self, input: KeyInput, immediate: &mut Vec<PadEdge>) {
         self.feed_edges(input.edges, immediate);
         for edge in input.turbo {
-            self.apply_turbo_edge(edge, immediate);
+            self.apply_turbo_edge(edge);
         }
         self.apply_speed_edges(input.speed);
     }
@@ -2032,20 +2045,20 @@ impl NesGuiApp {
 
     /// The input half of entering a preserving freeze (Rewind Mode or a
     /// user Pause): suspend keyboard holds (their releases drain through
-    /// the resolver), snapshot gamepad Turbo engagements, suspend the
-    /// Turbo resolver without dropping any driver, and release every
-    /// controller button on the machine. Session deltas (the rewind
-    /// mute, the Pause snapshot) stay with the callers.
+    /// the resolver), suspend the Turbo module without dropping any
+    /// driver, and release every controller button on the machine. The
+    /// gamepad adapter needs no snapshot call: it keeps reporting raw
+    /// trigger transitions and its `down` state feeds the resume
+    /// snapshot. Session deltas (the rewind mute, the Pause snapshot)
+    /// stay with the callers.
     fn suspend_input_for_freeze(&mut self) {
         let mut immediate = Vec::new();
         // `HeldKeys::suspend` never returns Turbo edges (its suspended
-        // holds stay counted in the resolver until resume), but the drain
-        // is the same one every other site uses.
+        // Turbo keys stay in the Turbo module's preserved source sets
+        // until resume), but the drain is the same one every other site
+        // uses.
         let releases = self.held_keys.suspend(&self.input);
         self.drain_key_input(releases, &mut immediate);
-        if let Some(gamepads) = &mut self.gamepads {
-            gamepads.suspend_turbo();
-        }
         self.turbo.suspend();
         // Playback Speed is not preserved across a freeze: it clears at
         // entry (and again at exit), so a still-held trigger never
@@ -2056,29 +2069,21 @@ impl NesGuiApp {
         self.aim_zapper_offscreen();
     }
 
-    /// Apply one Turbo edge from either device (gamepad poll or keyboard
-    /// routing) in normal play: a Latch press toggles, a Hold
-    /// engages/disengages its source, and a pad loss clears its port.
-    /// Keyboard and gamepad sources for one slot count toward the same
-    /// engagement, so the slot stays engaged until every source lets go.
-    fn apply_turbo_edge(&mut self, edge: TurboEdge, immediate: &mut Vec<PadEdge>) {
-        // While the Zapper owns Port 2, Port B Turbo presses and
-        // engagements are dropped (their later releases/disengages
-        // still land and harmlessly saturate at zero).
-        match edge {
-            TurboEdge::Press(port, _) | TurboEdge::Engage(port, _)
-                if self.suppresses_port2(port) =>
-            {
-                return;
-            }
-            _ => {}
+    /// Apply one raw Turbo source edge from either device (gamepad poll
+    /// or keyboard routing) in normal play: the Turbo module classifies
+    /// it (Latch toggle, Hold join/leave) and ignores it while its port
+    /// is suspended. Keyboard and gamepad sources for one slot sit in
+    /// the same held-source set, so the slot stays engaged until every
+    /// source lets go.
+    fn apply_turbo_edge(&mut self, edge: TurboSourceEdge) {
+        // While the Zapper owns Port 2, Port B Turbo sources are
+        // dropped outright (the module also has the port suspended):
+        // a source let go meanwhile is reconciled out of the preserved
+        // set by the switch-back snapshot, never by a stray edge.
+        if self.suppresses_port2(edge.port) {
+            return;
         }
-        match edge {
-            TurboEdge::Press(port, button) => self.turbo.toggle(port, button),
-            TurboEdge::Engage(port, button) => self.turbo.engage(port, button),
-            TurboEdge::Disengage(port, button) => self.turbo.disengage(port, button),
-            TurboEdge::Cancel(port) => immediate.extend(self.turbo.clear_port(port)),
-        }
+        self.turbo.apply_source_edge(edge);
     }
 
     /// Clear Playback Speed at a halt: unlike a preserving freeze the
@@ -2218,25 +2223,25 @@ impl NesGuiApp {
         }
     }
 
-    /// Apply the Turbo edges that must land while a preserving freeze
-    /// (Rewind Mode or a user Pause) is active, where every other edge is
-    /// suppressed. Only a pad loss acts: it clears its port's Turbo
-    /// immediately (its releases may never arrive, so a preserved latch or
-    /// Hold would strand on). Press, Engage and Disengage are dropped:
-    /// gamepad polls emit none while suspended (the poll's own entry-pass
-    /// edges are dropped here and reconciled from the pre-poll snapshot on
-    /// exit), and keyboard Holds stay suspended in `HeldKeys` until
-    /// resume — both reconcile against whether the binding is still held
-    /// at exit, phase included.
-    fn apply_turbo_edges_while_frozen(&mut self, edges: Vec<TurboEdge>) {
+    /// Apply the Turbo inputs that must land while a preserving freeze
+    /// (Rewind Mode or a user Pause) is active. A pad loss clears its
+    /// port in the Turbo module immediately (its releases may never
+    /// arrive, so a preserved latch or Hold would strand on). Raw
+    /// source edges go through the same module operation as in normal
+    /// play — the suspended module ignores them — while the adapters
+    /// keep tracking physical down state, so the exit resume reconciles
+    /// against whether each source is still held, phase included.
+    fn apply_turbo_edges_while_frozen(
+        &mut self,
+        edges: Vec<TurboSourceEdge>,
+        clears: Vec<PadPort>,
+    ) {
+        for port in clears {
+            let releases = self.turbo.clear_port(port);
+            self.load.forward_pad_edges(releases);
+        }
         for edge in edges {
-            match edge {
-                TurboEdge::Cancel(port) => {
-                    let releases = self.turbo.clear_port(port);
-                    self.load.forward_pad_edges(releases);
-                }
-                TurboEdge::Press(..) | TurboEdge::Engage(..) | TurboEdge::Disengage(..) => {}
-            }
+            self.apply_turbo_edge(edge);
         }
     }
 
@@ -2255,32 +2260,30 @@ impl NesGuiApp {
 
     /// The input half of leaving a preserving freeze: release everything
     /// again (a pad may have changed while frozen), let the caller restore
-    /// each pad's normal holds its own way, reconcile suspended Turbo
-    /// engagements, and queue the suspended keyboard holds for re-press.
+    /// each pad's normal holds its own way, queue the Turbo snapshot
+    /// resume and the suspended keyboard holds for re-press.
     /// Session deltas (rewind unmute, Pause pacing) stay with the callers.
     fn restore_input_after_freeze(&mut self, restore_normal: impl Fn(&mut Gamepads)) {
         self.load.forward_pad_edges(all_pad_releases());
-        let mut resumed_turbo = Vec::new();
         if let Some(gamepads) = &mut self.gamepads {
             restore_normal(gamepads);
-            resumed_turbo = gamepads.resume_turbo();
         }
         // Unlike Turbo, Playback Speed never resumes across a freeze:
         // forget the device engagement so a still-held trigger stays
         // dead until released and pressed again.
         self.clear_speed();
-        let mut immediate = Vec::new();
-        for edge in resumed_turbo {
-            self.apply_turbo_edge(edge, &mut immediate);
-        }
-        self.load.forward_pad_edges(immediate);
+        // The Turbo module's ports stay suspended until the resume pass
+        // reconciles them against the adapters' held snapshots (the
+        // keyboard snapshot needs this pass's physical key state).
+        self.pending_turbo_resume = true;
         // Resuming a freeze re-derives the Zapper from the persisted
         // selection and the current pointer: a Rewind restore may
         // have replaced the machine state, and a stale aim must
         // never survive the freeze.
         self.apply_port2_device();
         // The freeze owner armed the keyboard re-press when the
-        // preserving source left; the next live pass consumes it.
+        // preserving source left; the next live pass consumes it
+        // together with the Turbo resume.
     }
 
     /// Toggle the user Pause through the one central path every caller
@@ -2419,12 +2422,31 @@ impl NesGuiApp {
     /// (the resolver never dropped it). The caller owns the gate — no
     /// config window, no Rewind Mode, no user Pause.
     fn resume_pending_keys(&mut self, is_down: impl Fn(egui::Key) -> bool) {
-        if !self.freeze.take_pending_key_resume() {
+        let keyboard_pending = self.freeze.take_pending_key_resume();
+        if !keyboard_pending && !self.pending_turbo_resume {
             return;
         }
-        let resumed = self.held_keys.resume(&self.input, is_down);
+        self.pending_turbo_resume = false;
+        let mut snapshot = TurboHeldSnapshot::default();
         let mut immediate = Vec::new();
-        self.drain_key_input(resumed, &mut immediate);
+        if keyboard_pending {
+            let (resumed, keyboard_snapshot) = self.held_keys.resume(&self.input, &is_down);
+            snapshot.extend(keyboard_snapshot);
+            self.drain_key_input(resumed, &mut immediate);
+        } else {
+            snapshot.extend(self.held_keys.turbo_snapshot(&is_down));
+        }
+        if let Some(gamepads) = &self.gamepads {
+            snapshot.extend(gamepads.turbo_snapshot());
+        }
+        // A port suspended independently of the freeze (Port B under
+        // the Zapper) keeps its own suspension and resume.
+        let except = if self.port2_is_zapper() {
+            Some(PadPort::B)
+        } else {
+            None
+        };
+        self.turbo.resume_all(&snapshot, except);
         self.load.forward_pad_edges(immediate);
     }
 
@@ -2511,11 +2533,9 @@ impl NesGuiApp {
     fn set_turbo_mode(&mut self, port: PadPort, mode: TurboMode) {
         let outcome = self.input.set_turbo_mode(port, mode);
         self.note_commit(outcome);
-        let releases = self.turbo.clear_port(port);
+        let releases = self.turbo.set_mode(port, mode);
         self.load.forward_pad_edges(releases);
-        if let Some(gamepads) = &mut self.gamepads {
-            gamepads.clear_turbo_engagement(port);
-        }
+        self.held_keys.forget_turbo_port(port);
     }
 
     /// Whether Pad Port 2 currently presents the Zapper instead of a
@@ -2597,9 +2617,6 @@ impl NesGuiApp {
             );
             self.turbo.suspend_port(PadPort::B);
             self.held_keys.suspend_port_turbo(PadPort::B);
-            if let Some(gamepads) = &mut self.gamepads {
-                gamepads.suspend_turbo_port(PadPort::B);
-            }
             self.zapper_gamepad_turbo_suspended = true;
             let aim = self.current_zapper_aim().core();
             self.load.set_zapper_connected(true, aim);
@@ -2607,14 +2624,10 @@ impl NesGuiApp {
             self.load.set_zapper_connected(false, ZAPPER_OFFSCREEN_AIM);
             if self.zapper_gamepad_turbo_suspended {
                 self.zapper_gamepad_turbo_suspended = false;
+                // The Turbo resume itself is deferred to the next live
+                // pass, where the keyboard snapshot is available and
+                // joins the gamepad snapshot in one reconciliation.
                 self.pending_zapper_turbo_resume = true;
-                let mut immediate = Vec::new();
-                if let Some(gamepads) = &mut self.gamepads {
-                    for edge in gamepads.resume_turbo_port(PadPort::B) {
-                        self.apply_turbo_edge(edge, &mut immediate);
-                    }
-                }
-                self.load.forward_pad_edges(immediate);
             }
         }
     }
@@ -4800,6 +4813,7 @@ impl App for NesGuiApp {
         let capturing_pad = self.config.capture.is_some_and(CaptureRequest::wants_pad);
         let mut pad_edges = Vec::new();
         let mut turbo_edges = Vec::new();
+        let mut turbo_clears = Vec::new();
         let mut speed_edges = Vec::new();
         let mut pad_rewind = gamepad::PadRewind::default();
         if (self.config.is_open() || matches!(self.load, LoadState::Running { .. }))
@@ -4808,6 +4822,7 @@ impl App for NesGuiApp {
             let poll = gamepads.poll(&self.input, &self.rewind_config, capturing_pad);
             pad_edges = poll.edges;
             turbo_edges = poll.turbo;
+            turbo_clears = poll.turbo_clears;
             speed_edges = poll.speed;
             pad_rewind = poll.rewind;
             if capturing_pad {
@@ -4838,11 +4853,9 @@ impl App for NesGuiApp {
             // Suppressed input still changes pad held state. Keep the release
             // edges so closing the window cannot strand a pressed button.
             self.config.suppress(pad_edges);
-            for edge in turbo_edges {
-                if let TurboEdge::Cancel(port) = edge {
-                    let releases = self.turbo.clear_port(port);
-                    self.load.forward_pad_edges(releases);
-                }
+            for port in turbo_clears {
+                let releases = self.turbo.clear_port(port);
+                self.load.forward_pad_edges(releases);
             }
             self.apply_speed_edges_while_frozen(speed_edges);
             // Continuous repaint keeps a gamepad/key capture responsive.
@@ -4913,7 +4926,7 @@ impl App for NesGuiApp {
                 // treated exactly like halted (no periodic repaint), so a
                 // pad loss is picked up on the next event-driven pass,
                 // while Rewind keeps polling for its modal commands.
-                self.apply_turbo_edges_while_frozen(turbo_edges);
+                self.apply_turbo_edges_while_frozen(turbo_edges, turbo_clears);
                 self.apply_speed_edges_while_frozen(speed_edges);
                 if frozen_pass_repaints(was_rewinding, &self.load) {
                     ui.ctx().request_repaint();
@@ -4926,7 +4939,7 @@ impl App for NesGuiApp {
                 self.feed_edges(pending, &mut immediate);
                 self.feed_edges(pad_edges, &mut immediate);
                 for edge in turbo_edges {
-                    self.apply_turbo_edge(edge, &mut immediate);
+                    self.apply_turbo_edge(edge);
                 }
                 self.apply_speed_edges(speed_edges);
                 self.drain_key_input(key_input, &mut immediate);
@@ -4946,7 +4959,8 @@ impl App for NesGuiApp {
         // every freeze and any config pause are over, re-press the ones
         // still physically down so they work again without a new press,
         // mirroring the pad's re-poll.
-        if self.freeze.pending_key_resume() && self.freeze.is_live() {
+        if (self.freeze.pending_key_resume() || self.pending_turbo_resume) && self.freeze.is_live()
+        {
             let down = ui.input(|state| state.keys_down.clone());
             self.resume_pending_keys(|key| down.contains(&key));
         }
@@ -4958,14 +4972,15 @@ impl App for NesGuiApp {
         if self.pending_zapper_turbo_resume && !self.port2_is_zapper() && !self.freeze.is_frozen() {
             self.pending_zapper_turbo_resume = false;
             let down = ui.input(|state| state.keys_down.clone());
-            let mut immediate = Vec::new();
-            for edge in self
+            let mut snapshot = self
                 .held_keys
-                .resume_port_turbo(PadPort::B, |key| down.contains(&key))
-            {
-                self.apply_turbo_edge(edge, &mut immediate);
+                .resume_port_turbo(PadPort::B, |key| down.contains(&key));
+            if let Some(gamepads) = &self.gamepads {
+                let mut gamepad_snapshot = gamepads.turbo_snapshot();
+                gamepad_snapshot.retain_port(PadPort::B);
+                snapshot.extend(gamepad_snapshot);
             }
-            self.load.forward_pad_edges(immediate);
+            self.turbo.resume_port(PadPort::B, &snapshot);
         }
 
         // The status bar is drawn after stepping: a `Stop`/`Halt` result sets
@@ -4979,7 +4994,7 @@ impl App for NesGuiApp {
                     self.audio.status_text(self.load.status_text()),
                     self.palette.error(),
                 );
-                if let Some(suffix) = self.turbo.status_suffix(|port| self.input.turbo_mode(port)) {
+                if let Some(suffix) = self.turbo.status_suffix() {
                     status.push_str(&suffix);
                 }
                 if let Some(suffix) = self.speed.status_suffix() {
