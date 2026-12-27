@@ -314,9 +314,11 @@ const ZAPPER_CURSOR_DARK: [u8; 4] = [0, 0, 0, 255];
 const ZAPPER_CURSOR_CLEAR: [u8; 4] = [0, 0, 0, 0];
 
 /// Whether logical point `(x, y)` on the 32-point Zapper cursor canvas
-/// lies in `rect` (min inclusive, max exclusive, both in points).
-fn zapper_cursor_in_rect(x: f32, y: f32, rect: (f32, f32, f32, f32)) -> bool {
-    x >= rect.0 && x < rect.2 && y >= rect.1 && y < rect.3
+/// lies in `rect` (min inclusive, max exclusive, both in points). This
+/// is deliberately not `Rect::contains`, which is max-inclusive and
+/// would paint pixels on a rect's max edge.
+fn zapper_cursor_in_rect(x: f32, y: f32, rect: egui::Rect) -> bool {
+    x >= rect.min.x && x < rect.max.x && y >= rect.min.y && y < rect.max.y
 }
 
 /// The Zapper cursor pixel (straight non-premultiplied RGBA) whose center
@@ -328,18 +330,18 @@ fn zapper_cursor_in_rect(x: f32, y: f32, rect: (f32, f32, f32, f32)) -> bool {
 fn zapper_cursor_logical_pixel(x: f32, y: f32) -> [u8; 4] {
     // Light arms: horizontal rows y 15..17 (`x` 3..13 and 19..29) and
     // vertical columns x 15..17 (`y` 3..13 and 19..29).
-    const LIGHT_RECTS: [(f32, f32, f32, f32); 4] = [
-        (3.0, 15.0, 13.0, 17.0),
-        (19.0, 15.0, 29.0, 17.0),
-        (15.0, 3.0, 17.0, 13.0),
-        (15.0, 19.0, 17.0, 29.0),
+    const LIGHT_RECTS: [egui::Rect; 4] = [
+        egui::Rect::from_min_max(egui::pos2(3.0, 15.0), egui::pos2(13.0, 17.0)),
+        egui::Rect::from_min_max(egui::pos2(19.0, 15.0), egui::pos2(29.0, 17.0)),
+        egui::Rect::from_min_max(egui::pos2(15.0, 3.0), egui::pos2(17.0, 13.0)),
+        egui::Rect::from_min_max(egui::pos2(15.0, 19.0), egui::pos2(17.0, 29.0)),
     ];
     // The same arms expanded by one point on every side.
-    const OUTLINE_RECTS: [(f32, f32, f32, f32); 4] = [
-        (2.0, 14.0, 14.0, 18.0),
-        (18.0, 14.0, 30.0, 18.0),
-        (14.0, 2.0, 18.0, 14.0),
-        (14.0, 18.0, 18.0, 30.0),
+    const OUTLINE_RECTS: [egui::Rect; 4] = [
+        egui::Rect::from_min_max(egui::pos2(2.0, 14.0), egui::pos2(14.0, 18.0)),
+        egui::Rect::from_min_max(egui::pos2(18.0, 14.0), egui::pos2(30.0, 18.0)),
+        egui::Rect::from_min_max(egui::pos2(14.0, 2.0), egui::pos2(18.0, 14.0)),
+        egui::Rect::from_min_max(egui::pos2(14.0, 18.0), egui::pos2(18.0, 30.0)),
     ];
     if LIGHT_RECTS
         .iter()
@@ -359,8 +361,13 @@ fn zapper_cursor_logical_pixel(x: f32, y: f32) -> [u8; 4] {
 /// Build the Zapper cursor bitmap for `pixels_per_point` (ADR 0064): a
 /// 32x32 logical-point crosshair (light arms, dark outline, center gap)
 /// scaled into physical pixels. The physical edge is
-/// `round(32 * scale)` (at least one pixel) and the hotspot is half the
-/// physical edge, the exact canvas center. Each physical pixel samples
+/// `round(32 * scale)` (at least one pixel) and the hotspot is
+/// `round(16 * scale)` — the logical half-size scaled and rounded the
+/// same way, not half of the rounded edge (at scale 1.1 the 35-pixel
+/// edge takes hotspot 18, not 17) — clamped to `edge - 1` so a
+/// degenerate tiny scale cannot put it outside the bitmap. At scale
+/// 1.0 that is the exact canvas center, and the hotspot pixel sits in
+/// the transparent center gap. Each physical pixel samples
 /// the logical canvas at its center, so arms keep their logical
 /// proportions at any scale. A non-positive or non-finite scale falls
 /// back to 1.0; egui-winit passes size and hotspot to winit verbatim as
@@ -382,10 +389,12 @@ fn zapper_cursor_image(pixels_per_point: f32) -> egui::CustomCursorImage {
             rgba[index..index + 4].copy_from_slice(&pixel);
         }
     }
+    let hotspot =
+        ((ZAPPER_CURSOR_LOGICAL_SIZE / 2.0 * scale).round().max(0.0) as u16).min(edge - 1);
     egui::CustomCursorImage {
         rgba: rgba.into(),
         size: [edge, edge],
-        hotspot: [edge / 2, edge / 2],
+        hotspot: [hotspot, hotspot],
     }
 }
 
@@ -3164,8 +3173,9 @@ impl NesGuiApp {
                     // paused, frozen, and config-open states included, as
                     // long as the pointer is over an uncovered part of
                     // the picture. The custom OS cursor bitmap is
-                    // requested under that same predicate and explicitly
-                    // cleared otherwise (over a GUI surface, outside the
+                    // requested under that same predicate; otherwise the
+                    // per-frame clear at `show_frame` entry already
+                    // cleared it (over a GUI surface, outside the
                     // picture or in its letterbox, or with the Gamepad
                     // selected), while the stock crosshair stays
                     // requested as the unsupported-backend fallback. No
@@ -3177,8 +3187,6 @@ impl NesGuiApp {
                     if self.port2_is_zapper() && !pointer_over_gui && response.hovered() {
                         response = response.on_hover_cursor(egui::CursorIcon::Crosshair);
                         ui.ctx().set_cursor_image(Some(zapper_cursor.clone()));
-                    } else {
-                        ui.ctx().set_cursor_image(None);
                     }
                     if self.rewind_config.overlay()
                         && let (Some(text), Some(timeline)) = (

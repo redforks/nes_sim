@@ -1581,6 +1581,48 @@ fn zapper_mouse_aim_lights_over_the_picture_and_not_outside_it() {
 }
 
 #[test]
+fn zapper_cursor_is_cleared_on_the_empty_view_with_no_rom_loaded() {
+    use crate::input::Port2Device;
+
+    // The ROM-less harness: `with_loaded` starts on the Empty load
+    // with Home View open, and there is no Back button to leave it
+    // with nothing loaded (see `leave_home_view`).
+    let mut h = harness();
+    h.state_mut().set_port2_device(Port2Device::Zapper);
+    assert!(
+        matches!(h.state().load, LoadState::Empty { .. }),
+        "no ROM is loaded"
+    );
+    // Home View at rest: no Zapper cursor bitmap, normal OS cursor.
+    h.hover_at(egui::pos2(600.0, 450.0));
+    h.run_steps(2);
+    assert!(h.state().home.is_some(), "Home View is open at rest");
+    assert_no_zapper_cursor(&h);
+    assert_eq!(
+        harness_cursor_icon(&h),
+        egui::CursorIcon::Default,
+        "Home View keeps the normal OS cursor even with Zapper selected"
+    );
+
+    // The Empty view (Home left, still no ROM loaded): the Zapper
+    // cursor stays cleared and the normal OS cursor is used.
+    leave_home_view(&mut h);
+    assert!(h.state().home.is_none(), "Home View left");
+    assert!(
+        matches!(h.state().load, LoadState::Empty { .. }),
+        "still no ROM loaded on the Empty view"
+    );
+    h.hover_at(egui::pos2(600.0, 450.0));
+    h.run_steps(2);
+    assert_no_zapper_cursor(&h);
+    assert_eq!(
+        harness_cursor_icon(&h),
+        egui::CursorIcon::Default,
+        "the Empty view keeps the normal OS cursor even with Zapper selected"
+    );
+}
+
+#[test]
 fn zapper_aim_is_offscreen_in_pause_config_home_rewind_and_halted_states() {
     use crate::input::Port2Device;
 
