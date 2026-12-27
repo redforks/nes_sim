@@ -316,6 +316,22 @@ _Avoid_: light gun (in identifiers), zapper gun
 Aperture sampling of the rendered framebuffer around the aim point (7×7 pixels, radius 3): a pixel counts as light when brightness (R+G+B) ≥ 85. Gated by beam position — a row senses only once the beam has scanned it, and its phosphor persists ~20 scanlines.
 _Avoid_: pixel detection, photodetection, light detect flag
 
+**Port 2 device**:
+Which device Pad Port 2 presents in `nes_gui`: a standard gamepad
+(the default, stored Port 2 bindings/Pad Pin/Turbo drive it) or the
+Zapper (the mouse pointer drives it and every standard Port 2 source
+is suppressed while its stored settings are preserved). Persisted as
+`[input.port2] device`; an absent or unknown word loads as Gamepad.
+_Avoid_: controller type, port 2 mode
+
+**Off-screen aim**:
+The GUI's explicit Zapper aim `(1000, 1000)` used whenever no live
+pointer drives the aim (outside the picture or its letterbox, no
+pointer, or any non-live state): far outside the 256x240 frame and
+the core's edge-bleed aperture, so the light sense always reads
+no-light. Never `(256, 240)` or a clamped edge coordinate.
+_Avoid_: clamped aim, edge aim, default aim (0, 0)
+
 **Trigger release delay**:
 A pulled trigger reads held for ~100 ms (178,977 CPU cycles) from the pull, regardless of how long the button stays down; re-pulling mid-hold does not extend it.
 _Avoid_: trigger timeout, debounce

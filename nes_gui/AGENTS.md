@@ -13,6 +13,85 @@ Keyboard and gamepad sources feed one resolver per port in
 `nes_gui/src/routing.rs` (keyboard) and `nes_gui/src/gamepad.rs` (gamepad).
 See `docs/adr/0055-hold-turbo-mode.md` for the contract.
 
+## Port 2 Device and the Mouse Zapper
+
+Port 2 presents either a standard gamepad or the Zapper, chosen by the
+**Device** selector leading the Controller 2 section of `Config >
+Input...` (`Gamepad` default / `Zapper`, `Port2Device` in
+`nes_gui/src/input.rs`). The choice lives in `[input.port2] device` in
+the shared settings file: only the non-default `"zapper"` word is
+written, an absent or unknown word loads as Gamepad (the file is left
+untouched on load), and Reset Defaults restores Gamepad. Picking a
+device persists and applies live (`NesGuiApp::set_port2_device` in
+`lib.rs`); there is no Zapper binding capture, keyboard/gamepad Zapper
+control, quick-toggle hotkey, sensitivity setting, or pointer
+lock/capture/custom reticle. ADR 0063
+(`docs/adr/0063-port2-zapper-host-state.md`) is the canonical contract
+for the host-owned state below; this section is the pointer-level
+summary.
+
+While the Zapper owns Port 2, every standard Port 2 source is
+suppressed but preserved: Port B presses never reach the resolver or
+the machine from keyboard or gamepad (`feed_edges` drops
+`PadEdge::Press(B)`; releases pass), Port B Turbo presses/engagements
+are dropped (`apply_turbo_edge`), the Input window shows the Port 2
+pad rows visible-but-disabled under the hint (and selecting the
+Zapper drops a Port B capture armed there), and switching back to
+Gamepad restores the stored bindings, Pad Pin and Turbo settings
+untouched. Port 1 is never affected. Selecting the Zapper first
+blanket-releases every held Port B button and clears Port B Turbo
+(the core ORs pad B bits with the Zapper bits at `$4017`, so a
+stranded press would keep reading) before connecting.
+
+Aim and trigger are live pointer state, gated by
+`zapper_aim_is_live` (Zapper selected, window focused, machine
+running, and no Pause, Rewind Mode, config window, Home View, or halt;
+the trigger additionally excludes the attribution modal). The pointer
+maps through the last presented frame rect cached by `show_frame`
+(`displayed_frame_rect` — input runs before drawing in a pass, so the
+mapping carries a one-pass lag) via `zapper_aim_for_pointer`: inside
+is `[min, max)` on both axes (the far edge is excluded), floored and
+clamped to 0..=255 / 0..=239; anything outside the picture (letterbox
+included), absent, or non-live resolves to the explicit off-screen
+sentinel `(1000, 1000)` — never `(256, 240)` (its aperture bleeds
+into the edge rows) and never `u16::MAX` (the core adds the aperture
+radius in `u16`). Only a fresh primary-button press that starts
+inside the picture while live fires (`zapper_trigger_for_pass`,
+driven by `update_zapper_trigger` near the top of `ui` before any
+freeze handling can skip the normal path): holding does not autofire,
+dragging a held pointer in does not fire, GUI-surface presses never
+fire (layer order != Background, plus a popup open at pass start),
+and a press seen while frozen only marks the button down — it is
+dropped, never queued across the freeze. While frozen, suspended, or
+halted, the aim is pushed off-screen (`aim_zapper_offscreen`) so no
+stale light survives, and the next live pass re-aims from the current
+pointer. The OS crosshair shows only over the presented picture while
+the Zapper is selected and no config window is open (paused/frozen
+included; normal cursor elsewhere, with Gamepad, in Home/unloaded, or
+under a config window); the pointer itself stays unlocked.
+
+Connection and aim are host state, not snapshot state: the
+`session.rs` seam (`set_zapper_connected` / `aim_zapper` /
+`trigger_zapper`, no-ops unless a machine is running) is the only way
+the GUI drives them, and snapshots carry only the core trigger
+countdown (`ControllerState::zapper_trigger_cycles` /
+`ControllerSection`, keys `a`/`b`/`zapper_trigger_cycles`). The
+single reapply helper `apply_port2_device` pushes the persisted
+selection plus `current_zapper_aim()` (live gate over the cached
+rect, else the sentinel) and must run after every machine
+creation/replacement: fresh and switching loads, in-place state
+loads, a successful live sample-rate swap, `reset_machine`, and
+freeze resume (`restore_input_after_freeze`). Tests live in
+`nes_gui/src/e2e_tests.rs` (`input_window_zapper_selection_...`,
+`zapper_mouse_aim_...`, `zapper_aim_is_offscreen_...`,
+`zapper_fresh_press_...`, `zapper_dragging_...`,
+`zapper_gui_menu_...`, `zapper_trigger_is_suppressed_...`,
+`zapper_selection_and_live_aim_survive_a_live_sample_rate_swap`);
+pointer recipes there freeze the pacer, settle with `run_steps(2)`
+so the rect is cached before hovering/clicking, and step the pass
+carrying a press with `run_steps(1)` — read that module's doc comment
+before adding coverage.
+
 ## Playback Speed
 
 Holding a Player 1 (Pad Port A) speed binding runs the machine at 4x
