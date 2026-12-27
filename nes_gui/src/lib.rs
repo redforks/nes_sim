@@ -107,6 +107,57 @@ const FRAME_DURATION: Duration = Duration::from_nanos(16_639_357);
 /// aperture, so the light sense always reads no-light. It must stay
 /// modest — the core adds the aperture radius to the aim in `u16`.
 const ZAPPER_OFFSCREEN_AIM: (u16, u16) = (1000, 1000);
+/// Map a pointer position through the displayed frame `rect` (the one
+/// source of truth shared with drawing, cached by `show_frame`) into
+/// logical 256x240 NES coordinates. A pointer outside the picture, in a
+/// letterbox bar, exactly on its far edge, or absent resolves to the
+/// off-screen sentinel, never `(256, 240)` (whose aperture would bleed
+/// into the edge rows) or `u16::MAX`.
+fn zapper_aim_for_pointer(rect: egui::Rect, pointer: Option<egui::Pos2>) -> (u16, u16) {
+    let Some(pointer) = pointer else {
+        return ZAPPER_OFFSCREEN_AIM;
+    };
+    let inside = pointer.x >= rect.min.x
+        && pointer.x < rect.max.x
+        && pointer.y >= rect.min.y
+        && pointer.y < rect.max.y;
+    if rect.width() <= 0.0 || rect.height() <= 0.0 || !inside {
+        return ZAPPER_OFFSCREEN_AIM;
+    }
+    let x = ((pointer.x - rect.min.x) / rect.width() * FRAME_WIDTH as f32).floor();
+    let y = ((pointer.y - rect.min.y) / rect.height() * FRAME_HEIGHT as f32).floor();
+    (
+        x.clamp(0.0, (FRAME_WIDTH - 1) as f32) as u16,
+        y.clamp(0.0, (FRAME_HEIGHT - 1) as f32) as u16,
+    )
+}
+
+/// Whether the pointer may drive the Zapper aim live this pass: the
+/// Zapper is selected, the window is focused, a machine is running, and
+/// no freeze surface (config window, Home View, Pause, Rewind Mode) or
+/// halt holds the machine. Anything else aims off-screen, so no stale
+/// light survives a non-live state.
+#[allow(clippy::too_many_arguments)]
+fn zapper_aim_is_live(
+    zapper_selected: bool,
+    focused: bool,
+    config_open: bool,
+    home_open: bool,
+    paused: bool,
+    rewinding: bool,
+    halted: bool,
+    running: bool,
+) -> bool {
+    zapper_selected
+        && focused
+        && !config_open
+        && !home_open
+        && !paused
+        && !rewinding
+        && !halted
+        && running
+}
+
 /// Height of one APU Monitor graph, in pixels.
 const MONITOR_GRAPH_HEIGHT: f32 = 70.0;
 /// A fixed Window Zoom may miss the fit by one window-system rounding step.
@@ -760,6 +811,12 @@ pub struct NesGuiApp {
     /// File > Home opened it since. While it is shown the frame area is
     /// the tile grid and a running machine is paused (see `ui`).
     home: Option<HomeState>,
+    /// The last presented picture rect, cached by `show_frame`:
+    /// input/stepping runs before `show_frame` in a pass, so the
+    /// Zapper aim for this pass maps through last pass's rect (the
+    /// same rect drawing used). `None` while Home View or nothing
+    /// loaded is shown.
+    displayed_frame_rect: Option<egui::Rect>,
     /// The shared placeholder tile image, created on first Home pass.
     home_placeholder: Option<TextureHandle>,
 }
@@ -971,6 +1028,7 @@ impl NesGuiApp {
             gamepad_error,
             menu_bar_rect: None,
             home: Some(HomeState::new()),
+            displayed_frame_rect: None,
             home_placeholder: None,
         }
     }
@@ -1596,6 +1654,7 @@ impl NesGuiApp {
         self.clear_speed();
         self.load.forward_pad_edges(immediate);
         self.load.forward_pad_edges(all_pad_releases());
+        self.aim_zapper_offscreen();
     }
 
     /// Apply one Turbo edge from either device (gamepad poll or keyboard
@@ -1733,6 +1792,7 @@ impl NesGuiApp {
             let releases = self.turbo.clear_all();
             self.load.forward_pad_edges(releases);
             self.clear_speed_on_halt();
+            self.aim_zapper_offscreen();
         }
     }
 
@@ -1801,6 +1861,7 @@ impl NesGuiApp {
             self.apply_turbo_edge(edge, &mut immediate);
         }
         self.load.forward_pad_edges(immediate);
+        self.aim_zapper_offscreen();
         self.pending_key_resume = true;
     }
 
@@ -2086,6 +2147,47 @@ impl NesGuiApp {
         } else {
             self.load.set_zapper_connected(false, ZAPPER_OFFSCREEN_AIM);
         }
+    }
+
+    /// Aim the Zapper off-screen when it owns Port 2, so no stale light
+    /// survives a non-live state. The next live pass re-aims from the
+    /// current pointer (see [`Self::update_zapper_aim`]).
+    fn aim_zapper_offscreen(&mut self) {
+        if self.port2_is_zapper() {
+            self.load.aim_zapper(ZAPPER_OFFSCREEN_AIM);
+        }
+    }
+
+    /// Drive the Zapper aim from the pointer for this pass, before any
+    /// frame steps: live only while [`zapper_aim_is_live`] holds, in
+    /// which case the pointer maps through the last presented frame
+    /// rect cached by `show_frame` (input runs before drawing in a
+    /// pass, so this pass's own rect does not exist yet). Every other
+    /// state aims off-screen. No-op when the Gamepad owns Port 2.
+    fn update_zapper_aim(&mut self, focused: bool, pointer: Option<egui::Pos2>) {
+        if !self.port2_is_zapper() {
+            return;
+        }
+        let running = matches!(self.load, LoadState::Running { .. });
+        let live = zapper_aim_is_live(
+            true,
+            focused,
+            self.config.is_open(),
+            self.home.is_some(),
+            self.load.is_paused(),
+            self.load.rewind_active(),
+            self.load.is_halted(),
+            running,
+        );
+        let aim = if live {
+            match self.displayed_frame_rect {
+                Some(rect) => zapper_aim_for_pointer(rect, pointer),
+                None => ZAPPER_OFFSCREEN_AIM,
+            }
+        } else {
+            ZAPPER_OFFSCREEN_AIM
+        };
+        self.load.aim_zapper(aim);
     }
 
     /// Choose the device Pad Port 2 presents (persisted by the input
@@ -2580,6 +2682,7 @@ impl NesGuiApp {
         panel.show(ui, |ui| {
             frame_area = ui.available_rect_before_wrap();
             if self.home.is_some() {
+                self.displayed_frame_rect = None;
                 chosen_home = self.show_home(ui);
                 return;
             }
@@ -2590,11 +2693,12 @@ impl NesGuiApp {
                     ..
                 } => {
                     let rect = frame_rect(frame_area, zoom, pixels_per_point);
+                    self.displayed_frame_rect = Some(rect);
                     // The wgpu passthrough owns its texture and samples it in
                     // this same pass (the upload precedes the callback); the
                     // egui texture is only the fallback when no callback is
                     // available.
-                    let response = if let Some(render_state) = render_state
+                    let mut response = if let Some(render_state) = render_state
                         && let Some(gpu) = render_state
                             .renderer
                             .read()
@@ -2618,6 +2722,14 @@ impl NesGuiApp {
                             Image::from_texture(texture).fit_to_exact_size(rect.size()),
                         )
                     };
+                    // The OS crosshair while the Zapper owns Port 2
+                    // and the pointer is over the picture (hover is
+                    // what `on_hover_cursor` keys on), paused and
+                    // frozen states included; a config window keeps
+                    // the normal cursor. No capture or custom image.
+                    if self.port2_is_zapper() && !self.config.is_open() {
+                        response = response.on_hover_cursor(egui::CursorIcon::Crosshair);
+                    }
                     if self.rewind_config.overlay()
                         && let (Some(text), Some(timeline)) = (
                             self.load.rewind_overlay_text(),
@@ -2631,6 +2743,7 @@ impl NesGuiApp {
                     }
                 }
                 LoadState::Empty { .. } => {
+                    self.displayed_frame_rect = None;
                     ui.label(t!("status.no_rom_loaded"));
                     if let Some(text) = &overlay {
                         draw_status_overlay(ui, frame_area, text);
@@ -3998,6 +4111,10 @@ impl App for NesGuiApp {
         // Capture only feeds from a pass that started with a config window
         // open: the click/key that opened it must not also arm or bind a cell.
         let config_was_open = self.config.is_open();
+        // This pass's focus and pointer, read once: the Zapper aim
+        // gate and the unfocused-input drop share the focus snapshot.
+        let focused = ui.ctx().input(|state| state.focused);
+        let pointer_pos = ui.ctx().pointer_hover_pos();
         // Fullscreen hides the chrome; an OS- or window-manager-initiated
         // exit flips the viewport flag and the next pass draws it again.
         let fullscreen = Self::is_fullscreen(ui.ctx());
@@ -4075,7 +4192,7 @@ impl App for NesGuiApp {
 
         // A window that lost focus may never deliver the key/pad releases
         // behind a hold or latch; drop them rather than fire unseen.
-        if !ui.ctx().input(|state| state.focused)
+        if !focused
             && (self.turbo.any_active() || self.held_keys.any_held() || self.speed.any_held())
         {
             let mut immediate = Vec::new();
@@ -4128,6 +4245,7 @@ impl App for NesGuiApp {
 
         let config_open = self.config.is_open();
         if config_open {
+            self.aim_zapper_offscreen();
             // Suppressed input still changes pad held state. Keep the release
             // edges so closing the window cannot strand a pressed button.
             self.config.suppress(pad_edges);
@@ -4208,6 +4326,7 @@ impl App for NesGuiApp {
             }
 
             if handled {
+                self.aim_zapper_offscreen();
                 // Frozen (Rewind Mode or user Pause): keep polling the pad
                 // and forward nothing to the machine this pass. Pad losses
                 // still apply (their releases may never come again); Turbo
@@ -4234,6 +4353,7 @@ impl App for NesGuiApp {
                 self.apply_speed_edges(speed_edges);
                 self.drain_key_input(key_input, &mut immediate);
                 self.load.forward_pad_edges(immediate);
+                self.update_zapper_aim(focused, pointer_pos);
 
                 // Repaints are event- and display-driven; the pacer decides how many
                 // emulated frames are actually due so audio production matches the
