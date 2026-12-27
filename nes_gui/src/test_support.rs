@@ -8,16 +8,14 @@ use std::path::{Path, PathBuf};
 use crate::LoadedConfigs;
 use crate::adapter::AdapterSelectionConfig;
 use crate::audio::AudioConfig;
-use crate::autosave::AutoSaves;
 use crate::font::FontConfig;
+use crate::home_library::HomeLibrary;
 use crate::hotkeys::HotkeysConfig;
 use crate::input::InputConfig;
 use crate::interface_theme::InterfaceThemeConfig;
 use crate::language::{Language, LanguageConfig};
 use crate::palette::PaletteState;
-use crate::recent::RecentRoms;
 use crate::rewind_settings::RewindConfig;
-use crate::thumbnails::Thumbnails;
 use crate::video_filter::VideoFilterConfig;
 use crate::zoom::ZoomConfig;
 
@@ -49,9 +47,7 @@ pub(crate) fn cleanup(store: &Path) {
 /// filesystem nor the user's real `settings.toml`.
 pub(crate) fn loaded_configs_for_test() -> LoadedConfigs {
     LoadedConfigs {
-        recent: RecentRoms::default(),
-        thumbnails: Thumbnails::default(),
-        autosaves: AutoSaves::default(),
+        home_library: HomeLibrary::default(),
         input: InputConfig::default(),
         hotkeys: HotkeysConfig::default(),
         audio_config: AudioConfig::default(),

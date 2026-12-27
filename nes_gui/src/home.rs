@@ -120,15 +120,10 @@ pub(crate) enum TileAction {
     Remove,
 }
 
-/// Which explicit Continue/Replay buttons a tile shows below its
-/// datetime. A tile with an Auto Save offers both
-/// (`ContinueAndReplay`); one with none offers Replay only — never a
-/// disabled Continue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ContinueReplayButtons {
-    ReplayOnly,
-    ContinueAndReplay,
-}
+/// Which buttons a tile shows: owned by the Home Library's tile
+/// policy (`crate::home_library`), re-exported here so the tile
+/// widget and its tests name it with the view.
+pub(crate) use crate::home_library::ContinueReplayButtons;
 
 /// One Home tile: the thumbnail at exactly [`TILE_IMAGE_SIZE`]
 /// (256x240 points, the native frame size) over its title, plus the
@@ -195,13 +190,6 @@ pub(crate) fn tile(
     action
 }
 
-/// The datetime a Recent Games tile shows: the entry's Auto Save
-/// capture time when it has a readable one, else its last-loaded
-/// time, else no date at all (a legacy unstamped entry).
-pub(crate) fn recent_game_stamp(loaded_at: Option<u64>, captured_at: Option<u64>) -> Option<u64> {
-    captured_at.or(loaded_at)
-}
-
 /// Format `unix_secs` as `YYYY-MM-DD HH:MM` at a fixed UTC offset,
 /// dropping seconds: the Home View date line. Pure and host-timezone
 /// independent so the calendar arithmetic is unit-testable at day,
@@ -249,22 +237,6 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_recent_game_shows_its_auto_save_capture_time_when_it_has_one() {
-        assert_eq!(recent_game_stamp(Some(100), Some(200)), Some(200));
-        assert_eq!(recent_game_stamp(None, Some(200)), Some(200));
-    }
-
-    #[test]
-    fn a_recent_game_without_an_auto_save_shows_its_last_loaded_time() {
-        assert_eq!(recent_game_stamp(Some(100), None), Some(100));
-    }
-
-    #[test]
-    fn a_legacy_recent_game_without_either_time_shows_no_date() {
-        assert_eq!(recent_game_stamp(None, None), None);
-    }
 
     #[test]
     fn new_state_starts_without_a_pending_remove() {

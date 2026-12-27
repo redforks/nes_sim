@@ -15,7 +15,6 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::config_dir;
 use crate::{FRAME_HEIGHT, FRAME_WIDTH};
 
 /// The stored thumbnail file name for a ROM path: a stable FNV-1a
@@ -36,16 +35,9 @@ pub(crate) struct Thumbnails {
 }
 
 impl Thumbnails {
-    /// The production store: `<config_dir>/thumbs`.
-    pub(crate) fn load() -> Self {
-        Self {
-            dir: config_dir().map(|dir| dir.join("thumbs")),
-        }
-    }
-
-    /// The test seam behind [`Self::load`]: `dir` is the thumbnail
-    /// directory itself (not a file beneath it).
-    #[cfg(test)]
+    /// The store at `dir`: the thumbnail directory itself (not a
+    /// file beneath it), derived by the Home Library from its one
+    /// config root. `None` is in-memory mode.
     pub(crate) fn at(dir: Option<PathBuf>) -> Self {
         Self { dir }
     }
@@ -118,18 +110,13 @@ impl Thumbnails {
         }
     }
 
-    /// Delete `rom_path`'s thumbnail, if any. Failures log only.
-    #[cfg(test)]
+    /// Delete `rom_path`'s thumbnail, if any. Failures log only:
+    /// the Home Library calls this for its deletion cascades, and
+    /// a missing file is the normal already-gone case.
     pub(crate) fn remove(&self, rom_path: &Path) {
-        if let Some(dir) = &self.dir {
-            Self::remove_in(dir, rom_path);
-        }
-    }
-
-    /// [`Self::remove`] against an explicit directory: the Recent
-    /// ROMs store deletes thumbnails on eviction/removal/clear from
-    /// its own configured directory.
-    pub(crate) fn remove_in(dir: &Path, rom_path: &Path) {
+        let Some(dir) = &self.dir else {
+            return;
+        };
         let path = dir.join(thumb_file_name(rom_path));
         match std::fs::remove_file(&path) {
             Ok(()) => {}

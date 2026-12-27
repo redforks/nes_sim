@@ -14,7 +14,6 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::config_dir;
 use crate::session::write_state_transaction;
 
 /// One captured Auto Save: canonical ROM path, the ROM's content
@@ -84,16 +83,9 @@ pub(crate) struct AutoSaves {
 }
 
 impl AutoSaves {
-    /// The production store: `<config_dir>/autosaves`.
-    pub(crate) fn load() -> Self {
-        Self {
-            dir: config_dir().map(|dir| dir.join("autosaves")),
-        }
-    }
-
-    /// The test seam behind [`Self::load`]: `dir` is the autosave
-    /// directory itself (not a file beneath it).
-    #[cfg(test)]
+    /// The store at `dir`: the autosave directory itself (not a
+    /// file beneath it), derived by the Home Library from its one
+    /// config root. `None` is in-memory mode.
     pub(crate) fn at(dir: Option<PathBuf>) -> Self {
         Self { dir }
     }
@@ -157,18 +149,13 @@ impl AutoSaves {
         self.read(entry_path).map(|save| save.captured_at)
     }
 
-    /// Delete `entry_path`'s Auto Save, if any. Failures log only.
-    #[cfg(test)]
+    /// Delete `entry_path`'s Auto Save, if any. Failures log only:
+    /// the Home Library calls this for its deletion cascades, and
+    /// a missing file is the normal already-gone case.
     pub(crate) fn remove(&self, entry_path: &Path) {
-        if let Some(dir) = &self.dir {
-            Self::remove_in(dir, entry_path);
-        }
-    }
-
-    /// [`Self::remove`] against an explicit directory: the Recent
-    /// ROMs store deletes Auto Saves on eviction/removal/clear from
-    /// its own configured directory.
-    pub(crate) fn remove_in(dir: &Path, entry_path: &Path) {
+        let Some(dir) = &self.dir else {
+            return;
+        };
         let path = dir.join(autosave_file_name(entry_path));
         match std::fs::remove_file(&path) {
             Ok(()) => {}
@@ -264,7 +251,7 @@ mod tests {
         saves.remove(rom);
         assert!(!stored.exists());
         saves.remove(rom);
-        AutoSaves::remove_in(&dir, rom);
+        saves.remove(rom);
         std::fs::remove_dir_all(&dir).ok();
     }
 
