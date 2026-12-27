@@ -44,7 +44,7 @@ menu.config.fullscreen: "全屏"
 
 # File and Control menus (ticket #285).
 menu.file: "文件"
-menu.file.load: "加载"
+menu.file.open: "打开"
 menu.file.save_state: "存储状态"
 menu.file.load_state: "读取状态"
 menu.file.recent_roms: "最近的 ROM"
@@ -123,6 +123,7 @@ hotkeys.command.exit: "退出"
 hotkeys.command.fullscreen: "全屏"
 hotkeys.command.save_state: "存储状态"
 hotkeys.command.load_state: "读取状态"
+hotkeys.command.open_rom: "打开"
 hotkeys.conflict_controller: "%{hotkey} 已绑定到手柄 %{port} 的 %{button}。"
 hotkeys.conflict_command: "%{hotkey} 已绑定到 %{command}。"
 # 字体窗口（ticket #288）。

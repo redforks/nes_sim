@@ -44,7 +44,7 @@ menu.config.fullscreen: "Fullscreen"
 
 # File and Control menus (ticket #285).
 menu.file: "File"
-menu.file.load: "Load"
+menu.file.open: "Open"
 menu.file.save_state: "Save State"
 menu.file.load_state: "Load State"
 menu.file.recent_roms: "Recent ROMs"
@@ -123,6 +123,7 @@ hotkeys.command.exit: "Exit"
 hotkeys.command.fullscreen: "Fullscreen"
 hotkeys.command.save_state: "Save State"
 hotkeys.command.load_state: "Load State"
+hotkeys.command.open_rom: "Open"
 hotkeys.conflict_controller: "%{hotkey} is already bound to Controller %{port} %{button}."
 hotkeys.conflict_command: "%{hotkey} is already bound to %{command}."
 # Font window (ticket #288).

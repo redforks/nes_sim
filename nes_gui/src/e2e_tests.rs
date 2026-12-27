@@ -457,12 +457,14 @@ fn file_menu_items_are_present_and_gated_without_a_rom() {
     leave_home_view(&mut h);
 
     open_menu(&mut h, "File");
-    // `Load` is the exact label; a contains query would also match
-    // `Load State`. It stays enabled: picking a ROM is how a load
+    // `Open` carries its Ctrl+O shortcut hint in the accessible
+    // label. It stays enabled and first: picking a ROM is how a load
     // starts, so it is never clicked here (it opens an `rfd` dialog).
     assert!(
-        !h.get_by_label("Load").accesskit_node().is_disabled(),
-        "Load should be enabled with no ROM loaded"
+        !h.get_by_label_contains("Open Ctrl+O")
+            .accesskit_node()
+            .is_disabled(),
+        "Open should be enabled with no ROM loaded and show its Ctrl+O hint"
     );
     for label in ["Save State", "Load State", "Exit"] {
         assert!(
@@ -2938,6 +2940,67 @@ fn hotkeys_window_click_capture_rebinds_a_key_reset_restores_and_close_dismisses
         !h.state().config.is_open(),
         "the Hotkeys window's Close button should dismiss it after a rebind"
     );
+}
+
+#[test]
+fn hotkeys_window_lists_open_with_ctrl_o_rebinds_and_reset_restores() {
+    let mut h = harness();
+    h.run();
+    let open_default = Hotkey::new(egui::Key::O, HotkeyModifiers::CTRL);
+    assert_eq!(
+        h.state().hotkeys.binding(HotkeyCommand::OpenRom),
+        Some(open_default),
+        "Open starts on its default Ctrl+O"
+    );
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Hotkeys...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Hotkeys),
+        "the Hotkeys window should be open"
+    );
+    assert!(
+        h.query_by_label_contains("Open").is_some(),
+        "the Hotkeys window should list Open"
+    );
+
+    // Arm the Open row by clicking its current Ctrl+O cell.
+    click_by_label(&h, "Ctrl+O");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().config.capture,
+        Some(CaptureRequest::Hotkey(HotkeyCommand::OpenRom)),
+        "clicking the Ctrl+O cell should arm the Open capture"
+    );
+
+    h.key_press(egui::Key::P);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().hotkeys.binding(HotkeyCommand::OpenRom),
+        Some(Hotkey::new(egui::Key::P, HotkeyModifiers::NONE)),
+        "pressing P should rebind Open to plain P"
+    );
+    assert!(
+        h.query_by_label("P").is_some(),
+        "the rebound cell should show its new key"
+    );
+
+    click_by_label(&h, "Reset Defaults");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().hotkeys.binding(HotkeyCommand::OpenRom),
+        Some(open_default),
+        "Reset Defaults should restore Open to Ctrl+O"
+    );
+    assert!(
+        h.query_by_label("Ctrl+O").is_some(),
+        "the restored cell should show Ctrl+O"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(!h.state().config.is_open(), "Close should dismiss it");
 }
 
 #[test]

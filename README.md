@@ -83,7 +83,7 @@ cargo build --release -p nes_gui
 target/release/nes_gui
 ```
 
-Then load a ROM with `File > Load` (or click a tile on the Home view). `.nes` files (iNES / NES 2.0) are supported; the core implements mappers 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3), 5 (MMC5), 7 (AxROM), 21/22/23/25 (VRC2/VRC4 family), 28 (Action53), 34 (BNROM/NINA-001) and 87 (J87).
+Then load a ROM with `File > Open` (or click a tile on the Home view). `.nes` files (iNES / NES 2.0) are supported; the core implements mappers 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3), 5 (MMC5), 7 (AxROM), 21/22/23/25 (VRC2/VRC4 family), 28 (Action53), 34 (BNROM/NINA-001) and 87 (J87).
 
 <details>
 <summary><h3>Cross-compile for Windows (from Linux)</h3></summary>
@@ -116,6 +116,7 @@ Remap everything in `Config > Input...`. Unmodified keys bound to a controller w
 | `M` | Mute |
 | `F2` | Soft Reset |
 | `Ctrl+H` | Hard Reset |
+| `Ctrl+O` | Open (pick a ROM) |
 | `Ctrl+S` / `Ctrl+L` | Save State / Load State |
 | `Ctrl+I` / `Ctrl+K` | Open Input / Hotkeys windows |
 | `Ctrl+Q` | Exit |

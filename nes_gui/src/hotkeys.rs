@@ -29,13 +29,14 @@ pub(crate) enum HotkeyCommand {
     Fullscreen,
     SaveState,
     LoadState,
+    OpenRom,
 }
 
 impl HotkeyCommand {
     /// Every command in Hotkeys window row order (the order the spec lists
     /// them), not the top-level menu-bar layout. Order is load-bearing:
     /// sanitizing keeps the first command's duplicate shortcut.
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Mute,
         Self::PauseResume,
         Self::HardReset,
@@ -48,6 +49,8 @@ impl HotkeyCommand {
         // keeps an older persisted binding over a new default on same key.
         Self::SaveState,
         Self::LoadState,
+        // OpenRom joined last (#439) for the same reason.
+        Self::OpenRom,
     ];
 
     /// Number of commands, i.e. the binding slot count.
@@ -76,6 +79,7 @@ impl HotkeyCommand {
             Self::Fullscreen => ("hotkeys.command.fullscreen", "Fullscreen"),
             Self::SaveState => ("hotkeys.command.save_state", "SaveState"),
             Self::LoadState => ("hotkeys.command.load_state", "LoadState"),
+            Self::OpenRom => ("hotkeys.command.open_rom", "OpenRom"),
         }
     }
 
@@ -331,6 +335,7 @@ impl Default for HotkeysConfig {
             Some(Hotkey::new(Key::S, HotkeyModifiers::CTRL));
         bindings[HotkeyCommand::LoadState.index()] =
             Some(Hotkey::new(Key::L, HotkeyModifiers::CTRL));
+        bindings[HotkeyCommand::OpenRom.index()] = Some(Hotkey::new(Key::O, HotkeyModifiers::CTRL));
         Self {
             bindings,
             last_commit: CommitOutcome::Persisted,
@@ -357,10 +362,11 @@ impl HotkeysConfig {
     /// section exists it is the whole truth for the commands it predates:
     /// a command without a table is unbound (that is how an unbind persists),
     /// and an unknown command name or malformed row only unbinds its own
-    /// row. SaveState/LoadState are the exception (#367): they joined after
-    /// existing files were written, so an absent row there gains its Ctrl-S /
-    /// Ctrl-L default unless a persisted binding already owns that key — a
-    /// persisted binding always wins over the new default. An explicit
+    /// row. SaveState/LoadState (#367) and OpenRom (#439) are the exception:
+    /// they joined after existing files were written, so an absent row there
+    /// gains its Ctrl-S / Ctrl-L / Ctrl-O default unless a persisted binding
+    /// already owns that key — a persisted binding always wins over the new
+    /// default. An explicit
     /// unbind of either persists as a present-but-keyless row (see `save`),
     /// so migration never resurrects it; a wholly empty section stays the
     /// explicit all-unbound statement it was before. The store is kept so
@@ -390,7 +396,11 @@ impl HotkeysConfig {
             config.bindings[command.index()] = hotkey_from_row(&row);
         }
         config.sanitize();
-        for command in [HotkeyCommand::SaveState, HotkeyCommand::LoadState] {
+        for command in [
+            HotkeyCommand::SaveState,
+            HotkeyCommand::LoadState,
+            HotkeyCommand::OpenRom,
+        ] {
             if !section_had_rows || present.contains(&command) {
                 continue;
             }
@@ -495,10 +505,10 @@ impl HotkeysConfig {
     /// Write the configuration back to `[hotkeys]`. Every bound command is
     /// written, and every flag (or whole row) that is no longer set is
     /// removed, so only true flags remain and an unbound command leaves no
-    /// row — except unbound SaveState/LoadState, which keep a present row
-    /// with an empty `key=` so a later load does not mistake the explicit
-    /// unbind for a legacy file predating those commands and resurrect the
-    /// Ctrl-S/Ctrl-L default (see `load_from`).
+    /// row — except unbound SaveState/LoadState/OpenRom, which keep a
+    /// present row with an empty `key=` so a later load does not mistake the
+    /// explicit unbind for a legacy file predating those commands and
+    /// resurrect the Ctrl-S/Ctrl-L/Ctrl-O default (see `load_from`).
     fn commit(&mut self) -> CommitOutcome {
         let mut bound = BTreeMap::new();
         let mut remove = Vec::new();
@@ -518,7 +528,11 @@ impl HotkeysConfig {
                         }
                     }
                 }
-                None if matches!(command, HotkeyCommand::SaveState | HotkeyCommand::LoadState) => {
+                None if matches!(
+                    command,
+                    HotkeyCommand::SaveState | HotkeyCommand::LoadState | HotkeyCommand::OpenRom
+                ) =>
+                {
                     bound.insert(
                         name,
                         HotkeyRow {
@@ -1252,6 +1266,11 @@ gain = 0.5
             Some(Hotkey::new(Key::L, HotkeyModifiers::CTRL)),
             "Ctrl+L is the documented Load State default"
         );
+        assert_eq!(
+            config.binding(HotkeyCommand::OpenRom),
+            Some(Hotkey::new(Key::O, HotkeyModifiers::CTRL)),
+            "Ctrl+O is the documented Open default"
+        );
     }
 
     #[test]
@@ -1508,6 +1527,167 @@ gain = 0.5
     }
 
     #[test]
+    fn open_rom_gains_ctrl_o_default_in_a_legacy_hotkeys_section_when_the_key_is_free() {
+        let store = write_store("open_rom_legacy_free", "[hotkeys.Mute]\nkey = \"M\"\n");
+        let config = HotkeysConfig::load_from(Some(store.clone()));
+        assert_eq!(
+            config.binding(HotkeyCommand::OpenRom),
+            Some(Hotkey::new(Key::O, HotkeyModifiers::CTRL))
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn a_persisted_ctrl_o_binding_wins_over_the_open_rom_default() {
+        let store = write_store(
+            "open_rom_legacy_owned",
+            "[hotkeys.Exit]\nkey = \"O\"\nctrl = true\n",
+        );
+        let config = HotkeysConfig::load_from(Some(store.clone()));
+        assert_eq!(
+            config.binding(HotkeyCommand::Exit),
+            Some(Hotkey::new(Key::O, HotkeyModifiers::CTRL))
+        );
+        assert_eq!(
+            config.binding(HotkeyCommand::OpenRom),
+            None,
+            "the persisted binding wins over the new default"
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn duplicate_ctrl_o_rows_keep_the_older_persisted_command() {
+        let store = write_store(
+            "open_rom_duplicate_ctrl_o",
+            "[hotkeys.Exit]\nkey = \"O\"\nctrl = true\n\n[hotkeys.OpenRom]\nkey = \"O\"\nctrl = true\n",
+        );
+        let config = HotkeysConfig::load_from(Some(store.clone()));
+        assert_eq!(
+            config.binding(HotkeyCommand::Exit),
+            Some(Hotkey::new(Key::O, HotkeyModifiers::CTRL))
+        );
+        assert_eq!(config.binding(HotkeyCommand::OpenRom), None);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn open_rom_explicit_unbind_persists_without_resurrecting_the_default() {
+        let store = temp_store("open_rom_unbind");
+        let mut config = HotkeysConfig::load_from(Some(store.clone()));
+        config.clear(HotkeyCommand::OpenRom);
+
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(
+            body.contains("[hotkeys.OpenRom]") && body.contains("key = \"\""),
+            "explicit unbind keeps a present keyless row: {body}"
+        );
+        let reloaded = HotkeysConfig::load_from(Some(store.clone()));
+        assert_eq!(
+            reloaded.binding(HotkeyCommand::OpenRom),
+            None,
+            "an explicit unbind must not be migrated back to Ctrl+O"
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn open_rom_binding_round_trips_through_the_store() {
+        let store = temp_store("open_rom_roundtrip");
+        let mut config = HotkeysConfig::load_from(Some(store.clone()));
+        config.set(
+            HotkeyCommand::OpenRom,
+            Some(Hotkey::new(
+                Key::O,
+                HotkeyModifiers {
+                    alt: true,
+                    ..HotkeyModifiers::NONE
+                },
+            )),
+        );
+
+        let reloaded = HotkeysConfig::load_from(Some(store.clone()));
+        assert_eq!(
+            reloaded.binding(HotkeyCommand::OpenRom),
+            Some(Hotkey::new(
+                Key::O,
+                HotkeyModifiers {
+                    alt: true,
+                    ..HotkeyModifiers::NONE
+                }
+            ))
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn open_rom_hotkey_fires_without_any_session_gate() {
+        // No new dispatch gate: OpenRom fires with no ROM (every session
+        // gate closed), and with a machine running, exactly like File >
+        // Open; repeats, suppression and inexact modifiers still refuse.
+        let config = HotkeysConfig::default();
+        let press = key_event(Key::O, HotkeyModifiers::CTRL, false);
+        let repeat = key_event(Key::O, HotkeyModifiers::CTRL, true);
+        let ctrl_shift_o = key_event(
+            Key::O,
+            HotkeyModifiers {
+                shift: true,
+                ..HotkeyModifiers::CTRL
+            },
+            false,
+        );
+        let no_gates = DispatchGates {
+            suppressed: false,
+            running: false,
+            can_toggle_pause: false,
+            can_save_state: false,
+            can_load_state: false,
+        };
+
+        assert_eq!(
+            dispatch(&config, std::slice::from_ref(&press), no_gates, |_| false),
+            Some(HotkeyCommand::OpenRom),
+            "Ctrl+O fires with no ROM loaded"
+        );
+        assert_eq!(
+            dispatch(
+                &config,
+                std::slice::from_ref(&press),
+                DispatchGates {
+                    running: true,
+                    ..no_gates
+                },
+                |_| false
+            ),
+            Some(HotkeyCommand::OpenRom),
+            "and with a running machine"
+        );
+        assert_eq!(
+            dispatch(&config, &[repeat], no_gates, |_| false),
+            None,
+            "OS key repeats never fire"
+        );
+        assert_eq!(
+            dispatch(
+                &config,
+                std::slice::from_ref(&press),
+                DispatchGates {
+                    suppressed: true,
+                    ..no_gates
+                },
+                |_| false
+            ),
+            None,
+            "suppressed while a config window is open or a capture is armed"
+        );
+        assert_eq!(
+            dispatch(&config, &[ctrl_shift_o], no_gates, |_| false),
+            None,
+            "Ctrl+Shift+O must not fire the Ctrl+O default"
+        );
+    }
+
+    #[test]
     fn sanitize_keeps_pause_resume_in_control_group_order() {
         // Mute precedes PauseResume: a shared F5 stays with Mute and the
         // later PauseResume row is cleared.
@@ -1569,10 +1749,12 @@ gain = 0.5
                 "Exit",
                 "Fullscreen",
                 "SaveState",
-                "LoadState"
+                "LoadState",
+                "OpenRom"
             ],
             "the [hotkeys.<Name>] names are a file format"
         );
+        assert_eq!(HotkeyCommand::OpenRom.label(), "Open");
         for command in HotkeyCommand::ALL {
             assert_eq!(HotkeyCommand::from_name(command.name()), Some(command));
             // A missing catalog entry falls back to the key itself, so this
