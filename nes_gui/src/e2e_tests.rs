@@ -91,6 +91,10 @@
 //!   stream is closed (an open stream would be reopened through
 //!   cpal); the Audio interaction tests assert the stream stays
 //!   closed.
+//! - `Escape` is Rewind Mode's Cancel key (its default keyboard
+//!   binding), so [`open_menu`]'s opening Escape cancels Rewind
+//!   Mode: a test asserting menu state during Rewind Mode opens
+//!   menus by direct title clicks and never via [`open_menu`].
 //! - A wrapped `Label` exposes its text as the node *value*, not
 //!   the label, and may expose one node per line: union the rects
 //!   of every match for the label's full geometry. Guard with
@@ -2130,6 +2134,513 @@ fn load_synthetic_rom(h: &mut Harness) {
         },
     );
 }
+
+/// A harness with the synthetic ROM loaded and Home View left via
+/// its Back button, so the running machine is unpaused and no Home
+/// tile shadows the menu queries below.
+fn loaded_machine_harness() -> Harness {
+    let mut h = harness();
+    load_synthetic_rom(&mut h);
+    h.run_steps(2);
+    click_by_label(&h, "Back");
+    h.run_steps(2);
+    assert!(h.state().home.is_none(), "Back leaves Home View");
+    assert!(
+        matches!(h.state().load, LoadState::Running { .. }),
+        "the synthetic ROM loaded"
+    );
+    assert!(
+        !h.state().load.is_paused(),
+        "leaving Home View resumes the pause it caused"
+    );
+    h
+}
+
+/// Step the loaded machine `frames` frames directly (setup only,
+/// as the Continue/Replay donor does) so its clock, frame count
+/// and Rewind Buffer have observable contents before a menu click.
+/// A paused machine refuses, so callers advance only while running.
+fn advance_loaded_machine(h: &mut Harness, frames: usize) {
+    let mut monitor = ApuMonitor::new();
+    let app = h.state_mut();
+    assert!(
+        matches!(app.load, LoadState::Running { .. }),
+        "expected a running machine"
+    );
+    for _ in 0..frames {
+        app.load
+            .step_frame_with_capture(None, &mut monitor, 1.0, true);
+    }
+}
+
+/// Make the next real harness pass step exactly one emulated frame
+/// (the GPU-input test's pacer re-arm): no sleeps, no wall-clock
+/// luck. While paused the pass steps nothing.
+fn step_one_frame_through_app(h: &mut Harness) {
+    h.state_mut().pacer = FramePacer::new(std::time::Instant::now());
+    h.run_steps(1);
+}
+
+/// Arm the pacer far in the future so no harness pass steps a frame:
+/// captures taken before a menu click then compare exactly across
+/// it, instead of racing the wall-clock frame deadline.
+fn freeze_pacer(h: &mut Harness) {
+    h.state_mut().pacer =
+        FramePacer::new(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+}
+
+fn harness_machine_frame_no(state: &LoadState) -> usize {
+    match state {
+        LoadState::Running { machine, .. } => machine.frame_no(),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+}
+
+/// One RAM byte of the loaded machine, read the way `port_a_held`
+/// strobes the pads. The reset tests poke a sentinel byte so a
+/// hard reset (power cycle) clearing it and a soft reset (RESET
+/// button) preserving it are both observable.
+fn loaded_machine_ram_byte(app: &NesGuiApp, address: u16) -> u8 {
+    match &app.load {
+        LoadState::Running { machine, .. } => machine.mcu().peek(address),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+}
+
+/// Seed two mixed samples of monitor history. The ring only
+/// records while the monitor is open, and closing the monitor
+/// clears the ring again, so it stays open (its window draws but
+/// the menu bar above it stays reachable, as in
+/// `apu_monitor_window_opens_and_closes_via_title_bar_close`).
+fn seed_monitor_history(h: &mut Harness) {
+    let monitor = &mut h.state_mut().monitor;
+    monitor.set_open(true);
+    monitor.push_mixed(&[0.25, -0.25]);
+}
+
+fn poke_loaded_machine_ram(app: &mut NesGuiApp, address: u16, value: u8) {
+    match &mut app.load {
+        LoadState::Running { machine, .. } => {
+            machine
+                .mcu_mut()
+                .write(address, value, SystemClock::default());
+        }
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+}
+
+#[test]
+fn control_pause_and_resume_items_pause_and_resume_the_loaded_machine() {
+    let mut h = loaded_machine_harness();
+    advance_loaded_machine(&mut h, 2);
+    assert!(
+        harness_machine_clock(&h.state().load) > 0,
+        "setup must advance the machine clock"
+    );
+    // The app pass itself steps while running (pacer-armed, so
+    // exactly one frame): the later frozen clock is meaningful.
+    step_one_frame_through_app(&mut h);
+    let clock_before_pause = harness_machine_clock(&h.state().load);
+    assert!(
+        clock_before_pause > 0,
+        "a pacer-armed pass steps a frame while running"
+    );
+
+    open_menu(&mut h, "Control");
+    assert!(
+        !h.get_by_label_contains("Pause")
+            .accesskit_node()
+            .is_disabled(),
+        "Pause should be enabled with a machine running"
+    );
+    assert!(
+        h.query_by_label_contains("Resume").is_none(),
+        "a running machine offers Pause, not Resume"
+    );
+    // Hard/Soft Reset gate on Running alone: enabled here, and
+    // (asserted below) still enabled while paused.
+    for label in ["Hard Reset", "Soft Reset"] {
+        assert!(
+            !h.get_by_label_contains(label)
+                .accesskit_node()
+                .is_disabled(),
+            "{label} should be enabled with a machine running"
+        );
+    }
+
+    click_by_label_contains(&h, "Pause");
+    h.run_steps(3);
+    assert!(
+        h.state().load.is_paused(),
+        "clicking Pause should pause the machine"
+    );
+    assert_eq!(
+        h.state().load.status_text(),
+        "Paused",
+        "the status line should show the pause"
+    );
+
+    // A pacer-armed pass steps nothing while paused.
+    step_one_frame_through_app(&mut h);
+    h.run_steps(1);
+    assert_eq!(
+        harness_machine_clock(&h.state().load),
+        clock_before_pause,
+        "the paused machine must not step"
+    );
+
+    // The item flips to Resume (and stays enabled, so it can
+    // resume); the resets stay enabled because the machine is
+    // still in the Running slot.
+    open_menu(&mut h, "Control");
+    assert!(
+        !h.get_by_label_contains("Resume")
+            .accesskit_node()
+            .is_disabled(),
+        "Resume should be enabled while paused"
+    );
+    for label in ["Hard Reset", "Soft Reset"] {
+        assert!(
+            !h.get_by_label_contains(label)
+                .accesskit_node()
+                .is_disabled(),
+            "{label} should stay enabled while paused (still Running)"
+        );
+    }
+
+    click_by_label_contains(&h, "Resume");
+    h.run_steps(3);
+    assert!(
+        !h.state().load.is_paused(),
+        "clicking Resume should resume the machine"
+    );
+    assert_eq!(
+        h.state().load.status_text(),
+        "Loaded: game.nes",
+        "the status line should show the running machine again"
+    );
+
+    step_one_frame_through_app(&mut h);
+    assert!(
+        harness_machine_clock(&h.state().load) > clock_before_pause,
+        "the resumed machine steps again"
+    );
+
+    open_menu(&mut h, "Control");
+    assert!(
+        h.query_by_label_contains("Pause").is_some(),
+        "the item flips back to Pause after resuming"
+    );
+    assert!(
+        h.query_by_label_contains("Resume").is_none(),
+        "a resumed machine no longer offers Resume"
+    );
+}
+
+#[test]
+fn hard_reset_item_restarts_the_loaded_machine_through_the_menu() {
+    let mut h = loaded_machine_harness();
+    advance_loaded_machine(&mut h, 24);
+    poke_loaded_machine_ram(h.state_mut(), 0x0042, 0xAB);
+    seed_monitor_history(&mut h);
+    assert_eq!(
+        loaded_machine_ram_byte(h.state(), 0x0042),
+        0xAB,
+        "setup must dirty RAM so the power cycle is observable"
+    );
+    assert!(
+        harness_machine_clock(&h.state().load) > 0
+            && harness_machine_frame_no(&h.state().load) >= 24,
+        "setup must advance the clock and frame count"
+    );
+    assert!(
+        h.state().monitor.mixed().len() > 0,
+        "setup must seed the monitor history"
+    );
+    // Freeze the pacer so the click pass cannot step a catch-up
+    // frame: the post-reset clock/frame assertions stay exact.
+    freeze_pacer(&mut h);
+
+    open_menu(&mut h, "Control");
+    assert!(
+        !h.get_by_label_contains("Hard Reset")
+            .accesskit_node()
+            .is_disabled(),
+        "Hard Reset should be enabled with a machine running"
+    );
+    click_by_label_contains(&h, "Hard Reset");
+    h.run_steps(3);
+
+    assert_eq!(
+        harness_machine_clock(&h.state().load),
+        0,
+        "Hard Reset (power cycle) restarts the bus clock"
+    );
+    assert_eq!(
+        harness_machine_frame_no(&h.state().load),
+        0,
+        "Hard Reset restarts the frame count"
+    );
+    assert_eq!(
+        loaded_machine_ram_byte(h.state(), 0x0042),
+        0,
+        "Hard Reset clears RAM"
+    );
+    assert_eq!(
+        h.state().monitor.mixed().len(),
+        0,
+        "Hard Reset clears the monitor history"
+    );
+    assert_eq!(
+        h.state().load.status_text(),
+        "Loaded: game.nes",
+        "the machine is running again after the power cycle"
+    );
+
+    // Clicked while paused it also clears the pause. The reset
+    // pass re-arms pacing and steps a catch-up frame, so frame
+    // assertions are inequalities here; RAM and pause are exact.
+    advance_loaded_machine(&mut h, 24);
+    poke_loaded_machine_ram(h.state_mut(), 0x0042, 0xAB);
+    let clock_before = harness_machine_clock(&h.state().load);
+    let frames_before = harness_machine_frame_no(&h.state().load);
+    assert!(clock_before > 0 && frames_before >= 24, "setup re-advanced");
+    open_menu(&mut h, "Control");
+    click_by_label_contains(&h, "Pause");
+    h.run_steps(3);
+    assert!(h.state().load.is_paused(), "setup paused via the menu");
+
+    open_menu(&mut h, "Control");
+    assert!(
+        !h.get_by_label_contains("Hard Reset")
+            .accesskit_node()
+            .is_disabled(),
+        "Hard Reset stays enabled while paused"
+    );
+    click_by_label_contains(&h, "Hard Reset");
+    h.run_steps(3);
+    assert!(
+        !h.state().load.is_paused(),
+        "a Hard Reset clicked while paused clears the pause"
+    );
+    assert_eq!(
+        loaded_machine_ram_byte(h.state(), 0x0042),
+        0,
+        "the power cycle still clears RAM from paused"
+    );
+    assert!(
+        harness_machine_frame_no(&h.state().load) < frames_before,
+        "the frame count restarted from paused (catch-up frames aside)"
+    );
+    assert!(
+        harness_machine_clock(&h.state().load) < clock_before,
+        "the clock restarted from paused (catch-up frames aside)"
+    );
+}
+
+#[test]
+fn soft_reset_item_resets_the_loaded_machine_without_power_cycling() {
+    let mut h = loaded_machine_harness();
+    advance_loaded_machine(&mut h, 24);
+    poke_loaded_machine_ram(h.state_mut(), 0x0042, 0xAB);
+    seed_monitor_history(&mut h);
+    let monitor_before = h.state().monitor.mixed().len();
+    assert!(monitor_before > 0, "setup must seed the monitor history");
+    freeze_pacer(&mut h);
+    let clock_before = harness_machine_clock(&h.state().load);
+    let frames_before = harness_machine_frame_no(&h.state().load);
+    assert!(
+        clock_before > 0 && frames_before >= 24,
+        "setup must advance the clock and frame count"
+    );
+
+    open_menu(&mut h, "Control");
+    assert!(
+        !h.get_by_label_contains("Soft Reset")
+            .accesskit_node()
+            .is_disabled(),
+        "Soft Reset should be enabled with a machine running"
+    );
+    click_by_label_contains(&h, "Soft Reset");
+    h.run_steps(3);
+
+    // A soft reset is the front-panel RESET button: the session
+    // runs again, but clock, frame count, RAM and monitor history
+    // all survive — exactly what a mis-wired Hard Reset would wipe.
+    assert_eq!(
+        harness_machine_clock(&h.state().load),
+        clock_before,
+        "Soft Reset keeps the bus clock running"
+    );
+    assert_eq!(
+        harness_machine_frame_no(&h.state().load),
+        frames_before,
+        "Soft Reset keeps the PPU running mid-frame"
+    );
+    assert_eq!(
+        loaded_machine_ram_byte(h.state(), 0x0042),
+        0xAB,
+        "Soft Reset preserves RAM"
+    );
+    assert_eq!(
+        h.state().monitor.mixed().len(),
+        monitor_before,
+        "Soft Reset keeps the monitor history"
+    );
+    assert_eq!(
+        h.state().load.status_text(),
+        "Loaded: game.nes",
+        "the machine is running after the soft reset"
+    );
+
+    // Clicked while paused it clears the pause without wiping the
+    // machine (frame/clock inequalities: the reset pass steps a
+    // catch-up frame once pacing re-arms).
+    open_menu(&mut h, "Control");
+    click_by_label_contains(&h, "Pause");
+    h.run_steps(3);
+    assert!(h.state().load.is_paused(), "setup paused via the menu");
+    let clock_before = harness_machine_clock(&h.state().load);
+    let frames_before = harness_machine_frame_no(&h.state().load);
+
+    open_menu(&mut h, "Control");
+    assert!(
+        !h.get_by_label_contains("Soft Reset")
+            .accesskit_node()
+            .is_disabled(),
+        "Soft Reset stays enabled while paused"
+    );
+    click_by_label_contains(&h, "Soft Reset");
+    h.run_steps(3);
+    assert!(
+        !h.state().load.is_paused(),
+        "a Soft Reset clicked while paused clears the pause"
+    );
+    assert_eq!(
+        loaded_machine_ram_byte(h.state(), 0x0042),
+        0xAB,
+        "Soft Reset from paused still preserves RAM"
+    );
+    assert!(
+        harness_machine_frame_no(&h.state().load) >= frames_before,
+        "Soft Reset from paused keeps the frame count (catch-up aside)"
+    );
+    assert!(
+        harness_machine_clock(&h.state().load) >= clock_before,
+        "Soft Reset from paused keeps the clock (catch-up aside)"
+    );
+}
+
+#[test]
+fn file_save_and_load_state_items_gate_on_the_loaded_machine_without_dialogs() {
+    // Neither item is ever clicked in any phase below: each click
+    // opens a native `rfd` dialog. Only the enabled/disabled
+    // rendering of the real File menu items is asserted, in each
+    // `LoadState` the gate distinguishes. (The no-ROM phase —
+    // Save disabled, Load State enabled — is covered by
+    // `file_menu_items_are_present_and_gated_without_a_rom`.)
+    let mut h = loaded_machine_harness();
+    // Fill the Rewind Buffer now for the final phase.
+    advance_loaded_machine(&mut h, 24);
+    freeze_pacer(&mut h);
+
+    // Running, unpaused: both items enabled.
+    open_menu(&mut h, "File");
+    for label in ["Save State", "Load State"] {
+        assert!(
+            !h.get_by_label_contains(label)
+                .accesskit_node()
+                .is_disabled(),
+            "{label} should be enabled with a machine running"
+        );
+    }
+    assert!(
+        matches!(h.state().load, LoadState::Running { .. }),
+        "asserting the gate must not disturb the machine"
+    );
+    assert_eq!(
+        h.state().load.status_text(),
+        "Loaded: game.nes",
+        "asserting the gate opens no dialog and changes nothing"
+    );
+
+    // Paused (via the real Control item): a paused machine is
+    // still Running, so both items stay enabled.
+    open_menu(&mut h, "Control");
+    click_by_label_contains(&h, "Pause");
+    h.run_steps(3);
+    assert!(h.state().load.is_paused(), "setup paused via the menu");
+    open_menu(&mut h, "File");
+    for label in ["Save State", "Load State"] {
+        assert!(
+            !h.get_by_label_contains(label)
+                .accesskit_node()
+                .is_disabled(),
+            "{label} should stay enabled while paused"
+        );
+    }
+
+    // Resume so Rewind Mode can be entered (one freeze at a time).
+    open_menu(&mut h, "Control");
+    click_by_label_contains(&h, "Resume");
+    h.run_steps(3);
+    assert!(!h.state().load.is_paused(), "setup resumed via the menu");
+    assert!(
+        h.state_mut().load.enter_rewind(),
+        "setup: enter Rewind Mode over the buffered frames"
+    );
+    h.run_steps(2);
+    assert!(
+        h.state().load.rewind_active(),
+        "setup: Rewind Mode is active"
+    );
+
+    // Rewinding: both items disabled — the session gate's only
+    // closed state. The Control items show the same split: Pause
+    // cannot engage over Rewind Mode, but the resets still gate
+    // on Running alone and stay enabled. Menus open by direct
+    // title clicks here: `open_menu`'s Escape is Rewind Mode's
+    // Cancel key and would leave the mode before the assertions.
+    click_by_label_contains(&h, "File");
+    h.run_steps(3);
+    assert!(
+        h.state().load.rewind_active(),
+        "opening File must not leave Rewind Mode"
+    );
+    for label in ["Save State", "Load State"] {
+        assert!(
+            h.get_by_label_contains(label)
+                .accesskit_node()
+                .is_disabled(),
+            "{label} must stay disabled during Rewind Mode"
+        );
+    }
+    // A second title click while File is open only closes it, so
+    // click Control twice (no Escape, same reason as above).
+    click_by_label_contains(&h, "Control");
+    h.run_steps(2);
+    click_by_label_contains(&h, "Control");
+    h.run_steps(3);
+    assert!(
+        h.state().load.rewind_active(),
+        "switching to Control must not leave Rewind Mode"
+    );
+    assert!(
+        h.get_by_label_contains("Pause")
+            .accesskit_node()
+            .is_disabled(),
+        "Pause must stay disabled during Rewind Mode"
+    );
+    for label in ["Hard Reset", "Soft Reset"] {
+        assert!(
+            !h.get_by_label_contains(label)
+                .accesskit_node()
+                .is_disabled(),
+            "{label} should stay enabled during Rewind Mode (still Running)"
+        );
+    }
+}
+
 #[test]
 fn home_view_is_open_at_startup_with_only_the_recent_games_grid() {
     let mut h = harness();
