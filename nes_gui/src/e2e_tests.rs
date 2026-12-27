@@ -110,6 +110,7 @@
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
 use super::*;
+use crate::autosave::AutoSave;
 use crate::hotkeys::HotkeyModifiers;
 use crate::test_support::loaded_configs_for_test;
 use nes_core::nes::controller::Button;

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::audio::PlaybackMode;
+use crate::autosave::AutoSave;
 use crate::frame_gpu::is_srgb;
 use crate::hotkeys::HotkeyModifiers;
 use crate::palette::PaletteError;
@@ -7336,6 +7337,199 @@ fn continuing_another_games_auto_save_captures_the_outgoing_game() {
     assert_eq!(
         app.thumbnails.load_rgba(&game_path),
         Some(vec![5u8; FRAME_WIDTH * FRAME_HEIGHT * 4])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn leaving_owner_prepares_without_writing_and_discard_writes_nothing() {
+    let (mut app, rom_path, dir) = autosave_app("leavingprepare");
+    run_frames(&mut app.load, 12);
+    set_presented_frame(&mut app, 9);
+
+    let prepared = app
+        .leaving
+        .prepare_for_switching_load(
+            LeavingReason::SwitchingStateLoad,
+            &app.load,
+            &app.recent,
+            4242,
+        )
+        .expect("a running machine prepares a leaving capture");
+    assert_eq!(
+        app.autosaves.read(&rom_path),
+        None,
+        "preparing writes no Auto Save"
+    );
+    assert_eq!(
+        app.thumbnails.load_rgba(&rom_path),
+        None,
+        "preparing writes no Thumbnail"
+    );
+    prepared.discard();
+    assert_eq!(
+        app.autosaves.read(&rom_path),
+        None,
+        "a discarded capture writes nothing"
+    );
+
+    let prepared = app
+        .leaving
+        .prepare_for_switching_load(
+            LeavingReason::SwitchingStateLoad,
+            &app.load,
+            &app.recent,
+            4242,
+        )
+        .expect("the machine still prepares after a discard");
+    app.leaving
+        .commit(prepared, &app.autosaves, &app.thumbnails);
+    assert_eq!(
+        app.autosaves.read(&rom_path).map(|save| save.captured_at),
+        Some(4242),
+        "commit stamps the capture time taken at prepare"
+    );
+    assert_eq!(
+        app.thumbnails.load_rgba(&rom_path),
+        Some(vec![9u8; FRAME_WIDTH * FRAME_HEIGHT * 4]),
+        "commit writes the thumbnail from the same capture"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn leaving_owner_fresh_load_eligibility_uses_file_identity() {
+    let (app, rom_path, dir) = autosave_app("leavingfresh");
+    let other = dir.join("other.nes");
+    std::fs::write(&other, alt_rom_image()).unwrap();
+
+    assert!(
+        app.leaving
+            .prepare_for_fresh_load(
+                LeavingReason::FreshLoadOtherRom,
+                &app.load,
+                Some(&rom_path),
+                &app.recent,
+                1
+            )
+            .is_none(),
+        "reloading the same ROM prepares nothing"
+    );
+    assert!(
+        app.leaving
+            .prepare_for_fresh_load(
+                LeavingReason::FreshLoadOtherRom,
+                &app.load,
+                Some(&other),
+                &app.recent,
+                1
+            )
+            .is_some(),
+        "loading another ROM prepares the outgoing capture"
+    );
+    assert!(
+        app.leaving
+            .prepare_for_fresh_load(
+                LeavingReason::FreshLoadOtherRom,
+                &app.load,
+                None,
+                &app.recent,
+                1
+            )
+            .is_none(),
+        "an incoming load with no path replaces nothing identifiable"
+    );
+    let empty = LoadState::empty();
+    assert!(
+        app.leaving
+            .prepare_for_switching_load(LeavingReason::SwitchingStateLoad, &empty, &app.recent, 1)
+            .is_none(),
+        "nothing loaded prepares nothing"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn leaving_owner_fresh_load_eligibility_sees_through_path_spelling() {
+    let (app, rom_path, dir) = autosave_app("leavingalias");
+    let link_dir = dir.join("link");
+    std::os::unix::fs::symlink(&dir, &link_dir).unwrap();
+    let linked = link_dir.join("game.nes");
+    assert_ne!(linked, rom_path);
+
+    assert!(
+        app.leaving
+            .prepare_for_fresh_load(
+                LeavingReason::FreshLoadOtherRom,
+                &app.load,
+                Some(&linked),
+                &app.recent,
+                1
+            )
+            .is_none(),
+        "the same file under another spelling is still the same ROM"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn leaving_owner_exit_captures_exactly_once_with_the_first_timestamp() {
+    let (mut app, rom_path, dir) = autosave_app("leavingexitonce");
+    run_frames(&mut app.load, 12);
+    set_presented_frame(&mut app, 9);
+    app.leaving
+        .capture_for_exit(&app.load, &app.recent, &app.autosaves, &app.thumbnails, 111);
+
+    run_frames(&mut app.load, 24);
+    set_presented_frame(&mut app, 7);
+    app.leaving
+        .capture_for_exit(&app.load, &app.recent, &app.autosaves, &app.thumbnails, 222);
+
+    assert_eq!(
+        app.autosaves.read(&rom_path).map(|save| save.captured_at),
+        Some(111),
+        "the first exit signal's capture and timestamp stand"
+    );
+    assert_eq!(
+        app.thumbnails.load_rgba(&rom_path),
+        Some(vec![9u8; FRAME_WIDTH * FRAME_HEIGHT * 4]),
+        "a repeated exit signal refreshes nothing"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn leaving_owner_mid_rewind_pairs_the_live_snapshot_with_the_live_frame() {
+    let (mut app, rom_path, dir) = autosave_app("leavingrewind");
+    run_frames(&mut app.load, 240);
+    let live_clock = machine_clock(&app.load);
+    let live_frame = live_frame_bytes(&app.load);
+    assert!(app.load.enter_rewind(), "Rewind Mode entered");
+    assert!(app.load.step_rewind(), "the preview cursor stepped back");
+    set_presented_frame(&mut app, 7);
+
+    let prepared = app
+        .leaving
+        .prepare_for_switching_load(
+            LeavingReason::SwitchingStateLoad,
+            &app.load,
+            &app.recent,
+            777,
+        )
+        .expect("a rewinding machine still prepares");
+    app.leaving
+        .commit(prepared, &app.autosaves, &app.thumbnails);
+
+    assert_eq!(
+        slot_restored_clock(&app, &rom_path, &dir),
+        live_clock,
+        "the committed snapshot is the live machine's, not the preview cursor's"
+    );
+    assert_eq!(
+        app.thumbnails.load_rgba(&rom_path),
+        Some(live_frame),
+        "the committed thumbnail is the live frame, never the preview"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

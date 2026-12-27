@@ -513,7 +513,7 @@ The `nes_gui` view that replaces the frame area with the Recent Games tiles — 
 _Avoid_: launcher, library (the view is not a ROM collection manager)
 
 **Thumbnail**:
-A captured NES frame image shown on a **Home View** tile, taken from the presented frame at the moment the player leaves a game — entering Home View, exiting the app, or a successful load replacing it — so it shows the exact frame that game's **Auto Save** restores; an exit mid-**Rewind Mode** is the exception, capturing the live **Auto Save** but leaving the previous thumbnail rather than refreshing it from preview pixels. Distinct from a **Rewind Entry**'s in-memory preview and from the **Snapshot DTO** inside a save file, neither of which is a picture for display.
+A captured NES frame image shown on a **Home View** tile, taken from the presented frame at the moment the player leaves a game — entering Home View, exiting the app, or a successful load replacing it — so it shows the exact frame that game's **Auto Save** restores; a leaving capture mid-**Rewind Mode** is the exception to the presented-frame rule, refreshing the thumbnail from the live machine's framebuffer rather than the presented preview pixels, so the tile's picture matches the frame its **Auto Save** restores. Distinct from a **Rewind Entry**'s in-memory preview and from the **Snapshot DTO** inside a save file, neither of which is a picture for display.
 _Avoid_: snapshot (the DTO or in-memory state, never the image), screenshot thumbnail
 
 **Auto Save**:

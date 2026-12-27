@@ -67,10 +67,10 @@ the status line, or a placeholder — never a failed load or save.
   presented frame is preview pixels, so the thumbnail is refreshed
   from the live machine's framebuffer, never from the preview);
   (c) immediately before a successful load replaces the current
-  game — a fresh load of another ROM (captured after the incoming
-  ROM parses, before the swap) or a switching Save State load
-  (prepared before the transition, committed only when the switch
-  lands). Pause, resets, a same-ROM reload or Save/Load State, and
+  game — a fresh load of another ROM or a switching Save State
+  load (prepared before the attempt, committed only when the
+  replacement lands; one leaving-capture owner in `leaving.rs`
+  runs every trigger, #434). Pause, resets, a same-ROM reload or Save/Load State, and
   any failed load capture nothing. There is no periodic capture:
   the former ~10-second thumbnail clock is deleted and thumbnails
   ride these same leaving triggers. Write failures at any trigger
