@@ -1675,6 +1675,390 @@ fn zapper_aim_is_offscreen_in_pause_config_home_rewind_and_halted_states() {
     );
 }
 
+fn primary_button_event(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    }
+}
+
+/// A real primary press at `pos`, stepped so the pass that carries
+/// it runs (the zapper trigger decision happens in that pass).
+fn press_primary_at(h: &mut Harness, pos: egui::Pos2) {
+    h.event(primary_button_event(pos, true));
+    h.run_steps(1);
+}
+
+/// A real primary release at `pos`, stepped so the pass lands it.
+fn release_primary_at(h: &mut Harness, pos: egui::Pos2) {
+    h.event(primary_button_event(pos, false));
+    h.run_steps(1);
+}
+
+/// The `$4017` trigger bit (0x10) as a game would read it.
+fn zapper_trigger_bit(h: &mut Harness) -> u8 {
+    port2_bits(h.state_mut()) & 0x10
+}
+
+/// Step past the core trigger hold (~100 ms, about six frames) by
+/// direct machine ticks, then assert the trigger bit has expired.
+/// The pacer stays frozen, so only these direct steps move time.
+fn expire_zapper_trigger(h: &mut Harness) {
+    advance_loaded_machine(h, 8);
+    assert_eq!(
+        zapper_trigger_bit(h),
+        0,
+        "the trigger hold expires after about six frames"
+    );
+}
+
+/// A loaded machine with Port 2 = Zapper and the presented picture
+/// rect, pacer frozen so passes cannot step between the press and
+/// the `$4017` read.
+fn zapper_trigger_harness() -> (Harness, egui::Rect) {
+    use crate::input::Port2Device;
+
+    let mut h = loaded_machine_harness();
+    freeze_pacer(&mut h);
+    h.state_mut().set_port2_device(Port2Device::Zapper);
+    h.run_steps(2);
+    let rect = h
+        .state()
+        .displayed_frame_rect
+        .expect("the presented frame rect is cached");
+    assert_eq!(zapper_trigger_bit(&mut h), 0, "no trigger before any press");
+    (h, rect)
+}
+
+#[test]
+fn zapper_fresh_press_inside_fires_once_and_a_hold_does_not_autofire() {
+    let (mut h, rect) = zapper_trigger_harness();
+    let center = rect.center();
+
+    press_primary_at(&mut h, center);
+    assert_ne!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a fresh press inside the picture pulls the trigger"
+    );
+
+    // Keep holding while the trigger expires: no new press, so no
+    // refire even though the core hold is long gone.
+    expire_zapper_trigger(&mut h);
+    h.run_steps(2);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "holding the button down must not autofire"
+    );
+    assert!(
+        h.state().zapper_pointer_down,
+        "the held button stays tracked as down"
+    );
+
+    // Release and freshly press inside: fires again.
+    release_primary_at(&mut h, center);
+    assert!(
+        !h.state().zapper_pointer_down,
+        "release clears the held state"
+    );
+    press_primary_at(&mut h, center);
+    assert_ne!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "release and repress inside the picture fires again"
+    );
+    release_primary_at(&mut h, center);
+    expire_zapper_trigger(&mut h);
+}
+
+#[test]
+fn zapper_dragging_a_held_pointer_into_the_picture_does_not_fire() {
+    let (mut h, rect) = zapper_trigger_harness();
+    let center = rect.center();
+    let outside = egui::pos2(rect.min.x - 2.0, center.y);
+
+    press_primary_at(&mut h, outside);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a press starting outside the picture does not fire"
+    );
+
+    // Drag the still-held pointer into the picture: moves only, no
+    // fire; a further stepped pass still held stays inert.
+    h.hover_at(center);
+    h.run_steps(2);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "dragging a held pointer into the picture does not fire"
+    );
+
+    // Release inside, then a fresh press inside fires.
+    release_primary_at(&mut h, center);
+    press_primary_at(&mut h, center);
+    assert_ne!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a fresh press inside after the drag fires"
+    );
+    release_primary_at(&mut h, center);
+    expire_zapper_trigger(&mut h);
+}
+
+#[test]
+fn zapper_gui_menu_config_and_overlay_clicks_never_fire() {
+    let (mut h, rect) = zapper_trigger_harness();
+
+    // A menu item whose popup overlays the picture: the press lands
+    // inside the displayed rect but on the GUI, so it must not fire.
+    open_menu(&mut h, "Control");
+    h.run_steps(2);
+    let mute_rect = h.get_by_label_contains("Mute").rect();
+    assert!(
+        mute_rect.intersects(rect),
+        "the Mute item {mute_rect:?} should overlay the picture {rect:?}"
+    );
+    press_primary_at(&mut h, mute_rect.center());
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a click on a menu item never fires, even over the picture"
+    );
+    release_primary_at(&mut h, mute_rect.center());
+    h.run_steps(2);
+    assert_eq!(zapper_trigger_bit(&mut h), 0, "the menu click stays inert");
+
+    // The modal Input config window's Close button, over the picture.
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Input...");
+    h.run_steps(3);
+    assert!(h.state().config.is_open(), "config window open");
+    let close_rect = h.get_by_label("Close").rect();
+    assert!(
+        close_rect.intersects(rect),
+        "the Close button {close_rect:?} should overlay the picture {rect:?}"
+    );
+    press_primary_at(&mut h, close_rect.center());
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a click on a config window never fires"
+    );
+    release_primary_at(&mut h, close_rect.center());
+    h.run_steps(3);
+    assert!(!h.state().config.is_open(), "config window closed");
+    assert_eq!(zapper_trigger_bit(&mut h), 0);
+
+    // A non-modal overlay window (Audio) floating over the picture:
+    // gameplay is live underneath, but its widgets consume the press.
+    open_audio_window(&mut h);
+    // The Audio window docks at the left, mostly beside the picture;
+    // its widener row crosses the picture's left edge, and the
+    // title-bar Close button marks the window's right edge. Press
+    // on that row just inside the picture: over the window surface
+    // and over the picture at once.
+    let widener_rect = h.get_by_label_contains("Stereo Widener").rect();
+    let close_rect = h.get_by_label("Close window").rect();
+    let press_pos = egui::pos2(rect.min.x + 4.0, widener_rect.center().y);
+    assert!(
+        rect.contains(press_pos),
+        "the press {press_pos:?} should be inside the picture {rect:?}"
+    );
+    assert!(
+        press_pos.x < close_rect.max.x && press_pos.y > widener_rect.min.y,
+        "the press {press_pos:?} should land on the Audio window surface \
+         (row {widener_rect:?}, right edge {close_rect:?})"
+    );
+    press_primary_at(&mut h, press_pos);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a click on an overlay window never fires"
+    );
+    release_primary_at(&mut h, press_pos);
+    h.run_steps(2);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "the overlay click stays inert"
+    );
+    h.state_mut().audio_window_open = false;
+    h.run_steps(2);
+}
+
+#[test]
+fn zapper_trigger_is_suppressed_while_frozen_and_never_queued_across_a_freeze() {
+    let (mut h, rect) = zapper_trigger_harness();
+    let center = rect.center();
+
+    // Live sanity: a fresh press fires.
+    press_primary_at(&mut h, center);
+    assert_ne!(zapper_trigger_bit(&mut h), 0, "live press fires");
+    release_primary_at(&mut h, center);
+    expire_zapper_trigger(&mut h);
+
+    // Pause: press inert (crosshair still shows), and nothing fires
+    // late when gameplay resumes.
+    assert!(h.state_mut().toggle_pause(), "pause engages");
+    h.hover_at(center);
+    h.run_steps(2);
+    assert_eq!(
+        harness_cursor_icon(&h),
+        egui::CursorIcon::Crosshair,
+        "the crosshair remains over the picture while paused"
+    );
+    press_primary_at(&mut h, center);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a press during Pause does not fire"
+    );
+    release_primary_at(&mut h, center);
+    assert!(h.state_mut().toggle_pause(), "pause resumes");
+    h.run_steps(2);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "no click is queued across Pause/resume"
+    );
+    press_primary_at(&mut h, center);
+    assert_ne!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a fresh press after resume fires"
+    );
+    release_primary_at(&mut h, center);
+    expire_zapper_trigger(&mut h);
+
+    // Rewind Mode: same suppression, no late fire on exit.
+    advance_loaded_machine(&mut h, 30);
+    assert!(h.state_mut().load.enter_rewind(), "rewind enters");
+    h.state_mut().begin_rewind();
+    h.run_steps(2);
+    press_primary_at(&mut h, center);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a press during Rewind Mode does not fire"
+    );
+    release_primary_at(&mut h, center);
+    assert!(h.state_mut().load.cancel_rewind(), "rewind cancels");
+    h.state_mut().finish_rewind();
+    h.run_steps(2);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "no click is queued across Rewind exit"
+    );
+    press_primary_at(&mut h, center);
+    assert_ne!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a fresh press after Rewind fires"
+    );
+    release_primary_at(&mut h, center);
+    expire_zapper_trigger(&mut h);
+
+    // Config window: press at the picture center is swallowed with
+    // all other input while the window is open.
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Input...");
+    h.run_steps(3);
+    assert!(h.state().config.is_open(), "config window open");
+    press_primary_at(&mut h, center);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a press while a config window is open does not fire"
+    );
+    release_primary_at(&mut h, center);
+    click_by_label(&h, "Close");
+    h.run_steps(3);
+    assert!(!h.state().config.is_open(), "config window closed");
+    h.run_steps(1);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "no click is queued across config close"
+    );
+    press_primary_at(&mut h, center);
+    assert_ne!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a fresh press after config close fires"
+    );
+    release_primary_at(&mut h, center);
+    expire_zapper_trigger(&mut h);
+
+    // Home View: press inert, nothing queued on return to gameplay.
+    h.state_mut().open_home();
+    h.run_steps(2);
+    assert!(h.state().home.is_some(), "Home View open");
+    press_primary_at(&mut h, center);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a press in Home View does not fire"
+    );
+    release_primary_at(&mut h, center);
+    h.state_mut().close_home(true);
+    h.run_steps(2);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "no click is queued across leaving Home View"
+    );
+    press_primary_at(&mut h, center);
+    assert_ne!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a fresh press back in gameplay fires"
+    );
+    release_primary_at(&mut h, center);
+    expire_zapper_trigger(&mut h);
+
+    // Halted: press inert (last, since a halt cannot be undone here).
+    {
+        let app = h.state_mut();
+        let LoadState::Running { halt, .. } = &mut app.load else {
+            panic!("expected a running machine");
+        };
+        *halt = Some(crate::session::Halt::InvalidInstruction);
+    }
+    h.run_steps(2);
+    press_primary_at(&mut h, center);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a press while halted does not fire"
+    );
+    release_primary_at(&mut h, center);
+}
+
+#[test]
+fn zapper_press_with_no_machine_loaded_is_inert() {
+    // Startup state: Home View over no machine. A press anywhere
+    // must be a harmless no-op (the unfocused gate, which the
+    // harness cannot reproduce, is covered by the pure gate test
+    // `zapper_trigger_gate_inherits_every_aim_freeze_and_the_unfocused_gate`).
+    let mut h = harness();
+    h.run_steps(2);
+    assert!(
+        matches!(h.state().load, LoadState::Empty { .. }),
+        "nothing loaded yet"
+    );
+    press_primary_at(&mut h, egui::pos2(600.0, 450.0));
+    release_primary_at(&mut h, egui::pos2(600.0, 450.0));
+    assert!(
+        matches!(h.state().load, LoadState::Empty { .. }),
+        "a press with no machine changes nothing"
+    );
+}
+
 #[test]
 fn gamepad_selected_shows_the_normal_cursor_over_the_picture() {
     let mut h = loaded_machine_harness();
