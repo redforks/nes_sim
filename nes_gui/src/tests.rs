@@ -345,14 +345,16 @@ fn zapper_cursor_has_light_arms_dark_outline_and_center_gap() {
 #[test]
 fn zapper_cursor_scales_with_pixels_per_point() {
     // (pixels_per_point, physical size, hotspot) written out from the
-    // 32x32 logical canvas: size = round(32 * scale), hotspot = size / 2.
+    // 32x32 logical canvas: size = round(32 * scale), hotspot =
+    // round(16 * scale) (the logical half-size scaled the same way,
+    // not the floored half of the physical size: 35 at 1.1 -> 18).
     for (scale, size, hotspot) in [
         (0.5, 16, 8),
         (1.0, 32, 16),
         (1.25, 40, 20),
         (1.5, 48, 24),
         (2.0, 64, 32),
-        (1.1, 35, 17),
+        (1.1, 35, 18),
     ] {
         let image = zapper_cursor_image(scale);
         assert_eq!(image.size, [size, size], "scale {scale}");
@@ -380,6 +382,23 @@ fn zapper_cursor_scales_with_pixels_per_point() {
     let doubled = zapper_cursor_image(2.0);
     assert_eq!(zapper_cursor_pixel(&doubled, 16, 30), [255, 255, 255, 255]);
     assert_eq!(zapper_cursor_pixel(&doubled, 16, 28), [0, 0, 0, 255]);
+    // Degenerate tiny scales: the rounded hotspot is clamped to the
+    // physical bounds (edge - 1) so it stays inside the bitmap, e.g.
+    // at 0.04 round(16 * 0.04) = 1 would fall outside the 1-pixel edge.
+    for (scale, size, hotspot) in [(0.01, 1, 0), (0.02, 1, 0), (0.04, 1, 0), (0.1, 3, 2)] {
+        let image = zapper_cursor_image(scale);
+        assert_eq!(image.size, [size, size], "scale {scale}");
+        assert_eq!(image.hotspot, [hotspot, hotspot], "scale {scale}");
+        assert_eq!(
+            image.rgba.len(),
+            usize::from(size) * usize::from(size) * 4,
+            "scale {scale}"
+        );
+        assert!(
+            image.hotspot[0] < size && image.hotspot[1] < size,
+            "hotspot stays inside the {size}-pixel bitmap at scale {scale}"
+        );
+    }
     // A non-positive or non-finite scale falls back to 1.0 rather than
     // minting a broken bitmap.
     for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
