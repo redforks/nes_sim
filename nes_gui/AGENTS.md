@@ -26,8 +26,9 @@ of it: the larger 32x32 logical-point OS cursor bitmap (light arms,
 dark outline, center gap, centered hotspot, scaled by
 `pixels_per_point` and regenerated on a scale change, with the stock
 crosshair as the unsupported-backend fallback), shown under the
-existing Zapper-cursor visibility predicate and cleared everywhere
-else, with no size setting.
+existing Zapper-cursor visibility predicate, cleared everywhere
+else except over in-picture painted overlays (rewind/status), which
+keep it over the uncovered picture, with no size setting.
 
 Agent hazards and recipes not in the ADR:
 
