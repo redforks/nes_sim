@@ -8,9 +8,15 @@ wgpu frame renderer. Source lives in `nes_gui/src/`; the frame shader is
 
 Each Pad Port has its own Turbo Mode: Latch (the default) toggles autofire
 on a Turbo press, Hold runs autofire only while a Turbo binding is held.
-Keyboard and gamepad sources feed one resolver per port in
-`nes_gui/src/input.rs` (`TurboState`); device-side hold tracking lives in
-`nes_gui/src/routing.rs` (keyboard) and `nes_gui/src/gamepad.rs` (gamepad).
+Keyboard and gamepad sources feed one Turbo module
+(`nes_gui/src/turbo.rs`, `TurboState`) that solely owns source identity,
+the held-source set per port/slot, Latch/Hold transitions, the
+three-on/three-off phase, and the suspend/resume/clear lifecycle;
+`nes_gui/src/input.rs` keeps only the persisted bindings and mode.
+The device adapters are transport only: `nes_gui/src/routing.rs`
+(keyboard) and `nes_gui/src/gamepad.rs` (gamepad) report raw
+press/release edges tagged with the resolved port, slot, and physical
+source, and held snapshots at a resume, and classify nothing.
 See `docs/adr/0055-hold-turbo-mode.md` for the contract.
 
 ## Port 2 Device and the Mouse Zapper
@@ -38,11 +44,12 @@ Agent hazards and recipes not in the ADR:
   logic live in `nes_gui/src/lib.rs`
   (`show_frame` caches `displayed_frame_rect` + its stamp; `ui`
   refreshes the stamp and the pointer-over-GUI flag once per pass).
-  `Port2Device` is in `nes_gui/src/input.rs`; Turbo suspension is
-  `TurboState::suspend_port` / `step_frame_excluding` there, with
-  `HeldKeys::suspend_port_turbo` / `resume_port_turbo` in
-  `routing.rs` and `Gamepads::suspend_turbo_port` /
-  `resume_turbo_port` in `gamepad.rs`.
+  `Port2Device` is in `nes_gui/src/input.rs`; Port B Turbo suspension
+  is the Turbo module's `suspend_port` / `resume_port` /
+  `step_frame_excluding` in `nes_gui/src/turbo.rs`, with the keyboard
+  adapter's `HeldKeys::suspend_port_turbo` / `resume_port_turbo` in
+  `routing.rs` and the gamepad adapter's `Gamepads::turbo_snapshot`
+  in `gamepad.rs`.
 - E2E recipes (`nes_gui/src/e2e_tests.rs`): freeze the pacer, settle
   with `run_steps(2)` so the rect is cached before hovering/clicking,
   and step a press with `run_steps(1)`. Read that module's doc

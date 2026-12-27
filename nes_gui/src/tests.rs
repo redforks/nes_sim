@@ -10,6 +10,7 @@ use crate::hotkeys::HotkeyModifiers;
 use crate::palette::PaletteError;
 use crate::session::{NesGuiMachine, RateChangeError, push_gained, sha256_hex};
 use crate::test_support::loaded_configs_for_test;
+use crate::turbo::TurboSourceId;
 use eframe::egui::{Color32, ColorImage, Context, Key, TextureHandle, TextureOptions};
 use eframe::wgpu;
 use nes_audio::{AudioOutput, LiveAudio};
@@ -1426,19 +1427,19 @@ fn the_app_status_suffix_shows_latch_turbo_and_never_hold_turbo() {
     let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
     app.set_turbo_mode(PadPort::A, TurboMode::Latch);
     app.set_turbo_mode(PadPort::B, TurboMode::Hold);
-    app.turbo.toggle(PadPort::A, Button::A);
-    // Latch-shaped state on the Hold port, plus a real Hold engagement:
-    // neither may surface, because the suffix reads the app's own modes.
-    app.turbo.toggle(PadPort::B, Button::B);
-    app.turbo.engage(PadPort::B, Button::B);
+    press_turbo(&mut app, PadPort::A, Button::A, 1);
+    // A real Hold engagement on the Hold port: it may not surface,
+    // because the suffix lists Latch-mode latches only.
+    press_turbo(&mut app, PadPort::B, Button::B, 2);
+    press_turbo(&mut app, PadPort::B, Button::B, 16);
 
     assert_eq!(
-        app.turbo.status_suffix(|port| app.input.turbo_mode(port)),
+        app.turbo.status_suffix(),
         Some(" | Turbo: P1 A".to_string())
     );
-    app.turbo.toggle(PadPort::A, Button::A);
+    press_turbo(&mut app, PadPort::A, Button::A, 3);
     assert_eq!(
-        app.turbo.status_suffix(|port| app.input.turbo_mode(port)),
+        app.turbo.status_suffix(),
         None,
         "Hold alone never earns the suffix"
     );
@@ -1447,16 +1448,18 @@ fn the_app_status_suffix_shows_latch_turbo_and_never_hold_turbo() {
 #[test]
 fn a_pad_loss_while_rewinding_clears_its_port_and_other_edges_drop() {
     let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
-    app.turbo.toggle(PadPort::A, Button::A);
-    app.turbo.engage(PadPort::B, Button::B);
+    press_turbo(&mut app, PadPort::A, Button::A, 4);
+    press_turbo(&mut app, PadPort::B, Button::B, 17);
     assert_eq!(app.turbo.step_frame().len(), 2, "both slots resolved on");
 
-    app.apply_turbo_edges_while_frozen(vec![
-        TurboEdge::Engage(PadPort::A, Button::B),
-        TurboEdge::Press(PadPort::A, Button::B),
-        TurboEdge::Disengage(PadPort::B, Button::B),
-        TurboEdge::Cancel(PadPort::B),
-    ]);
+    app.apply_turbo_edges_while_frozen(
+        vec![
+            TurboSourceEdge::pressed(PadPort::A, Button::B, turbo_source(91)),
+            TurboSourceEdge::pressed(PadPort::A, Button::B, turbo_source(92)),
+            TurboSourceEdge::released(PadPort::B, Button::B, turbo_source(93)),
+        ],
+        vec![PadPort::B],
+    );
 
     // P2's Hold is gone at once (a still-engaged B would re-press on the
     // next step), the dropped Engage/Press never engaged P1 B, and the
@@ -1485,13 +1488,25 @@ fn press_keyboard_key(app: &mut NesGuiApp, key: Key) {
     app.load.forward_pad_edges(immediate);
 }
 
+/// A synthetic Turbo source identity for tests that drive the Turbo
+/// module directly; distinct tags are distinct physical sources.
+fn turbo_source(tag: u8) -> TurboSourceId {
+    TurboSourceId::Gamepad(PadUuid::new([tag; 16]))
+}
+
+/// Drive one raw Turbo press edge into the app's Turbo module.
+fn press_turbo(app: &mut NesGuiApp, port: PadPort, button: Button, tag: u8) {
+    app.turbo
+        .apply_source_edge(TurboSourceEdge::pressed(port, button, turbo_source(tag)));
+}
+
 #[test]
 fn pausing_suspends_holds_and_resume_re_presses_them_with_turbo_preserved() {
     let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
     app.load = running_state();
     press_keyboard_key(&mut app, Key::ArrowRight);
-    app.turbo.toggle(PadPort::A, Button::A);
-    app.turbo.engage(PadPort::B, Button::B);
+    press_turbo(&mut app, PadPort::A, Button::A, 5);
+    press_turbo(&mut app, PadPort::B, Button::B, 18);
     assert!(app.held_keys.any_held());
 
     assert!(app.toggle_pause());
@@ -1591,8 +1606,8 @@ fn a_config_window_while_paused_clears_turbo_and_holds_without_resurrection() {
     let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
     app.load = running_state();
     press_keyboard_key(&mut app, Key::ArrowRight);
-    app.turbo.toggle(PadPort::A, Button::A);
-    app.turbo.engage(PadPort::B, Button::B);
+    press_turbo(&mut app, PadPort::A, Button::A, 6);
+    press_turbo(&mut app, PadPort::B, Button::B, 19);
     assert!(app.toggle_pause());
     assert!(app.turbo.any_active(), "Pause alone preserves Turbo");
 
@@ -1646,17 +1661,24 @@ fn a_config_window_while_paused_clears_turbo_and_holds_without_resurrection() {
 fn a_pad_loss_while_paused_clears_its_port_and_other_edges_drop() {
     let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
     app.load = running_state();
-    app.turbo.toggle(PadPort::A, Button::A);
-    app.turbo.engage(PadPort::B, Button::B);
+    press_turbo(&mut app, PadPort::A, Button::A, 7);
+    press_turbo(&mut app, PadPort::B, Button::B, 20);
     assert!(app.toggle_pause());
 
-    app.apply_turbo_edges_while_frozen(vec![
-        TurboEdge::Press(PadPort::A, Button::B),
-        TurboEdge::Engage(PadPort::A, Button::B),
-        TurboEdge::Disengage(PadPort::B, Button::B),
-        TurboEdge::Cancel(PadPort::B),
-    ]);
+    app.apply_turbo_edges_while_frozen(
+        vec![
+            TurboSourceEdge::pressed(PadPort::A, Button::B, turbo_source(94)),
+            TurboSourceEdge::pressed(PadPort::A, Button::B, turbo_source(95)),
+            TurboSourceEdge::released(PadPort::B, Button::B, turbo_source(96)),
+        ],
+        vec![PadPort::B],
+    );
 
+    // A suspended port does not step; end the suspension the way the
+    // next live pass would (reconcile against the physical snapshot,
+    // which holds no sources here).
+    app.turbo
+        .resume_all(&crate::turbo::TurboHeldSnapshot::default(), None);
     assert_eq!(
         app.turbo.step_frame(),
         vec![PadEdge::Press(PadPort::A, Button::A)],
@@ -1671,7 +1693,7 @@ fn pausing_during_rewind_is_refused_and_leaves_input_alone() {
     run_frames(&mut app.load, 120);
     assert!(app.load.enter_rewind());
     press_keyboard_key(&mut app, Key::ArrowRight);
-    app.turbo.toggle(PadPort::A, Button::A);
+    press_turbo(&mut app, PadPort::A, Button::A, 8);
 
     assert!(!app.toggle_pause(), "no second freeze inside Rewind Mode");
 
@@ -1690,7 +1712,7 @@ fn a_reset_while_paused_restores_suspended_input_exactly_once() {
     let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
     app.load = running_state();
     press_keyboard_key(&mut app, Key::ArrowRight);
-    app.turbo.toggle(PadPort::A, Button::A);
+    press_turbo(&mut app, PadPort::A, Button::A, 9);
     assert!(app.toggle_pause());
 
     // The reset clears the pause flag at the session seam (ticket 361)
@@ -1719,7 +1741,7 @@ fn focus_loss_during_pause_clears_suspended_holds_and_turbo() {
     let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
     app.load = running_state();
     press_keyboard_key(&mut app, Key::ArrowRight);
-    app.turbo.toggle(PadPort::A, Button::A);
+    press_turbo(&mut app, PadPort::A, Button::A, 10);
     assert!(app.toggle_pause());
     assert!(app.turbo.any_active(), "Pause alone preserves Turbo");
 
@@ -1751,7 +1773,7 @@ fn config_opening_during_rewind_leaves_the_mode_and_clears_input() {
     app.load = running_state();
     run_frames(&mut app.load, 120);
     press_keyboard_key(&mut app, Key::ArrowRight);
-    app.turbo.toggle(PadPort::A, Button::A);
+    press_turbo(&mut app, PadPort::A, Button::A, 11);
     assert!(app.load.enter_rewind());
     app.begin_rewind();
     assert!(app.load.rewind_active());
@@ -1780,11 +1802,13 @@ fn config_opening_during_rewind_leaves_the_mode_and_clears_input() {
 #[test]
 fn a_turbo_suffix_does_not_overlay_in_fullscreen() {
     let mut turbo = TurboState::default();
-    turbo.toggle(PadPort::A, Button::A);
+    turbo.apply_source_edge(TurboSourceEdge::pressed(
+        PadPort::A,
+        Button::A,
+        turbo_source(90),
+    ));
     let state = running_state();
-    let suffix = turbo
-        .status_suffix(|_| TurboMode::Latch)
-        .expect("the latch is active");
+    let suffix = turbo.status_suffix().expect("the latch is active");
     let line = format!("{}{}", state.status_text(), suffix);
 
     assert!(
@@ -3970,7 +3994,7 @@ fn with_no_speed_binding_held_the_1x_paths_are_unchanged() {
     );
 
     // Turbo at 1x: a latch press still autofires on the next step.
-    app.turbo.toggle(PadPort::A, Button::A);
+    press_turbo(&mut app, PadPort::A, Button::A, 12);
     assert_eq!(
         app.turbo.step_frame(),
         vec![PadEdge::Press(PadPort::A, Button::A)]
@@ -5545,7 +5569,7 @@ fn a_successful_app_load_resets_turbo_held_audio_monitor_and_pause() {
     let saved_clock = machine_clock(&app.load);
     run_frames(&mut app.load, 12);
 
-    app.turbo.toggle(PadPort::A, Button::A);
+    press_turbo(&mut app, PadPort::A, Button::A, 13);
     press_keyboard_key(&mut app, Key::ArrowRight);
     assert!(app.turbo.any_active());
     let (output, sink) = audio_output();
@@ -5907,7 +5931,7 @@ fn a_successful_app_switching_load_applies_rom_load_side_effects() {
     std::fs::write(&rom_path, test_rom_image()).unwrap();
     app.load = running_state_at(&rom_path);
     run_frames(&mut app.load, 24);
-    app.turbo.toggle(PadPort::A, Button::A);
+    press_turbo(&mut app, PadPort::A, Button::A, 14);
     press_keyboard_key(&mut app, Key::ArrowRight);
     assert!(app.turbo.any_active());
     // Pre-open a recording sink at the configured rate, so the stream
@@ -6069,7 +6093,7 @@ fn a_refused_app_switching_load_leaves_pause_turbo_and_recent_untouched() {
     app.load = running_state_at(&rom_path);
     run_frames(&mut app.load, 24);
     let clock = machine_clock(&app.load);
-    app.turbo.toggle(PadPort::A, Button::A);
+    press_turbo(&mut app, PadPort::A, Button::A, 15);
     assert!(app.toggle_pause());
     assert!(app.load.is_paused());
 
