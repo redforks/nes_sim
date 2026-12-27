@@ -411,7 +411,7 @@ impl TurboMode {
 }
 
 /// What device Pad Port 2 presents: a standard gamepad (the default) or
-/// the NES Zapper light gun. Selecting the Zapper suppresses every
+/// the NES Zapper. Selecting the Zapper suppresses every
 /// standard Port 2 source (keyboard, gamepad, Pad Pin and Turbo) while
 /// their stored bindings are preserved, so switching back restores them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -419,7 +419,7 @@ pub(crate) enum Port2Device {
     /// A standard gamepad on Port 2, driven by the stored bindings.
     #[default]
     Gamepad,
-    /// The Zapper light gun on Port 2; Port 2's pad inputs are suppressed.
+    /// The Zapper on Port 2; Port 2's pad inputs are suppressed.
     Zapper,
 }
 
@@ -1674,10 +1674,22 @@ impl TurboState {
     }
 
     /// Advance one emulated frame and return the A/B edges the combined
-    /// state changed by.
+    /// state changed by. (Test shorthand for `step_frame_excluding(None)`.)
+    #[cfg(test)]
     pub(crate) fn step_frame(&mut self) -> Vec<PadEdge> {
+        self.step_frame_excluding(None)
+    }
+
+    /// [`Self::step_frame`] with one port not stepped at all: its slots
+    /// keep their phase and produce no edges. The Zapper suspends Port
+    /// B this way (see [`Self::suspend_port`]), exactly as a freeze
+    /// leaves the resolver untouched.
+    pub(crate) fn step_frame_excluding(&mut self, excluded: Option<PadPort>) -> Vec<PadEdge> {
         let mut edges = Vec::new();
         for port in PadPort::ALL {
+            if Some(port) == excluded {
+                continue;
+            }
             for (button_slot, button) in TURBO_BUTTONS.into_iter().enumerate() {
                 let port_slot = port.index();
                 let slot = &mut self.slots[port_slot][button_slot];
@@ -1738,6 +1750,17 @@ impl TurboState {
     pub(crate) fn suspend(&mut self) {
         self.normal = [[0; TURBO_BUTTONS.len()]; PadPort::ALL.len()];
         self.resolved = [[false; TURBO_BUTTONS.len()]; PadPort::ALL.len()];
+    }
+
+    /// Suspend one port the way [`Self::suspend`] suspends every port:
+    /// normal hold counts and resolved state are forgotten for that
+    /// port alone, while its latches, Holds, and phase are preserved
+    /// exactly. The Zapper owns Port 2 without destroying a Port B
+    /// Turbo engagement; switching back resumes the preserved slots.
+    pub(crate) fn suspend_port(&mut self, port: PadPort) {
+        let port_slot = port.index();
+        self.normal[port_slot] = [0; TURBO_BUTTONS.len()];
+        self.resolved[port_slot] = [false; TURBO_BUTTONS.len()];
     }
 
     /// Whether any latch or Hold is active.
@@ -3514,6 +3537,73 @@ name = "Pad A"
             turbo.step_frame(),
             vec![PadEdge::Press(PadPort::A, Button::A)],
             "the resumed machine needs the press edge again"
+        );
+    }
+
+    #[test]
+    fn suspending_one_port_preserves_its_latch_and_phase_and_freezes_its_steps() {
+        // The Zapper suspends Port B exactly like a freeze suspends a
+        // port: the latch and phase survive untouched, the other port
+        // keeps stepping, and the suspended port emits nothing until
+        // it is stepped again.
+        let mut turbo = TurboState::default();
+        turbo.toggle(PadPort::B, Button::B);
+        turbo.toggle(PadPort::A, Button::A);
+        assert_eq!(
+            turbo.step_frame(),
+            vec![
+                PadEdge::Press(PadPort::A, Button::A),
+                PadEdge::Press(PadPort::B, Button::B)
+            ]
+        );
+
+        turbo.suspend_port(PadPort::B);
+
+        assert!(turbo.any_active(), "both latches survive the suspension");
+        // Port B is not stepped: no edges and its phase does not move,
+        // while Port A keeps its own phase going (releases at phase 3).
+        assert!(turbo.step_frame_excluding(Some(PadPort::B)).is_empty());
+        assert!(turbo.step_frame_excluding(Some(PadPort::B)).is_empty());
+        assert_eq!(
+            turbo.step_frame_excluding(Some(PadPort::B)),
+            vec![PadEdge::Release(PadPort::A, Button::A)],
+            "Port A still steps on its own phase"
+        );
+        // Stepping Port B again re-emits its press (the machine was
+        // blanket-released), then follows the preserved phase: B was
+        // stepped once before suspension (phase 1), so this press is
+        // phase 1->2 and the release lands two steps later, not three.
+        assert_eq!(
+            turbo.step_frame(),
+            vec![PadEdge::Press(PadPort::B, Button::B)]
+        );
+        assert!(turbo.step_frame().is_empty(), "phase 2 is still ON");
+        assert_eq!(
+            turbo.step_frame(),
+            vec![
+                PadEdge::Press(PadPort::A, Button::A),
+                PadEdge::Release(PadPort::B, Button::B)
+            ],
+            "the preserved phase ends the ON window on schedule (Port A's own phase wraps to a press on the same step)"
+        );
+    }
+
+    #[test]
+    fn suspending_one_port_forgets_only_its_normal_holds() {
+        let mut turbo = TurboState::default();
+        turbo.press(PadPort::B, Button::A);
+        turbo.press(PadPort::A, Button::A);
+        assert_eq!(turbo.step_frame().len(), 2);
+
+        turbo.suspend_port(PadPort::B);
+
+        assert!(
+            turbo.step_frame_excluding(Some(PadPort::B)).is_empty(),
+            "Port A's normal hold still resolves held, untouched"
+        );
+        assert!(
+            turbo.step_frame().is_empty(),
+            "Port B's normal hold was forgotten, so it never re-presses"
         );
     }
 

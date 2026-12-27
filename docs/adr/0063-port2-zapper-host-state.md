@@ -10,7 +10,7 @@ close-out #430).
 
 Port 2 could only ever be a standard gamepad: `nes_gui` mapped
 keyboard and gamepad bindings (plus Pad Pins and Turbo) onto both Pad
-Ports, with no way to present the NES Zapper that light-gun games
+Ports, with no way to present the NES Zapper that Zapper games
 read through `$4017`, even though `nes_core` already modelled a
 connectable Zapper with an aim point and a trigger countdown. A game
 expecting the Zapper therefore saw a disconnected port.
@@ -65,11 +65,20 @@ across a save boundary.
   presses/engagements are dropped at the resolver seam (releases
   still pass and clear state), and the Input window's Port 2 pad rows
   stay visible but disabled under a hint. Switching back to Gamepad
-  restores the stored behaviour exactly.
+  restores the stored behaviour exactly. Turbo is *suspended*, not
+  cleared: the resolver, keyboard and gamepad Port B engagements
+  (latch, hold sources and autofire phase included) are preserved
+  frozen exactly as a Pause/Rewind freeze preserves them, Port B
+  steps are skipped while suspended, and switching back to Gamepad
+  resumes them (a still-held key/trigger re-engages silently, one
+  let go meanwhile disengages). Only genuine clear events (config
+  open, focus loss, pad loss, halt, load) destroy Port B Turbo, as
+  they do for Port 1.
 - **Selecting the Zapper first releases Port 2.** `apply_port2_device`
-  blanket-releases every held Port B button and clears Port B Turbo
-  before connecting the Zapper, because the core ORs the two sources
-  at `$4017`.
+  blanket-releases every held Port B button on the machine before
+  connecting the Zapper (and suspends Port B Turbo as above),
+  because the core ORs the two sources at `$4017` and a stranded
+  press would keep reading.
 - **Mouse aim over the displayed picture, off-screen everywhere
   else.** The pointer maps through the last presented frame rect
   cached by `show_frame` (input runs before drawing in a pass, so the
@@ -79,9 +88,20 @@ across a save boundary.
   state resolves to the explicit off-screen sentinel `(1000, 1000)` —
   never `(256, 240)` and never an edge-clamped coordinate. The aim is
   live only while the Zapper is selected, the window is focused, a
-  machine is running, and no Pause, Rewind Mode, config window, Home
-  view or halt applies; entering any such state pushes the aim
-  off-screen so no stale light survives.
+  machine is running, the pointer is not over a GUI surface (a
+  menu, popup, window or overlay above the picture — the pointer
+  geometrically inside the picture but over GUI senses no light
+  behind it), and no Pause, Rewind Mode, config window, Home view
+  or halt applies; entering any such state pushes the aim
+  off-screen so no stale light survives. The live gate is the one
+  `ZapperLiveGate` derivation (`nes_gui/src/lib.rs`): aim, trigger
+  and reapply all read it, and the aim itself is the named
+  `ZapperAim` (`OnScreen{x,y}` vs `Offscreen`). The cached rect is
+  trusted only while its presentation stamp (viewport rect,
+  pixels-per-point, zoom, fullscreen) still matches the current
+  geometry; a resize/zoom/fullscreen change invalidates it until
+  the next `show_frame` presents the new rect, so no pass can aim
+  or fire through last pass's geometry.
 - **Only a fresh primary press inside the picture fires.** The
   trigger decision runs once per pass near the top of `ui`, before
   freeze handling can skip the normal path, and the primary-button
@@ -92,10 +112,13 @@ across a save boundary.
   popup open at pass start, or the attribution modal) never fire, and
   a press made while frozen merely marks the button down — it is
   dropped, never queued across the freeze. The pointer is never
-  locked or captured and no custom reticle is drawn; the OS crosshair
-  cursor shows only over the presented picture while the Zapper is
-  selected and no config window is open (paused/frozen included), and
-  the normal cursor shows everywhere else.
+  locked or captured and no custom reticle is drawn; the OS
+  crosshair cursor shows whenever the Zapper is selected and the
+  pointer is over the presented picture (paused/frozen included,
+  and including over an uncovered part of the picture while a
+  config window is open — the gate still keeps the aim off-screen
+  there), and the normal cursor shows over GUI surfaces/windows/
+  menus and whenever the Gamepad is selected.
 - **Connection and aim are excluded from snapshots; the trigger
   countdown is not.** `ControllerState` serializes only
   `zapper_trigger_cycles` (the core's in-flight hold); connection,
@@ -105,17 +128,24 @@ across a save boundary.
   countdown alone reads no Zapper bits until the host reconnects —
   that is the contract, not a bug.
 - **One reapply helper after every machine replacement.**
-  `apply_port2_device()` pushes the persisted selection plus the
-  current live aim (live gate over the cached rect, else the
-  sentinel) and is idempotent. Every path that creates, swaps,
-  restores or resets the machine must call it afterwards: fresh and
+  `apply_port2_device()` is the single seam: it pushes the
+  persisted selection plus the current live aim (live gate over the
+  cached rect, else the sentinel) and is idempotent. This ADR is
+  the only place enumerating the call sites; code comments point
+  here instead of restating the list. Every path that creates,
+  swaps, restores or resets the machine must call it afterwards:
+  fresh and
   switching ROM loads, in-place save-state loads (including Home
   Continue), a successful live APU sample-rate swap (which rebuilds
   the machine from a snapshot), hard/soft resets, freeze resume
   (Pause/Rewind exit, which may have restored a rewound machine), and
-  Input Reset Defaults. A future machine-replacement path that skips
-  it silently loses the Zapper; the e2e coverage in
-  `nes_gui/src/e2e_tests.rs` names the paths above.
+  Input Reset Defaults (which also resets the persisted device to
+  Gamepad, like every other setting it resets; selecting the
+  Zapper likewise drops an armed Port B binding capture in the
+  Input window, since that capture can no longer apply). A future
+  machine-replacement path that skips the helper silently loses
+  the Zapper; the e2e coverage in `nes_gui/src/e2e_tests.rs` names
+  the paths above.
 - **First cut, deliberately narrow.** No remappable Zapper bindings,
   no keyboard/gamepad Zapper controls, no extra mouse buttons or
   wheel, no autofire, no pointer lock/capture or custom reticle, no
