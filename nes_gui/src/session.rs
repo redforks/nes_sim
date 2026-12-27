@@ -813,6 +813,16 @@ impl LoadState {
         }
     }
 
+    /// Pull the Zapper trigger once. Like the aim, host state rather
+    /// than snapshot state, and a no-op unless a machine is running;
+    /// the core decides how long the pulled trigger reads held and
+    /// ignores re-pulls while that hold is in flight.
+    pub(crate) fn trigger_zapper(&mut self) {
+        if let Self::Running { machine, .. } = self {
+            machine.trigger_zapper();
+        }
+    }
+
     /// Step and present one frame, then record its result.
     ///
     /// No-op while nothing is loaded or the machine is halted or paused. A running

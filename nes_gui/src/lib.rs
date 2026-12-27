@@ -158,6 +158,68 @@ fn zapper_aim_is_live(
         && running
 }
 
+/// Decide one pass's Zapper trigger outcome from its pointer events:
+/// whether this pass fires the core trigger, and the primary-button
+/// down state it leaves behind. Only a fresh primary press (the button
+/// was up) starting inside `rect` while `can_fire` holds fire —
+/// holding, dragging an already-held pointer in, and presses while
+/// frozen never do, and no press is queued: a press seen while
+/// `can_fire` is false only marks the button down, so the next live
+/// pass needs a new press after a release. The down state is tracked
+/// on every pass, frozen or not, so a release during a freeze is not
+/// forgotten. `can_fire` folds in the live gate
+/// ([`zapper_aim_is_live`]) and the GUI-consumption check; `rect` is
+/// the last presented frame rect, so the inside test shares the aim
+/// mapping's one-pass lag (and its far-edge exclusion).
+fn zapper_trigger_for_pass(
+    events: &[egui::Event],
+    rect: Option<egui::Rect>,
+    can_fire: bool,
+    primary_was_down: bool,
+) -> (bool, bool) {
+    let mut fire = false;
+    let mut primary_down = primary_was_down;
+    for event in events {
+        let egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if *pressed {
+            if !primary_down
+                && can_fire
+                && rect.is_some_and(|rect| {
+                    zapper_aim_for_pointer(rect, Some(*pos)) != ZAPPER_OFFSCREEN_AIM
+                })
+            {
+                fire = true;
+            }
+            primary_down = true;
+        } else {
+            primary_down = false;
+        }
+    }
+    (fire, primary_down)
+}
+
+/// Whether `pos` sits on a GUI surface above the root layer — a
+/// window, a menu popup, or the floating fullscreen menu bar —
+/// whose clicks belong to the GUI, never the Zapper. The root
+/// (`Background`) layer is the picture canvas plus the docked
+/// panels; the docked panels never overlap the picture in
+/// windowed mode, and the floating bar is a `Foreground` area, so
+/// the layer order alone separates GUI presses from picture
+/// presses. (`Context::is_pointer_over_egui` is not used: this
+/// runs at pass start, before the root UI available rect is
+/// re-established, where it reports the whole picture as egui.)
+fn pointer_over_gui_surface(ctx: &egui::Context, pos: egui::Pos2) -> bool {
+    matches!(ctx.layer_id_at(pos), Some(layer) if layer.order != egui::Order::Background)
+}
+
 /// Height of one APU Monitor graph, in pixels.
 const MONITOR_GRAPH_HEIGHT: f32 = 70.0;
 /// A fixed Window Zoom may miss the fit by one window-system rounding step.
@@ -817,6 +879,11 @@ pub struct NesGuiApp {
     /// same rect drawing used). `None` while Home View or nothing
     /// loaded is shown.
     displayed_frame_rect: Option<egui::Rect>,
+    /// Whether the primary mouse button is currently down, tracked
+    /// from pointer events on every pass (frozen or not) so a Zapper
+    /// trigger fires only on a fresh press, never on a hold or a
+    /// drag-in.
+    zapper_pointer_down: bool,
     /// The shared placeholder tile image, created on first Home pass.
     home_placeholder: Option<TextureHandle>,
 }
@@ -1029,6 +1096,7 @@ impl NesGuiApp {
             menu_bar_rect: None,
             home: Some(HomeState::new()),
             displayed_frame_rect: None,
+            zapper_pointer_down: false,
             home_placeholder: None,
         }
     }
@@ -2188,6 +2256,68 @@ impl NesGuiApp {
             ZAPPER_OFFSCREEN_AIM
         };
         self.load.aim_zapper(aim);
+    }
+
+    /// Fire the Zapper trigger for this pass's pointer events, if a
+    /// fresh primary press inside the picture qualifies (see
+    /// [`zapper_trigger_for_pass`]). Called once per pass near the
+    /// top of `ui`, before any freeze handling can skip the normal
+    /// path, so the button's down state is tracked through every
+    /// state and a press made while frozen is dropped rather than
+    /// queued. The live gate is the aim gate at pass start (plus the
+    /// attribution modal, which overlays the picture without opening
+    /// a config window); a press the GUI consumed — a popup open at
+    /// pass start, or the press landing on a GUI surface above the
+    /// root layer (see [`pointer_over_gui_surface`]) — never fires.
+    /// The trigger pulls before this pass steps any frame.
+    fn update_zapper_trigger(&mut self, ctx: &egui::Context, focused: bool, popup_was_open: bool) {
+        let has_primary_button = ctx.input(|state| {
+            state.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        ..
+                    }
+                )
+            })
+        });
+        if !has_primary_button {
+            return;
+        }
+        let events = ctx.input(|state| state.events.clone());
+        let running = matches!(self.load, LoadState::Running { .. });
+        let live = zapper_aim_is_live(
+            self.port2_is_zapper(),
+            focused,
+            self.config.is_open(),
+            self.home.is_some(),
+            self.load.is_paused(),
+            self.load.rewind_active(),
+            self.load.is_halted(),
+            running,
+        ) && !self.attribution.is_open();
+        let first_press_pos = events.iter().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                ..
+            } => Some(*pos),
+            _ => None,
+        });
+        let press_over_gui = first_press_pos.is_some_and(|pos| pointer_over_gui_surface(ctx, pos));
+        let can_fire = live && !popup_was_open && !press_over_gui;
+        let (fire, primary_down) = zapper_trigger_for_pass(
+            &events,
+            self.displayed_frame_rect,
+            can_fire,
+            self.zapper_pointer_down,
+        );
+        self.zapper_pointer_down = primary_down;
+        if fire {
+            self.load.trigger_zapper();
+        }
     }
 
     /// Choose the device Pad Port 2 presents (persisted by the input
@@ -4130,6 +4260,13 @@ impl App for NesGuiApp {
         // A popup open at the start of this pass consumes `Escape` when egui
         // closes it, so the same press must not also leave fullscreen.
         let popup_was_open = menu_popup_open(ui.ctx());
+        // Track the primary button and pull the Zapper trigger on a
+        // fresh press inside the picture. This runs before menu,
+        // config and freeze handling so every pass's press/release
+        // events are seen exactly once, whatever path the rest of
+        // the pass takes; the firing gate itself is decided from
+        // pass-start state inside.
+        self.update_zapper_trigger(ui.ctx(), focused, popup_was_open);
         // The config surface that consumed `Escape` this pass, if any: the
         // decision is taken before `handle_key_capture` closes a window.
         let escape_consumed_by_config = self.config.consumes_escape();
