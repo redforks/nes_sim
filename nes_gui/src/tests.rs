@@ -83,15 +83,15 @@ fn zapper_pointer_maps_corners_and_center_through_the_displayed_rect() {
     let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(512.0, 480.0));
     assert_eq!(
         zapper_aim_for_pointer(rect, Some(egui::pos2(100.0, 50.0))),
-        (0, 0)
+        ZapperAim::OnScreen { x: 0, y: 0 }
     );
     assert_eq!(
         zapper_aim_for_pointer(rect, Some(egui::pos2(356.0, 290.0))),
-        (128, 120)
+        ZapperAim::OnScreen { x: 128, y: 120 }
     );
     assert_eq!(
         zapper_aim_for_pointer(rect, Some(egui::pos2(611.0, 529.0))),
-        (255, 239)
+        ZapperAim::OnScreen { x: 255, y: 239 }
     );
 }
 
@@ -100,17 +100,18 @@ fn zapper_pointer_outside_the_picture_is_the_offscreen_sentinel() {
     let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(512.0, 480.0));
     assert_eq!(
         zapper_aim_for_pointer(rect, Some(egui::pos2(99.0, 290.0))),
-        ZAPPER_OFFSCREEN_AIM
+        ZapperAim::Offscreen
     );
     assert_eq!(
         zapper_aim_for_pointer(rect, Some(egui::pos2(612.0, 290.0))),
-        ZAPPER_OFFSCREEN_AIM
+        ZapperAim::Offscreen
     );
     assert_eq!(
         zapper_aim_for_pointer(rect, Some(egui::pos2(356.0, 530.0))),
-        ZAPPER_OFFSCREEN_AIM
+        ZapperAim::Offscreen
     );
-    assert_eq!(zapper_aim_for_pointer(rect, None), ZAPPER_OFFSCREEN_AIM);
+    assert_eq!(zapper_aim_for_pointer(rect, None), ZapperAim::Offscreen);
+    assert_eq!(ZapperAim::Offscreen.core(), ZAPPER_OFFSCREEN_AIM);
     assert_ne!(ZAPPER_OFFSCREEN_AIM, (256, 240));
     assert_ne!(ZAPPER_OFFSCREEN_AIM, (u16::MAX, u16::MAX));
 }
@@ -122,10 +123,13 @@ fn zapper_pointer_maps_through_fit_fixed_hidpi_and_fullscreen_rects() {
         Zoom::Fit,
         1.0,
     );
-    assert_eq!(zapper_aim_for_pointer(fit, Some(fit.center())), (128, 120));
+    assert_eq!(
+        zapper_aim_for_pointer(fit, Some(fit.center())),
+        ZapperAim::OnScreen { x: 128, y: 120 }
+    );
     assert_eq!(
         zapper_aim_for_pointer(fit, Some(egui::pos2(0.0, 240.0))),
-        ZAPPER_OFFSCREEN_AIM
+        ZapperAim::Offscreen
     );
     let hidpi = frame_rect(
         egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0)),
@@ -134,11 +138,11 @@ fn zapper_pointer_maps_through_fit_fixed_hidpi_and_fullscreen_rects() {
     );
     assert_eq!(
         zapper_aim_for_pointer(hidpi, Some(hidpi.min + egui::vec2(2.0, 2.0))),
-        (1, 1)
+        ZapperAim::OnScreen { x: 1, y: 1 }
     );
     assert_eq!(
         zapper_aim_for_pointer(hidpi, Some(hidpi.center())),
-        (128, 120)
+        ZapperAim::OnScreen { x: 128, y: 120 }
     );
     let full = frame_rect(
         egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0)),
@@ -147,43 +151,130 @@ fn zapper_pointer_maps_through_fit_fixed_hidpi_and_fullscreen_rects() {
     );
     assert_eq!(
         zapper_aim_for_pointer(full, Some(full.center())),
-        (128, 120)
+        ZapperAim::OnScreen { x: 128, y: 120 }
     );
     assert_eq!(
         zapper_aim_for_pointer(full, Some(egui::pos2(0.0, 540.0))),
-        ZAPPER_OFFSCREEN_AIM
+        ZapperAim::Offscreen
     );
 }
 
+/// A gate with every factor live; each test flips one factor.
+fn live_zapper_gate() -> ZapperLiveGate {
+    ZapperLiveGate {
+        zapper_selected: true,
+        focused: true,
+        config_open: false,
+        home_open: false,
+        paused: false,
+        rewinding: false,
+        halted: false,
+        running: true,
+        pointer_over_gui: false,
+    }
+}
+
 #[test]
-fn zapper_aim_is_live_only_when_selected_focused_running_and_unfrozen() {
-    assert!(zapper_aim_is_live(
-        true, true, false, false, false, false, false, true
-    ));
-    assert!(!zapper_aim_is_live(
-        false, true, false, false, false, false, false, true
-    ));
-    assert!(!zapper_aim_is_live(
-        true, false, false, false, false, false, false, true
-    ));
-    assert!(!zapper_aim_is_live(
-        true, true, true, false, false, false, false, true
-    ));
-    assert!(!zapper_aim_is_live(
-        true, true, false, true, false, false, false, true
-    ));
-    assert!(!zapper_aim_is_live(
-        true, true, false, false, true, false, false, true
-    ));
-    assert!(!zapper_aim_is_live(
-        true, true, false, false, false, true, false, true
-    ));
-    assert!(!zapper_aim_is_live(
-        true, true, false, false, false, false, true, true
-    ));
-    assert!(!zapper_aim_is_live(
-        true, true, false, false, false, false, false, false
-    ));
+fn zapper_gate_is_live_only_when_selected_focused_running_and_unfrozen() {
+    let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(512.0, 480.0));
+    let center = Some(rect.center());
+    let live = live_zapper_gate();
+    assert!(live.is_live());
+    assert_eq!(
+        live.aim(Some(rect), center),
+        ZapperAim::OnScreen { x: 128, y: 120 }
+    );
+    // Every single factor closing the gate aims off-screen instead.
+    let mut gate = live;
+    gate.zapper_selected = false;
+    assert!(!gate.is_live(), "Gamepad selected");
+    let mut gate = live;
+    gate.focused = false;
+    assert!(!gate.is_live(), "unfocused");
+    assert_eq!(gate.aim(Some(rect), center), ZapperAim::Offscreen);
+    let mut gate = live;
+    gate.config_open = true;
+    assert!(!gate.is_live(), "config window open");
+    let mut gate = live;
+    gate.home_open = true;
+    assert!(!gate.is_live(), "Home View open");
+    let mut gate = live;
+    gate.paused = true;
+    assert!(!gate.is_live(), "paused");
+    let mut gate = live;
+    gate.rewinding = true;
+    assert!(!gate.is_live(), "rewinding");
+    let mut gate = live;
+    gate.halted = true;
+    assert!(!gate.is_live(), "halted");
+    let mut gate = live;
+    gate.running = false;
+    assert!(!gate.is_live(), "not running");
+    let mut gate = live;
+    gate.pointer_over_gui = true;
+    assert!(!gate.is_live(), "pointer over a GUI surface");
+    assert_eq!(
+        gate.aim(Some(rect), center),
+        ZapperAim::Offscreen,
+        "no light is sensed behind a GUI surface"
+    );
+    // A live gate without a presented rect still aims off-screen.
+    assert_eq!(live.aim(None, center), ZapperAim::Offscreen);
+}
+
+#[test]
+fn a_stale_geometry_stamp_never_trusts_the_cached_rect() {
+    let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(512.0, 480.0));
+    let presented = FrameGeometryStamp {
+        viewport: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0)),
+        pixels_per_point: 1.0,
+        zoom: Zoom::Fit,
+        fullscreen: false,
+    };
+    // Same inputs: the presented rect is current.
+    assert_eq!(
+        current_displayed_rect(Some(rect), Some(presented), Some(presented)),
+        Some(rect)
+    );
+    // Any geometry input changing makes the cached rect stale until
+    // the next presentation, so aim/trigger resolve off-screen.
+    for changed in [
+        FrameGeometryStamp {
+            viewport: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1024.0, 600.0)),
+            ..presented
+        },
+        FrameGeometryStamp {
+            pixels_per_point: 2.0,
+            ..presented
+        },
+        FrameGeometryStamp {
+            zoom: Zoom::Fixed(2),
+            ..presented
+        },
+        FrameGeometryStamp {
+            fullscreen: true,
+            ..presented
+        },
+    ] {
+        assert_eq!(
+            current_displayed_rect(Some(rect), Some(presented), Some(changed)),
+            None,
+            "stale stamp {changed:?}"
+        );
+    }
+    // Nothing presented (or nothing current yet) is never trusted.
+    assert_eq!(
+        current_displayed_rect(Some(rect), None, Some(presented)),
+        None
+    );
+    assert_eq!(
+        current_displayed_rect(Some(rect), Some(presented), None),
+        None
+    );
+    assert_eq!(
+        current_displayed_rect(None, Some(presented), Some(presented)),
+        None
+    );
 }
 
 fn pointer_button(pos: egui::Pos2, pressed: bool, button: egui::PointerButton) -> egui::Event {
@@ -293,42 +384,55 @@ fn zapper_press_while_frozen_is_never_queued_past_the_freeze() {
 
 #[test]
 fn zapper_trigger_gate_inherits_every_aim_freeze_and_the_unfocused_gate() {
-    // The caller's `can_fire` is `zapper_aim_is_live(..) && !over_gui`;
-    // drive the press decision with the live gate directly so each
-    // suppressing state (including unfocused, which the headless
-    // harness cannot reproduce) is covered at this seam.
+    // The caller's `can_fire` is the one `ZapperLiveGate` (plus the
+    // popup/press-over-GUI checks); drive the press decision with the
+    // gate directly so each suppressing state (including unfocused,
+    // which the headless harness cannot reproduce) is covered here.
     let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(512.0, 480.0));
     let press = [primary_press(rect.center())];
-    let live = |selected: bool,
-                focused: bool,
-                config: bool,
-                home: bool,
-                paused: bool,
-                rewinding: bool,
-                halted: bool,
-                running: bool| {
-        zapper_aim_is_live(
-            selected, focused, config, home, paused, rewinding, halted, running,
-        )
-    };
-    let (fire, _) = zapper_trigger_for_pass(
-        &press,
-        Some(rect),
-        live(true, true, false, false, false, false, false, true),
-        false,
-    );
+    let (fire, _) =
+        zapper_trigger_for_pass(&press, Some(rect), live_zapper_gate().is_live(), false);
     assert!(fire, "live gameplay fires");
-    for can_fire in [
-        live(false, true, false, false, false, false, false, true),
-        live(true, false, false, false, false, false, false, true),
-        live(true, true, true, false, false, false, false, true),
-        live(true, true, false, true, false, false, false, true),
-        live(true, true, false, false, true, false, false, true),
-        live(true, true, false, false, false, true, false, true),
-        live(true, true, false, false, false, false, true, true),
-        live(true, true, false, false, false, false, false, false),
-    ] {
-        let (fire, down) = zapper_trigger_for_pass(&press, Some(rect), can_fire, false);
+    let closed_gates = [
+        ZapperLiveGate {
+            zapper_selected: false,
+            ..live_zapper_gate()
+        },
+        ZapperLiveGate {
+            focused: false,
+            ..live_zapper_gate()
+        },
+        ZapperLiveGate {
+            config_open: true,
+            ..live_zapper_gate()
+        },
+        ZapperLiveGate {
+            home_open: true,
+            ..live_zapper_gate()
+        },
+        ZapperLiveGate {
+            paused: true,
+            ..live_zapper_gate()
+        },
+        ZapperLiveGate {
+            rewinding: true,
+            ..live_zapper_gate()
+        },
+        ZapperLiveGate {
+            halted: true,
+            ..live_zapper_gate()
+        },
+        ZapperLiveGate {
+            running: false,
+            ..live_zapper_gate()
+        },
+        ZapperLiveGate {
+            pointer_over_gui: true,
+            ..live_zapper_gate()
+        },
+    ];
+    for gate in closed_gates {
+        let (fire, down) = zapper_trigger_for_pass(&press, Some(rect), gate.is_live(), false);
         assert!(!fire, "every non-live gate suppresses the trigger");
         assert!(down, "the suppressed press still tracks the button");
     }
