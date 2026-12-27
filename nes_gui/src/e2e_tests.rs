@@ -1515,6 +1515,182 @@ fn input_window_zapper_selection_suppresses_port2_and_switching_back_restores_it
 }
 
 #[test]
+fn zapper_mouse_aim_lights_over_the_picture_and_not_outside_it() {
+    use crate::input::Port2Device;
+
+    let mut h = loaded_machine_harness();
+    freeze_pacer(&mut h);
+    brighten_backdrop(h.state_mut());
+    h.state_mut().set_port2_device(Port2Device::Zapper);
+    h.run_steps(2);
+    let rect = h
+        .state()
+        .displayed_frame_rect
+        .expect("the presented frame rect is cached");
+    // No pointer yet: off-screen aim, crosshair-free, no light.
+    assert!(!zapper_senses_light(h.state_mut()), "no pointer, no light");
+
+    let center = rect.center();
+    h.hover_at(center);
+    h.run_steps(2);
+    assert_eq!(
+        harness_cursor_icon(&h),
+        egui::CursorIcon::Crosshair,
+        "Zapper over the picture shows the OS crosshair"
+    );
+    assert_eq!(
+        h.ctx.pointer_hover_pos(),
+        Some(center),
+        "the pointer stays where it was put (unlocked)"
+    );
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "aim over the bright picture should sense light"
+    );
+    assert_eq!(
+        port2_bits(h.state_mut()) & 0x10,
+        0,
+        "no trigger without a click (#428)"
+    );
+
+    // Letterbox / just outside the picture: normal cursor, no light.
+    let outside = egui::pos2(rect.min.x - 2.0, center.y);
+    h.hover_at(outside);
+    h.run_steps(2);
+    assert_eq!(
+        harness_cursor_icon(&h),
+        egui::CursorIcon::Default,
+        "outside the picture the cursor is normal"
+    );
+    assert!(
+        !zapper_senses_light(h.state_mut()),
+        "outside aim must not sense light"
+    );
+
+    // Back inside re-aims live.
+    h.hover_at(center);
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "returning inside re-aims live"
+    );
+}
+
+#[test]
+fn zapper_aim_is_offscreen_in_pause_config_home_rewind_and_halted_states() {
+    use crate::input::Port2Device;
+
+    let mut h = loaded_machine_harness();
+    freeze_pacer(&mut h);
+    brighten_backdrop(h.state_mut());
+    h.state_mut().set_port2_device(Port2Device::Zapper);
+    h.run_steps(2);
+    let rect = h.state().displayed_frame_rect.expect("cached rect");
+    h.hover_at(rect.center());
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "live baseline senses light"
+    );
+
+    // Pause: aim off-screen, but the crosshair stays over the picture.
+    assert!(h.state_mut().toggle_pause(), "pause engages");
+    h.run_steps(2);
+    assert!(
+        !zapper_senses_light(h.state_mut()),
+        "paused aim is off-screen"
+    );
+    assert_eq!(
+        harness_cursor_icon(&h),
+        egui::CursorIcon::Crosshair,
+        "paused picture keeps the crosshair"
+    );
+    assert!(h.state_mut().toggle_pause(), "pause resumes");
+    h.run_steps(2);
+    assert!(zapper_senses_light(h.state_mut()), "resuming re-aims live");
+
+    // Config window (modal): aim off-screen.
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Input...");
+    h.run_steps(3);
+    assert!(h.state().config.is_open(), "config window open");
+    h.run_steps(2);
+    assert!(
+        !zapper_senses_light(h.state_mut()),
+        "config-window aim is off-screen"
+    );
+    click_by_label(&h, "Close");
+    h.run_steps(3);
+    assert!(!h.state().config.is_open(), "config window closed");
+    h.run_steps(1);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "closing config re-aims live"
+    );
+
+    // Home View: aim off-screen.
+    h.state_mut().open_home();
+    h.run_steps(2);
+    assert!(h.state().home.is_some(), "Home View open");
+    assert!(
+        !zapper_senses_light(h.state_mut()),
+        "Home aim is off-screen"
+    );
+    h.state_mut().close_home(true);
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "leaving Home re-aims live"
+    );
+
+    // Rewind Mode: aim off-screen.
+    advance_loaded_machine(&mut h, 30);
+    assert!(h.state_mut().load.enter_rewind(), "rewind enters");
+    h.state_mut().begin_rewind();
+    h.run_steps(2);
+    assert!(
+        !zapper_senses_light(h.state_mut()),
+        "rewind aim is off-screen"
+    );
+    assert!(h.state_mut().load.cancel_rewind(), "rewind cancels");
+    h.state_mut().finish_rewind();
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "leaving rewind re-aims live"
+    );
+
+    // Halted: aim off-screen.
+    {
+        let app = h.state_mut();
+        let LoadState::Running { halt, .. } = &mut app.load else {
+            panic!("expected a running machine");
+        };
+        *halt = Some(crate::session::Halt::InvalidInstruction);
+    }
+    h.run_steps(2);
+    assert!(
+        !zapper_senses_light(h.state_mut()),
+        "halted aim is off-screen"
+    );
+}
+
+#[test]
+fn gamepad_selected_shows_the_normal_cursor_over_the_picture() {
+    let mut h = loaded_machine_harness();
+    freeze_pacer(&mut h);
+    h.run_steps(2);
+    let rect = h.state().displayed_frame_rect.expect("cached rect");
+    h.hover_at(rect.center());
+    h.run_steps(2);
+    assert_eq!(
+        harness_cursor_icon(&h),
+        egui::CursorIcon::Default,
+        "Gamepad keeps the normal cursor over the picture"
+    );
+}
+
+#[test]
 fn hotkeys_window_click_capture_rebinds_a_key_reset_restores_and_close_dismisses() {
     let mut h = harness();
     h.run();
@@ -2480,6 +2656,41 @@ fn port2_bits(app: &mut NesGuiApp) -> u8 {
     let bits = machine.mcu().peek(0x4017);
     machine.mcu_mut().write(0x4016, 0, clock);
     bits
+}
+
+/// Make the backdrop white so the Zapper aperture senses light
+/// anywhere on the picture (the synthetic ROM otherwise renders the
+/// default black backdrop).
+fn brighten_backdrop(app: &mut NesGuiApp) {
+    let LoadState::Running { machine, .. } = &mut app.load else {
+        panic!("expected a running machine");
+    };
+    let clock = SystemClock::default();
+    machine.mcu_mut().write(0x2006, 0x3f, clock);
+    machine.mcu_mut().write(0x2006, 0x00, clock);
+    machine.mcu_mut().write(0x2007, 0x30, clock);
+}
+
+/// Whether the Zapper senses light at `$4017` at any beam position
+/// over the next two frames of direct machine ticks. The pacer is
+/// frozen by the caller, so app passes cannot step; direct ticks
+/// advance only the beam, polling the real `$4017` peek the way a
+/// game would.
+fn zapper_senses_light(app: &mut NesGuiApp) -> bool {
+    let LoadState::Running { machine, .. } = &mut app.load else {
+        panic!("expected a running machine");
+    };
+    for tick in 0..60_000u32 {
+        machine.tick();
+        if tick % 61 == 0 && machine.mcu().peek(0x4017) & 0x08 == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn harness_cursor_icon(h: &Harness) -> egui::CursorIcon {
+    h.output().platform_output.cursor_icon
 }
 
 /// A press-only keyboard event (the GPU-input test's shape):

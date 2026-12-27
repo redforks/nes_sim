@@ -79,6 +79,114 @@ fn menu_bar_rect() -> egui::Rect {
 }
 
 #[test]
+fn zapper_pointer_maps_corners_and_center_through_the_displayed_rect() {
+    let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(512.0, 480.0));
+    assert_eq!(
+        zapper_aim_for_pointer(rect, Some(egui::pos2(100.0, 50.0))),
+        (0, 0)
+    );
+    assert_eq!(
+        zapper_aim_for_pointer(rect, Some(egui::pos2(356.0, 290.0))),
+        (128, 120)
+    );
+    assert_eq!(
+        zapper_aim_for_pointer(rect, Some(egui::pos2(611.0, 529.0))),
+        (255, 239)
+    );
+}
+
+#[test]
+fn zapper_pointer_outside_the_picture_is_the_offscreen_sentinel() {
+    let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(512.0, 480.0));
+    assert_eq!(
+        zapper_aim_for_pointer(rect, Some(egui::pos2(99.0, 290.0))),
+        ZAPPER_OFFSCREEN_AIM
+    );
+    assert_eq!(
+        zapper_aim_for_pointer(rect, Some(egui::pos2(612.0, 290.0))),
+        ZAPPER_OFFSCREEN_AIM
+    );
+    assert_eq!(
+        zapper_aim_for_pointer(rect, Some(egui::pos2(356.0, 530.0))),
+        ZAPPER_OFFSCREEN_AIM
+    );
+    assert_eq!(zapper_aim_for_pointer(rect, None), ZAPPER_OFFSCREEN_AIM);
+    assert_ne!(ZAPPER_OFFSCREEN_AIM, (256, 240));
+    assert_ne!(ZAPPER_OFFSCREEN_AIM, (u16::MAX, u16::MAX));
+}
+
+#[test]
+fn zapper_pointer_maps_through_fit_fixed_hidpi_and_fullscreen_rects() {
+    let fit = frame_rect(
+        egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 480.0)),
+        Zoom::Fit,
+        1.0,
+    );
+    assert_eq!(zapper_aim_for_pointer(fit, Some(fit.center())), (128, 120));
+    assert_eq!(
+        zapper_aim_for_pointer(fit, Some(egui::pos2(0.0, 240.0))),
+        ZAPPER_OFFSCREEN_AIM
+    );
+    let hidpi = frame_rect(
+        egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 800.0)),
+        Zoom::Fixed(4),
+        2.0,
+    );
+    assert_eq!(
+        zapper_aim_for_pointer(hidpi, Some(hidpi.min + egui::vec2(2.0, 2.0))),
+        (1, 1)
+    );
+    assert_eq!(
+        zapper_aim_for_pointer(hidpi, Some(hidpi.center())),
+        (128, 120)
+    );
+    let full = frame_rect(
+        egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0)),
+        Zoom::Fit,
+        1.0,
+    );
+    assert_eq!(
+        zapper_aim_for_pointer(full, Some(full.center())),
+        (128, 120)
+    );
+    assert_eq!(
+        zapper_aim_for_pointer(full, Some(egui::pos2(0.0, 540.0))),
+        ZAPPER_OFFSCREEN_AIM
+    );
+}
+
+#[test]
+fn zapper_aim_is_live_only_when_selected_focused_running_and_unfrozen() {
+    assert!(zapper_aim_is_live(
+        true, true, false, false, false, false, false, true
+    ));
+    assert!(!zapper_aim_is_live(
+        false, true, false, false, false, false, false, true
+    ));
+    assert!(!zapper_aim_is_live(
+        true, false, false, false, false, false, false, true
+    ));
+    assert!(!zapper_aim_is_live(
+        true, true, true, false, false, false, false, true
+    ));
+    assert!(!zapper_aim_is_live(
+        true, true, false, true, false, false, false, true
+    ));
+    assert!(!zapper_aim_is_live(
+        true, true, false, false, true, false, false, true
+    ));
+    assert!(!zapper_aim_is_live(
+        true, true, false, false, false, true, false, true
+    ));
+    assert!(!zapper_aim_is_live(
+        true, true, false, false, false, false, true, true
+    ));
+    assert!(!zapper_aim_is_live(
+        true, true, false, false, false, false, false, false
+    ));
+}
+
+#[test]
 fn the_menu_bar_is_never_revealed_outside_fullscreen() {
     assert!(!menu_revealed(
         false,
