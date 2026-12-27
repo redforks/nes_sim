@@ -1529,14 +1529,16 @@ fn zapper_mouse_aim_lights_over_the_picture_and_not_outside_it() {
         .expect("the presented frame rect is cached");
     // No pointer yet: off-screen aim, crosshair-free, no light.
     assert!(!zapper_senses_light(h.state_mut()), "no pointer, no light");
+    assert_no_zapper_cursor(&h);
 
     let center = rect.center();
     h.hover_at(center);
     h.run_steps(2);
+    assert_zapper_cursor_shown(&h);
     assert_eq!(
         harness_cursor_icon(&h),
         egui::CursorIcon::Crosshair,
-        "Zapper over the picture shows the OS crosshair"
+        "the stock crosshair stays requested as the fallback"
     );
     assert_eq!(
         h.ctx.pointer_hover_pos(),
@@ -1562,6 +1564,7 @@ fn zapper_mouse_aim_lights_over_the_picture_and_not_outside_it() {
         egui::CursorIcon::Default,
         "outside the picture the cursor is normal"
     );
+    assert_no_zapper_cursor(&h);
     assert!(
         !zapper_senses_light(h.state_mut()),
         "outside aim must not sense light"
@@ -1570,6 +1573,7 @@ fn zapper_mouse_aim_lights_over_the_picture_and_not_outside_it() {
     // Back inside re-aims live.
     h.hover_at(center);
     h.run_steps(2);
+    assert_zapper_cursor_shown(&h);
     assert!(
         zapper_senses_light(h.state_mut()),
         "returning inside re-aims live"
@@ -1605,6 +1609,7 @@ fn zapper_aim_is_offscreen_in_pause_config_home_rewind_and_halted_states() {
         egui::CursorIcon::Crosshair,
         "paused picture keeps the crosshair"
     );
+    assert_zapper_cursor_shown(&h);
     assert!(h.state_mut().toggle_pause(), "pause resumes");
     h.run_steps(2);
     assert!(zapper_senses_light(h.state_mut()), "resuming re-aims live");
@@ -1633,6 +1638,7 @@ fn zapper_aim_is_offscreen_in_pause_config_home_rewind_and_halted_states() {
         egui::CursorIcon::Crosshair,
         "config-open keeps the crosshair over uncovered picture"
     );
+    assert_zapper_cursor_shown(&h);
     assert!(
         !zapper_senses_light(h.state_mut()),
         "config-open aim stays off-screen even under the crosshair"
@@ -1645,6 +1651,7 @@ fn zapper_aim_is_offscreen_in_pause_config_home_rewind_and_halted_states() {
         egui::CursorIcon::Crosshair,
         "over the config window the cursor is normal"
     );
+    assert_no_zapper_cursor(&h);
     h.hover_at(rect.center());
     click_by_label(&h, "Close");
     h.run_steps(3);
@@ -1663,8 +1670,10 @@ fn zapper_aim_is_offscreen_in_pause_config_home_rewind_and_halted_states() {
         !zapper_senses_light(h.state_mut()),
         "Home aim is off-screen"
     );
+    assert_no_zapper_cursor(&h);
     h.state_mut().close_home(true);
     h.run_steps(2);
+    assert_zapper_cursor_shown(&h);
     assert!(
         zapper_senses_light(h.state_mut()),
         "leaving Home re-aims live"
@@ -1679,6 +1688,7 @@ fn zapper_aim_is_offscreen_in_pause_config_home_rewind_and_halted_states() {
         !zapper_senses_light(h.state_mut()),
         "rewind aim is off-screen"
     );
+    assert_zapper_cursor_shown(&h);
     assert!(h.state_mut().load.cancel_rewind(), "rewind cancels");
     h.state_mut().finish_rewind();
     h.run_steps(2);
@@ -1700,6 +1710,7 @@ fn zapper_aim_is_offscreen_in_pause_config_home_rewind_and_halted_states() {
         !zapper_senses_light(h.state_mut()),
         "halted aim is off-screen"
     );
+    assert_zapper_cursor_shown(&h);
 }
 
 #[test]
@@ -1740,12 +1751,14 @@ fn zapper_aim_is_offscreen_over_a_gui_menu_overlaying_the_picture() {
         egui::CursorIcon::Crosshair,
         "over a GUI menu the cursor is normal"
     );
+    assert_no_zapper_cursor(&h);
 
     // Closing the popup and returning to uncovered picture re-aims.
     h.key_press(egui::Key::Escape);
     h.run_steps(2);
     h.hover_at(rect.center());
     h.run_steps(2);
+    assert_zapper_cursor_shown(&h);
     assert!(
         zapper_senses_light(h.state_mut()),
         "uncovered picture re-aims live after the menu closes"
@@ -2101,6 +2114,7 @@ fn zapper_trigger_is_suppressed_while_frozen_and_never_queued_across_a_freeze() 
         egui::CursorIcon::Crosshair,
         "the crosshair remains over the picture while paused"
     );
+    assert_zapper_cursor_shown(&h);
     press_primary_at(&mut h, center);
     assert_eq!(
         zapper_trigger_bit(&mut h),
@@ -2788,6 +2802,7 @@ fn gamepad_selected_shows_the_normal_cursor_over_the_picture() {
         egui::CursorIcon::Default,
         "Gamepad keeps the normal cursor over the picture"
     );
+    assert_no_zapper_cursor(&h);
 }
 
 #[test]
@@ -3816,6 +3831,32 @@ fn zapper_senses_light(app: &mut NesGuiApp) -> bool {
 
 fn harness_cursor_icon(h: &Harness) -> egui::CursorIcon {
     h.output().platform_output.cursor_icon
+}
+
+/// The Zapper cursor the last pass requested (ADR 0064): the custom OS
+/// cursor bitmap, if any. The harness pins `pixels_per_point` at 1.0,
+/// so a shown Zapper cursor is the 32x32 logical canvas with its
+/// hotspot at the exact center.
+fn harness_cursor_image(h: &Harness) -> Option<egui::CustomCursorImage> {
+    h.output().platform_output.cursor_image.clone()
+}
+
+fn assert_zapper_cursor_shown(h: &Harness) {
+    let image = harness_cursor_image(h).expect("the Zapper cursor image is requested");
+    assert_eq!(
+        image.size,
+        [32, 32],
+        "32 logical points at 1.0 pixels-per-point"
+    );
+    assert_eq!(image.hotspot, [16, 16], "hotspot at the exact center");
+    assert_eq!(image.rgba.len(), 32 * 32 * 4);
+}
+
+fn assert_no_zapper_cursor(h: &Harness) {
+    assert!(
+        harness_cursor_image(h).is_none(),
+        "no Zapper cursor image is requested"
+    );
 }
 
 /// A press-only keyboard event (the GPU-input test's shape):
