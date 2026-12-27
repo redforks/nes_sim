@@ -2196,6 +2196,101 @@ fn harness_machine_frame_no(state: &LoadState) -> usize {
     }
 }
 
+/// Entries currently in the loaded machine's Rewind Buffer
+/// (`RewindBuffer::len` is test-only, like the preview accessors).
+fn harness_rewind_entries(state: &LoadState) -> usize {
+    match state {
+        LoadState::Running { rewind, .. } => rewind.len(),
+        LoadState::Empty { .. } => panic!("expected a running machine"),
+    }
+}
+
+/// Fill the Rewind Buffer deterministically, then enter Rewind Mode
+/// with a real Backspace press (its default modal binding in the
+/// fixture's loaded configs). Setup steps the machine directly (as
+/// [`advance_loaded_machine`] does); the entry itself is keyboard
+/// driven. Returns the newest entry's frame number, which the
+/// callers derive every other expected frame from: how many frames
+/// the harness startup passes stepped before the fill is a pacer
+/// detail, while the capture cadence (one entry every 12 frames)
+/// and the one-second step (5 entries) are the contract.
+///
+/// The pacer is frozen before the press so no pass can step the
+/// machine between the fill and the entry, and the press is
+/// settled with `run_steps`: a modal pass never settles with
+/// `run()` (see the module hazards).
+fn fill_buffer_and_enter_rewind_with_keyboard(h: &mut Harness) -> u64 {
+    assert_eq!(
+        h.state().rewind_config.key_binding(RewindCommand::Rewind),
+        Some(egui::Key::Backspace),
+        "the fixture pins Rewind to its default Backspace"
+    );
+    assert_eq!(
+        h.state().rewind_config.key_binding(RewindCommand::Commit),
+        Some(egui::Key::Enter),
+        "the fixture pins Commit to its default Enter"
+    );
+    assert_eq!(
+        h.state().rewind_config.key_binding(RewindCommand::Cancel),
+        Some(egui::Key::Escape),
+        "the fixture pins Cancel to its default Escape"
+    );
+    // Advance to the next capture boundary, then 108 more frames:
+    // nine further entries, ten in all, the newest sitting exactly
+    // on a boundary the live machine has reached.
+    let start = harness_machine_frame_no(&h.state().load) as u64;
+    let mut to_boundary = (12 - start % 12) % 12;
+    if to_boundary == 0 {
+        to_boundary = 12;
+    }
+    advance_loaded_machine(h, (to_boundary + 108) as usize);
+    let newest = harness_machine_frame_no(&h.state().load) as u64;
+    assert_eq!(newest % 12, 0, "the fill ends on a capture boundary");
+    assert_eq!(
+        harness_rewind_entries(&h.state().load),
+        10,
+        "108 frames past the boundary fill ten entries"
+    );
+    freeze_pacer(h);
+
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(3);
+    assert!(
+        h.state().load.rewind_active(),
+        "Backspace should enter Rewind Mode"
+    );
+    assert!(
+        !h.state().load.is_paused(),
+        "Rewind Mode is not a user Pause"
+    );
+    assert_eq!(
+        h.state().load.rewind_preview_frame(),
+        Some(newest),
+        "entry previews the newest entry"
+    );
+    assert_eq!(
+        h.state().load.rewind_offset_seconds(),
+        Some(0.0),
+        "entry has stepped nowhere yet"
+    );
+    assert_eq!(
+        h.state().load.rewind_timeline_position(),
+        Some(1.0),
+        "the cursor starts at the newest end of the timeline"
+    );
+    assert_eq!(
+        h.state().load.rewind_overlay_text().as_deref(),
+        Some("Rewind 0.0s   A Resume   B Cancel"),
+        "the entry overlay should announce the mode"
+    );
+    assert_eq!(
+        harness_machine_frame_no(&h.state().load) as u64,
+        newest,
+        "entering previews without touching the machine"
+    );
+    newest
+}
+
 /// One RAM byte of the loaded machine, read the way `port_a_held`
 /// strobes the pads. The reset tests poke a sentinel byte so a
 /// hard reset (power cycle) clearing it and a soft reset (RESET
@@ -3463,4 +3558,257 @@ fn a_long_rom_name_wraps_within_the_tile_width() {
         "the long ROM name wraps onto more than one line, got {name_rect:?}"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn rewind_mode_keyboard_enters_steps_back_and_commits_the_preview() {
+    let mut h = loaded_machine_harness();
+    let newest = fill_buffer_and_enter_rewind_with_keyboard(&mut h);
+    let entries = harness_rewind_entries(&h.state().load);
+    // One Backspace step walks back five entries: one second.
+    let stepped = newest - 60;
+
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(3);
+    assert!(
+        h.state().load.rewind_active(),
+        "stepping must stay in Rewind Mode"
+    );
+    assert_eq!(
+        h.state().load.rewind_preview_frame(),
+        Some(stepped),
+        "one Rewind press steps the preview back one second"
+    );
+    assert_eq!(
+        h.state().load.rewind_offset_seconds(),
+        Some(1.0),
+        "the stepped preview is one second back"
+    );
+    let timeline = h
+        .state()
+        .load
+        .rewind_timeline_position()
+        .expect("an active preview has a timeline position");
+    let expected_timeline = (entries - 1 - 5) as f32 / (entries - 1) as f32;
+    assert!(
+        (timeline - expected_timeline).abs() < 1e-6,
+        "the cursor should sit five entries back: {timeline} vs {expected_timeline}"
+    );
+    assert_eq!(
+        h.state().load.rewind_overlay_text().as_deref(),
+        Some("Rewind 1.0s   A Resume   B Cancel"),
+        "the overlay should name the stepped offset"
+    );
+    assert_eq!(
+        harness_machine_frame_no(&h.state().load) as u64,
+        newest,
+        "stepping previews without touching the machine"
+    );
+    assert_eq!(
+        harness_rewind_entries(&h.state().load),
+        entries,
+        "stepping keeps the buffer"
+    );
+
+    // Enter commits. `finish_rewind` re-arms the pacer at `now`
+    // (its deadline is already due), so the pass after the exit
+    // pass inside this step runs exactly one catch-up frame past
+    // the restored preview: frame expectations below are the
+    // restored entry plus that one frame.
+    h.key_press(egui::Key::Enter);
+    h.run_steps(1);
+    assert!(
+        !h.state().load.rewind_active(),
+        "Enter should commit and leave Rewind Mode"
+    );
+    assert!(!h.state().load.is_paused(), "commit is not a user Pause");
+    assert_eq!(
+        h.state().load.rewind_preview_frame(),
+        None,
+        "no preview survives the commit"
+    );
+    assert_eq!(
+        h.state().load.rewind_offset_seconds(),
+        None,
+        "no offset survives the commit"
+    );
+    assert_eq!(
+        h.state().load.rewind_timeline_position(),
+        None,
+        "no timeline position survives the commit"
+    );
+    assert_eq!(
+        h.state().load.rewind_overlay_text(),
+        None,
+        "no overlay text survives the commit"
+    );
+    assert_eq!(
+        harness_machine_frame_no(&h.state().load) as u64,
+        stepped + 1,
+        "commit restores the previewed entry plus one catch-up frame"
+    );
+    assert_eq!(
+        harness_rewind_entries(&h.state().load),
+        entries - 5,
+        "commit discards the newer future and keeps older history"
+    );
+
+    // Keyboard-only proof of the truncation: re-enter and step to
+    // the oldest survivor, then cancel back to the committed entry.
+    freeze_pacer(&mut h);
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().load.rewind_preview_frame(),
+        Some(stepped),
+        "the committed entry is the newest after commit"
+    );
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().load.rewind_preview_frame(),
+        Some(newest - ((entries - 1) * 12) as u64),
+        "stepping reaches the oldest surviving history"
+    );
+    h.key_press(egui::Key::Escape);
+    h.run_steps(1);
+    assert!(
+        !h.state().load.rewind_active(),
+        "Escape should leave Rewind Mode"
+    );
+    assert_eq!(
+        harness_machine_frame_no(&h.state().load) as u64,
+        stepped + 1,
+        "cancel after a commit returns to the newest (committed) entry plus one frame"
+    );
+    assert_eq!(
+        harness_rewind_entries(&h.state().load),
+        entries - 5,
+        "cancel keeps the truncated buffer"
+    );
+}
+
+#[test]
+fn rewind_mode_keyboard_clamps_at_the_oldest_and_escape_cancels_to_newest() {
+    let mut h = loaded_machine_harness();
+    let newest = fill_buffer_and_enter_rewind_with_keyboard(&mut h);
+    let entries = harness_rewind_entries(&h.state().load);
+    let oldest = newest - ((entries - 1) * 12) as u64;
+
+    // Step twice: five entries, then clamped at the oldest.
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().load.rewind_preview_frame(),
+        Some(newest - 60),
+        "the first step lands one second back"
+    );
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().load.rewind_preview_frame(),
+        Some(oldest),
+        "the second step clamps at the oldest entry"
+    );
+    assert_eq!(
+        h.state().load.rewind_offset_seconds(),
+        Some((entries - 1) as f64 / 5.0),
+        "the clamped offset spans the whole buffer"
+    );
+    assert_eq!(
+        h.state().load.rewind_timeline_position(),
+        Some(0.0),
+        "the cursor sits at the oldest end of the timeline"
+    );
+    assert_eq!(
+        h.state().load.rewind_overlay_text().as_deref(),
+        Some(
+            format!(
+                "Rewind {:.1}s (oldest)   A Resume   B Cancel",
+                (entries - 1) as f64 / 5.0
+            )
+            .as_str()
+        ),
+        "the overlay should mark the oldest entry"
+    );
+    assert_eq!(
+        harness_machine_frame_no(&h.state().load) as u64,
+        newest,
+        "scrubbing still has not touched the machine"
+    );
+
+    // A further Rewind press at the oldest is a no-op, never a wrap.
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(3);
+    assert!(
+        h.state().load.rewind_active(),
+        "a clamped step must stay in Rewind Mode"
+    );
+    assert_eq!(
+        h.state().load.rewind_preview_frame(),
+        Some(oldest),
+        "the preview stays clamped at the oldest"
+    );
+
+    // Escape cancels: one step only, for the same pacer reason as
+    // the commit test (the restored entry plus one catch-up frame).
+    h.key_press(egui::Key::Escape);
+    h.run_steps(1);
+    assert!(
+        !h.state().load.rewind_active(),
+        "Escape should cancel and leave Rewind Mode"
+    );
+    assert!(!h.state().load.is_paused(), "cancel is not a user Pause");
+    assert_eq!(
+        h.state().load.rewind_preview_frame(),
+        None,
+        "no preview survives the cancel"
+    );
+    assert_eq!(
+        h.state().load.rewind_offset_seconds(),
+        None,
+        "no offset survives the cancel"
+    );
+    assert_eq!(
+        h.state().load.rewind_overlay_text(),
+        None,
+        "no overlay text survives the cancel"
+    );
+    assert_eq!(
+        harness_machine_frame_no(&h.state().load) as u64,
+        newest + 1,
+        "cancel restores the newest entry, plus the one catch-up frame"
+    );
+    assert_eq!(
+        harness_rewind_entries(&h.state().load),
+        entries,
+        "cancel keeps the whole buffer"
+    );
+
+    // Keyboard-only proof the buffer survived intact: re-enter,
+    // confirm the cursor is back at the newest, and cancel again.
+    freeze_pacer(&mut h);
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().load.rewind_preview_frame(),
+        Some(newest),
+        "re-entry previews the newest entry again"
+    );
+    h.key_press(egui::Key::Escape);
+    h.run_steps(1);
+    assert!(
+        !h.state().load.rewind_active(),
+        "the second Escape should leave Rewind Mode"
+    );
+    assert_eq!(
+        harness_machine_frame_no(&h.state().load) as u64,
+        newest + 1,
+        "the second cancel restores the newest again, plus one frame"
+    );
+    assert_eq!(
+        harness_rewind_entries(&h.state().load),
+        entries,
+        "the buffer is unchanged after both cancels"
+    );
 }
