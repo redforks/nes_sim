@@ -884,6 +884,12 @@ pub struct NesGuiApp {
     /// trigger fires only on a fresh press, never on a hold or a
     /// drag-in.
     zapper_pointer_down: bool,
+    /// This pass's pointer and focus snapshot, refreshed at the top
+    /// of `ui` (and by `update_zapper_aim`), so a machine replacement
+    /// outside the normal aim pass can reapply the current live aim
+    /// instead of a stale or off-screen one.
+    zapper_pointer: Option<egui::Pos2>,
+    zapper_focused: bool,
     /// The shared placeholder tile image, created on first Home pass.
     home_placeholder: Option<TextureHandle>,
 }
@@ -1097,6 +1103,8 @@ impl NesGuiApp {
             home: Some(HomeState::new()),
             displayed_frame_rect: None,
             zapper_pointer_down: false,
+            zapper_pointer: None,
+            zapper_focused: false,
             home_placeholder: None,
         }
     }
@@ -1594,17 +1602,34 @@ impl NesGuiApp {
     /// keeping the machine's progress and Rewind Buffer and reverting on any
     /// failure (see [`apply_sample_rate_setting`]).
     fn set_sample_rate(&mut self, sample_rate: u32) {
-        apply_sample_rate_setting(
+        self.set_sample_rate_with(sample_rate, open_cpal_audio);
+    }
+
+    /// [`Self::set_sample_rate`] with the stream opener injected, so
+    /// headless tests can drive the live swap with a fake sink instead
+    /// of a real audio device.
+    fn set_sample_rate_with(
+        &mut self,
+        sample_rate: u32,
+        open: impl FnOnce(audio::PlaybackMode, u32) -> Result<nes_audio::AudioOutput, String>,
+    ) {
+        let applied = apply_sample_rate_setting(
             &mut self.load,
             &mut self.audio,
             &mut self.audio_config,
             &self.palette,
             sample_rate,
-            open_cpal_audio,
+            open,
             |machine, snapshot| {
                 load_state_json(machine, snapshot).map_err(|error| error.to_string())
             },
         );
+        if applied {
+            // A successful swap replaced the machine from a snapshot,
+            // which carries no host Zapper state: reapply the
+            // persisted Port 2 device and the current live aim.
+            self.apply_port2_device();
+        }
     }
 
     /// Toggle the Stereo Widener. Enabling turns the Stereo APU Mix off (the
@@ -1929,7 +1954,11 @@ impl NesGuiApp {
             self.apply_turbo_edge(edge, &mut immediate);
         }
         self.load.forward_pad_edges(immediate);
-        self.aim_zapper_offscreen();
+        // Resuming a freeze re-derives the Zapper from the persisted
+        // selection and the current pointer: a Rewind restore may
+        // have replaced the machine state, and a stale aim must
+        // never survive the freeze.
+        self.apply_port2_device();
         self.pending_key_resume = true;
     }
 
@@ -2190,15 +2219,43 @@ impl NesGuiApp {
         port == PadPort::B && self.port2_is_zapper()
     }
 
+    /// The aim a machine replacement must restore right now: the
+    /// mapped live pointer while the aim gate is live (see
+    /// [`zapper_aim_is_live`], over the last presented rect cached by
+    /// `show_frame`), else the explicit off-screen sentinel. Never a
+    /// stale aim from the replaced machine.
+    fn current_zapper_aim(&self) -> (u16, u16) {
+        let running = matches!(self.load, LoadState::Running { .. });
+        let live = zapper_aim_is_live(
+            self.port2_is_zapper(),
+            self.zapper_focused,
+            self.config.is_open(),
+            self.home.is_some(),
+            self.load.is_paused(),
+            self.load.rewind_active(),
+            self.load.is_halted(),
+            running,
+        );
+        if live {
+            match self.displayed_frame_rect {
+                Some(rect) => zapper_aim_for_pointer(rect, self.zapper_pointer),
+                None => ZAPPER_OFFSCREEN_AIM,
+            }
+        } else {
+            ZAPPER_OFFSCREEN_AIM
+        }
+    }
+
     /// Push the persisted Port 2 device onto the running machine.
     /// Selecting the Zapper first releases every held Port B button
     /// and clears Port B Turbo (the core ORs pad B bits with the Zapper
     /// bits at `$4017`, so a stranded press would keep reading), then
-    /// connects the Zapper at the off-screen aim with no trigger.
-    /// Selecting Gamepad just disconnects it; the stored Port 2
-    /// bindings apply again from the next input edge. Idempotent, so
-    /// fresh loads and save-state loads can re-apply it after the
-    /// machine is replaced (the connection is not in a snapshot).
+    /// connects the Zapper at the current live aim (see
+    /// [`Self::current_zapper_aim`]) with no trigger. Selecting
+    /// Gamepad just disconnects it; the stored Port 2 bindings apply
+    /// again from the next input edge. Idempotent, so every path
+    /// that creates, swaps, restores or resets the machine re-applies
+    /// it afterwards (the connection/aim are not in a snapshot).
     fn apply_port2_device(&mut self) {
         if self.port2_is_zapper() {
             self.load.forward_pad_edges(
@@ -2211,10 +2268,20 @@ impl NesGuiApp {
             if let Some(gamepads) = &mut self.gamepads {
                 gamepads.clear_turbo_engagement(PadPort::B);
             }
-            self.load.set_zapper_connected(true, ZAPPER_OFFSCREEN_AIM);
+            let aim = self.current_zapper_aim();
+            self.load.set_zapper_connected(true, aim);
         } else {
             self.load.set_zapper_connected(false, ZAPPER_OFFSCREEN_AIM);
         }
+    }
+
+    /// Reset the running machine (Control menu and hotkeys share
+    /// this path) and reapply the persisted Port 2 device: a hard
+    /// reset rebuilds core controller state, so the host Zapper
+    /// connection/aim must be pushed again rather than assumed.
+    fn reset_machine(&mut self, kind: ResetKind) {
+        reset_machine_and_monitor(&mut self.load, &mut self.monitor, kind);
+        self.apply_port2_device();
     }
 
     /// Aim the Zapper off-screen when it owns Port 2, so no stale light
@@ -2233,28 +2300,12 @@ impl NesGuiApp {
     /// pass, so this pass's own rect does not exist yet). Every other
     /// state aims off-screen. No-op when the Gamepad owns Port 2.
     fn update_zapper_aim(&mut self, focused: bool, pointer: Option<egui::Pos2>) {
+        self.zapper_pointer = pointer;
+        self.zapper_focused = focused;
         if !self.port2_is_zapper() {
             return;
         }
-        let running = matches!(self.load, LoadState::Running { .. });
-        let live = zapper_aim_is_live(
-            true,
-            focused,
-            self.config.is_open(),
-            self.home.is_some(),
-            self.load.is_paused(),
-            self.load.rewind_active(),
-            self.load.is_halted(),
-            running,
-        );
-        let aim = if live {
-            match self.displayed_frame_rect {
-                Some(rect) => zapper_aim_for_pointer(rect, pointer),
-                None => ZAPPER_OFFSCREEN_AIM,
-            }
-        } else {
-            ZAPPER_OFFSCREEN_AIM
-        };
+        let aim = self.current_zapper_aim();
         self.load.aim_zapper(aim);
     }
 
@@ -2412,12 +2463,8 @@ impl NesGuiApp {
             Some(HotkeyCommand::PauseResume) => {
                 self.toggle_pause();
             }
-            Some(HotkeyCommand::HardReset) => {
-                reset_machine_and_monitor(&mut self.load, &mut self.monitor, ResetKind::Hard)
-            }
-            Some(HotkeyCommand::SoftReset) => {
-                reset_machine_and_monitor(&mut self.load, &mut self.monitor, ResetKind::Soft)
-            }
+            Some(HotkeyCommand::HardReset) => self.reset_machine(ResetKind::Hard),
+            Some(HotkeyCommand::SoftReset) => self.reset_machine(ResetKind::Soft),
             Some(HotkeyCommand::OpenInput) => self.open_config(ConfigWindow::Input),
             Some(HotkeyCommand::OpenHotkeys) => self.open_config(ConfigWindow::Hotkeys),
             Some(HotkeyCommand::Exit) => self.request_exit(ui.ctx()),
@@ -2628,12 +2675,12 @@ impl NesGuiApp {
             let enabled = matches!(&self.load, LoadState::Running { .. });
             let hint = self.shortcut_hint(HotkeyCommand::HardReset, is_mac);
             if command_button(ui, &t!("menu.control.hard_reset"), hint, enabled).clicked() {
-                reset_machine_and_monitor(&mut self.load, &mut self.monitor, ResetKind::Hard);
+                self.reset_machine(ResetKind::Hard);
                 ui.close();
             }
             let hint = self.shortcut_hint(HotkeyCommand::SoftReset, is_mac);
             if command_button(ui, &t!("menu.control.soft_reset"), hint, enabled).clicked() {
-                reset_machine_and_monitor(&mut self.load, &mut self.monitor, ResetKind::Soft);
+                self.reset_machine(ResetKind::Soft);
                 ui.close();
             }
         });
@@ -4245,6 +4292,8 @@ impl App for NesGuiApp {
         // gate and the unfocused-input drop share the focus snapshot.
         let focused = ui.ctx().input(|state| state.focused);
         let pointer_pos = ui.ctx().pointer_hover_pos();
+        self.zapper_pointer = pointer_pos;
+        self.zapper_focused = focused;
         // Fullscreen hides the chrome; an OS- or window-manager-initiated
         // exit flips the viewport flag and the next pass draws it again.
         let fullscreen = Self::is_fullscreen(ui.ctx());
