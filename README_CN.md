@@ -3,7 +3,7 @@
 
 # nes_sim
 
-**Rust 编写的 NES 模拟器工作区 —— 核心库加桌面 GUI、命令行与 WebAssembly 前端**
+**带桌面 GUI、命令行与 WebAssembly 前端的 NES 模拟器**
 
 [![Rust](https://img.shields.io/badge/Rust-2024-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![eframe](https://img.shields.io/badge/eframe-0.38-blue?style=flat-square)](https://github.com/emilk/egui)
@@ -11,33 +11,51 @@
 
 [English](README.md) · [简体中文](README_CN.md)
 
-[功能](#功能) • [快速开始](#快速开始) • [前端](#前端) • [工作区](#工作区) • [开发](#开发)
+[功能](#功能) • [快速开始](#快速开始) • [操作](#操作) • [设置](#设置) • [其他前端](#其他前端) • [开发](#开发) • [已通过的测试 ROM](#已通过的测试-rom)
 
 </div>
 
-`nes_sim` 是一个用 Rust 编写的 Nintendo Entertainment System（NES）模拟器。模拟本身位于 [`nes_core`](nes_core/AGENTS.md) 库中 —— 微码实现的 6502 CPU、扫描线精度的 PPU、五声道 APU 与卡带/Mapper 系统 —— 并通过单一的逐帧契约（`FrameOutput`：像素、单声道或立体声音频样本、状态）逐帧驱动。在这个核心之上，多个前端共享同一台虚拟机器：桌面应用 [`nes_gui`](nes_gui/README.md)、命令行工具 [`nescli`](nescli/AGENTS.md)、用于浏览器的 WebAssembly 构建（[`nes_web`](nes_web/src/lib.rs) + [`www/`](www/)），以及用于对核心运行 CPU/PPU/APU 测试 ROM 的 [`nes_cpu_test`](nes_cpu_test/AGENTS.md) 工具。
-
-> [!NOTE]
-> 本 README 是工作区总览。各 crate 的契约见其各自的 `AGENTS.md`；领域术语见 [`GLOSSARY.md`](GLOSSARY.md)，设计决策见 [`docs/adr/`](docs/adr/)，代码审查规则见 [`CODING_STANDARDS.md`](CODING_STANDARDS.md)。
+`nes_sim` 是一个 Nintendo Entertainment System（NES）模拟器。主桌面应用 `nes_gui` 支持运行 iNES / NES 2.0 ROM，提供实时音频、GPU 渲染画面与可选调色板/视频滤镜、存档状态、倒带、双端口的可重映射键盘与游戏手柄输入，以及 English / 简体中文界面。
 
 ## 功能
 
-### 模拟核心（`nes_core`）
+### 游玩
 
-- **微码 6502 CPU** —— 支持全部官方与非官方指令、周期精确的时序与中断处理（包括 CLI/PLP/SEI 延迟角落情形），并提供插件钩子供测试工具检测结果。
-- **扫描线精度 PPU** —— 3:1 的 PPU:CPU 时钟比、由专用进入 VBlank 事件产生的 NMI、由 PPU 持有的 256×240 RGBA 帧缓冲（逐帧零拷贝提供），以及带灰度与色调强调的调色板处理。
-- **五声道 APU** —— Pulse 1/2、Triangle、Noise 与 DMC，逐帧混音；默认单声道，可选真立体声混音（交错左右声道），GUI 的 APU 监视器还可选用逐声道波形追踪。采样率是构建参数（默认 44_100 Hz；GUI 提供更多选项）。
-- **卡带与 Mapper** —— 支持 iNES / NES 2.0，包括 Mapper 0（NROM）、1（MMC1）、2（UxROM）、3（CNROM）、4（MMC3）、5（MMC5，含其额外音频声道）、7（AxROM）、VRC2/VRC4 系列（21/22/23/25）、28（Action53）、34（BNROM/NINA-001）与 87（J87）。
-- **快照** —— 在帧边界（扫描线 241、第 2–4 点）保存/读取并校验版本；软重置保留画面，硬重置使帧缓冲回到不透明黑色。
-- **核心依赖极少**：除 `image`/`log` 外不依赖 `std`，因此同一台虚拟机既能跑在桌面上，也能跑在 WebAssembly 中。
+- **主页与最近游戏** —— 启动画面是最近游玩过的游戏磁贴网格（原生 256×240 缩略图，以及上次游玩 / 自动存档时间）。带自动存档磁贴提供两个操作：**继续**（回到离开时的状态）和**重玩**（从开机状态全新载入）；没有自动存档的磁贴则只提供**重玩**。离开游戏时（进入主页、退出应用或载入另一个 ROM）会自动为该游戏捕获自动存档并刷新缩略图。磁贴右上角的 ✕（带确认弹窗）仅删除该条目、缩略图与自动存档，不会动 ROM 文件本身。菜单 `文件 > 最近 ROM` 也同样可用。
+- **保存 / 读取状态**（`文件` 菜单，默认 `Ctrl+S` / `Ctrl+L`）—— 状态以事务方式写入一个 GUI 信封文件（ROM 的规范化路径 + 核心快照）。读取不属于当前 ROM 的状态时会自动切换 ROM；任何失败都不会影响正在运行的机器。
+- **暂停 / 继续**（`控制` 菜单，默认 `F5`）—— 仅运行时有效：冻结机器并挂起输入，且与倒带模式彼此独立。
+- **倒带模式（Rewind Mode）** —— 按住或点按倒带绑定（默认：1 号手柄的 **Y / A / B** 键，或键盘模态键 **Backspace / Enter / Esc**），在滚动的内存快照历史中向后翻看（每 12 帧捕获一帧），然后提交或取消。在 `配置 > 倒带...` 中可调节深度（5–60 秒，默认 10 秒）、开关该功能、是否显示覆盖层，并查看内存估算。
+- **硬重置 / 软重置** 与**静音**位于 `控制` 菜单（快捷键见下）。
 
-### 前端
+### 画面
 
-- **`nes_gui`** —— 主桌面前端（eframe/egui + wgpu）：带最近游戏与自动存档的主页、存档状态、回溯、GPU 视频滤镜与调色板、双端口可重映射键盘/手柄输入、连发与播放速度、带立体声选项的 cpal 实时音频，以及 English/简体中文界面。详见 [`nes_gui/README.md`](nes_gui/README_CN.md)。
-- **`nescli`** —— 命令行工具：`run` 运行 ROM（wgpu/Wayland 窗口或终端/无显示输出）、`info` 查看 ROM 头信息、`convert` 把 FM2 电影转换为 Mesen 格式；包含电影播放、录制与 cpal 音频。
-- **`nes_web` + `www/`** —— WebAssembly 构建及其网页，通过 Canvas 渲染在浏览器中运行同一核心。
-- **`nes_cpu_test`** —— 带退出码检测与死循环破解的测试 ROM 运行器，供 `just` 的 ROM 测试配方使用（6502 功能测试、blargg 的 PPU/APU 测试套件、nestest，以及 Mapper 与时序测试）。
-- **`nes_audio`** —— 桌面前端共享的实时音频输出：逐帧分块器加可选的 cpal 输出端（重采样、立体声扩展、队列压力策略）。
+- **GPU 渲染** —— 画面由 GPU 呈现。`配置 > GPU...` 可指定某个 GPU 适配器（或自动选择）；该选择会被持久化，并在下次启动时生效。
+- **调色板**（`配置 > 调色板`）—— 五款内置调色板（*NES Default*、*Digital Prime (FBX)*、*Magnum (FBX)*、*Smooth V2 (FBX)*、*NES Classic (FBX)*，附署名说明框），或载入你自己的 192 字节原始 `.pal` 文件。
+- **视频滤镜**（`配置 > 视频滤镜`）—— 共 18 种：从**关闭**与**扫描线 / CRT-lite / CRT-arcade / LCD grid**，到按原生倍率工作的像素画缩放器（**Scale2x/3x/4x、ScaleFX、HQ2x/3x/4x、xBR-lv3、Super xBR、xBR-Hybrid、2xSaI、Super 2xSaI、Super Eagle**）。
+- **窗口缩放**（`配置 > 缩放`）—— *适应的窗口*（默认）或固定整数倍率 1×–9×。
+- **全屏**（`配置 > 全屏` 或 `F11`）—— 浮动菜单栏会自动隐藏；`Esc` 仅用于退出全屏。
+
+### 声音
+
+- **实时音频输出**，带输出增益滑杆与**静音**开关。
+- **APU 采样率** —— 11025 / 22050 / 32000 / 44100 / 48000 / 96000 Hz（默认 48000），对运行中的游戏即时生效。
+- **立体声选项**（两者互斥）—— *立体声扩展器（Stereo Widener）*（单声道输入、扩展为立体声，带宽度滑杆）或*立体声 APU 混音（Stereo APU Mix）*（来自核心的逐声道真立体声）。
+- **APU 监视器**（`配置 > APU 监视器...`）—— 实时显示五个 APU 声道（Pulse 1/2、Triangle、Noise、DMC）与混合输出的波形，带最小/最大读数，并可冻结。
+
+### 输入
+
+- **双端口，键盘与游戏手柄** —— 两个端口上的每个 NES 按键都可在 `配置 > 输入...` 中通过捕获方式重映射，冲突时会有提示。玩家 1 的键盘默认布局：`Z`/`X` = A/B，`Space`/`Enter` = Select/Start，方向键 = 十字键。玩家 2 默认未绑定。两个端口的手柄默认均为常见的 South=A / East=B 布局。
+- **手柄引脚（Pad Pins）** —— 可将某个已连接的手柄固定分配给某个端口，或保持自动。
+- **Turbo（连发）** —— 每个端口都可为 A、B 分别设置 Turbo，并可选择**锁存（Latch）**模式（按一下切换连发，默认）或**直按（Hold）**模式（仅在按住时连发）。默认：手柄 LT = Turbo A、RT = Turbo B，键盘 Turbo 键未绑定。
+- **播放速度** —— 按住玩家 1 的速度绑定（默认手柄 **LT2** = 快速 4×、**RT2** = 慢速 ¼×；同时按下或都不按为 1×）可临时加速或减速。非 1× 速度时音频会被静音。
+
+### 界面
+
+- **语言** —— English / 简体中文（`配置 > 语言`），会持久保存；首次运行时跟随操作系统语言，中文界面自动启用 CJK 系统字体回退。
+- **主题** —— 窗口界面外观：跟随系统 / 深色 / 浅色（`配置 > 主题`），立即生效；「跟随系统」会实时响应操作系统外观。（游戏画面本身由上述视频调色板决定。）
+- **字体** —— 全局界面文字大小（8–32，默认 13）与系统字体族（`配置 > 字体...`），附实时预览。
+- **快捷键** —— 每个 GUI 命令都可在 `配置 > 快捷键...` 中重新绑定一个键盘快捷键，并持久保存。带修饰键的按键（Ctrl/Alt/Shift/Cmd）专属于快捷键，永远不会被发送给手柄。
+- **闲置抑制** —— 游戏运行期间会自动阻止屏幕保护与系统闲置睡眠；暂停、倒带或最小化时自动释放。
 
 ## 快速开始
 
@@ -45,37 +63,29 @@
 
 - 当前稳定版 Rust 工具链（工作区使用 edition 2024）。
 - 项目配方工具 [`just`](https://github.com/casey/just)（`just --list`）。
-- Linux 下桌面前端所需：ALSA 开发头文件（供 `cpal` 音频）、`libudev` 开发文件与 `pkg-config`（供 `nes_gui` 的 `gilrs` 手柄），以及 Wayland 或 X11 会话。Debian/Ubuntu 下通常为 `libasound2-dev`、`libudev-dev` 与 `pkg-config`（各发行版包名可能不同）。
+- Linux 下：ALSA 开发头文件（供音频使用）、`libudev` 开发文件与 `pkg-config`（供游戏手柄使用），以及 Wayland 或 X11 会话。
 
-### 构建全部
+> [!IMPORTANT]
+> Debian/Ubuntu 下的相关开发包通常是 `libasound2-dev`、`libudev-dev` 与 `pkg-config`，但具体包名会因发行版与版本而异。
 
-```bash
-cargo build --release              # 全部工作区 crate
-```
-
-### 运行 GUI
+### 构建与运行
 
 ```bash
-cargo run --release -p nes_gui     # 然后在「文件 > 加载」中打开 .nes ROM（iNES / NES 2.0）
+# 在工作区根目录执行
+cargo run --release -p nes_gui
 ```
 
-### 运行命令行工具
+或只构建二进制：
 
 ```bash
-cargo run -p nescli --release -- info  game.nes   # 查看 ROM 头信息
-cargo run -p nescli --release -- run   game.nes   # 运行游戏（窗口或终端）
-cargo run -p nescli --release -- convert movie.fm2 # FM2 → Mesen 电影
+cargo build --release -p nes_gui
+target/release/nes_gui
 ```
 
-### 在浏览器中运行
-
-```bash
-just wasm-debug-build              # 构建 WASM 包（需要 wasm-pack）
-just web-start                     # 构建并用开发服务器提供 www/
-```
+然后通过 `文件 > 加载` 或主页磁贴打开 ROM。支持 `.nes` 文件（iNES / NES 2.0）；核心已实现 Mapper 0（NROM）、1（MMC1）、2（UxROM）、3（CNROM）、4（MMC3）、5（MMC5）、7（AxROM）、21/22/23/25（VRC2/VRC4 系列）、28（Action53）、34（BNROM/NINA-001）与 87（J87）。
 
 <details>
-<summary><h3>从 Linux 交叉编译 Windows 版 nes_gui</h3></summary>
+<summary><h3>交叉编译 Windows 版本（在 Linux 上）</h3></summary>
 
 ```bash
 just build-nes_gui-windows
@@ -85,40 +95,133 @@ just build-nes_gui-windows
 
 </details>
 
-## 前端
+## 操作
 
-| 前端 | 入口 | 说明 |
+### 默认控制器绑定
+
+| | 玩家 1（A 端口） | 玩家 2（B 端口） |
 | --- | --- | --- |
-| `nes_gui` | `cargo run --release -p nes_gui` | 默认图形前端；操作、设置与功能见 [`nes_gui/README_CN.md`](nes_gui/README_CN.md) |
-| `nescli` | `cargo run -p nescli --release -- <命令>` | `info` / `run` / `convert`；wgpu、Wayland 与终端输出端，电影播放 |
-| `nes_web` + `www/` | `just web-start` | 浏览器构建：Canvas 渲染、Web Audio 输出 |
-| `nes_cpu_test` | `cargo run -p nes_cpu_test --release -- -f <test.nes>` | 测试 ROM 工具；大多数 ROM 套件都由 `just` 配方封装 |
+| 键盘 | `Z` A · `X` B · `Space` Select · `Enter` Start · 方向键十字键 | _（未绑定）_ |
+| 游戏手柄 | South=A · East=B · Select/Start · 十字键（左摇杆同样有效） | 默认布局相同 |
 
-## 工作区
+全部可在 `配置 > 输入...` 中重映射。未加修饰键且已绑定到控制器的按键优先于快捷键；带 Ctrl/Alt/Shift/Cmd 的按键仅用于快捷键。
 
-| Crate | 角色 | 指南 |
+### 默认快捷键
+
+| 快捷键 | 命令 |
+| --- | --- |
+| `F5` | 暂停 / 继续 |
+| `F11` | 全屏 |
+| `M` | 静音 |
+| `F2` | 软重置 |
+| `Ctrl+H` | 硬重置 |
+| `Ctrl+S` / `Ctrl+L` | 保存状态 / 读取状态 |
+| `Ctrl+I` / `Ctrl+K` | 打开输入 / 快捷键窗口 |
+| `Ctrl+Q` | 退出 |
+
+以上均可在 `配置 > 快捷键...` 中重新绑定、解除绑定或恢复默认。
+
+### 倒带默认绑定
+
+| 动作 | 1 号手柄 | 键盘（模态） |
 | --- | --- | --- |
-| [`nes_core`](nes_core/AGENTS.md) | 模拟库：微码 6502 CPU、扫描线精度 PPU、五声道 APU、卡带/Mapper、快照 | [`nes_core/AGENTS.md`](nes_core/AGENTS.md) |
-| [`nes_audio`](nes_audio/AGENTS.md) | 桌面前端共享的实时音频输出（逐帧分块 + cpal 输出端） | [`nes_audio/AGENTS.md`](nes_audio/AGENTS.md) |
-| [`nes_gui`](nes_gui/README_CN.md) | eframe 图形前端：主页、存档状态、回溯、滤镜、可重映射输入、双语界面 | [`nes_gui/README_CN.md`](nes_gui/README_CN.md) |
-| [`nescli`](nescli/AGENTS.md) | 带 wgpu/winit 显示、终端输出与电影播放的命令行工具 | [`nescli/AGENTS.md`](nescli/AGENTS.md) |
-| `nes_web` + `www/` | 面向浏览器的 WebAssembly 构建与网页 | [`nes_web/src/`](nes_web/src/) |
-| [`nes_cpu_test`](nes_cpu_test/AGENTS.md) | 带退出码检测的 CPU/PPU/APU 测试 ROM 命令行工具 | [`nes_cpu_test/AGENTS.md`](nes_cpu_test/AGENTS.md) |
+| 进入 / 向后翻看 | `Y`（North） | `Backspace` |
+| 提交 | `A`（South） | `Enter` |
+| 取消 | `B`（East） | `Esc` |
 
-每个 crate 都有自己的 `AGENTS.md`，记录其子系统的契约 —— 动某个 crate 前先读其指南。
+> [!TIP]
+> 调试 ROM 时可先看窗口底部的状态行：载入失败、状态保存错误、暂停/停滞状态，以及当前生效的 Turbo / 速度修饰都会显示在那里。
+
+## 设置
+
+几乎所有偏好都存放在**同一个文件**里：操作系统配置目录下的 `settings.toml`（例如 Linux 上的 `~/.config/nes_gui/settings.toml`）。同目录下还有主页视图使用的 `recent_roms.txt`、`thumbs/` 缩略图目录与 `autosaves/` 自动存档目录。
+
+- 手工编辑是安全的：某一段损坏时仅在本次启动时回退到该段默认值，磁盘上的文本不会被改动；GUI 写回时也会保留文件中的注释与未知键。
+- GPU 适配器选择在下次启动时生效；APU 采样率的更改即时生效（机器与音频流一起切换），且在切换 ROM 后保持。
+
+## 其他前端
+
+| 前端 | 用途 | 入口 |
+| --- | --- | --- |
+| `nescli` | 命令行工具：`run` 运行 ROM、`info` 查看 ROM 头信息、`convert` 把 FM2 电影转换为 Mesen 格式；包含电影播放 | `cargo run -p nescli --release -- <命令>` |
+| `nes_web` + `www/` | 用于浏览器内模拟的 WebAssembly 构建 | `just wasm-debug-build`，然后 `just web-start` |
+| `nes_cpu_test` | 供下方测试套件使用的测试 ROM 运行器 | `cargo run -p nes_cpu_test --release -- -f <test.nes>` |
 
 ## 开发
 
 ```bash
-just unit-test   # 工作区库单元测试
+just unit-test   # 库单元测试（包括无头 egui_kittest GUI 测试）
 just check       # 格式检查 + clippy + 单元/集成测试 + feature 矩阵
-just passed      # check + 完整 ROM 门禁（全部测试 ROM 套件）
-just --list      # 全部配方，包括逐套件 ROM 测试与性能分析
+just passed      # check + 完整 ROM 门禁（下方全部测试套件）
+just --list      # 全部可用配方
 ```
 
-- ROM 门禁（`just passed` 与各 `passed_*` 配方）通过 `nes_cpu_test` 让核心跑经典测试套件 —— 6502 功能/指令/时序测试、blargg 的 PPU 与 APU 套件、nestest 与 Mapper IRQ 测试。
-- 性能分析配方（`just profile`、`just profile-cachegrind`、`just profile-report`）在 `perf` 下采样模拟器，定位热点路径。
-- 领域术语定义在 [`GLOSSARY.md`](GLOSSARY.md)；架构决策记录为 [`docs/adr/`](docs/adr/) 中的 ADR；编码与审查规则见 [`CODING_STANDARDS.md`](CODING_STANDARDS.md)。
+## 已通过的测试 ROM
+
+`just passed` 会运行完整 ROM 门禁，目前覆盖的测试套件如下：
+
+**CPU**
+
+- `6502_functional_test`
+- `instr_misc`
+- `instr_test` v3、v5（`all_instrs`）
+- `nes_instr_test`：`01-implied`、`02-immediate`、`03-zero_page`、`04-zp_xy`、`05-absolute`、`06-abs_xy`、`07-ind_x`、`08-ind_y`、`09-branches`、`10-stack`、`11-special`
+- `instr_timing`
+- `cpu_interrupts_v2`
+- `cpu_timing_test6`
+- `cpu_dummy_reads`
+- `cpu_dummy_writes`：`cpu_dummy_writes_oam`、`cpu_dummy_writes_ppumem`
+- `cpu_exec_space`：`test_cpu_exec_space_apu`、`test_cpu_exec_space_ppuio`
+- `cpu_reset`：`ram_after_reset`、`registers`
+- `branch_timing_tests`：`1.Branch_Basics`、`2.Backward_Branch`、`3.Forward_Branch`
+- `nestest`
+- `blargg_nes_cpu_test5`：`cpu`、`official`
+- `imported_cpu_misc`：`exec_space_apu`、`exec_space_ppuio`、`flag_concurrency`
+
+**PPU**
+
+- `oam_read`、`oam_stress`、`oam3`（`oamtest3`）、`ppu_open_bus`
+- `ppu_read_buffer`（`test_ppu_read_buffer`）
+- `sprite_hit_tests`（2005.10.05）：`01.basics`、`02.alignment`、`03.corners`、`04.flip`、`05.left_clip`、`06.right_edge`、`07.screen_bottom`、`08.double_height`、`09.timing_basics`、`10.timing_order`、`11.edge_timing`
+- `sprite_overflow_tests`：`1.Basics`、`2.Details`、`3.Timing`、`4.Obscure`、`5.Emulator`
+- `scanline`
+- `sprdma_and_dmc_dma`：`sprdma_and_dmc_dma`、`sprdma_and_dmc_dma_512`
+- `vbl_nmi_timing`：`1.frame_basics`、`2.vbl_timing`、`3.even_odd_frames`、`4.vbl_clear_timing`、`5.nmi_suppression`、`6.nmi_disable`、`7.nmi_timing`
+- `ppu_vbl_nmi`
+- `nmi_sync`：`demo_ntsc`
+- `spr_hit_extra`：`spr_hit_alignment`、`spr_hit_basics`、`spr_hit_corners`、`spr_hit_double_height`、`spr_hit_flip`、`spr_hit_left_clip`、`spr_hit_right_edge`、`spr_hit_screen_bottom`、`09-timing`、`10-timing_order`
+- `imported_ppu_visual`：`_240pee`、`color`、`ntsc_torture`、`palette`
+- Blargg PPU 测试（2005.09.15b）：`palette_ram`、`power_up_palette`、`sprite_ram`、`vbl_clear_time`、`vram_access`
+
+**APU**
+
+- `apu_mixer`：`dmc`、`noise`、`square`、`triangle`
+- `apu_reset`：`4015_cleared`、`4017_timing`、`4017_written`、`irq_flag_cleared`、`len_ctrs_enabled`、`works_immediately`
+- `apu_test`
+- `dmc_dma_during_read4`：`dma_4016_read`、`dma_2007_read`、`dma_2007_write`、`read_write_2007`、`double_2007_read`
+- 导入的 APU 测试：`apu_env`、`dmc_pitch`、`lin_ctr`、`phase_reset`、`sweep_cutoff`、`sweep_sub`、`test_1`–`test_10`
+- 音频音高校验：`noise_pitch`、`square_pitch`、`triangle_pitch`
+- Blargg APU 测试（2005.07.30）：`01.len_ctr`、`02.len_table`、`03.irq_flag`、`04.clock_jitter`、`05.len_timing_mode0`、`06.len_timing_mode1`、`07.irq_flag_timing`、`08.irq_timing`、`09.reset_timing`、`10.len_halt_timing`、`11.len_reload_timing`
+- `dmc_tests`：`buffer_retained`、`latency`、`status`、`status_irq`
+- `dpcmletterbox`
+- `volume_tests`：`volumes`
+- `test_apu_2`：`test_1`–`test_11`
+
+**Mapper**
+
+- `mmc3_test`：`1-clocking`、`2-details`、`3-A12_clocking`、`4-scanline_timing`、`5-MMC3`、`6-MMC6`
+- `mmc3_test_2`：`1-clocking`、`2-details`、`3-A12_clocking`、`4-scanline_timing`、`5-MMC3`、`6-MMC3_alt`
+- `mmc3_irq_tests`：`1.Clocking`、`2.Details`、`3.A12_clocking`、`4.Scanline_timing`、`5.MMC3_rev_A`、`6.MMC3_rev_B`
+- `bntest`：`bntest_h`、`bntest_v`、`bntest_aorom`
+- `MMC1_A12`：`mmc1_a12`
+- VRC2/VRC4 `vrctests`：`vrctest21s1`、`vrctest21s2`、`vrctest22`、`vrctest23s1`、`vrctest23s2`、`vrctest23s3`、`vrctest25s1`、`vrctest25s2`、`vrctest25s3`
+- `big_chr_ram`（MMC3 CHR-RAM banking）
+- `mmc5`：`mmc5test` v2（`mmc5-matrix`、`mmc5-matrix-fill`、`mmc5-matrix-right`）、`mmc5exram`、`mmc5test` v1
+- `test28`（Action 53）
+
+**输入**
+
+- Zapper 测试：`zapper_flip`、`zapper_light`、`zapper_stream`、`zapper_trigger`
 
 > [!NOTE]
 > 许可证按 crate 而定：`nes_gui` 采用 GPL-3.0-or-later（见 [`nes_gui/LICENSE`](nes_gui/LICENSE)）；其余 crate 请查其各自条款。
