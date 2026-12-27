@@ -311,6 +311,7 @@ _Avoid_: joypad1_oe/joypad2_oe (old bus-side names)
 **Zapper**:
 Light gun on controller port 2, read through `$4017`: trigger on bit 4, light sense on bit 3 (0 = light detected, 1 = none). Disconnected reads return 0 and leave plain controller-B bits.
 _Avoid_: light gun (in identifiers), zapper gun
+_Chinese UI label_: 光线枪 (display only; identifiers and persisted values stay Zapper / zapper).
 
 **Light sense**:
 Aperture sampling of the rendered framebuffer around the aim point (7×7 pixels, radius 3): a pixel counts as light when brightness (R+G+B) ≥ 85. Gated by beam position — a row senses only once the beam has scanned it, and its phosphor persists ~20 scanlines.
