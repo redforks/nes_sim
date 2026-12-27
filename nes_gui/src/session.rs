@@ -21,7 +21,7 @@ use nes_core::{
 };
 use rust_i18n::t;
 
-use crate::audio::{AudioConfig, PlaybackMode};
+use crate::audio::{AudioConfig, PlaybackMode, StereoEffect};
 use crate::config::CommitOutcome;
 use crate::input::{PadEdge, PadPort, PlaybackSpeed};
 use crate::monitor::ApuMonitor;
@@ -1651,32 +1651,6 @@ pub(crate) fn push_silence(
     flush(audio);
 }
 
-/// Which mutually exclusive stereo effect a toggle addresses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StereoChoice {
-    Widener,
-    Mix,
-}
-
-impl StereoChoice {
-    pub(crate) fn enabled(self, config: &AudioConfig) -> bool {
-        match self {
-            Self::Widener => config.stereo_enabled(),
-            Self::Mix => config.stereo_mix_enabled(),
-        }
-    }
-
-    /// Stage the flag in memory; [`AudioConfig`] enforces the mutual
-    /// exclusion. Persistence happens only through
-    /// [`AudioConfig::commit_stereo`] after the live reopen succeeds.
-    pub(crate) fn set(self, config: &mut AudioConfig, enabled: bool) {
-        match self {
-            Self::Widener => config.set_stereo_enabled_in_memory(enabled),
-            Self::Mix => config.set_stereo_mix_enabled_in_memory(enabled),
-        }
-    }
-}
-
 /// Why a live APU Sample Rate change was abandoned. Kept as its cause so the
 /// status line renders it in the current language; a stream failure is
 /// already carried by [`GuiAudio::error`].
@@ -1793,44 +1767,46 @@ fn apply_live_sample_rate(
     Ok(())
 }
 
-/// Apply a stereo-effect toggle to the live stream: the seam behind both
-/// [`NesGuiApp::set_stereo_enabled`] and [`NesGuiApp::set_stereo_mix_enabled`],
-/// with `open` injected so the reopen lifecycle is testable.
+/// Apply an audio-strategy choice to the live stream as one transaction:
+/// the seam behind the Audio window's stereo section, with `open`
+/// injected so the reopen lifecycle is testable.
 ///
-/// Enabling or disabling needs a different device config, so an open stream is
-/// reopened through `open`, which receives the mode the tentative settings ask
-/// for. Only a successful swap keeps the new toggles, and only then are
-/// both flags persisted as one composite commit (`Persisted`, or
-/// `AppliedOnly` when the write is refused). A failed reopen is
-/// `Rejected`: both flags revert, nothing is written, the old stream
-/// stays, and the device reason is in the status line. With no stream
-/// open the choice just applies on the next open. Re-choosing the
-/// current flag is `Unchanged`.
-pub(crate) fn apply_stereo_setting(
+/// Changing the strategy needs a different device config, so an open
+/// stream is reopened through `open`, which receives the playback mode
+/// the tentative strategy asks for. The previous strategy is snapshotted
+/// whole before the target is staged, so a failed reopen restores
+/// exactly it — never a pair of flags reassembled by the caller — and a
+/// successful swap persists the one choice as a single commit of both
+/// tables (`Persisted`, or `AppliedOnly` when the write is refused; the
+/// runtime keeps the choice either way). A failed reopen is `Rejected`:
+/// the old strategy and stream stay, nothing is written, and the device
+/// reason is in the status line. With no stream open the choice just
+/// applies on the next open. Re-choosing the current strategy is
+/// `Unchanged`.
+pub(crate) fn apply_stereo_strategy(
     audio: &mut GuiAudio,
     config: &mut AudioConfig,
-    choice: StereoChoice,
-    enabled: bool,
+    target: StereoEffect,
     open: impl FnOnce(PlaybackMode) -> Result<AudioOutput, String>,
 ) -> CommitOutcome {
-    if choice.enabled(config) == enabled {
+    if config.strategy().effect() == target {
         return CommitOutcome::Unchanged;
     }
-    let previous = (config.stereo_enabled(), config.stereo_mix_enabled());
-    choice.set(config, enabled);
+    let previous = config.strategy();
+    config.set_strategy_in_memory(target);
     let mode = config.playback_mode();
     let width = config.effective_width();
     let sample_rate = config.sample_rate();
     if audio.is_open() {
         if !audio.reopen(|| open(mode), width, sample_rate) {
-            config.restore_stereo_flags(previous.0, previous.1);
+            config.restore_strategy(previous);
             return CommitOutcome::Rejected("the audio stream could not be reopened".to_owned());
         }
     } else {
         // No stream yet: the choice applies on the next open.
         audio.set_stereo_width(width);
     }
-    config.commit_stereo()
+    config.commit_strategy()
 }
 
 /// Lowercase hex of a SHA-256 digest, matching the stored snapshot form.
