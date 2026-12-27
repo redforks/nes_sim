@@ -22,6 +22,7 @@ use nes_core::{
 use rust_i18n::t;
 
 use crate::audio::{AudioConfig, PlaybackMode};
+use crate::config::CommitOutcome;
 use crate::input::{PadEdge, PadPort, PlaybackSpeed};
 use crate::monitor::ApuMonitor;
 use crate::palette::{PaletteError, PaletteState};
@@ -1665,11 +1666,13 @@ impl StereoChoice {
         }
     }
 
-    /// Set the flag; [`AudioConfig`] enforces the mutual exclusion.
+    /// Stage the flag in memory; [`AudioConfig`] enforces the mutual
+    /// exclusion. Persistence happens only through
+    /// [`AudioConfig::commit_stereo`] after the live reopen succeeds.
     pub(crate) fn set(self, config: &mut AudioConfig, enabled: bool) {
         match self {
-            Self::Widener => config.set_stereo_enabled(enabled),
-            Self::Mix => config.set_stereo_mix_enabled(enabled),
+            Self::Widener => config.set_stereo_enabled_in_memory(enabled),
+            Self::Mix => config.set_stereo_mix_enabled_in_memory(enabled),
         }
     }
 }
@@ -1701,14 +1704,16 @@ impl RateChangeError {
     }
 }
 
-/// Apply an APU Sample Rate choice, returning whether it was persisted.
+/// Apply an APU Sample Rate choice as one commit and return its outcome.
 ///
 /// With nothing loaded only the setting changes; the next load builds the
 /// machine and opens the sink at it. With a machine running the change is one
-/// all-or-nothing transaction ([`apply_live_sample_rate`]): only a successful
-/// swap updates the setting, so a failure leaves the dropdown showing the
-/// applied rate, the persisted value unchanged, and the reason in the status
-/// line.
+/// all-or-nothing transaction ([`apply_live_sample_rate`]) applied first:
+/// only a successful swap updates the setting and persists it
+/// (`Persisted`, or `AppliedOnly` when the write is refused), so a failure
+/// is `Rejected` — the old rate, machine and stream keep running, nothing
+/// is written, and the reason is in the status line. Choosing the current
+/// rate is `Unchanged`.
 pub(crate) fn apply_sample_rate_setting(
     load: &mut LoadState,
     audio: &mut GuiAudio,
@@ -1717,29 +1722,31 @@ pub(crate) fn apply_sample_rate_setting(
     sample_rate: u32,
     open: impl FnOnce(PlaybackMode, u32) -> Result<AudioOutput, String>,
     restore: impl FnOnce(&mut NesGuiMachine, &str) -> Result<(), String>,
-) -> bool {
+) -> CommitOutcome {
     audio.clear_rate_error();
-    if config.sample_rate() == sample_rate {
-        return true;
+    let target = crate::audio::sanitize_sample_rate(sample_rate);
+    if config.sample_rate() == target {
+        return CommitOutcome::Unchanged;
     }
     match load {
         LoadState::Empty { .. } => {
-            config.set_sample_rate(sample_rate);
-            config.save_sample_rate();
-            true
+            config.set_sample_rate_in_memory(target);
+            config.commit_sample_rate()
         }
         LoadState::Running { .. } => {
-            match apply_live_sample_rate(load, audio, config, palette, sample_rate, open, restore) {
+            match apply_live_sample_rate(load, audio, config, palette, target, open, restore) {
                 Ok(()) => {
-                    config.set_sample_rate(sample_rate);
-                    config.save_sample_rate();
-                    true
+                    config.set_sample_rate_in_memory(target);
+                    config.commit_sample_rate()
                 }
                 Err(error) => {
+                    let reason = error
+                        .text()
+                        .unwrap_or_else(|| "the audio stream could not be reopened".to_owned());
                     if !matches!(error, RateChangeError::Stream) {
                         audio.set_rate_error(error);
                     }
-                    false
+                    CommitOutcome::Rejected(reason)
                 }
             }
         }
@@ -1792,19 +1799,22 @@ fn apply_live_sample_rate(
 ///
 /// Enabling or disabling needs a different device config, so an open stream is
 /// reopened through `open`, which receives the mode the tentative settings ask
-/// for. Only a successful swap keeps the new toggles. A failed reopen reverts
-/// both flags, keeps the old stream and leaves the device reason in the status
-/// line. With no stream open the choice just applies on the next open. Returns
-/// whether the change stands and should be persisted.
+/// for. Only a successful swap keeps the new toggles, and only then are
+/// both flags persisted as one composite commit (`Persisted`, or
+/// `AppliedOnly` when the write is refused). A failed reopen is
+/// `Rejected`: both flags revert, nothing is written, the old stream
+/// stays, and the device reason is in the status line. With no stream
+/// open the choice just applies on the next open. Re-choosing the
+/// current flag is `Unchanged`.
 pub(crate) fn apply_stereo_setting(
     audio: &mut GuiAudio,
     config: &mut AudioConfig,
     choice: StereoChoice,
     enabled: bool,
     open: impl FnOnce(PlaybackMode) -> Result<AudioOutput, String>,
-) -> bool {
+) -> CommitOutcome {
     if choice.enabled(config) == enabled {
-        return false;
+        return CommitOutcome::Unchanged;
     }
     let previous = (config.stereo_enabled(), config.stereo_mix_enabled());
     choice.set(config, enabled);
@@ -1814,13 +1824,13 @@ pub(crate) fn apply_stereo_setting(
     if audio.is_open() {
         if !audio.reopen(|| open(mode), width, sample_rate) {
             config.restore_stereo_flags(previous.0, previous.1);
-            return false;
+            return CommitOutcome::Rejected("the audio stream could not be reopened".to_owned());
         }
     } else {
         // No stream yet: the choice applies on the next open.
         audio.set_stereo_width(width);
     }
-    true
+    config.commit_stereo()
 }
 
 /// Lowercase hex of a SHA-256 digest, matching the stored snapshot form.

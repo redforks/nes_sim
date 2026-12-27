@@ -186,6 +186,7 @@ status.stopped_with_code: "Stopped with code %{code}"
 status.audio_unavailable: "audio unavailable: %{error}"
 status.palette_unavailable: "palette unavailable: %{error}"
 status.rate_change_failed: "sample rate change failed: %{error}"
+status.setting_not_saved: "setting not saved: %{error}"
 status.with_error: "%{base} | %{error}"
 
 # Turbo status suffix (ticket #290).

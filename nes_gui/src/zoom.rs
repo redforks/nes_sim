@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Store};
+use crate::config::{self, CommitOutcome, Store};
 
 /// The smallest fixed Window Zoom.
 pub(crate) const MIN_ZOOM: u8 = 1;
@@ -88,14 +88,19 @@ impl ZoomConfig {
         self.zoom
     }
 
-    /// Choose a level and persist it.
-    pub(crate) fn set(&mut self, zoom: Zoom) {
+    /// Commit a zoom level: apply it in memory and persist it as one
+    /// action, reporting the outcome. Re-choosing the current level is
+    /// `Unchanged` and writes nothing.
+    pub(crate) fn set(&mut self, zoom: Zoom) -> CommitOutcome {
+        if zoom == self.zoom {
+            return CommitOutcome::Unchanged;
+        }
         self.zoom = zoom;
         let persisted = PersistedZoom {
             zoom: Some(zoom.saved()),
         };
         self.store
-            .update_section(&["video"], &persisted, "video config");
+            .commit_section(&["video"], &persisted, "video config")
     }
 }
 
@@ -187,6 +192,9 @@ mod tests {
     fn fit_round_trips_as_a_word() {
         let store = temp_store("fit");
         let mut config = ZoomConfig::load_from(Some(store.clone()));
+        // Move away from the loaded default first: re-choosing it is
+        // `Unchanged` and writes nothing, so the file would not exist.
+        config.set(Zoom::Fixed(5));
         config.set(Zoom::Fit);
 
         let body = std::fs::read_to_string(&store).unwrap();

@@ -19,7 +19,7 @@ use eframe::egui_wgpu::{self, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use eframe::wgpu;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Store};
+use crate::config::{self, CommitOutcome, Store};
 
 /// The identity of one enumerated wgpu **Adapter**: every component a
 /// saved Adapter Selection matches on, exactly. Driver name and driver
@@ -217,25 +217,30 @@ impl AdapterSelectionConfig {
         &self.selection
     }
 
-    /// Choose a selection and persist it: an explicit Adapter writes
-    /// every identity field under `[gpu.adapter]`; Automatic removes
-    /// the table (an absent table is Automatic).
-    pub(crate) fn set(&mut self, selection: AdapterSelection) {
+    /// Commit a selection as one action and report the outcome: an
+    /// explicit Adapter writes every identity field under
+    /// `[gpu.adapter]`; Automatic removes the table (an absent table
+    /// is Automatic), so obsolete-key removal rides the same commit.
+    /// Re-choosing the current selection is `Unchanged`.
+    pub(crate) fn set(&mut self, selection: AdapterSelection) -> CommitOutcome {
+        if selection == self.selection {
+            return CommitOutcome::Unchanged;
+        }
         self.selection = selection.clone();
         match &selection {
             AdapterSelection::Automatic => {
                 let empty = PersistedAdapter::default();
-                self.store.update_section_removing(
+                self.store.commit_section_removing(
                     &["gpu"],
                     &empty,
                     &[&["adapter"]],
                     "gpu adapter config",
-                );
+                )
             }
             AdapterSelection::Explicit(identity) => {
                 let persisted = PersistedAdapter::from_identity(identity);
                 self.store
-                    .update_section(&["gpu", "adapter"], &persisted, "gpu adapter config");
+                    .commit_section(&["gpu", "adapter"], &persisted, "gpu adapter config")
             }
         }
     }

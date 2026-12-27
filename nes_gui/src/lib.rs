@@ -61,6 +61,7 @@ use adapter::{
     device_type_label_key, restart_required,
 };
 use audio::{AudioConfig, OFFERED_SAMPLE_RATES};
+use config::CommitOutcome;
 use font::{FontConfig, FontWindow};
 use frame_gpu::{FrameCallback, FrameGpu};
 use gamepad::{ConnectedPad, Gamepads};
@@ -708,7 +709,7 @@ impl BindingKind {
     }
 
     /// Unbind one Rewind command from this cell's input kind.
-    fn clear_rewind(self, config: &mut RewindConfig, command: RewindCommand) {
+    fn clear_rewind(self, config: &mut RewindConfig, command: RewindCommand) -> CommitOutcome {
         match self {
             Self::Keyboard => config.clear_key(command),
             Self::Gamepad => config.clear_pad(command),
@@ -1030,6 +1031,10 @@ pub struct NesGuiApp {
     hotkey_notice: Option<(HotkeyCommand, Notice)>,
     /// Why the last Pad Pin change was refused, shown under that port.
     pin_notice: Option<(PadPort, Notice)>,
+    /// Why the latest GUI setting commit was not saved, shown in the
+    /// status line (ticket #435). `None` after a persisted or
+    /// unchanged commit.
+    settings_notice: Option<String>,
     /// Rewind bindings, depth, overlay and enablement, persisted in the
     /// shared settings file.
     rewind_config: RewindConfig,
@@ -1299,6 +1304,7 @@ impl NesGuiApp {
             capture_notice: None,
             hotkey_notice: None,
             pin_notice: None,
+            settings_notice: None,
             rewind_config,
             rewind_notice: None,
             zoom,
@@ -1413,6 +1419,29 @@ impl NesGuiApp {
         ctx.request_repaint();
     }
 
+    /// Record one GUI setting commit's outcome in the status line
+    /// (ticket #435): a persisted or unchanged commit clears any
+    /// earlier notice; an applied-only commit (the save was refused,
+    /// e.g. an unparseable settings file left untouched) stays visible
+    /// with its reason, while the value keeps applying this session.
+    /// A rejected commit's reason is shown too — except sample-rate
+    /// and stereo rejections, which the audio status already explains
+    /// and whose callers clear this notice instead.
+    fn note_commit(&mut self, outcome: CommitOutcome) {
+        match outcome {
+            CommitOutcome::Persisted | CommitOutcome::Unchanged => {
+                self.settings_notice = None;
+            }
+            CommitOutcome::AppliedOnly(reason) => {
+                self.settings_notice =
+                    Some(t!("status.setting_not_saved", error = reason).into_owned());
+            }
+            CommitOutcome::Rejected(reason) => {
+                self.settings_notice = Some(reason);
+            }
+        }
+    }
+
     /// Switch language live: update the runtime locale, persist the tag and
     /// reinstall the fonts so a CJK fallback appears or disappears now.
     fn set_language(&mut self, ctx: &egui::Context, language: Language) {
@@ -1421,7 +1450,8 @@ impl NesGuiApp {
         }
         self.language = language;
         rust_i18n::set_locale(language.tag());
-        self.language_config.set(language);
+        let outcome = self.language_config.set(language);
+        self.note_commit(outcome);
         // The CJK need changed, so the preview sync reinstalls the definitions
         // even when the family did not.
         self.sync_preview_font(ctx);
@@ -1438,9 +1468,10 @@ impl NesGuiApp {
         choice: egui::ThemePreference,
     ) {
         // A refused save (ADR 0062's malformed-file exception) still
-        // applies session-only; there is no reusable notice slot for
-        // the menu, so the report is deliberately not surfaced here.
-        let _ = self.interface_theme_config.set(choice);
+        // applies session-only; the outcome is reported in the status
+        // line, not discarded.
+        let outcome = self.interface_theme_config.set(choice);
+        self.note_commit(outcome);
         interface_theme::apply_to_context(ctx, choice);
     }
 
@@ -1879,7 +1910,7 @@ impl NesGuiApp {
         sample_rate: u32,
         open: impl FnOnce(audio::PlaybackMode, u32) -> Result<nes_audio::AudioOutput, String>,
     ) {
-        let applied = apply_sample_rate_setting(
+        let outcome = apply_sample_rate_setting(
             &mut self.load,
             &mut self.audio,
             &mut self.audio_config,
@@ -1890,11 +1921,19 @@ impl NesGuiApp {
                 load_state_json(machine, snapshot).map_err(|error| error.to_string())
             },
         );
-        if applied {
-            // A successful swap replaced the machine from a snapshot,
-            // which carries no host Zapper state: reapply the
-            // persisted Port 2 device and the current live aim.
-            self.apply_port2_device();
+        match outcome {
+            // A rejected swap kept the old rate and stream; the audio
+            // status line already carries the reason.
+            CommitOutcome::Rejected(_) => {
+                self.settings_notice = None;
+            }
+            outcome => {
+                self.note_commit(outcome);
+                // A successful swap replaced the machine from a snapshot,
+                // which carries no host Zapper state: reapply the
+                // persisted Port 2 device and the current live aim.
+                self.apply_port2_device();
+            }
         }
     }
 
@@ -1904,17 +1943,23 @@ impl NesGuiApp {
     /// toggles and leaves the device reason in the status line.
     fn set_stereo_enabled(&mut self, enabled: bool) {
         let sample_rate = self.audio_config.sample_rate();
-        if apply_stereo_setting(
+        match apply_stereo_setting(
             &mut self.audio,
             &mut self.audio_config,
             StereoChoice::Widener,
             enabled,
             |mode| open_cpal_audio(mode, sample_rate),
         ) {
-            self.audio_config.save_stereo_widener();
-            self.audio_config.save_stereo_mix();
-            self.load
-                .set_stereo_mix(self.audio_config.stereo_mix_enabled());
+            // A failed reopen reverted both toggles; the audio status
+            // line already carries the reason.
+            CommitOutcome::Rejected(_) => {
+                self.settings_notice = None;
+            }
+            outcome => {
+                self.note_commit(outcome);
+                self.load
+                    .set_stereo_mix(self.audio_config.stereo_mix_enabled());
+            }
         }
     }
 
@@ -1924,17 +1969,23 @@ impl NesGuiApp {
     /// toggles and leaves the device reason in the status line.
     fn set_stereo_mix_enabled(&mut self, enabled: bool) {
         let sample_rate = self.audio_config.sample_rate();
-        if apply_stereo_setting(
+        match apply_stereo_setting(
             &mut self.audio,
             &mut self.audio_config,
             StereoChoice::Mix,
             enabled,
             |mode| open_cpal_audio(mode, sample_rate),
         ) {
-            self.audio_config.save_stereo_mix();
-            self.audio_config.save_stereo_widener();
-            self.load
-                .set_stereo_mix(self.audio_config.stereo_mix_enabled());
+            // A failed reopen reverted both toggles; the audio status
+            // line already carries the reason.
+            CommitOutcome::Rejected(_) => {
+                self.settings_notice = None;
+            }
+            outcome => {
+                self.note_commit(outcome);
+                self.load
+                    .set_stereo_mix(self.audio_config.stereo_mix_enabled());
+            }
         }
     }
 
@@ -2470,7 +2521,8 @@ impl NesGuiApp {
     /// clear that port's Turbo state: a latch or Hold engaged under the old
     /// mode must not carry into the new one.
     fn set_turbo_mode(&mut self, port: PadPort, mode: TurboMode) {
-        self.input.set_turbo_mode(port, mode);
+        let outcome = self.input.set_turbo_mode(port, mode);
+        self.note_commit(outcome);
         let releases = self.turbo.clear_port(port);
         self.load.forward_pad_edges(releases);
         if let Some(gamepads) = &mut self.gamepads {
@@ -2683,7 +2735,8 @@ impl NesGuiApp {
     /// config) and apply it live. Switching to the Zapper drops a
     /// capture armed on a Port 2 cell, since those rows go disabled.
     fn set_port2_device(&mut self, device: Port2Device) {
-        self.input.set_port2_device(device);
+        let outcome = self.input.set_port2_device(device);
+        self.note_commit(outcome);
         if device == Port2Device::Zapper
             && let Some(CaptureRequest::Input(capture)) = self.config.capture
             && capture.target.port() == PadPort::B
@@ -2697,8 +2750,9 @@ impl NesGuiApp {
     /// Choose a Video Palette: persist it and recolor the running machine.
     /// A failed selection keeps the previous choice and records the reason.
     fn set_palette(&mut self, selection: PaletteSelection) {
-        if let Ok(theme) = self.palette.select(selection) {
+        if let Ok((theme, outcome)) = self.palette.select(selection) {
             self.load.set_color_theme(theme);
+            self.note_commit(outcome);
         }
     }
 
@@ -2715,7 +2769,8 @@ impl NesGuiApp {
     /// that makes its N× frame fit, except in fullscreen, where the viewport
     /// already owns the size; Fit leaves the window alone.
     fn set_zoom(&mut self, ctx: &egui::Context, zoom: Zoom) {
-        self.zoom.set(zoom);
+        let outcome = self.zoom.set(zoom);
+        self.note_commit(outcome);
         if queues_zoom_resize(zoom, Self::is_fullscreen(ctx)) {
             self.pending_zoom_resize = true;
         }
@@ -2725,7 +2780,9 @@ impl NesGuiApp {
     /// oldest entries) and the setting is persisted by the caller when the
     /// slider interaction ends.
     fn set_rewind_depth(&mut self, seconds: u32) {
-        self.rewind_config.set_depth(seconds);
+        // Preview only: the buffer resizes live, and the depth commit
+        // happens once when the slider interaction settles.
+        self.rewind_config.preview_depth(seconds);
         self.load
             .set_rewind_depth(self.rewind_config.depth_seconds());
     }
@@ -2733,7 +2790,8 @@ impl NesGuiApp {
     /// Turn rewind on or off, persisting the choice. Disabling clears the
     /// history and leaves Rewind Mode, so no stale mute or cursor survives.
     fn set_rewind_enabled(&mut self, enabled: bool) {
-        self.rewind_config.set_enabled(enabled);
+        let outcome = self.rewind_config.set_enabled(enabled);
+        self.note_commit(outcome);
         if !enabled {
             self.load.clear_rewind();
             self.finish_rewind();
@@ -3105,7 +3163,8 @@ impl NesGuiApp {
                         .radio(current == filter, t!(filter.label_key()))
                         .clicked()
                     {
-                        self.video_filter.set(filter);
+                        let outcome = self.video_filter.set(filter);
+                        self.note_commit(outcome);
                         ui.close();
                     }
                 }
@@ -3497,7 +3556,13 @@ impl NesGuiApp {
                             return;
                         }
                         match self.input.capture_key(capture.target, key) {
-                            CaptureResult::Assigned | CaptureResult::Cancelled => {
+                            CaptureResult::Assigned => {
+                                let outcome = self.input.last_commit().clone();
+                                self.config.capture = None;
+                                self.capture_notice = None;
+                                self.note_commit(outcome);
+                            }
+                            CaptureResult::Cancelled => {
                                 self.config.capture = None;
                                 self.capture_notice = None;
                             }
@@ -3549,7 +3614,13 @@ impl NesGuiApp {
                     return;
                 }
                 match self.hotkeys.capture(command, hotkey) {
-                    HotkeyCaptureResult::Assigned | HotkeyCaptureResult::Cancelled => {
+                    HotkeyCaptureResult::Assigned => {
+                        let outcome = self.hotkeys.last_commit().clone();
+                        self.config.capture = None;
+                        self.hotkey_notice = None;
+                        self.note_commit(outcome);
+                    }
+                    HotkeyCaptureResult::Cancelled => {
                         self.config.capture = None;
                         self.hotkey_notice = None;
                     }
@@ -3572,8 +3643,10 @@ impl NesGuiApp {
                 // armed cell itself cancels a capture.
                 match self.rewind_config.capture_key(command, key) {
                     RewindCaptureResult::Assigned => {
+                        let outcome = self.rewind_config.last_commit().clone();
                         self.config.capture = None;
                         self.rewind_notice = None;
+                        self.note_commit(outcome);
                     }
                     RewindCaptureResult::Conflict(owner) => {
                         self.rewind_notice = Some((
@@ -3620,7 +3693,13 @@ impl NesGuiApp {
                     return;
                 };
                 match self.input.capture_gamepad(capture.target, pad_button) {
-                    CaptureResult::Assigned | CaptureResult::Cancelled => {
+                    CaptureResult::Assigned => {
+                        let outcome = self.input.last_commit().clone();
+                        self.config.capture = None;
+                        self.capture_notice = None;
+                        self.note_commit(outcome);
+                    }
+                    CaptureResult::Cancelled => {
                         self.config.capture = None;
                         self.capture_notice = None;
                     }
@@ -3645,8 +3724,10 @@ impl NesGuiApp {
                 };
                 match self.rewind_config.capture_pad(command, press.button) {
                     RewindCaptureResult::Assigned => {
+                        let outcome = self.rewind_config.last_commit().clone();
                         self.config.capture = None;
                         self.rewind_notice = None;
+                        self.note_commit(outcome);
                     }
                     RewindCaptureResult::Conflict(owner) => {
                         let name = gamepad_button_name(press.button)
@@ -3723,7 +3804,8 @@ impl NesGuiApp {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button(t!("input.reset_defaults")).clicked() {
-                        app.input.reset_defaults();
+                        let outcome = app.input.reset_defaults();
+                        app.note_commit(outcome);
                         // Resetting restores the Gamepad device; push
                         // that (or any restored state) onto the machine.
                         app.apply_port2_device();
@@ -3864,7 +3946,8 @@ impl NesGuiApp {
                             app.hotkey_notice = None;
                         }
                         if ui.small_button(t!("hotkeys.clear")).clicked() {
-                            app.hotkeys.clear(command);
+                            let outcome = app.hotkeys.clear(command);
+                            app.note_commit(outcome);
                             if armed {
                                 app.config.capture = None;
                             }
@@ -3880,7 +3963,8 @@ impl NesGuiApp {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button(t!("hotkeys.reset_defaults")).clicked() {
-                        app.hotkeys.reset_defaults();
+                        let outcome = app.hotkeys.reset_defaults();
+                        app.note_commit(outcome);
                         app.config.capture = None;
                         app.hotkey_notice = None;
                     }
@@ -3915,7 +3999,8 @@ impl NesGuiApp {
                     .checkbox(&mut overlay, t!("rewind.overlay_toggle"))
                     .changed()
                 {
-                    app.rewind_config.set_overlay(overlay);
+                    let outcome = app.rewind_config.set_overlay(overlay);
+                    app.note_commit(outcome);
                 }
                 ui.horizontal(|ui| {
                     ui.label(t!("rewind.depth"));
@@ -3929,7 +4014,8 @@ impl NesGuiApp {
                     }
                     // Like Output Gain: live while dragging, persisted once.
                     if response.drag_stopped() || response.lost_focus() {
-                        app.rewind_config.save();
+                        let outcome = app.rewind_config.commit_depth();
+                        app.note_commit(outcome);
                     }
                 });
                 let megabytes = app.rewind_memory_estimate() as f64 / (1024.0 * 1024.0);
@@ -3951,7 +4037,8 @@ impl NesGuiApp {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button(t!("rewind.reset_defaults")).clicked() {
-                        app.rewind_config.reset_defaults();
+                        let outcome = app.rewind_config.reset_defaults();
+                        app.note_commit(outcome);
                         app.config.capture = None;
                         app.rewind_notice = None;
                         app.load.set_rewind_depth(app.rewind_config.depth_seconds());
@@ -3963,9 +4050,12 @@ impl NesGuiApp {
             },
         );
         // The depth slider persists when its interaction ends; a window
-        // closed mid-interaction still saves the last value it applied.
-        if !self.config.is_showing(ConfigWindow::Rewind) {
-            self.rewind_config.save();
+        // closed mid-interaction abandons the staged preview and puts
+        // the settled depth back on the running buffer.
+        if !self.config.is_showing(ConfigWindow::Rewind) && self.rewind_config.has_staged_depth() {
+            self.rewind_config.cancel_depth_preview();
+            self.load
+                .set_rewind_depth(self.rewind_config.depth_seconds());
         }
     }
 
@@ -4024,7 +4114,8 @@ impl NesGuiApp {
                 self.rewind_notice = None;
             }
             if ui.small_button(t!("rewind.clear")).clicked() {
-                kind.clear_rewind(&mut self.rewind_config, command);
+                let outcome = kind.clear_rewind(&mut self.rewind_config, command);
+                self.note_commit(outcome);
                 if armed {
                     self.config.capture = None;
                 }
@@ -4143,7 +4234,8 @@ impl NesGuiApp {
             self.font_window.cancel();
             ui.ctx().request_repaint();
         } else if accept_requested && let Some(accepted) = self.font_window.accept() {
-            self.font.set(accepted);
+            let outcome = self.font.set(accepted);
+            self.note_commit(outcome);
             ui.ctx().request_repaint();
         }
     }
@@ -4171,10 +4263,11 @@ impl NesGuiApp {
                         .fixed_decimals(2),
                 );
                 if gain != self.audio_config.gain() {
-                    self.audio_config.set_gain(gain);
+                    self.audio_config.preview_gain(gain);
                 }
                 if response.drag_stopped() || response.lost_focus() {
-                    self.audio_config.save_gain();
+                    let outcome = self.audio_config.commit_gain();
+                    self.note_commit(outcome);
                 }
                 ui.separator();
                 // The APU Sample Rate applies immediately: a running game is
@@ -4230,17 +4323,24 @@ impl NesGuiApp {
                             .fixed_decimals(2),
                     );
                     if width != self.audio_config.stereo_width() {
-                        self.audio_config.set_stereo_width(width);
+                        self.audio_config.preview_stereo_width(width);
                         let effective = self.audio_config.effective_width();
                         self.audio.set_stereo_width(effective);
                     }
                     if response.drag_stopped() || response.lost_focus() {
-                        self.audio_config.save_stereo_widener();
+                        let outcome = self.audio_config.commit_stereo_width();
+                        self.note_commit(outcome);
                     }
                 });
             });
         if !open {
             self.audio_window_open = false;
+            // Closing mid-drag abandons the staged previews: the settled
+            // gain and width apply again, with nothing written.
+            self.audio_config.cancel_gain_preview();
+            self.audio_config.cancel_stereo_width_preview();
+            let effective = self.audio_config.effective_width();
+            self.audio.set_stereo_width(effective);
         }
     }
 
@@ -4328,7 +4428,8 @@ impl NesGuiApp {
             self.gpu_window_open = false;
         }
         if let Some(selection) = chosen {
-            self.adapter_selection.set(selection);
+            let outcome = self.adapter_selection.set(selection);
+            self.note_commit(outcome);
         }
     }
 
@@ -4447,7 +4548,11 @@ impl NesGuiApp {
     /// the slot.
     fn change_pin(&mut self, port: PadPort, pin: Option<PadPin>) {
         match self.input.set_pin(port, pin) {
-            Ok(()) => self.pin_notice = None,
+            Ok(()) => {
+                self.pin_notice = None;
+                let outcome = self.input.last_commit().clone();
+                self.note_commit(outcome);
+            }
             Err(owner) => {
                 self.pin_notice = Some((port, Notice::PadPinned { port: owner }));
             }
@@ -4527,7 +4632,7 @@ impl NesGuiApp {
             self.capture_notice = None;
         }
         if ui.small_button(t!("input.clear")).clicked() {
-            match (kind, target) {
+            let outcome = match (kind, target) {
                 (BindingKind::Keyboard, BindingTarget::Normal { port, button }) => {
                     self.input.clear_keyboard(port, button)
                 }
@@ -4546,7 +4651,8 @@ impl NesGuiApp {
                 (BindingKind::Gamepad, BindingTarget::Speed(speed_kind)) => {
                     self.input.clear_speed_gamepad(speed_kind)
                 }
-            }
+            };
+            self.note_commit(outcome);
             if armed {
                 self.config.capture = None;
             }
@@ -4875,6 +4981,10 @@ impl App for NesGuiApp {
                 }
                 if let Some(suffix) = self.speed.status_suffix() {
                     status.push_str(&suffix);
+                }
+                if let Some(notice) = &self.settings_notice {
+                    status.push_str(" | ");
+                    status.push_str(notice);
                 }
                 ui.label(status);
             });

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Store};
+use crate::config::{self, CommitOutcome, Store};
 use nes_audio::{DEFAULT_STEREO_WIDTH, clamp_stereo_width};
 
 /// Unity gain: playback is unchanged until the slider is touched.
@@ -131,11 +131,26 @@ pub(crate) enum PlaybackMode {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AudioConfig {
     gain: f32,
+    /// The gain last settled by a commit (persisted, or applied-only for
+    /// this session); a cancelled preview returns the slider to it.
+    committed_gain: f32,
+    /// A gain previewed by a slider drag but not yet committed.
+    staged_gain: Option<f32>,
     /// The APU Sample Rate the mixer and the sink's preferred Device Sample
     /// Rate follow, persisted as `[audio] sample_rate`.
     sample_rate: u32,
+    /// The sample rate last settled by a commit, for `Unchanged` checks.
+    committed_sample_rate: u32,
     stereo_widener: StereoWidenerConfig,
     stereo_mix: StereoMixConfig,
+    /// The Stereo Width last settled by a commit.
+    committed_stereo_width: f32,
+    /// A width previewed by a slider drag but not yet committed.
+    staged_stereo_width: Option<f32>,
+    /// The stereo flags last settled by a commit, so the composite stereo
+    /// commit can tell a real change from a re-asserted tentative one.
+    committed_stereo_widener: bool,
+    committed_stereo_mix: bool,
     store: Store,
 }
 
@@ -143,9 +158,16 @@ impl Default for AudioConfig {
     fn default() -> Self {
         Self {
             gain: DEFAULT_GAIN,
+            committed_gain: DEFAULT_GAIN,
+            staged_gain: None,
             sample_rate: DEFAULT_SAMPLE_RATE,
+            committed_sample_rate: DEFAULT_SAMPLE_RATE,
             stereo_widener: StereoWidenerConfig::default(),
             stereo_mix: StereoMixConfig::default(),
+            committed_stereo_width: DEFAULT_STEREO_WIDTH,
+            staged_stereo_width: None,
+            committed_stereo_widener: false,
+            committed_stereo_mix: false,
             store: Store::default(),
         }
     }
@@ -182,12 +204,26 @@ impl AudioConfig {
             .unwrap_or_default();
         let mut config = Self {
             gain,
+            committed_gain: gain,
+            staged_gain: None,
             sample_rate,
+            committed_sample_rate: sample_rate,
             stereo_widener,
             stereo_mix,
+            committed_stereo_width: stereo_widener.width,
+            staged_stereo_width: None,
+            committed_stereo_widener: stereo_widener.enabled,
+            committed_stereo_mix: stereo_mix.enabled,
             store,
         };
         config.sanitize();
+        // The settled baselines are the sanitized loaded values: startup
+        // load is not a commit and writes nothing.
+        config.committed_gain = config.gain;
+        config.committed_sample_rate = config.sample_rate;
+        config.committed_stereo_width = config.stereo_widener.width;
+        config.committed_stereo_widener = config.stereo_widener.enabled;
+        config.committed_stereo_mix = config.stereo_mix.enabled;
         config
     }
 
@@ -196,10 +232,50 @@ impl AudioConfig {
         self.gain
     }
 
-    /// Change the in-memory gain (clamped) without touching the file, so a
-    /// slider drag applies immediately but persists only when it ends.
-    pub(crate) fn set_gain(&mut self, gain: f32) {
+    /// Preview a gain (clamped) without touching the file, so a slider
+    /// drag applies immediately but persists only when it settles via
+    /// [`Self::commit_gain`]; [`Self::cancel_gain_preview`] restores the
+    /// settled gain. Staging is owned here, not by the window.
+    pub(crate) fn preview_gain(&mut self, gain: f32) {
         self.gain = clamp_gain(gain);
+        self.staged_gain = Some(self.gain);
+    }
+
+    /// Commit the staged gain as one action: persist the latest preview
+    /// once and report the outcome. Nothing staged, or a preview back at
+    /// the settled gain, is `Unchanged` and writes nothing.
+    pub(crate) fn commit_gain(&mut self) -> CommitOutcome {
+        let Some(target) = self.staged_gain.take() else {
+            return CommitOutcome::Unchanged;
+        };
+        self.gain = target;
+        if target == self.committed_gain {
+            return CommitOutcome::Unchanged;
+        }
+        let outcome =
+            self.store
+                .commit_section(&["audio"], &GainSection { gain: target }, "audio config");
+        // The settled gain is the committed one even when only applied:
+        // it stays in effect for the session, and a cancelled later
+        // preview returns to it rather than to a stale persisted value.
+        self.committed_gain = target;
+        outcome
+    }
+
+    /// Abandon a staged gain preview, restoring the settled gain without
+    /// writing anything.
+    pub(crate) fn cancel_gain_preview(&mut self) {
+        if self.staged_gain.take().is_some() {
+            self.gain = self.committed_gain;
+        }
+    }
+
+    /// Commit a gain in one action (preview, then settle). Used where
+    /// there is no drag to stage through.
+    #[cfg(test)]
+    pub(crate) fn set_gain(&mut self, gain: f32) -> CommitOutcome {
+        self.preview_gain(gain);
+        self.commit_gain()
     }
 
     /// The APU Sample Rate currently chosen, in Hz. Always one of
@@ -209,9 +285,41 @@ impl AudioConfig {
     }
 
     /// Change the APU Sample Rate in memory, repairing an unoffered value,
-    /// without touching the file.
-    pub(crate) fn set_sample_rate(&mut self, sample_rate: u32) {
+    /// without touching the file. The live-switch transaction stages the
+    /// new rate here first and persists only after the swap succeeds
+    /// (see `session::apply_sample_rate_setting`).
+    pub(crate) fn set_sample_rate_in_memory(&mut self, sample_rate: u32) {
         self.sample_rate = sanitize_sample_rate(sample_rate);
+    }
+
+    /// Persist the in-memory sample rate, reporting the outcome.
+    /// [`Self::committed_sample_rate`] tracks the settled rate, so
+    /// re-committing it is `Unchanged`.
+    pub(crate) fn commit_sample_rate(&mut self) -> CommitOutcome {
+        if self.sample_rate == self.committed_sample_rate {
+            return CommitOutcome::Unchanged;
+        }
+        let outcome = self.store.commit_section(
+            &["audio"],
+            &SampleRateSection {
+                sample_rate: self.sample_rate,
+            },
+            "audio config",
+        );
+        self.committed_sample_rate = self.sample_rate;
+        outcome
+    }
+
+    /// Commit a sample rate in one action, repairing an unoffered value
+    /// first. Used where there is no live stream to swap.
+    #[cfg(test)]
+    pub(crate) fn set_sample_rate(&mut self, sample_rate: u32) -> CommitOutcome {
+        let target = sanitize_sample_rate(sample_rate);
+        if target == self.sample_rate {
+            return CommitOutcome::Unchanged;
+        }
+        self.set_sample_rate_in_memory(target);
+        self.commit_sample_rate()
     }
 
     /// Whether the Stereo Widener is switched on.
@@ -227,16 +335,62 @@ impl AudioConfig {
     /// Change the in-memory toggle without touching the file. Enabling the
     /// Stereo Widener turns the Stereo APU Mix off: the two are mutually
     /// exclusive strategies (ADR 0048).
-    pub(crate) fn set_stereo_enabled(&mut self, enabled: bool) {
+    pub(crate) fn set_stereo_enabled_in_memory(&mut self, enabled: bool) {
         self.stereo_widener.enabled = enabled;
         if enabled {
             self.stereo_mix.enabled = false;
         }
     }
 
-    /// Change the in-memory width (clamped) without touching the file.
-    pub(crate) fn set_stereo_width(&mut self, width: f32) {
+    /// Commit the Stereo Widener toggle in one action (see
+    /// [`Self::commit_stereo`]). Used where there is no live stream to
+    /// reopen first.
+    #[cfg(test)]
+    pub(crate) fn set_stereo_enabled(&mut self, enabled: bool) -> CommitOutcome {
+        self.set_stereo_enabled_in_memory(enabled);
+        self.commit_stereo()
+    }
+
+    /// Preview a width (clamped) without touching the file, so a slider
+    /// drag applies immediately but persists only when it settles via
+    /// [`Self::commit_stereo_width`].
+    pub(crate) fn preview_stereo_width(&mut self, width: f32) {
         self.stereo_widener.width = clamp_stereo_width(width);
+        self.staged_stereo_width = Some(self.stereo_widener.width);
+    }
+
+    /// Commit the staged width once and report the outcome.
+    pub(crate) fn commit_stereo_width(&mut self) -> CommitOutcome {
+        let Some(target) = self.staged_stereo_width.take() else {
+            return CommitOutcome::Unchanged;
+        };
+        self.stereo_widener.width = target;
+        if target == self.committed_stereo_width {
+            return CommitOutcome::Unchanged;
+        }
+        let outcome = self.store.commit_section(
+            &["audio", "stereo_widener"],
+            &self.stereo_widener,
+            "stereo widener",
+        );
+        self.committed_stereo_width = target;
+        self.committed_stereo_widener = self.stereo_widener.enabled;
+        outcome
+    }
+
+    /// Abandon a staged width preview, restoring the settled width
+    /// without writing anything.
+    pub(crate) fn cancel_stereo_width_preview(&mut self) {
+        if self.staged_stereo_width.take().is_some() {
+            self.stereo_widener.width = self.committed_stereo_width;
+        }
+    }
+
+    /// Commit a width in one action (preview, then settle).
+    #[cfg(test)]
+    pub(crate) fn set_stereo_width(&mut self, width: f32) -> CommitOutcome {
+        self.preview_stereo_width(width);
+        self.commit_stereo_width()
     }
 
     /// Whether the Stereo APU Mix is switched on.
@@ -246,11 +400,53 @@ impl AudioConfig {
 
     /// Change the Stereo Mix toggle in memory without touching the file.
     /// Enabling the Stereo APU Mix turns the Stereo Widener off.
-    pub(crate) fn set_stereo_mix_enabled(&mut self, enabled: bool) {
+    pub(crate) fn set_stereo_mix_enabled_in_memory(&mut self, enabled: bool) {
         self.stereo_mix.enabled = enabled;
         if enabled {
             self.stereo_widener.enabled = false;
         }
+    }
+
+    /// Commit the Stereo Mix toggle in one action (see
+    /// [`Self::commit_stereo`]). Used where there is no live stream to
+    /// reopen first.
+    #[cfg(test)]
+    pub(crate) fn set_stereo_mix_enabled(&mut self, enabled: bool) -> CommitOutcome {
+        self.set_stereo_mix_enabled_in_memory(enabled);
+        self.commit_stereo()
+    }
+
+    /// Persist both stereo flags (and the width) as one logical commit:
+    /// a single merge-write of the nested `[audio]` stereo tables with
+    /// one outcome, because enabling one effect can clear the other and
+    /// the pair must never be half-persisted. Flags already at the
+    /// settled pair are `Unchanged`.
+    pub(crate) fn commit_stereo(&mut self) -> CommitOutcome {
+        if self.stereo_widener.enabled == self.committed_stereo_widener
+            && self.stereo_mix.enabled == self.committed_stereo_mix
+            && self.stereo_widener.width == self.committed_stereo_width
+        {
+            self.staged_stereo_width = None;
+            return CommitOutcome::Unchanged;
+        }
+        #[derive(Serialize)]
+        struct StereoSection {
+            stereo_widener: StereoWidenerConfig,
+            stereo_mix: StereoMixConfig,
+        }
+        let outcome = self.store.commit_section(
+            &["audio"],
+            &StereoSection {
+                stereo_widener: self.stereo_widener,
+                stereo_mix: self.stereo_mix,
+            },
+            "audio config",
+        );
+        self.committed_stereo_widener = self.stereo_widener.enabled;
+        self.committed_stereo_mix = self.stereo_mix.enabled;
+        self.committed_stereo_width = self.stereo_widener.width;
+        self.staged_stereo_width = None;
+        outcome
     }
 
     /// Put both effect flags back exactly, for a failed reopen's revert. The
@@ -281,42 +477,6 @@ impl AudioConfig {
         } else {
             0.0
         }
-    }
-
-    /// Write the current gain back. Failures are logged, not surfaced: the
-    /// in-memory value still applies for this session.
-    pub(crate) fn save_gain(&self) {
-        self.store
-            .update_section(&["audio"], &GainSection { gain: self.gain }, "audio config");
-    }
-
-    /// Write the APU Sample Rate back, leaving gain, the stereo tables,
-    /// comments and unknown keys alone.
-    pub(crate) fn save_sample_rate(&self) {
-        self.store.update_section(
-            &["audio"],
-            &SampleRateSection {
-                sample_rate: self.sample_rate,
-            },
-            "audio config",
-        );
-    }
-
-    /// Write the Stereo Widener table back, leaving gain, comments and
-    /// unknown keys alone.
-    pub(crate) fn save_stereo_widener(&self) {
-        self.store.update_section(
-            &["audio", "stereo_widener"],
-            &self.stereo_widener,
-            "stereo widener",
-        );
-    }
-
-    /// Write the Stereo Mix table back, leaving gain, the widener, comments
-    /// and unknown keys alone.
-    pub(crate) fn save_stereo_mix(&self) {
-        self.store
-            .update_section(&["audio", "stereo_mix"], &self.stereo_mix, "stereo mix");
     }
 
     /// Repair values the UI cannot honour: outside the slider range or
@@ -403,7 +563,6 @@ mod tests {
         // The next change repairs the file, which only works if the store
         // survived the failed load.
         config.set_gain(2.5);
-        config.save_gain();
         assert_eq!(AudioConfig::load_from(Some(store.clone())).gain(), 2.5);
         cleanup(&store);
     }
@@ -438,7 +597,6 @@ mod tests {
         let store = temp_store("schema");
         let mut config = AudioConfig::load_from(Some(store.clone()));
         config.set_gain(2.0);
-        config.save_gain();
 
         let body = std::fs::read_to_string(&store).unwrap();
         assert!(body.contains("[audio]"), "{body}");
@@ -455,7 +613,6 @@ mod tests {
         let store = temp_store("roundtrip");
         let mut config = AudioConfig::load_from(Some(store.clone()));
         config.set_gain(3.0);
-        config.save_gain();
 
         let body = std::fs::read_to_string(&store).unwrap();
         assert!(body.contains("[audio]"), "saved as TOML: {body}");
@@ -522,7 +679,6 @@ mod tests {
         let mut config = AudioConfig::load_from(Some(store.clone()));
 
         config.set_gain(2.0);
-        config.save_gain();
 
         let body = std::fs::read_to_string(&store).unwrap();
         for kept in [
@@ -548,7 +704,6 @@ mod tests {
         let store = temp_store("isolation");
         let mut config = AudioConfig::load_from(Some(store.clone()));
         config.set_gain(2.5);
-        config.save_gain();
 
         Store::at(Some(store.clone())).update_section(
             &["language"],
@@ -603,7 +758,6 @@ mod tests {
         let mut config = AudioConfig::load_from(Some(store.clone()));
         config.set_stereo_enabled(true);
         config.set_stereo_width(0.8);
-        config.save_stereo_widener();
 
         let body = std::fs::read_to_string(&store).unwrap();
         assert!(body.contains("[audio.stereo_widener]"), "{body}");
@@ -691,7 +845,6 @@ mod tests {
         let store = temp_store("mix_roundtrip");
         let mut config = AudioConfig::load_from(Some(store.clone()));
         config.set_stereo_mix_enabled(true);
-        config.save_stereo_mix();
 
         let body = std::fs::read_to_string(&store).unwrap();
         assert!(body.contains("[audio.stereo_mix]"), "{body}");
@@ -699,7 +852,6 @@ mod tests {
         assert!(AudioConfig::load_from(Some(store.clone())).stereo_mix_enabled());
 
         config.set_stereo_mix_enabled(false);
-        config.save_stereo_mix();
         assert!(!AudioConfig::load_from(Some(store.clone())).stereo_mix_enabled());
         cleanup(&store);
     }
@@ -738,7 +890,6 @@ mod tests {
         let mut config = AudioConfig::load_from(Some(store.clone()));
 
         config.set_stereo_mix_enabled(true);
-        config.save_stereo_mix();
 
         let body = std::fs::read_to_string(&store).unwrap();
         for kept in [
@@ -757,29 +908,24 @@ mod tests {
     }
 
     #[test]
-    fn saving_gain_or_widener_keeps_the_stereo_mix_section() {
+    fn saving_gain_or_widener_keeps_one_stereo_choice() {
         let store = temp_store("mix_isolation");
         let mut config = AudioConfig::load_from(Some(store.clone()));
         config.set_stereo_mix_enabled(true);
-        config.save_stereo_mix();
 
         config.set_gain(1.5);
-        config.save_gain();
-        // Enabling the widener turns the mix off in memory, but the mix
-        // section on disk is left alone by the widener write.
+        // Enabling the widener turns the mix off, and the composite stereo
+        // commit writes both tables together, so the choice on disk is the
+        // same single choice held in memory.
         config.set_stereo_enabled(true);
-        config.save_stereo_widener();
 
         let reloaded = AudioConfig::load_from(Some(store.clone()));
         assert_eq!(reloaded.gain(), 1.5);
         assert!(
-            reloaded.stereo_mix_enabled(),
-            "the stereo mix section survives"
+            !reloaded.stereo_mix_enabled(),
+            "the mix is off in the same write"
         );
-        assert!(
-            !reloaded.stereo_enabled(),
-            "loading both enabled resolves to the mix"
-        );
+        assert!(reloaded.stereo_enabled(), "the widener choice persisted");
         cleanup(&store);
     }
 
@@ -857,10 +1003,8 @@ mod tests {
         let mut config = AudioConfig::load_from(Some(store.clone()));
         config.set_stereo_enabled(true);
         config.set_stereo_width(0.7);
-        config.save_stereo_widener();
 
         config.set_gain(1.5);
-        config.save_gain();
 
         let reloaded = AudioConfig::load_from(Some(store.clone()));
         assert_eq!(reloaded.gain(), 1.5);
@@ -879,7 +1023,6 @@ mod tests {
 
         config.set_stereo_enabled(true);
         config.set_stereo_width(0.75);
-        config.save_stereo_widener();
 
         let body = std::fs::read_to_string(&store).unwrap();
         for kept in [
@@ -949,8 +1092,14 @@ mod tests {
         for rate in OFFERED_SAMPLE_RATES {
             let store = temp_store(&format!("rate_{rate}"));
             let mut config = AudioConfig::load_from(Some(store.clone()));
+            // Move away from the loaded default first: re-choosing it is
+            // `Unchanged` and writes nothing, so the file would not exist.
+            config.set_sample_rate(if rate == DEFAULT_SAMPLE_RATE {
+                11_025
+            } else {
+                DEFAULT_SAMPLE_RATE
+            });
             config.set_sample_rate(rate);
-            config.save_sample_rate();
 
             let body = std::fs::read_to_string(&store).unwrap();
             assert!(body.contains(&format!("sample_rate = {rate}")), "{body}");
@@ -993,7 +1142,6 @@ mod tests {
         let mut config = AudioConfig::load_from(Some(store.clone()));
 
         config.set_sample_rate(96_000);
-        config.save_sample_rate();
 
         let body = std::fs::read_to_string(&store).unwrap();
         for kept in [
@@ -1019,7 +1167,6 @@ mod tests {
         let mut config = AudioConfig::load_from(Some(store.clone()));
 
         config.set_gain(2.0);
-        config.save_gain();
 
         assert_eq!(config.gain(), 2.0);
         assert_eq!(
