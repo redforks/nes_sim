@@ -78,12 +78,18 @@
 //!   filter text and size/accept/cancel behaviour only, never the
 //!   family list contents.
 //! - Slider drags are driven by fractions of the slider node's own
-//!   rect (see [`drag_the_only_slider`]), never absolute screen
-//!   coordinates, so host font metrics cannot move the target. The
-//!   exact dragged value is not asserted (the track inset and handle
-//!   radius make it an egui implementation detail): assert that the
-//!   draft changed within the slider's bounds, then that
-//!   Accept/Cancel commit or discard exactly that captured draft.
+//!   rect (see [`drag_the_only_slider`] and [`begin_slider_drag`]),
+//!   never absolute screen coordinates, so host font metrics cannot
+//!   move the target. The exact dragged value is not asserted (the
+//!   track inset and handle radius make it an egui implementation
+//!   detail): assert that the draft changed within the slider's
+//!   bounds, then that Accept/Cancel commit or discard exactly that
+//!   captured draft. Where several sliders are on screen (the Audio
+//!   window's Gain above Stereo Width), identify them by vertical
+//!   order ([`slider_rects_top_to_bottom`]) and assert the other
+//!   slider's value is untouched, so a swapped or mis-wired slider
+//!   fails; the width slider node renders disabled until the Stereo
+//!   Widener toggle is on.
 //! - The Audio sample-rate ComboBox is reachable by role
 //!   (`Role::ComboBox`): its selected text is the node's value, not
 //!   a label, and its opened options are labelled `N Hz`. The
@@ -198,6 +204,16 @@ fn harness_with_gpu(
     build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false)
 }
 
+/// A harness whose app carries the given persisted Audio config
+/// (backed by a temp settings store in persistence tests, so a
+/// slider drag's save is observable by reloading it without
+/// touching the real user settings file).
+fn harness_with_audio_config(audio_config: AudioConfig) -> Harness {
+    let mut configs = loaded_configs_for_test();
+    configs.audio_config = audio_config;
+    build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false)
+}
+
 /// A harness whose app carries the given persisted Interface Theme
 /// config, explicitly applied to the harness context. The harness
 /// builder pins its initial theme (`with_theme(Dark)`) when it
@@ -215,6 +231,19 @@ fn harness_with_interface_theme_config(
     let h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), false);
     crate::interface_theme::apply_to_context(&h.ctx, choice);
     h
+}
+
+/// Open the Config > Audio... window and step it open. Always
+/// `run_steps`: a settling `run()` panics on the unnamed sample-rate
+/// ComboBox while the window is open (see the module doc).
+fn open_audio_window(h: &mut Harness) {
+    open_menu(h, "Config");
+    click_by_label_contains(h, "Audio...");
+    h.run_steps(5);
+    assert!(
+        h.state().audio_window_open,
+        "Audio... should open the Audio window"
+    );
 }
 
 /// Open the Config > GPU... window and step it open.
@@ -278,6 +307,15 @@ fn type_into_text_input(h: &mut Harness, text: &str) {
 /// (the Font window's size slider).
 fn drag_the_only_slider(h: &mut Harness, from: f32, to: f32) {
     let rect = h.get_by_role(egui::accesskit::Role::Slider).rect();
+    let end = begin_slider_drag(h, rect, from, to);
+    end_slider_drag(h, end);
+}
+
+/// Press at `from` and move to `to`, each a fraction of `rect`'s
+/// width at its centre height, holding the press so the caller can
+/// assert the live mid-drag state before [`end_slider_drag`]
+/// releases. Returns the drag-end position for the release.
+fn begin_slider_drag(h: &mut Harness, rect: egui::Rect, from: f32, to: f32) -> egui::Pos2 {
     let y = rect.center().y;
     let start = egui::pos2(rect.min.x + rect.width() * from, y);
     let end = egui::pos2(rect.min.x + rect.width() * to, y);
@@ -285,8 +323,39 @@ fn drag_the_only_slider(h: &mut Harness, from: f32, to: f32) {
     h.run_steps(2);
     h.hover_at(end);
     h.run_steps(2);
+    end
+}
+
+/// Release a drag begun by [`begin_slider_drag`] at its end position
+/// and step so the release lands (and any drag-end save runs).
+fn end_slider_drag(h: &mut Harness, end: egui::Pos2) {
     h.drop_at(end);
     h.run_steps(3);
+}
+
+/// Every slider on screen as `(rect, disabled, numeric value)`,
+/// sorted top to bottom by rect. Multi-slider windows (Audio:
+/// Output Gain above Stereo Width) are identified by this expected
+/// geometry; single-slider callers use [`drag_the_only_slider`].
+fn slider_rects_top_to_bottom(h: &Harness) -> Vec<(egui::Rect, bool, Option<f64>)> {
+    let mut sliders: Vec<(egui::Rect, bool, Option<f64>)> = h
+        .query_all_by_role(egui::accesskit::Role::Slider)
+        .map(|node| {
+            let accesskit = node.accesskit_node();
+            (
+                node.rect(),
+                accesskit.is_disabled(),
+                accesskit.numeric_value(),
+            )
+        })
+        .collect();
+    sliders.sort_by(|a, b| {
+        a.0.min
+            .y
+            .partial_cmp(&b.0.min.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    sliders
 }
 
 #[test]
@@ -1747,6 +1816,234 @@ fn audio_window_sample_rate_choice_applies_without_a_stream() {
 
     click_by_label(&h, "Close window");
     h.run_steps(4);
+}
+
+#[test]
+fn audio_window_gain_and_stereo_width_slider_drags_apply_live_and_persist_on_release() {
+    // A real temp settings store backs the audio config, so the
+    // drag-end saves are observable by reloading it; the real user
+    // settings file is never touched. Start from a clean slate in
+    // case a previous run with a reused pid left a store behind.
+    let store = crate::test_support::temp_store("audio_slider_e2e");
+    let _ = std::fs::remove_dir_all(store.parent().unwrap());
+    let audio_config = AudioConfig::load_from(Some(store.clone()));
+    assert_eq!(audio_config.gain(), crate::audio::DEFAULT_GAIN);
+    assert_eq!(audio_config.stereo_width(), nes_audio::DEFAULT_STEREO_WIDTH);
+    let mut h = harness_with_audio_config(audio_config);
+    h.run();
+    assert!(
+        !h.state().audio.is_open(),
+        "the fixture has no audio stream open"
+    );
+    let initial_gain = h.state().audio_config.gain();
+    let initial_width = h.state().audio_config.stereo_width();
+    assert!(
+        !h.state().audio_config.stereo_enabled(),
+        "the Stereo Widener starts off"
+    );
+
+    open_audio_window(&mut h);
+    // Both sliders render, Output Gain above Stereo Width; the
+    // width slider is disabled while the widener is off.
+    let sliders = slider_rects_top_to_bottom(&h);
+    assert_eq!(
+        sliders.len(),
+        2,
+        "the Audio window should show exactly the gain and width sliders"
+    );
+    assert!(
+        !sliders[0].1,
+        "the Output Gain slider (top) should be enabled"
+    );
+    assert!(
+        sliders[1].1,
+        "the Stereo Width slider (bottom) should be disabled while the widener is off"
+    );
+
+    // Enable the widener through its real checkbox so the width
+    // slider enables; with no stream open this stays pure state.
+    click_by_label_contains(&h, "Stereo Widener");
+    h.run_steps(4);
+    assert!(
+        h.state().audio_config.stereo_enabled(),
+        "the widener should turn on so its width slider enables"
+    );
+    assert!(
+        !h.state().audio.is_open(),
+        "toggling must stay pure state with no stream"
+    );
+    let sliders = slider_rects_top_to_bottom(&h);
+    assert_eq!(sliders.len(), 2, "both Audio sliders should still render");
+    assert!(
+        !sliders[1].1,
+        "the Stereo Width slider should enable once the widener is on"
+    );
+    let (gain_rect, width_rect) = (sliders[0].0, sliders[1].0);
+    assert!(
+        gain_rect.min.y < width_rect.min.y,
+        "Output Gain should sit above Stereo Width"
+    );
+
+    // Drag Output Gain up with a real held pointer drag: the value
+    // reaches `audio_config` live, before release, while the saved
+    // store still holds the initial gain (persistence is drag-end
+    // only) and the width is untouched (the top slider is gain).
+    let gain_end = begin_slider_drag(&mut h, gain_rect, 0.25, 0.8);
+    let mid_drag_gain = h.state().audio_config.gain();
+    assert_ne!(
+        mid_drag_gain, initial_gain,
+        "dragging Output Gain should move the live gain before release"
+    );
+    assert!(
+        mid_drag_gain > initial_gain,
+        "dragging Output Gain up should raise the live gain above {initial_gain}"
+    );
+    assert!(
+        (crate::audio::MIN_GAIN..=crate::audio::MAX_GAIN).contains(&mid_drag_gain),
+        "the dragged gain {mid_drag_gain} should stay within the slider bounds"
+    );
+    assert_eq!(
+        h.state().audio_config.stereo_width(),
+        initial_width,
+        "dragging the top (gain) slider must not move the stereo width"
+    );
+    assert_eq!(
+        AudioConfig::load_from(Some(store.clone())).gain(),
+        initial_gain,
+        "the gain must not persist mid-drag, before the pointer is released"
+    );
+    assert!(
+        !h.state().audio.is_open(),
+        "a gain drag with no stream open must stay pure state"
+    );
+
+    // Releasing the pointer persists exactly the dragged gain.
+    end_slider_drag(&mut h, gain_end);
+    let dragged_gain = h.state().audio_config.gain();
+    assert_eq!(
+        dragged_gain, mid_drag_gain,
+        "releasing at the hovered position should keep the dragged gain"
+    );
+    assert_eq!(
+        AudioConfig::load_from(Some(store.clone())).gain(),
+        dragged_gain,
+        "releasing Output Gain should persist the dragged gain to the store"
+    );
+
+    // Drag Stereo Width down the same way: live before release,
+    // persisted only on release, and Output Gain untouched (the
+    // bottom slider is width, not gain).
+    let sliders = slider_rects_top_to_bottom(&h);
+    assert_eq!(sliders.len(), 2, "both Audio sliders should still render");
+    assert!(!sliders[1].1, "the Stereo Width slider should stay enabled");
+    let width_end = begin_slider_drag(&mut h, sliders[1].0, 0.5, 0.15);
+    let mid_drag_width = h.state().audio_config.stereo_width();
+    assert_ne!(
+        mid_drag_width, initial_width,
+        "dragging Stereo Width should move the live width before release"
+    );
+    assert!(
+        mid_drag_width < initial_width,
+        "dragging Stereo Width down should lower the live width below {initial_width}"
+    );
+    assert!(
+        (nes_audio::MIN_STEREO_WIDTH..=nes_audio::MAX_STEREO_WIDTH).contains(&mid_drag_width),
+        "the dragged width {mid_drag_width} should stay within the slider bounds"
+    );
+    assert_eq!(
+        h.state().audio_config.gain(),
+        dragged_gain,
+        "dragging the bottom (width) slider must not move the Output Gain"
+    );
+    assert!(
+        h.state().audio_config.stereo_enabled(),
+        "the widener should stay on while its width drags"
+    );
+    let reloaded_mid_width = AudioConfig::load_from(Some(store.clone()));
+    assert_eq!(
+        reloaded_mid_width.stereo_width(),
+        initial_width,
+        "the width must not persist mid-drag, before the pointer is released"
+    );
+    assert_eq!(
+        reloaded_mid_width.gain(),
+        dragged_gain,
+        "the gain persisted on its release should survive the width drag"
+    );
+    assert!(
+        !h.state().audio.is_open(),
+        "a width drag with no stream open must stay pure state"
+    );
+
+    end_slider_drag(&mut h, width_end);
+    let dragged_width = h.state().audio_config.stereo_width();
+    assert_eq!(
+        dragged_width, mid_drag_width,
+        "releasing at the hovered position should keep the dragged width"
+    );
+    let reloaded = AudioConfig::load_from(Some(store.clone()));
+    assert_eq!(
+        reloaded.stereo_width(),
+        dragged_width,
+        "releasing Stereo Width should persist the dragged width to the store"
+    );
+    assert!(
+        reloaded.stereo_enabled(),
+        "the persisted widener should stay enabled after the width drag"
+    );
+    assert_eq!(
+        reloaded.gain(),
+        dragged_gain,
+        "the persisted gain should survive the width drag's save"
+    );
+
+    // Close and reopen: both dragged values are the shown state.
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+    assert!(
+        !h.state().audio_window_open,
+        "the Audio window's title-bar close should close it"
+    );
+    open_audio_window(&mut h);
+    assert_eq!(
+        h.state().audio_config.gain(),
+        dragged_gain,
+        "the reopened window should keep the dragged gain"
+    );
+    assert_eq!(
+        h.state().audio_config.stereo_width(),
+        dragged_width,
+        "the reopened window should keep the dragged width"
+    );
+    assert!(h.state().audio_config.stereo_enabled());
+    let sliders = slider_rects_top_to_bottom(&h);
+    assert_eq!(
+        sliders.len(),
+        2,
+        "both Audio sliders should render on reopen"
+    );
+    assert!(
+        !sliders[1].1,
+        "the Stereo Width slider should render enabled on reopen"
+    );
+    for (index, expected) in [(0usize, dragged_gain), (1usize, dragged_width)] {
+        let numeric = sliders[index]
+            .2
+            .expect("each Audio slider should expose its numeric value");
+        assert!(
+            (numeric - f64::from(expected)).abs() < 0.05,
+            "the reopened slider {index} should show {expected} (numeric {numeric})"
+        );
+    }
+    assert!(
+        !h.state().audio.is_open(),
+        "the drags must never have opened a stream"
+    );
+
+    click_by_label(&h, "Close window");
+    h.run_steps(4);
+    assert!(!h.state().audio_window_open);
+    crate::test_support::cleanup(&store);
 }
 
 #[test]
