@@ -53,6 +53,14 @@ impl HotkeyCommand {
         Self::OpenRom,
     ];
 
+    /// Whether this command joined after existing settings files were
+    /// written, so an absent row in a legacy file gains its default (and
+    /// an explicit unbind persists as a keyless row). SaveState/LoadState
+    /// (#367) and OpenRom (#439) are the only ones.
+    const fn gains_default_when_absent(self) -> bool {
+        matches!(self, Self::SaveState | Self::LoadState | Self::OpenRom)
+    }
+
     /// Number of commands, i.e. the binding slot count.
     pub(crate) const COUNT: usize = Self::ALL.len();
 
@@ -396,11 +404,10 @@ impl HotkeysConfig {
             config.bindings[command.index()] = hotkey_from_row(&row);
         }
         config.sanitize();
-        for command in [
-            HotkeyCommand::SaveState,
-            HotkeyCommand::LoadState,
-            HotkeyCommand::OpenRom,
-        ] {
+        for command in HotkeyCommand::ALL {
+            if !command.gains_default_when_absent() {
+                continue;
+            }
             if !section_had_rows || present.contains(&command) {
                 continue;
             }
@@ -528,11 +535,7 @@ impl HotkeysConfig {
                         }
                     }
                 }
-                None if matches!(
-                    command,
-                    HotkeyCommand::SaveState | HotkeyCommand::LoadState | HotkeyCommand::OpenRom
-                ) =>
-                {
+                None if command.gains_default_when_absent() => {
                     bound.insert(
                         name,
                         HotkeyRow {
