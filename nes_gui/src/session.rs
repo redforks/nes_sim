@@ -804,6 +804,15 @@ impl LoadState {
         }
     }
 
+    /// Aim the Zapper without changing its connection. Host state like
+    /// the connection: not part of a snapshot, and a no-op unless a
+    /// machine is running.
+    pub(crate) fn aim_zapper(&mut self, aim: (u16, u16)) {
+        if let Self::Running { machine, .. } = self {
+            machine.aim_zapper(aim.0, aim.1);
+        }
+    }
+
     /// Step and present one frame, then record its result.
     ///
     /// No-op while nothing is loaded or the machine is halted or paused. A running
