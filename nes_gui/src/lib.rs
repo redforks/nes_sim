@@ -16,6 +16,7 @@ mod home;
 mod hotkeys;
 mod idle;
 mod input;
+mod input_freeze;
 mod interface_theme;
 mod language;
 mod monitor;
@@ -74,6 +75,7 @@ use input::{
     TURBO_BUTTONS, TurboEdge, TurboMode, TurboState, captured_key, captured_pad_button,
     gamepad_button_name, pad_status, turbo_index,
 };
+use input_freeze::{EnterOutcome, FreezeSource, InputFreeze, LeaveOutcome};
 use language::{Language, LanguageConfig};
 use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
 use palette::{AttributionDialog, BuiltinPalette, PaletteSelection, PaletteState};
@@ -1056,14 +1058,12 @@ pub struct NesGuiApp {
     /// Keys whose press reached the controller; a release only reaches it
     /// for one of these.
     held_keys: HeldKeys,
-    /// A Rewind session or a user Pause released held keys: re-press the
-    /// ones still down on the next pass that is not paused.
-    pending_key_resume: bool,
-    /// A user Pause suspended keyboard/gamepad holds and Turbo, mirroring
-    /// the rewind mute's session marker: exactly-once cleanup for
-    /// `finish_pause`, including when a reset or ROM load cleared the
-    /// pause flag at the session seam without restoring input.
-    pause_suspended: bool,
+    /// The one gameplay input-freeze owner: Pause, Rewind Mode,
+    /// blocking config windows, Home View and focus loss enter/leave
+    /// through it, and the derived live/frozen state (plus any armed
+    /// keyboard re-press and Home's pause ownership) lives there
+    /// instead of in mirrored per-source flags.
+    freeze: InputFreeze,
     /// Physical pads on the two controller ports; `None` when gilrs cannot
     /// initialize, which leaves keyboard input working.
     gamepads: Option<Gamepads>,
@@ -1320,8 +1320,7 @@ impl NesGuiApp {
             silence_pacing: SilencePacing::default(),
             last_stepped_speed: PlaybackSpeed::Normal,
             held_keys: HeldKeys::default(),
-            pending_key_resume: false,
-            pause_suspended: false,
+            freeze: InputFreeze::default(),
             gamepads,
             gamepad_error,
             menu_bar_rect: None,
@@ -1525,10 +1524,14 @@ impl NesGuiApp {
         // A failed load never opens or feeds a device; a successful one opens
         // the stream once and keeps it across later reloads and halts, and
         // leaves Home View (a load shows the game, never the grid). The
-        // fresh machine is unpaused; the per-frame backstop finishes any
-        // input freeze a Home View pause left behind.
+        // fresh machine is unpaused, and the load terminally clears any
+        // input freeze the replaced machine was under.
         if loaded {
             self.home = None;
+            if self.freeze.contains(FreezeSource::Rewind) {
+                end_rewind_session(&mut self.load, &mut self.audio, &mut self.pacer);
+            }
+            self.freeze.clear_terminal();
             self.apply_fresh_machine_side_effects(sample_rate);
             // A load is a fresh start: the machine is replaced, so a Turbo
             // release edge has no one to reach and the whole resolver resets.
@@ -1685,9 +1688,9 @@ impl NesGuiApp {
     /// load: Recent ROMs, the configured-depth Rewind Buffer, the live
     /// stream at the configured APU Sample Rate, the stereo settings
     /// and the active palette all apply to the new machine. A user
-    /// Pause cleared by a successful load is finished by the per-frame
-    /// pass (`pause_suspended && !is_paused`), exactly like a ROM load;
-    /// a refused load leaves Pause (and everything else) untouched.
+    /// Pause cleared by a successful load ends terminally at the load
+    /// (see [`Self::finish_successful_state_load`]), exactly like a ROM
+    /// load; a refused load leaves Pause (and everything else) untouched.
     fn load_state(&mut self, ctx: &egui::Context, target: &Path) {
         let sample_rate = self.audio_config.sample_rate();
         // A switching load replaces the current game, so its outgoing
@@ -1728,6 +1731,13 @@ impl NesGuiApp {
     /// burst.
     fn finish_successful_state_load(&mut self) {
         self.home = None;
+        // A successful replacement is a terminal clear: a Rewind
+        // session's mute ends with the old machine, and no suspended
+        // hold or pending re-press survives into the new one.
+        if self.freeze.contains(FreezeSource::Rewind) {
+            end_rewind_session(&mut self.load, &mut self.audio, &mut self.pacer);
+        }
+        self.freeze.clear_terminal();
         self.turbo = TurboState::default();
         // A snapshot load keeps whatever connection the saved machine
         // had; the persisted Port 2 device is authoritative, so
@@ -1950,6 +1960,9 @@ impl NesGuiApp {
     /// and mute the sink. Controller input is suppressed while the mode is
     /// active.
     fn begin_rewind(&mut self) {
+        if self.freeze.enter(FreezeSource::Rewind) != EnterOutcome::Entered {
+            return;
+        }
         self.suspend_input_for_freeze();
         self.load.release_rewind_hold();
         self.audio.set_rewind_muted(true);
@@ -2118,6 +2131,9 @@ impl NesGuiApp {
             let releases = self.turbo.clear_all();
             self.load.forward_pad_edges(releases);
             self.clear_speed_on_halt();
+            // A halt is a terminal clear: no suspended hold, Turbo
+            // engagement or pending re-press survives into the halt.
+            self.freeze.clear_terminal();
             self.aim_zapper_offscreen();
         }
     }
@@ -2162,6 +2178,9 @@ impl NesGuiApp {
     /// again. Held keys are re-pressed on the next unpaused pass, mirroring
     /// the pad's forget-and-repoll.
     fn finish_rewind(&mut self) {
+        if self.freeze.leave(FreezeSource::Rewind) != LeaveOutcome::Left {
+            return;
+        }
         end_rewind_session(&mut self.load, &mut self.audio, &mut self.pacer);
         self.restore_input_after_freeze(|gamepads| gamepads.forget_normal_held());
     }
@@ -2192,7 +2211,8 @@ impl NesGuiApp {
         // have replaced the machine state, and a stale aim must
         // never survive the freeze.
         self.apply_port2_device();
-        self.pending_key_resume = true;
+        // The freeze owner armed the keyboard re-press when the
+        // preserving source left; the next live pass consumes it.
     }
 
     /// Toggle the user Pause through the one central path every caller
@@ -2350,15 +2370,20 @@ impl NesGuiApp {
         if self.home.is_some() || self.load.rewind_active() {
             return;
         }
+        // Enter the freeze source before toggling the pause, so the
+        // owner captures whether a user pause already existed: only
+        // a pause Home itself causes becomes Home's to lift.
+        if self.freeze.enter(FreezeSource::Home) == EnterOutcome::Refused {
+            return;
+        }
         self.capture_autosave_at(now_unix_seconds_or_zero());
         // Thumbnails may have been recaptured or evicted since the
         // last Home session; decode fresh ones for this session.
         self.home_thumb_cache.clear();
-        let mut state = HomeState::new();
-        if !self.load.is_paused() && self.load.can_toggle_pause() && self.toggle_pause() {
-            state.paused_by_home = true;
+        self.home = Some(HomeState::new());
+        if !self.load.is_paused() && self.load.can_toggle_pause() {
+            self.toggle_pause();
         }
-        self.home = Some(state);
     }
 
     /// Leave Home View. With `resume`, a pause Home View itself caused
@@ -2366,10 +2391,11 @@ impl NesGuiApp {
     /// user's own, including one entered from the Control menu while
     /// Home View was open) is left exactly as it is.
     fn close_home(&mut self, resume: bool) {
-        let Some(state) = self.home.take() else {
+        if self.home.take().is_none() {
             return;
-        };
-        if resume && state.paused_by_home && self.load.is_paused() {
+        }
+        let owned_pause = self.freeze.leave_home();
+        if resume && owned_pause && self.load.is_paused() {
             self.toggle_pause();
         }
     }
@@ -2381,6 +2407,9 @@ impl NesGuiApp {
     /// audio, and nothing is pushed while paused. Controller input is
     /// suppressed while paused.
     fn begin_pause(&mut self) {
+        if self.freeze.enter(FreezeSource::Pause) != EnterOutcome::Entered {
+            return;
+        }
         // Snapshot the pad's normal holds before the freeze: only these
         // re-press on resume, so a button first pressed during the Pause
         // (keyboard holds are already selective via `HeldKeys::suspend`)
@@ -2389,7 +2418,6 @@ impl NesGuiApp {
             gamepads.suspend_normal_held();
         }
         self.suspend_input_for_freeze();
-        self.pause_suspended = true;
     }
 
     /// Leave a user Pause's input freeze exactly once, mirroring
@@ -2402,10 +2430,9 @@ impl NesGuiApp {
     /// here too: the resume path already did so in the session toggle,
     /// and a reset/ROM load that cleared the pause externally did not.
     fn finish_pause(&mut self) {
-        if !self.pause_suspended {
+        if self.freeze.leave(FreezeSource::Pause) != LeaveOutcome::Left {
             return;
         }
-        self.pause_suspended = false;
         self.pacer = FramePacer::new(Instant::now());
         self.restore_input_after_freeze(|gamepads| {
             gamepads.resume_normal_held_after_pause();
@@ -2418,14 +2445,87 @@ impl NesGuiApp {
     /// (the resolver never dropped it). The caller owns the gate — no
     /// config window, no Rewind Mode, no user Pause.
     fn resume_pending_keys(&mut self, is_down: impl Fn(egui::Key) -> bool) {
-        if !self.pending_key_resume {
+        if !self.freeze.take_pending_key_resume() {
             return;
         }
-        self.pending_key_resume = false;
         let resumed = self.held_keys.resume(&self.input, is_down);
         let mut immediate = Vec::new();
         self.drain_key_input(resumed, &mut immediate);
         self.load.forward_pad_edges(immediate);
+    }
+
+    /// A blocking config window just opened (the transition the `ui`
+    /// pass detects): Rewind Mode never survives the config pause, so
+    /// it leaves first (cancel to the newest entry, or drop the buffer
+    /// if that restore fails), then the BlockingConfig source enters
+    /// and clears every Turbo latch, keyboard hold and Playback Speed
+    /// multiplier. The releases are trusted now because no later event
+    /// will deliver them while the window swallows input; feed them
+    /// through the resolver first so a Turbo count drops before its
+    /// latch clears.
+    fn handle_config_opened(&mut self) {
+        if self.freeze.contains(FreezeSource::Rewind) {
+            leave_rewind_for_config(&mut self.load, &mut self.audio, &mut self.pacer);
+            self.freeze.leave(FreezeSource::Rewind);
+        }
+        if self.freeze.enter(FreezeSource::BlockingConfig) == EnterOutcome::Entered {
+            let mut immediate = Vec::new();
+            let releases = self.held_keys.release_all(&self.input);
+            self.drain_key_input(releases, &mut immediate);
+            immediate.extend(self.turbo.clear_all());
+            self.clear_speed();
+            self.load.forward_pad_edges(immediate);
+        }
+    }
+
+    /// The blocking config window just closed: leave the source,
+    /// re-arm pacing once so the paused span is not replayed as a
+    /// catch-up burst, drop the capture state, and reselect the pads
+    /// (`forget_held` makes the next poll re-press only buttons still
+    /// physically down). Turbo and Speed clear again so nothing the
+    /// window swallowed can resurrect. A user pause underneath the
+    /// window stays frozen in the owner.
+    fn handle_config_closed(&mut self) {
+        self.freeze.leave(FreezeSource::BlockingConfig);
+        self.pacer = FramePacer::new(Instant::now());
+        self.config.close();
+        self.capture_notice = None;
+        self.pin_notice = None;
+        if let Some(gamepads) = &mut self.gamepads {
+            gamepads.forget_held();
+        }
+        let releases = self.turbo.clear_all();
+        self.load.forward_pad_edges(releases);
+        self.clear_speed();
+    }
+
+    /// Window focus for this pass: a window that lost focus may never
+    /// deliver the key/pad releases behind a hold or latch, so drop
+    /// them rather than fire unseen. The FocusLoss source is a
+    /// clearing entry (nothing queued for the refocus) and never
+    /// freezes emulation itself. Flush only when something is
+    /// actually held or suspended — a preserving freeze's suspended
+    /// holds included, so they cannot queue a re-press after focus
+    /// returns.
+    fn handle_focus_loss(&mut self, focused: bool) {
+        if !focused {
+            let flush = self.turbo.any_active()
+                || self.held_keys.any_held()
+                || self.speed.any_held()
+                || self.freeze.contains(FreezeSource::Pause)
+                || self.freeze.contains(FreezeSource::Rewind);
+            self.freeze.enter(FreezeSource::FocusLoss);
+            if flush {
+                let mut immediate = Vec::new();
+                let releases = self.held_keys.release_all(&self.input);
+                self.drain_key_input(releases, &mut immediate);
+                immediate.extend(self.turbo.clear_all());
+                self.clear_speed();
+                self.load.forward_pad_edges(immediate);
+            }
+        } else {
+            self.freeze.leave(FreezeSource::FocusLoss);
+        }
     }
 
     /// Choose one port's Turbo Mode (persisted by the input config) and
@@ -2460,10 +2560,10 @@ impl NesGuiApp {
         ZapperLiveGate {
             zapper_selected: self.port2_is_zapper(),
             focused,
-            config_open: self.config.is_open(),
-            home_open: self.home.is_some(),
-            paused: self.load.is_paused(),
-            rewinding: self.load.rewind_active(),
+            config_open: self.freeze.contains(FreezeSource::BlockingConfig),
+            home_open: self.freeze.contains(FreezeSource::Home),
+            paused: self.freeze.contains(FreezeSource::Pause),
+            rewinding: self.freeze.contains(FreezeSource::Rewind),
             halted: self.load.is_halted(),
             running: matches!(self.load, LoadState::Running { .. }),
             pointer_over_gui: self.zapper_pointer_over_gui,
@@ -2547,6 +2647,15 @@ impl NesGuiApp {
     /// connection/aim must be pushed again rather than assumed.
     fn reset_machine(&mut self, kind: ResetKind) {
         reset_machine_and_monitor(&mut self.load, &mut self.monitor, kind);
+        // The session reset cleared the pause/rewind flags; finish
+        // the input freeze they caused here, at the transition site,
+        // so suspended input restores exactly once without a later
+        // pass repairing it.
+        if self.freeze.contains(FreezeSource::Rewind) {
+            self.finish_rewind();
+        } else if self.freeze.contains(FreezeSource::Pause) {
+            self.finish_pause();
+        }
         self.apply_port2_device();
     }
 
@@ -4626,61 +4735,15 @@ impl App for NesGuiApp {
         }
         self.handle_escape_fullscreen(ui, popup_was_open, escape_consumed_by_config);
 
-        // A menu or hotkey reset clears the buffer and with it the mode; leave
-        // Rewind Mode's temporary mute and pacing behind too, so audio cannot
-        // stay muted after the mode is gone.
-        if self.audio.rewind_muted() && !self.load.rewind_active() {
-            self.finish_rewind();
-        }
+        // No per-frame repair pass: every freeze transition (reset,
+        // load, Home open/close, Rewind end) finishes its input side
+        // at its own site through the freeze owner, so the derived
+        // live/frozen state is already correct when input is routed.
 
-        // A reset or a successful ROM load clears a user pause at the
-        // session seam; restore the suspended input it left behind, so
-        // no hold or Turbo engagement strands in its suspended state.
-        if self.pause_suspended && !self.load.is_paused() {
-            self.finish_pause();
-        }
-
-        // Home View invariant: while it is shown a running machine is
-        // paused. Entering already paused it (`open_home`); this covers
-        // a machine that appeared by another path (or was resumed from
-        // the Control menu) while Home View stayed open.
-        if self.home.is_some()
-            && !self.load.is_paused()
-            && self.load.can_toggle_pause()
-            && self.toggle_pause()
-            && let Some(home) = &mut self.home
-        {
-            home.paused_by_home = true;
-        }
-
-        // Opening a config window clears every Turbo latch and ends every
-        // keyboard hold: the releases are trusted now because no later event
-        // will deliver them while the window swallows input. Feed them through
-        // the resolver first so a Turbo count drops before its latch clears.
         if !config_was_open && self.config.is_open() {
-            // A config window pauses the machine: Rewind Mode never survives
-            // that pause, so cancel it and end its mute/pacing session now.
-            leave_rewind_for_config(&mut self.load, &mut self.audio, &mut self.pacer);
-            let mut immediate = Vec::new();
-            let releases = self.held_keys.release_all(&self.input);
-            self.drain_key_input(releases, &mut immediate);
-            immediate.extend(self.turbo.clear_all());
-            self.clear_speed();
-            self.load.forward_pad_edges(immediate);
+            self.handle_config_opened();
         }
-
-        // A window that lost focus may never deliver the key/pad releases
-        // behind a hold or latch; drop them rather than fire unseen.
-        if !focused
-            && (self.turbo.any_active() || self.held_keys.any_held() || self.speed.any_held())
-        {
-            let mut immediate = Vec::new();
-            let releases = self.held_keys.release_all(&self.input);
-            self.drain_key_input(releases, &mut immediate);
-            immediate.extend(self.turbo.clear_all());
-            self.clear_speed();
-            self.load.forward_pad_edges(immediate);
-        }
+        self.handle_focus_loss(focused);
 
         // Poll pads once per pass while a machine is loaded or a config
         // window is open (capture needs fresh pad state). Held-state diffing,
@@ -4739,18 +4802,7 @@ impl App for NesGuiApp {
             ui.ctx().request_repaint();
         } else {
             if config_was_open {
-                // Closing resumes: re-arm pacing so the paused span is not
-                // replayed as a catch-up burst, and drop the capture state.
-                self.pacer = FramePacer::new(Instant::now());
-                self.config.close();
-                self.capture_notice = None;
-                self.pin_notice = None;
-                if let Some(gamepads) = &mut self.gamepads {
-                    gamepads.forget_held();
-                }
-                let releases = self.turbo.clear_all();
-                self.load.forward_pad_edges(releases);
-                self.clear_speed();
+                self.handle_config_closed();
             }
 
             // Rewind Mode is modal over Controller 1's pad and the modal
@@ -4777,7 +4829,7 @@ impl App for NesGuiApp {
             // every controller edge. Rewind entry refused itself above
             // via `enter_rewind`, so no RWD routing reaches the machine.
             let paused = self.load.is_paused();
-            let mut handled = was_rewinding || paused;
+            let mut handled = was_rewinding || paused || self.freeze.is_frozen();
             if was_rewinding {
                 match rewinding.command {
                     Some(RewindCommand::Rewind) => {
@@ -4799,7 +4851,7 @@ impl App for NesGuiApp {
                         self.load.release_rewind_hold();
                     }
                 }
-            } else if rewinding.enters && self.load.enter_rewind() {
+            } else if rewinding.enters && !self.freeze.is_frozen() && self.load.enter_rewind() {
                 self.begin_rewind();
                 handled = true;
             }
@@ -4847,11 +4899,7 @@ impl App for NesGuiApp {
         // every freeze and any config pause are over, re-press the ones
         // still physically down so they work again without a new press,
         // mirroring the pad's re-poll.
-        if self.pending_key_resume
-            && !self.config.is_open()
-            && !self.load.rewind_active()
-            && !self.load.is_paused()
-        {
+        if self.freeze.pending_key_resume() && self.freeze.is_live() {
             let down = ui.input(|state| state.keys_down.clone());
             self.resume_pending_keys(|key| down.contains(&key));
         }
@@ -4860,12 +4908,7 @@ impl App for NesGuiApp {
         // physical keys like a freeze exit (still-down resumes
         // silently, let-go disengages), once no freeze or config pause
         // owns input.
-        if self.pending_zapper_turbo_resume
-            && !self.port2_is_zapper()
-            && !self.config.is_open()
-            && !self.load.rewind_active()
-            && !self.load.is_paused()
-        {
+        if self.pending_zapper_turbo_resume && !self.port2_is_zapper() && !self.freeze.is_frozen() {
             self.pending_zapper_turbo_resume = false;
             let down = ui.input(|state| state.keys_down.clone());
             let mut immediate = Vec::new();

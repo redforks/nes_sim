@@ -4675,6 +4675,11 @@ fn file_menu_home_entry_opens_home_view() {
 fn home_view_pauses_a_running_game_and_back_resumes_it() {
     let mut h = harness();
     load_synthetic_rom(&mut h);
+    // The synthetic load bypasses the app load path (which would
+    // close Home View), so enter Home View over the running machine
+    // through the real seam: reopening is what pauses it.
+    h.state_mut().home = None;
+    h.state_mut().open_home();
     h.run_steps(2);
     assert!(
         h.state().load.is_paused(),
@@ -5582,6 +5587,53 @@ fn a_long_rom_name_wraps_within_the_tile_width() {
         "the long ROM name wraps onto more than one line, got {name_rect:?}"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn opening_a_config_window_during_rewind_mode_leaves_the_mode_cleanly() {
+    let mut h = loaded_machine_harness();
+    let _newest = fill_buffer_and_enter_rewind_with_keyboard(&mut h);
+    // Step back so the preview is away from the newest entry: the
+    // config-open leave must cancel back to it.
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(3);
+    assert!(h.state().load.rewind_active());
+    assert!(
+        h.state().audio.rewind_muted(),
+        "Rewind Mode mutes the sink while active"
+    );
+
+    open_config_submenu(&mut h, "Input...");
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Input),
+        "the Input window opened over Rewind Mode"
+    );
+    assert!(
+        !h.state().load.rewind_active(),
+        "opening config leaves Rewind Mode cleanly"
+    );
+    assert!(
+        !h.state().audio.rewind_muted(),
+        "the temporary rewind mute ends with the mode"
+    );
+    assert!(
+        h.state().freeze.is_frozen(),
+        "the blocking-config freeze replaces the rewind freeze"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(3);
+    assert!(!h.state().config.is_open(), "Close closes the Input window");
+    assert!(
+        h.state().freeze.is_live(),
+        "closing config unfreezes gameplay input"
+    );
+    let before = harness_machine_frame_no(&h.state().load);
+    advance_loaded_machine(&mut h, 12);
+    assert!(
+        harness_machine_frame_no(&h.state().load) > before,
+        "the machine runs again after config closes"
+    );
 }
 
 #[test]

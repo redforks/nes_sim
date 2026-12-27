@@ -1494,7 +1494,7 @@ fn pausing_suspends_holds_and_resume_re_presses_them_with_turbo_preserved() {
     assert!(app.toggle_pause());
 
     assert!(!app.load.is_paused());
-    assert!(app.pending_key_resume);
+    assert!(app.freeze.pending_key_resume());
     app.resume_pending_keys(|key| key == Key::ArrowRight);
     assert!(
         app.held_keys.any_held(),
@@ -1603,8 +1603,8 @@ fn a_config_window_while_paused_clears_turbo_and_holds_without_resurrection() {
         "closing config never clears a user Pause"
     );
     assert!(
-        app.pause_suspended,
-        "the pause cleanup is still owed, exactly once"
+        app.freeze.contains(FreezeSource::Pause),
+        "the user pause freeze is still active underneath config"
     );
     assert!(
         !app.turbo.any_active(),
@@ -1613,10 +1613,10 @@ fn a_config_window_while_paused_clears_turbo_and_holds_without_resurrection() {
 
     assert!(app.toggle_pause());
     assert!(
-        !app.pause_suspended,
-        "resume cleans the pause up exactly once"
+        !app.freeze.contains(FreezeSource::Pause),
+        "resume ends the pause freeze exactly once"
     );
-    assert!(app.pending_key_resume);
+    assert!(app.freeze.pending_key_resume());
     app.resume_pending_keys(|_| true);
     assert!(
         !app.held_keys.any_held(),
@@ -1627,7 +1627,10 @@ fn a_config_window_while_paused_clears_turbo_and_holds_without_resurrection() {
         "config-cleared Turbo does not resurrect on resume"
     );
     app.finish_pause();
-    assert!(!app.pending_key_resume, "a second finish is a no-op");
+    assert!(
+        !app.freeze.pending_key_resume(),
+        "a second finish is a no-op"
+    );
 }
 
 #[test]
@@ -1665,7 +1668,10 @@ fn pausing_during_rewind_is_refused_and_leaves_input_alone() {
 
     assert!(!app.load.is_paused());
     assert!(app.load.rewind_active());
-    assert!(!app.pause_suspended, "a refused toggle suspends nothing");
+    assert!(
+        !app.freeze.contains(FreezeSource::Pause),
+        "a refused toggle suspends nothing"
+    );
     assert!(app.held_keys.any_held());
     assert!(app.turbo.any_active());
 }
@@ -1678,15 +1684,13 @@ fn a_reset_while_paused_restores_suspended_input_exactly_once() {
     app.turbo.toggle(PadPort::A, Button::A);
     assert!(app.toggle_pause());
 
-    // The reset clears the pause flag at the session seam (ticket 361);
-    // the app-level finish the next pass runs restores the input.
-    reset_machine_and_monitor(&mut app.load, &mut app.monitor, ResetKind::Hard);
+    // The reset clears the pause flag at the session seam (ticket 361)
+    // and finishes the input freeze at the reset site itself, so the
+    // suspended input restores exactly once with no later repair pass.
+    app.reset_machine(ResetKind::Hard);
     assert!(!app.load.is_paused());
-    assert!(app.pause_suspended);
-
-    app.finish_pause();
-    assert!(!app.pause_suspended);
-    assert!(app.pending_key_resume);
+    assert!(!app.freeze.contains(FreezeSource::Pause));
+    assert!(app.freeze.pending_key_resume());
     app.resume_pending_keys(|key| key == Key::ArrowRight);
     assert!(app.held_keys.any_held());
     assert!(
@@ -1695,7 +1699,73 @@ fn a_reset_while_paused_restores_suspended_input_exactly_once() {
     );
 
     app.finish_pause();
-    assert!(!app.pending_key_resume, "a second finish is a no-op");
+    assert!(
+        !app.freeze.pending_key_resume(),
+        "a second finish is a no-op"
+    );
+}
+
+#[test]
+fn focus_loss_during_pause_clears_suspended_holds_and_turbo() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    press_keyboard_key(&mut app, Key::ArrowRight);
+    app.turbo.toggle(PadPort::A, Button::A);
+    assert!(app.toggle_pause());
+    assert!(app.turbo.any_active(), "Pause alone preserves Turbo");
+
+    app.handle_focus_loss(false);
+    assert!(app.freeze.contains(FreezeSource::FocusLoss));
+    assert!(!app.turbo.any_active(), "focus loss clears preserved Turbo");
+    app.handle_focus_loss(true);
+    assert!(!app.freeze.contains(FreezeSource::FocusLoss));
+    assert!(
+        app.freeze.contains(FreezeSource::Pause),
+        "refocus alone does not lift the user pause"
+    );
+
+    assert!(app.toggle_pause());
+    app.resume_pending_keys(|_| true);
+    assert!(
+        !app.held_keys.any_held(),
+        "the focus-cleared suspended hold queues no re-press"
+    );
+    assert!(
+        app.turbo.step_frame().is_empty(),
+        "cleared Turbo stays cleared"
+    );
+}
+
+#[test]
+fn config_opening_during_rewind_leaves_the_mode_and_clears_input() {
+    let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
+    app.load = running_state();
+    run_frames(&mut app.load, 120);
+    press_keyboard_key(&mut app, Key::ArrowRight);
+    app.turbo.toggle(PadPort::A, Button::A);
+    assert!(app.load.enter_rewind());
+    app.begin_rewind();
+    assert!(app.load.rewind_active());
+    assert!(app.audio.rewind_muted());
+
+    app.handle_config_opened();
+    assert!(!app.load.rewind_active(), "config opening ends Rewind Mode");
+    assert!(
+        !app.audio.rewind_muted(),
+        "the rewind mute does not survive"
+    );
+    assert!(app.freeze.contains(FreezeSource::BlockingConfig));
+    assert!(!app.freeze.contains(FreezeSource::Rewind));
+    assert!(!app.turbo.any_active(), "config clears the preserved latch");
+    assert!(!app.held_keys.any_held());
+
+    app.handle_config_closed();
+    assert!(app.freeze.is_live(), "closing config unfreezes the machine");
+    app.resume_pending_keys(|_| true);
+    assert!(
+        !app.held_keys.any_held(),
+        "the config-cleared suspended hold does not resurrect"
+    );
 }
 
 #[test]
@@ -6426,8 +6496,8 @@ fn probe_language_submenu_glyph_policy() {
 #[test]
 fn home_is_open_at_startup_on_recent_games() {
     let app = NesGuiApp::with_loaded(loaded_configs_for_test());
-    let home = app.home.as_ref().expect("Home View opens at startup");
-    assert!(!home.paused_by_home);
+    assert!(app.home.is_some(), "Home View opens at startup");
+    assert!(!app.freeze.is_frozen(), "nothing loaded: no freeze either");
 }
 
 #[test]
@@ -6438,8 +6508,8 @@ fn opening_home_pauses_a_running_game_and_leaving_resumes_it() {
     app.open_home();
     assert!(app.load.is_paused(), "Home View pauses a running machine");
     assert!(
-        app.home.as_ref().expect("Home View open").paused_by_home,
-        "the pause is Home View's to undo"
+        app.freeze.contains(FreezeSource::Home) && app.freeze.contains(FreezeSource::Pause),
+        "Home View entered over a running machine freezes as Pause+Home"
     );
     app.close_home(true);
     assert!(!app.load.is_paused(), "leaving resumes a Home-caused pause");
@@ -6454,8 +6524,8 @@ fn opening_home_over_a_user_pause_leaves_the_pause_alone() {
     app.open_home();
     assert!(app.load.is_paused());
     assert!(
-        !app.home.as_ref().expect("Home View open").paused_by_home,
-        "a pre-existing pause is not Home View's"
+        app.freeze.contains(FreezeSource::Home),
+        "Home View is open over the pre-existing pause"
     );
     app.close_home(true);
     assert!(
