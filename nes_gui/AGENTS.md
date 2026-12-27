@@ -100,11 +100,19 @@ the frame area with the single Recent Games tile grid (the Recent
 Save States tab and registry were deleted in #412; a pre-existing
 `recent_saves.txt` in the config dir is orphaned and ignored — never
 read, never deleted):
-`home.rs` owns the view state and tiles, `recent.rs` owns the
-persisted MRU list, `thumbnails.rs`
-owns the shared PNG store under `<config_dir>/thumbs/`, and
-`autosave.rs` owns the per-entry Auto Save slots under
-`<config_dir>/autosaves/`, and `leaving.rs` owns leaving-game
+`home.rs` owns the view state and tiles (drawing, pointer and
+the remove-confirmation modal only), `home_library.rs` is the
+one Home View data owner (#437): it composes `recent.rs`'s
+persisted MRU list, `thumbnails.rs`'s shared PNG store under
+`<config_dir>/thumbs/` and `autosave.rs`'s per-entry Auto Save
+slots under `<config_dir>/autosaves/` behind one config root
+derived once, exposes ready tile descriptors (stamp: Auto Save
+capture time when readable else last-loaded; primary action and
+Continue/Replay buttons from slot existence, even corrupt), and
+owns every deletion cascade (removal, clear-all, MRU-cap
+eviction) returning the changed entry identities so the app
+evicts its texture cache — it never holds textures and never
+deletes a ROM file. `leaving.rs` owns leaving-game
 captures (#434): the one owner every leave trigger funnels
 through, deciding entry eligibility by file identity, pairing
 the live machine's Snapshot DTO with its presented (or live,

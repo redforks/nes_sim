@@ -4704,7 +4704,7 @@ fn clicking_a_recent_game_tile_loads_it_and_leaves_home_view() {
     image.extend(std::iter::repeat_n(0u8, 16 * 1024));
     std::fs::write(&rom_path, &image).unwrap();
     let mut configs = loaded_configs_for_test();
-    configs.recent.record(&rom_path);
+    configs.home_library.record(&rom_path);
     let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
     // The ROM name is plain text: clicking it loads nothing.
@@ -4735,7 +4735,7 @@ fn clicking_a_file_recent_roms_entry_loads_it_and_updates_the_recent_list() {
     // above: same temp-ROM shape, but driven through the real File
     // menu and its Recent ROMs submenu. Every store the click can
     // touch (recent list, thumbs, autosaves) is rooted in this temp
-    // dir via `RecentRoms::load_from`, never the real user settings
+    // dir via the Home Library's one config root, never the real user settings
     // path, and the remaining loaded configs save nowhere.
     let dir = std::env::temp_dir().join(format!(
         "nes_gui_file_recent_clickthrough_{}",
@@ -4756,16 +4756,14 @@ fn clicking_a_file_recent_roms_entry_loads_it_and_updates_the_recent_list() {
     let other_path = std::fs::canonicalize(&other_file).unwrap();
     let store = dir.join("recent_roms.txt");
     let mut configs = loaded_configs_for_test();
-    configs.recent = RecentRoms::load_from(Some(store.clone()));
-    configs.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
-    configs.autosaves = AutoSaves::at(Some(dir.join("autosaves")));
+    configs.home_library = HomeLibrary::at_config_root(Some(dir.clone()));
     // The clicked game starts behind `other`, so a successful click
     // must visibly move it to the front (and restamp it), not merely
     // leave the list it was already heading.
-    configs.recent.record_at(&rom_path, Some(60));
-    configs.recent.record_at(&other_path, Some(50));
+    configs.home_library.record_at(&rom_path, Some(60));
+    configs.home_library.record_at(&other_path, Some(50));
     assert_eq!(
-        configs.recent.entries()[1].path,
+        configs.home_library.entries()[1].path,
         rom_path,
         "the fixture lists the game second, behind the other entry"
     );
@@ -4830,7 +4828,7 @@ fn clicking_a_file_recent_roms_entry_loads_it_and_updates_the_recent_list() {
         h.query_by_label_contains("Clear Recent").is_none(),
         "clicking a recent entry should close the File menu"
     );
-    let entries = h.state().recent.entries();
+    let entries = h.state().home_library.entries();
     assert_eq!(entries.len(), 2, "no duplicate recent entry");
     assert_eq!(
         entries[0].path, rom_path,
@@ -4847,10 +4845,10 @@ fn clicking_a_file_recent_roms_entry_loads_it_and_updates_the_recent_list() {
     );
     // The update reached the temp store, not the real user list:
     // reloading from the fixture path shows the same front entry.
-    let reloaded = RecentRoms::load_from(Some(store.clone()));
+    let reloaded = HomeLibrary::at_config_root(Some(dir.clone()));
     assert_eq!(
         reloaded.entries(),
-        h.state().recent.entries(),
+        h.state().home_library.entries(),
         "the restamped front entry persisted to the temp recent store"
     );
     assert!(
@@ -4874,8 +4872,8 @@ fn recent_game_tiles_show_the_last_loaded_datetime_when_stamped() {
     // 2026-01-01 00:30 UTC; the rendered line is host-timezone local.
     let stamp = 1_767_227_400;
     let mut configs = loaded_configs_for_test();
-    configs.recent.record_at(&legacy_path, None);
-    configs.recent.record_at(&stamped_path, Some(stamp));
+    configs.home_library.record_at(&legacy_path, None);
+    configs.home_library.record_at(&stamped_path, Some(stamp));
     let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
     let expected = crate::home::format_local_datetime(stamp).expect("representable instant");
@@ -4896,14 +4894,16 @@ fn recent_game_tile_resolves_its_stored_thumbnail() {
     std::fs::create_dir_all(&dir).unwrap();
     let rom_path = dir.join("thumb_game.nes");
     let mut configs = loaded_configs_for_test();
-    configs.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
+    configs.home_library = HomeLibrary::at_config_root(Some(dir.clone()));
     assert!(
         configs
-            .thumbnails
-            .store(&rom_path, &vec![128u8; 256 * 240 * 4]),
+            .home_library
+            .store_thumbnail(&rom_path, &vec![128u8; 256 * 240 * 4]),
         "the thumbnail is stored"
     );
-    configs.recent.record_at(&rom_path, Some(1_700_000_000));
+    configs
+        .home_library
+        .record_at(&rom_path, Some(1_700_000_000));
     let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
     assert!(
@@ -4915,9 +4915,9 @@ fn recent_game_tile_resolves_its_stored_thumbnail() {
 
 /// A one-tile Recent Games fixture for the corner-remove
 /// confirmation (#413): the ROM file on disk, a stored Thumbnail,
-/// and a stored Auto Save slot for its entry. The list is built
-/// through `load_from` (as in production) so it manages the same
-/// thumbs/autosaves directories the app decodes from.
+/// and a stored Auto Save slot for its entry, all through the
+/// Home Library rooted at the fixture dir (as in production), so
+/// the app decodes from the same thumbs/autosaves directories.
 fn removal_fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, LoadedConfigs) {
     let dir =
         std::env::temp_dir().join(format!("nes_gui_home_remove_{tag}_{}", std::process::id()));
@@ -4926,15 +4926,13 @@ fn removal_fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, Loaded
     let rom_path = dir.join("removed_game.nes");
     std::fs::write(&rom_path, b"rom bytes stay").unwrap();
     let mut configs = loaded_configs_for_test();
-    configs.recent = RecentRoms::load_from(Some(dir.join("recent_roms.txt")));
-    configs.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
+    configs.home_library = HomeLibrary::at_config_root(Some(dir.clone()));
     assert!(
         configs
-            .thumbnails
-            .store(&rom_path, &vec![64u8; 256 * 240 * 4])
+            .home_library
+            .store_thumbnail(&rom_path, &vec![64u8; 256 * 240 * 4])
     );
-    configs.autosaves = AutoSaves::at(Some(dir.join("autosaves")));
-    assert!(configs.autosaves.store(
+    assert!(configs.home_library.store_autosave(
         &rom_path,
         &AutoSave {
             rom_path: rom_path.to_string_lossy().into_owned(),
@@ -4943,7 +4941,9 @@ fn removal_fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, Loaded
             snapshot: serde_json::json!({}),
         }
     ));
-    configs.recent.record_at(&rom_path, Some(1_700_000_000));
+    configs
+        .home_library
+        .record_at(&rom_path, Some(1_700_000_000));
     (dir, rom_path, configs)
 }
 
@@ -5003,14 +5003,14 @@ fn confirming_corner_removal_deletes_entry_auto_save_and_thumbnail_but_spares_th
     open_remove_confirmation(&mut h);
     assert!(h.state().home.is_some(), "Home View stays open");
     assert!(
-        !h.state().recent.is_empty(),
+        !h.state().home_library.is_empty(),
         "opening the confirmation deletes nothing"
     );
 
     click_by_label(&h, "Remove");
     h.run_steps(3);
 
-    assert!(h.state().recent.is_empty(), "the entry is gone");
+    assert!(h.state().home_library.is_empty(), "the entry is gone");
     assert!(
         h.query_by_label("removed_game.nes").is_none(),
         "the tile is gone"
@@ -5021,14 +5021,14 @@ fn confirming_corner_removal_deletes_entry_auto_save_and_thumbnail_but_spares_th
         "the ROM file is untouched and loadable afterward"
     );
     assert_eq!(
-        h.state().thumbnails.load_rgba(&rom_path),
+        h.state().home_library.thumbnail_rgba(&rom_path),
         None,
         "the thumbnail is gone"
     );
     let autosave_path = h
         .state()
-        .autosaves
-        .path_for(&rom_path)
+        .home_library
+        .autosave_path(&rom_path)
         .expect("the Auto Save slot path");
     assert!(!autosave_path.exists(), "the Auto Save slot is gone");
     assert!(
@@ -5049,7 +5049,7 @@ fn cancelling_the_removal_confirmation_keeps_everything() {
     click_by_label(&h, "Cancel");
     h.run_steps(3);
 
-    assert!(!h.state().recent.is_empty(), "the entry remains");
+    assert!(!h.state().home_library.is_empty(), "the entry remains");
     assert!(
         h.query_by_label("removed_game.nes").is_some(),
         "the tile remains"
@@ -5060,13 +5060,13 @@ fn cancelling_the_removal_confirmation_keeps_everything() {
         "the ROM file is untouched"
     );
     assert!(
-        h.state().thumbnails.load_rgba(&rom_path).is_some(),
+        h.state().home_library.thumbnail_rgba(&rom_path).is_some(),
         "the thumbnail remains"
     );
     let autosave_path = h
         .state()
-        .autosaves
-        .path_for(&rom_path)
+        .home_library
+        .autosave_path(&rom_path)
         .expect("the Auto Save slot path");
     assert!(autosave_path.exists(), "the Auto Save slot remains");
     assert!(
@@ -5088,7 +5088,7 @@ fn escape_cancels_the_removal_confirmation_and_keeps_everything() {
     h.run_steps(3);
 
     assert!(h.state().home.is_some(), "Home View stays open");
-    assert!(!h.state().recent.is_empty(), "the entry remains");
+    assert!(!h.state().home_library.is_empty(), "the entry remains");
     assert!(
         h.query_by_label("removed_game.nes").is_some(),
         "the tile remains"
@@ -5099,7 +5099,7 @@ fn escape_cancels_the_removal_confirmation_and_keeps_everything() {
         "the ROM file is untouched"
     );
     assert!(
-        h.state().thumbnails.load_rgba(&rom_path).is_some(),
+        h.state().home_library.thumbnail_rgba(&rom_path).is_some(),
         "the thumbnail remains"
     );
     assert!(
@@ -5127,7 +5127,7 @@ fn clicking_behind_the_removal_confirmation_does_not_load_the_tile() {
         matches!(h.state().load, LoadState::Empty { .. }),
         "the tile behind the modal was not loaded"
     );
-    assert!(!h.state().recent.is_empty(), "the entry remains");
+    assert!(!h.state().home_library.is_empty(), "the entry remains");
     assert_eq!(
         std::fs::read(&rom_path).unwrap(),
         b"rom bytes stay",
@@ -5143,7 +5143,9 @@ fn a_missing_game_tile_stays_listed_and_reports_the_failure() {
     std::fs::create_dir_all(&dir).unwrap();
     let rom_path = dir.join("missing.nes"); // deliberately never written
     let mut configs = loaded_configs_for_test();
-    configs.recent.record_at(&rom_path, Some(1_700_000_000));
+    configs
+        .home_library
+        .record_at(&rom_path, Some(1_700_000_000));
     let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
     assert!(
@@ -5163,7 +5165,7 @@ fn a_missing_game_tile_stays_listed_and_reports_the_failure() {
     );
     assert!(h.state().home.is_some(), "Home View stays open");
     assert_eq!(
-        h.state().recent.entries().len(),
+        h.state().home_library.entries().len(),
         1,
         "the tile is kept until manually removed (unlike the File menu)"
     );
@@ -5207,7 +5209,7 @@ fn continue_replay_fixture(
     std::fs::write(&other_path, make_image()).unwrap();
     let rom_path = std::fs::canonicalize(&rom_file).unwrap();
     let mut configs = loaded_configs_for_test();
-    configs.autosaves = AutoSaves::at(Some(dir.join("autosaves")));
+    configs.home_library = HomeLibrary::at_config_root(Some(dir.clone()));
     let mut saved_clock = 0;
     if with_auto_save {
         let ines = INesFile::new(make_image()).expect("minimal test ROM is valid");
@@ -5246,10 +5248,10 @@ fn continue_replay_fixture(
             captured_at: 1_700_000_100,
             snapshot: serde_json::from_str(&snapshot_text).unwrap(),
         };
-        assert!(configs.autosaves.store(&rom_path, &save));
+        assert!(configs.home_library.store_autosave(&rom_path, &save));
     }
-    configs.recent.record_at(&rom_path, Some(60));
-    configs.recent.record_at(&other_path, Some(50));
+    configs.home_library.record_at(&rom_path, Some(60));
+    configs.home_library.record_at(&other_path, Some(50));
     (dir, rom_path, other_path, saved_clock, configs)
 }
 
@@ -5293,7 +5295,7 @@ fn an_auto_save_tile_shows_continue_and_replay_and_continue_restores_it() {
         harness_machine_clock(&h.state().load) >= saved_clock,
         "Continue returns to at least the captured moment"
     );
-    let entries = h.state().recent.entries();
+    let entries = h.state().home_library.entries();
     assert_eq!(entries.len(), 2, "no duplicate entry");
     assert_eq!(
         entries[0].path, rom_path,
@@ -5356,7 +5358,7 @@ fn replay_on_an_auto_save_tile_fresh_loads_the_rom() {
         harness_machine_clock(&h.state().load) < saved_clock,
         "Replay starts before the captured moment"
     );
-    let entries = h.state().recent.entries();
+    let entries = h.state().home_library.entries();
     assert_eq!(entries.len(), 2, "no duplicate entry");
     assert_eq!(
         entries[0].path, rom_path,
@@ -5395,7 +5397,7 @@ fn a_tile_without_an_auto_save_shows_only_replay_and_replay_fresh_loads_it() {
     );
     assert!(h.state().home.is_none(), "Replay leaves Home View");
     assert_eq!(h.state().load.status_text(), "Loaded: game.nes");
-    let entries = h.state().recent.entries();
+    let entries = h.state().home_library.entries();
     assert_eq!(entries.len(), 2, "no duplicate entry");
     assert_eq!(
         entries[0].path, rom_path,
@@ -5412,8 +5414,12 @@ fn a_tile_without_an_auto_save_shows_only_replay_and_replay_fresh_loads_it() {
 fn a_refused_continue_records_nothing_and_replay_still_fresh_loads() {
     let (dir, rom_path, _other_path, _saved_clock, configs) =
         continue_replay_fixture("refusedcontinue", true);
-    std::fs::write(configs.autosaves.path_for(&rom_path).unwrap(), b"not json").unwrap();
-    let recent_before = configs.recent.entries().to_vec();
+    std::fs::write(
+        configs.home_library.autosave_path(&rom_path).unwrap(),
+        b"not json",
+    )
+    .unwrap();
+    let recent_before = configs.home_library.entries().to_vec();
     let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
     assert_eq!(
@@ -5435,7 +5441,7 @@ fn a_refused_continue_records_nothing_and_replay_still_fresh_loads() {
         h.state().load.status_text()
     );
     assert_eq!(
-        h.state().recent.entries(),
+        h.state().home_library.entries(),
         recent_before.as_slice(),
         "a refused Continue records nothing"
     );
@@ -5454,7 +5460,7 @@ fn a_refused_continue_records_nothing_and_replay_still_fresh_loads() {
     );
     assert_eq!(h.state().load.status_text(), "Loaded: game.nes");
     assert!(h.state().home.is_none(), "Replay leaves Home View");
-    let entries = h.state().recent.entries();
+    let entries = h.state().home_library.entries();
     assert_eq!(
         entries[0].path, rom_path,
         "the successful Replay records the entry"
@@ -5471,7 +5477,7 @@ fn a_refused_replay_records_nothing() {
     let (dir, rom_path, _other_path, _saved_clock, configs) =
         continue_replay_fixture("refusedreplay", false);
     std::fs::remove_file(&rom_path).unwrap();
-    let recent_before = configs.recent.entries().to_vec();
+    let recent_before = configs.home_library.entries().to_vec();
     let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
 
@@ -5488,7 +5494,7 @@ fn a_refused_replay_records_nothing() {
         h.state().load.status_text()
     );
     assert_eq!(
-        h.state().recent.entries(),
+        h.state().home_library.entries(),
         recent_before.as_slice(),
         "a refused Replay records nothing and keeps the tile"
     );
@@ -5554,7 +5560,7 @@ fn a_long_rom_name_wraps_within_the_tile_width() {
     image.extend(std::iter::repeat_n(0u8, 16 * 1024));
     std::fs::write(&rom_path, &image).unwrap();
     let mut configs = loaded_configs_for_test();
-    configs.recent.record(&rom_path);
+    configs.home_library.record(&rom_path);
     let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
     h.run_steps(2);
     let image = h.get_by_role(egui::accesskit::Role::Image).rect();

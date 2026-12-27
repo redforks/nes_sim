@@ -6,7 +6,8 @@
 //! app exit, a fresh load replacing the current ROM, and a switching
 //! Save State load each decided their own eligibility, entry
 //! matching, snapshot/frame pairing and write. This module replaces
-//! that duplication with one owner accepting typed requests:
+//! that duplication with one owner accepting typed requests against
+//! the one Home View data owner (`crate::home_library::HomeLibrary`):
 //!
 //! - Immediate reasons ([`LeavingReason::EnteringHome`],
 //!   [`LeavingReason::AppExit`]) capture and write in one step.
@@ -26,8 +27,8 @@
 //!
 //! Entry eligibility lives here too: a capture is keyed by the
 //! Recent ROMs entry naming the loaded ROM by file identity
-//! ([`crate::recent::same_path`]), falling back to the loaded path
-//! when no entry matches. The Snapshot DTO always comes straight
+//! (the Home Library's `entry_path_for`), falling back to the loaded
+//! path when no entry matches. The Snapshot DTO always comes straight
 //! from the live machine (never a Rewind preview cursor), stamped
 //! with the hash of the in-memory ROM contents and the canonical
 //! ROM path when one resolves. Mid-Rewind the paired Thumbnail
@@ -37,8 +38,7 @@
 //! Prepare failures (serialization, an unrepresentable or
 //! non-UTF-8 path, missing machine or entry metadata) are log-only
 //! and yield `None`: they never block the trigger that asked. The
-//! file writes themselves stay with their stores
-//! ([`crate::autosave::AutoSaves`], [`crate::thumbnails::Thumbnails`]),
+//! file writes themselves stay with the Home Library's stores,
 //! whose transactional per-file writes keep the previous artifacts
 //! on failure; there is no cross-file journal, and each artifact's
 //! fate is independent of the other's.
@@ -47,10 +47,10 @@ use std::path::{Path, PathBuf};
 
 use nes_core::snapshot::{rom_sha256, save_state_json};
 
-use crate::autosave::{AutoSave, AutoSaves};
-use crate::recent::{self, RecentRoms};
+use crate::autosave::AutoSave;
+use crate::home_library::HomeLibrary;
+use crate::recent;
 use crate::session::{LoadState, sha256_hex};
-use crate::thumbnails::Thumbnails;
 
 /// Why the player is leaving the current game. The variants split
 /// by when the capture may be written: immediate reasons act now,
@@ -121,17 +121,15 @@ impl LeavingCaptureOwner {
         &self,
         reason: LeavingReason,
         load: &LoadState,
-        recent: &RecentRoms,
-        autosaves: &AutoSaves,
-        thumbnails: &Thumbnails,
+        library: &HomeLibrary,
         captured_at: u64,
     ) {
         debug_assert!(
             reason.is_immediate(),
             "conditional reasons prepare and commit on success instead"
         );
-        if let Some(prepared) = self.prepare(load, recent, captured_at) {
-            self.commit(prepared, autosaves, thumbnails);
+        if let Some(prepared) = self.prepare(load, library, captured_at) {
+            self.commit(prepared, library);
         }
     }
 
@@ -144,23 +142,14 @@ impl LeavingCaptureOwner {
     pub(crate) fn capture_for_exit(
         &mut self,
         load: &LoadState,
-        recent: &RecentRoms,
-        autosaves: &AutoSaves,
-        thumbnails: &Thumbnails,
+        library: &HomeLibrary,
         captured_at: u64,
     ) {
         if self.exit_captured {
             return;
         }
         self.exit_captured = true;
-        self.capture_immediate(
-            LeavingReason::AppExit,
-            load,
-            recent,
-            autosaves,
-            thumbnails,
-            captured_at,
-        );
+        self.capture_immediate(LeavingReason::AppExit, load, library, captured_at);
     }
 
     /// Prepare the outgoing capture for a fresh load, before the
@@ -174,7 +163,7 @@ impl LeavingCaptureOwner {
         reason: LeavingReason,
         load: &LoadState,
         incoming: Option<&Path>,
-        recent: &RecentRoms,
+        library: &HomeLibrary,
         captured_at: u64,
     ) -> Option<PreparedLeavingCapture> {
         debug_assert_eq!(reason, LeavingReason::FreshLoadOtherRom);
@@ -191,7 +180,7 @@ impl LeavingCaptureOwner {
         if !replaces_other {
             return None;
         }
-        self.prepare(load, recent, captured_at)
+        self.prepare(load, library, captured_at)
     }
 
     /// Prepare the outgoing capture for a Save State load, before
@@ -203,11 +192,11 @@ impl LeavingCaptureOwner {
         &self,
         reason: LeavingReason,
         load: &LoadState,
-        recent: &RecentRoms,
+        library: &HomeLibrary,
         captured_at: u64,
     ) -> Option<PreparedLeavingCapture> {
         debug_assert_eq!(reason, LeavingReason::SwitchingStateLoad);
-        self.prepare(load, recent, captured_at)
+        self.prepare(load, library, captured_at)
     }
 
     /// Write a prepared capture: the Auto Save overwrites the
@@ -215,14 +204,8 @@ impl LeavingCaptureOwner {
     /// refreshes the entry's Thumbnail. Both writes are
     /// fail-keeps-previous and log only, and each artifact's fate
     /// is independent of the other's.
-    pub(crate) fn commit(
-        &self,
-        prepared: PreparedLeavingCapture,
-        autosaves: &AutoSaves,
-        thumbnails: &Thumbnails,
-    ) {
-        autosaves.store(&prepared.entry_path, &prepared.save);
-        thumbnails.store(&prepared.entry_path, &prepared.frame);
+    pub(crate) fn commit(&self, prepared: PreparedLeavingCapture, library: &HomeLibrary) {
+        library.store_capture(&prepared.entry_path, &prepared.save, &prepared.frame);
     }
 
     /// Take a leaving-game capture of the loaded machine without
@@ -237,7 +220,7 @@ impl LeavingCaptureOwner {
     fn prepare(
         &self,
         load: &LoadState,
-        recent: &RecentRoms,
+        library: &HomeLibrary,
         captured_at: u64,
     ) -> Option<PreparedLeavingCapture> {
         let LoadState::Running {
@@ -287,12 +270,8 @@ impl LeavingCaptureOwner {
         // loaded path when no entry matches: after a switching load
         // the machine knows the envelope's stored spelling, while
         // the entry -- and its slot -- keep the clicked spelling.
-        let entry_path = recent
-            .entries()
-            .iter()
-            .find(|entry| recent::same_path(&entry.path, rom_path))
-            .map(|entry| entry.path.clone())
-            .unwrap_or_else(|| rom_path.clone());
+        // The library owns that identity resolution (#437).
+        let entry_path = library.entry_path_for(rom_path);
         // Mid-Rewind the presented frame is the preview, so the
         // thumbnail comes from the live machine's framebuffer
         // instead -- the machine itself is untouched by previewing.
