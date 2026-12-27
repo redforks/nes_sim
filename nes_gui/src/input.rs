@@ -410,6 +410,44 @@ impl TurboMode {
     }
 }
 
+/// What device Pad Port 2 presents: a standard gamepad (the default) or
+/// the NES Zapper light gun. Selecting the Zapper suppresses every
+/// standard Port 2 source (keyboard, gamepad, Pad Pin and Turbo) while
+/// their stored bindings are preserved, so switching back restores them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Port2Device {
+    /// A standard gamepad on Port 2, driven by the stored bindings.
+    #[default]
+    Gamepad,
+    /// The Zapper light gun on Port 2; Port 2's pad inputs are suppressed.
+    Zapper,
+}
+
+impl Port2Device {
+    pub(crate) const ALL: [Self; 2] = [Self::Gamepad, Self::Zapper];
+
+    /// The persisted word for this device.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Gamepad => "gamepad",
+            Self::Zapper => "zapper",
+        }
+    }
+
+    /// Parse a persisted device word; unknown words load as Gamepad.
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|device| device.name() == name)
+    }
+
+    /// The Input window label for this device.
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::Gamepad => t!("input.device.gamepad").into_owned(),
+            Self::Zapper => t!("input.device.zapper").into_owned(),
+        }
+    }
+}
+
 /// One Turbo cell's host bindings: an optional keyboard key and gamepad
 /// button that latch the same NES button.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -533,6 +571,10 @@ pub(crate) struct InputConfig {
     /// Player 1's Playback Speed bindings, indexed by [`SpeedKind::index`].
     /// Kept out of the port profiles: Playback Speed exists only on Port A.
     pub(crate) speed: [SpeedBinding; 2],
+    /// The device Pad Port 2 presents. Kept out of the port profiles for
+    /// the same reason as `speed`: it exists only on Port B, and the
+    /// profiles keep holding the (preserved) gamepad bindings either way.
+    pub(crate) port2_device: Port2Device,
     store: Store,
 }
 
@@ -541,6 +583,7 @@ impl Default for InputConfig {
         Self {
             ports: [PortProfile::player_one(), PortProfile::default()],
             speed: default_speed_slots(),
+            port2_device: Port2Device::default(),
             store: Store::default(),
         }
     }
@@ -563,10 +606,11 @@ impl InputConfig {
         let store = Store::at(store);
         let mut config = match store.read_section::<PersistedInput>(&["input"], "input config") {
             Some(persisted) => {
-                let (ports, speed) = persisted.into_ports();
+                let (ports, speed, port2_device) = persisted.into_ports();
                 Self {
                     ports,
                     speed,
+                    port2_device,
                     store,
                 }
             }
@@ -1043,11 +1087,24 @@ impl InputConfig {
         self.save();
     }
 
+    /// The device Pad Port 2 presents.
+    pub(crate) fn port2_device(&self) -> Port2Device {
+        self.port2_device
+    }
+
+    /// Choose the device Pad Port 2 presents and persist it. Port 2's
+    /// stored bindings, Pad Pin and Turbo settings are kept untouched.
+    pub(crate) fn set_port2_device(&mut self, device: Port2Device) {
+        self.port2_device = device;
+        self.save();
+    }
+
     /// Restore the documented defaults for both ports and persist them.
     pub(crate) fn reset_defaults(&mut self) {
         let defaults = Self::default();
         self.ports = defaults.ports;
         self.speed = defaults.speed;
+        self.port2_device = defaults.port2_device;
         self.save();
     }
 
@@ -1074,8 +1131,16 @@ impl InputConfig {
             ports[0],
             &mut removals,
             Some((&self.speed, &default_speed)),
+            None,
         );
-        let port2 = persisted_port(&self.ports[1], &defaults[1], ports[1], &mut removals, None);
+        let port2 = persisted_port(
+            &self.ports[1],
+            &defaults[1],
+            ports[1],
+            &mut removals,
+            None,
+            Some(self.port2_device),
+        );
         (PersistedInput { port1, port2 }, removals)
     }
 }
@@ -1274,6 +1339,10 @@ struct PersistedPort {
     /// Absent loads as Latch, the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turbo_mode: Option<String>,
+    /// Port 2 only; a port1 table is parsed but never read. Absent loads
+    /// as Gamepad, the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pin: Option<PersistedPin>,
 }
@@ -1285,6 +1354,7 @@ impl PersistedPort {
             && self.turbo.is_none()
             && self.speed.is_none()
             && self.turbo_mode.is_none()
+            && self.device.is_none()
             && self.pin.is_none()
     }
 
@@ -1325,7 +1395,7 @@ struct PersistedInput {
 }
 
 impl PersistedInput {
-    fn into_ports(self) -> ([PortProfile; 2], [SpeedBinding; 2]) {
+    fn into_ports(self) -> ([PortProfile; 2], [SpeedBinding; 2], Port2Device) {
         let defaults = [PortProfile::player_one(), PortProfile::default()];
         let speed = match &self.port1 {
             Some(port) => port
@@ -1335,6 +1405,16 @@ impl PersistedInput {
                 .unwrap_or_else(default_speed_slots),
             None => default_speed_slots(),
         };
+        // The Port 2 device lives in the port2 table, like Playback Speed
+        // lives in port1: read it before `into_profile` consumes the table.
+        let port2_device = match &self.port2 {
+            Some(port) => port
+                .device
+                .as_deref()
+                .and_then(Port2Device::from_name)
+                .unwrap_or_default(),
+            None => Port2Device::default(),
+        };
         let ports = [
             self.port1
                 .map(|port| port.into_profile(defaults[0].clone()))
@@ -1343,7 +1423,7 @@ impl PersistedInput {
                 .map(|port| port.into_profile(defaults[1].clone()))
                 .unwrap_or_else(|| defaults[1].clone()),
         ];
-        (ports, speed)
+        (ports, speed, port2_device)
     }
 }
 
@@ -1361,6 +1441,7 @@ fn persisted_port(
     port: &'static str,
     removals: &mut Vec<Vec<&'static str>>,
     speed: Option<(&[SpeedBinding; 2], &[SpeedBinding; 2])>,
+    device: Option<Port2Device>,
 ) -> Option<PersistedPort> {
     let mut persisted = PersistedPort::default();
     let mut keyboard = PersistedButtons::default();
@@ -1449,6 +1530,17 @@ fn persisted_port(
         persisted.turbo_mode = Some(profile.turbo_mode.name().to_owned());
     } else {
         removals.push(vec![port, "turbo_mode"]);
+    }
+
+    // The Port 2 device persists only in the port2 section, following the
+    // Turbo pattern: only a non-default device is written; an absent word
+    // loads as Gamepad, and switching back records a removal.
+    if let Some(device) = device {
+        if device == Port2Device::Zapper {
+            persisted.device = Some(device.name().to_owned());
+        } else {
+            removals.push(vec![port, "device"]);
+        }
     }
 
     match &profile.pin {
@@ -3114,6 +3206,89 @@ name = "Pad A"
         let config = InputConfig::load_from(Some(store.clone()));
 
         assert_eq!(config.turbo_mode(PadPort::A), TurboMode::Latch);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn port2_device_defaults_to_gamepad_and_an_absent_device_loads_as_gamepad() {
+        let store = write_store("port2_device_absent", "[input.port1.keyboard]\na = \"Z\"\n");
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.port2_device(), Port2Device::Gamepad);
+        assert_eq!(InputConfig::default().port2_device(), Port2Device::Gamepad);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn zapper_port2_device_round_trips_and_preserves_port2_bindings() {
+        let store = temp_store("port2_device_zapper");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        config.set_keyboard(PadPort::B, Button::A, Some(Key::Q));
+        config.set_turbo_keyboard(PadPort::B, Button::B, Some(Key::W));
+        config.set_turbo_mode(PadPort::B, TurboMode::Hold);
+        config
+            .set_pin(
+                PadPort::B,
+                Some(PadPin {
+                    uuid: PadUuid::from_hex("00112233445566778899aabbccddeeff")
+                        .expect("valid uuid hex"),
+                    name: "Pad 2".to_owned(),
+                }),
+            )
+            .expect("pin is free");
+        config.set_port2_device(Port2Device::Zapper);
+
+        let reloaded = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(reloaded.port2_device(), Port2Device::Zapper);
+        assert_eq!(
+            reloaded.keyboard_binding(PadPort::B, Button::A),
+            Some(Key::Q),
+            "Port 2 bindings survive selecting the Zapper"
+        );
+        assert_eq!(
+            reloaded.turbo_keyboard_binding(PadPort::B, Button::B),
+            Some(Key::W)
+        );
+        assert_eq!(reloaded.turbo_mode(PadPort::B), TurboMode::Hold);
+        assert_eq!(
+            reloaded.pin(PadPort::B).map(|pin| pin.name.as_str()),
+            Some("Pad 2")
+        );
+        assert_eq!(reloaded, config);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn switching_port2_device_back_to_gamepad_round_trips_without_a_stale_leaf() {
+        let store = temp_store("port2_device_back_to_gamepad");
+        let mut config = InputConfig::load_from(Some(store.clone()));
+        config.set_port2_device(Port2Device::Zapper);
+        config.set_port2_device(Port2Device::Gamepad);
+
+        let reloaded = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(reloaded.port2_device(), Port2Device::Gamepad);
+        assert_eq!(reloaded, config);
+        let text = std::fs::read_to_string(&store).expect("store written");
+        assert!(
+            !text.contains("zapper"),
+            "returning to the default Gamepad must remove the device leaf: {text}"
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn an_unknown_port2_device_loads_as_gamepad() {
+        let store = write_store(
+            "port2_device_unknown",
+            "[input.port2]\ndevice = \"laser\"\n",
+        );
+
+        let config = InputConfig::load_from(Some(store.clone()));
+
+        assert_eq!(config.port2_device(), Port2Device::Gamepad);
         cleanup(&store);
     }
 

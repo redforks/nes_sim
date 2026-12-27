@@ -1367,6 +1367,154 @@ fn input_window_click_capture_rebinds_a_key_reset_restores_and_close_dismisses()
 }
 
 #[test]
+fn input_window_zapper_selection_suppresses_port2_and_switching_back_restores_it() {
+    use crate::input::Port2Device;
+
+    let mut h = loaded_machine_harness();
+    // Port 2 A on Q and Port 2 Turbo B on W; both free in the fixture.
+    h.state_mut()
+        .input
+        .set_keyboard(PadPort::B, Button::A, Some(egui::Key::Q));
+    h.state_mut()
+        .input
+        .set_turbo_keyboard(PadPort::B, Button::B, Some(egui::Key::W));
+    assert_eq!(
+        h.state().input.port2_device(),
+        Port2Device::Gamepad,
+        "Port 2 starts as a Gamepad"
+    );
+
+    // Positive control: Q reaches Pad Port B's A button ($4017 bit 0)
+    // before the Zapper is selected, and no Zapper bits are present.
+    h.event(key_event(egui::Key::Q, true));
+    step_one_frame_through_app(&mut h);
+    let bits = port2_bits(h.state_mut());
+    assert_eq!(bits & 0x01, 0x01, "Q should press Port 2 A as a Gamepad");
+    assert_eq!(bits & 0x18, 0x00, "no Zapper bits while disconnected");
+    h.event(key_event(egui::Key::Q, false));
+    step_one_frame_through_app(&mut h);
+    assert_eq!(
+        port2_bits(h.state_mut()) & 0x01,
+        0x00,
+        "releasing Q should release Port 2 A"
+    );
+
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Input...");
+    h.run_steps(4);
+    assert!(
+        h.state().config.is_showing(ConfigWindow::Input),
+        "the Input window should be open"
+    );
+    assert!(
+        h.query_by_label("Gamepad").is_some(),
+        "the Port 2 device selector should offer Gamepad"
+    );
+    assert!(
+        !h.get_by_label("Q").accesskit_node().is_disabled(),
+        "the Port 2 A keyboard cell starts enabled"
+    );
+
+    click_by_label(&h, "Zapper");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().input.port2_device(),
+        Port2Device::Zapper,
+        "selecting Zapper should change the Port 2 device"
+    );
+    assert!(
+        h.query_by_label_contains("Mouse aim replaces this controller")
+            .is_some(),
+        "the Zapper hint should show while Port 2 is a Zapper"
+    );
+    assert!(
+        h.get_by_label("Q").accesskit_node().is_disabled(),
+        "the Port 2 A keyboard cell should be disabled for the Zapper"
+    );
+    assert!(
+        h.get_by_label("W").accesskit_node().is_disabled(),
+        "the Port 2 Turbo cell should be disabled for the Zapper"
+    );
+    assert_eq!(
+        h.state().input.keyboard_binding(PadPort::B, Button::A),
+        Some(egui::Key::Q),
+        "the stored Port 2 binding is preserved, not erased"
+    );
+
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+    assert!(!h.state().config.is_open(), "the Input window should close");
+
+    // The Zapper is connected with no trigger and an off-screen aim:
+    // $4017 bit 3 (no light) reads set and bit 4 (trigger) clear.
+    let bits = port2_bits(h.state_mut());
+    assert_eq!(bits & 0x08, 0x08, "connected Zapper should read no-light");
+    assert_eq!(bits & 0x10, 0x00, "the Zapper must not read a trigger");
+
+    // Port 2 keyboard input is suppressed while the Zapper is selected.
+    h.event(key_event(egui::Key::Q, true));
+    step_one_frame_through_app(&mut h);
+    assert_eq!(
+        port2_bits(h.state_mut()) & 0x01,
+        0x00,
+        "Q must not press Port 2 A while the Zapper is selected"
+    );
+    h.event(key_event(egui::Key::Q, false));
+    step_one_frame_through_app(&mut h);
+
+    // Port 2 Turbo is suppressed too: a full six-frame phase must
+    // never raise Pad Port B's B button ($4017 bit 1).
+    h.event(key_event(egui::Key::W, true));
+    for _ in 0..6 {
+        step_one_frame_through_app(&mut h);
+        assert_eq!(
+            port2_bits(h.state_mut()) & 0x02,
+            0x00,
+            "Port 2 Turbo must not fire while the Zapper is selected"
+        );
+    }
+    h.event(key_event(egui::Key::W, false));
+    step_one_frame_through_app(&mut h);
+
+    // Port 1 is untouched: Z still presses Pad Port A's A button.
+    h.event(key_event(egui::Key::Z, true));
+    step_one_frame_through_app(&mut h);
+    assert!(
+        port_a_held(h.state_mut()),
+        "Port 1 A should still work while the Zapper is selected"
+    );
+    h.event(key_event(egui::Key::Z, false));
+    step_one_frame_through_app(&mut h);
+
+    // Switching back to Gamepad disconnects the Zapper and restores
+    // the preserved Port 2 bindings.
+    open_menu(&mut h, "Config");
+    click_by_label_contains(&h, "Input...");
+    h.run_steps(4);
+    click_by_label(&h, "Gamepad");
+    h.run_steps(3);
+    assert_eq!(
+        h.state().input.port2_device(),
+        Port2Device::Gamepad,
+        "selecting Gamepad should restore the Port 2 device"
+    );
+    assert!(
+        !h.get_by_label("Q").accesskit_node().is_disabled(),
+        "the Port 2 keyboard cell should re-enable for the Gamepad"
+    );
+    click_by_label(&h, "Close");
+    h.run_steps(4);
+
+    h.event(key_event(egui::Key::Q, true));
+    step_one_frame_through_app(&mut h);
+    let bits = port2_bits(h.state_mut());
+    assert_eq!(bits & 0x01, 0x01, "Q should press Port 2 A again");
+    assert_eq!(bits & 0x18, 0x00, "the Zapper should be disconnected");
+    h.event(key_event(egui::Key::Q, false));
+    step_one_frame_through_app(&mut h);
+}
+
+#[test]
 fn hotkeys_window_click_capture_rebinds_a_key_reset_restores_and_close_dismisses() {
     let mut h = harness();
     h.run();
@@ -2316,6 +2464,35 @@ fn port_a_held(app: &mut NesGuiApp) -> bool {
     let held = machine.mcu().peek(0x4016) & 0x01 == 0x01;
     machine.mcu_mut().write(0x4016, 0, clock);
     held
+}
+
+/// The raw `$4017` byte the way a game would read Port 2: bit 0 is Pad
+/// Port B's A button and bits 3/4 are the Zapper's light-sense/trigger
+/// bits (ORed together by the core). Strobed like [`port_a_held`]: a
+/// `$4016` write strobes both controllers (`$4017` writes belong to the
+/// APU frame counter), so only the peek at `$4017` differs.
+fn port2_bits(app: &mut NesGuiApp) -> u8 {
+    let LoadState::Running { machine, .. } = &mut app.load else {
+        panic!("expected a running machine");
+    };
+    let clock = SystemClock::default();
+    machine.mcu_mut().write(0x4016, 1, clock);
+    let bits = machine.mcu().peek(0x4017);
+    machine.mcu_mut().write(0x4016, 0, clock);
+    bits
+}
+
+/// A press-only keyboard event (the GPU-input test's shape):
+/// `key_press` queues press+release together, which proves nothing
+/// about a held button.
+fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
 }
 
 #[test]
