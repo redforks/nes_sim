@@ -186,6 +186,180 @@ fn zapper_aim_is_live_only_when_selected_focused_running_and_unfrozen() {
     ));
 }
 
+fn pointer_button(pos: egui::Pos2, pressed: bool, button: egui::PointerButton) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    }
+}
+
+fn primary_press(pos: egui::Pos2) -> egui::Event {
+    pointer_button(pos, true, egui::PointerButton::Primary)
+}
+
+fn primary_release(pos: egui::Pos2) -> egui::Event {
+    pointer_button(pos, false, egui::PointerButton::Primary)
+}
+
+#[test]
+fn zapper_fresh_press_inside_fires_once_per_press_not_per_hold() {
+    let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(512.0, 480.0));
+    let center = rect.center();
+    // The press pass fires and leaves the button down.
+    let (fire, down) = zapper_trigger_for_pass(&[primary_press(center)], Some(rect), true, false);
+    assert!(fire, "a fresh press inside the picture fires");
+    assert!(down);
+    // Held passes afterwards (no new press event, or a repeated one
+    // while still down) never refire: holding must not autofire.
+    let (fire, down) = zapper_trigger_for_pass(&[], Some(rect), true, down);
+    assert!(!fire, "a held button does not autofire");
+    assert!(down);
+    let (fire, _) = zapper_trigger_for_pass(&[primary_press(center)], Some(rect), true, down);
+    assert!(!fire, "a press event while already down is not fresh");
+    // Release, then a fresh press inside fires again.
+    let (fire, down) = zapper_trigger_for_pass(&[primary_release(center)], Some(rect), true, down);
+    assert!(!fire);
+    assert!(!down);
+    let (fire, _) = zapper_trigger_for_pass(&[primary_press(center)], Some(rect), true, down);
+    assert!(fire, "release and repress inside fires again");
+}
+
+#[test]
+fn zapper_dragging_a_held_pointer_into_the_picture_never_fires() {
+    let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(512.0, 480.0));
+    let outside = egui::pos2(rect.min.x - 5.0, rect.center().y);
+    let center = rect.center();
+    // Press outside: no fire, but the button is now down.
+    let (fire, down) = zapper_trigger_for_pass(&[primary_press(outside)], Some(rect), true, false);
+    assert!(!fire, "a press outside the picture does not fire");
+    assert!(down);
+    // Dragging in (moves only, then even a stray press event while
+    // held) never fires: only the press's starting position counts.
+    let (fire, down) =
+        zapper_trigger_for_pass(&[egui::Event::PointerMoved(center)], Some(rect), true, down);
+    assert!(!fire, "dragging a held pointer in does not fire");
+    assert!(down);
+    let (fire, down) = zapper_trigger_for_pass(&[primary_press(center)], Some(rect), true, down);
+    assert!(!fire, "still-held press after drag-in is not fresh");
+    // Release inside, then press inside: fires.
+    let (fire, down) = zapper_trigger_for_pass(&[primary_release(center)], Some(rect), true, down);
+    assert!(!fire);
+    assert!(!down);
+    let (fire, _) = zapper_trigger_for_pass(&[primary_press(center)], Some(rect), true, down);
+    assert!(fire);
+}
+
+#[test]
+fn zapper_press_on_the_far_edge_or_without_a_rect_does_not_fire() {
+    let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(512.0, 480.0));
+    // Exactly on the far edge is outside for the aim mapping, so it
+    // is outside for the trigger too (one shared inside test).
+    let edge = egui::pos2(rect.max.x, rect.center().y);
+    let (fire, down) = zapper_trigger_for_pass(&[primary_press(edge)], Some(rect), true, false);
+    assert!(!fire, "the far edge is outside the picture");
+    assert!(down, "the press still marks the button down");
+    let (fire, _) = zapper_trigger_for_pass(&[primary_press(rect.center())], None, true, false);
+    assert!(!fire, "no presented picture, no fire");
+}
+
+#[test]
+fn zapper_press_while_frozen_is_never_queued_past_the_freeze() {
+    let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(512.0, 480.0));
+    let center = rect.center();
+    // Press while frozen (paused, rewinding, config open, unfocused:
+    // the caller folds `zapper_aim_is_live` into `can_fire`): inert,
+    // but the down state is tracked.
+    let (fire, down) = zapper_trigger_for_pass(&[primary_press(center)], Some(rect), false, false);
+    assert!(!fire, "a press during a freeze does not fire");
+    assert!(down, "the press is still tracked as down");
+    // Resumed, still holding: nothing fires late — no click is queued
+    // across the freeze.
+    let (fire, down) = zapper_trigger_for_pass(&[], Some(rect), true, down);
+    assert!(
+        !fire,
+        "resumed gameplay needs a fresh press, not the frozen one"
+    );
+    assert!(down);
+    // Release during a later freeze, press after resume: fires, so
+    // the down state tracked through freezes stays truthful.
+    let (fire, down) = zapper_trigger_for_pass(&[primary_release(center)], Some(rect), false, down);
+    assert!(!fire);
+    assert!(!down, "a release during a freeze is not forgotten");
+    let (fire, _) = zapper_trigger_for_pass(&[primary_press(center)], Some(rect), true, down);
+    assert!(fire, "a fresh press after the freeze fires");
+}
+
+#[test]
+fn zapper_trigger_gate_inherits_every_aim_freeze_and_the_unfocused_gate() {
+    // The caller's `can_fire` is `zapper_aim_is_live(..) && !over_gui`;
+    // drive the press decision with the live gate directly so each
+    // suppressing state (including unfocused, which the headless
+    // harness cannot reproduce) is covered at this seam.
+    let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(512.0, 480.0));
+    let press = [primary_press(rect.center())];
+    let live = |selected: bool,
+                focused: bool,
+                config: bool,
+                home: bool,
+                paused: bool,
+                rewinding: bool,
+                halted: bool,
+                running: bool| {
+        zapper_aim_is_live(
+            selected, focused, config, home, paused, rewinding, halted, running,
+        )
+    };
+    let (fire, _) = zapper_trigger_for_pass(
+        &press,
+        Some(rect),
+        live(true, true, false, false, false, false, false, true),
+        false,
+    );
+    assert!(fire, "live gameplay fires");
+    for can_fire in [
+        live(false, true, false, false, false, false, false, true),
+        live(true, false, false, false, false, false, false, true),
+        live(true, true, true, false, false, false, false, true),
+        live(true, true, false, true, false, false, false, true),
+        live(true, true, false, false, true, false, false, true),
+        live(true, true, false, false, false, true, false, true),
+        live(true, true, false, false, false, false, true, true),
+        live(true, true, false, false, false, false, false, false),
+    ] {
+        let (fire, down) = zapper_trigger_for_pass(&press, Some(rect), can_fire, false);
+        assert!(!fire, "every non-live gate suppresses the trigger");
+        assert!(down, "the suppressed press still tracks the button");
+    }
+}
+
+#[test]
+fn zapper_only_the_primary_button_drives_the_trigger() {
+    let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(512.0, 480.0));
+    let center = rect.center();
+    for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+        let (fire, down) = zapper_trigger_for_pass(
+            &[pointer_button(center, true, button)],
+            Some(rect),
+            true,
+            false,
+        );
+        assert!(!fire, "{button:?} never fires the Zapper");
+        assert!(!down, "{button:?} does not mark the primary button down");
+    }
+    // A secondary press while the primary is held neither fires nor
+    // disturbs the tracked primary state.
+    let (fire, down) = zapper_trigger_for_pass(
+        &[pointer_button(center, true, egui::PointerButton::Secondary)],
+        Some(rect),
+        true,
+        true,
+    );
+    assert!(!fire);
+    assert!(down);
+}
+
 #[test]
 fn the_menu_bar_is_never_revealed_outside_fullscreen() {
     assert!(!menu_revealed(
