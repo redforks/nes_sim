@@ -88,6 +88,10 @@ preserves Turbo state, and is refused with nothing loaded, while halted, or
 while rewinding. Buttons first pressed during the Pause queue nothing for
 resume; holds from before the Pause re-press exactly once if still held.
 
+## Open ROM (File > Open, and the `OpenRom` hotkey)
+
+File > Open (also the rebindable `OpenRom` hotkey, Ctrl+O by default, appended last in `HotkeyCommand::ALL` (#439)) and the `OpenRom` hotkey share one handler, `request_open_rom`: it opens the native ROM picker and hands the pick to the same load seam the File menu always used, while a cancelled picker goes through the cancelled-load seam and changes nothing. There is no new dispatch gate: like the always-enabled menu item, the hotkey fires with no ROM loaded, while running/paused/halted, and during Rewind, and it shows its shortcut hint in the menu like Save/Load State.
+
 ## Save State and Load State
 
 File > Save State / Load State (also the rebindable `SaveState`/`LoadState`

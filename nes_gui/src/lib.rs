@@ -1866,6 +1866,22 @@ impl NesGuiApp {
         }
     }
 
+    /// The one Open-ROM action behind File > Open and the OpenRom
+    /// hotkey: the native ROM picker, then the File-menu load seam.
+    /// A cancelled picker goes through the cancelled-load seam, so it
+    /// changes nothing.
+    fn request_open_rom(&mut self, ctx: &egui::Context) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("NES ROM", &["nes"])
+            .pick_file();
+        match picked {
+            Some(path) => {
+                self.load_path(ctx, &path);
+            }
+            None => self.load_rom(ctx, LoadInput::Cancelled),
+        }
+    }
+
     /// The one Load State action behind File > Load State and the
     /// LoadState hotkey: the pick-file dialog, then [`Self::load_state`].
     /// Inert exactly when the menu item is disabled; cancelling changes
@@ -2838,6 +2854,7 @@ impl NesGuiApp {
             Some(HotkeyCommand::Fullscreen) => self.toggle_fullscreen(ui.ctx()),
             Some(HotkeyCommand::SaveState) => self.request_save_state(),
             Some(HotkeyCommand::LoadState) => self.request_load_state(ui.ctx()),
+            Some(HotkeyCommand::OpenRom) => self.request_open_rom(ui.ctx()),
             None => {}
         }
     }
@@ -2947,17 +2964,9 @@ impl NesGuiApp {
     /// floating fullscreen bar.
     fn menu_bar_contents(&mut self, ui: &mut Ui, is_mac: bool) {
         ui.menu_button(t!("menu.file"), |ui| {
-            if ui.button(t!("menu.file.load")).clicked() {
-                let picked = rfd::FileDialog::new()
-                    .add_filter("NES ROM", &["nes"])
-                    .pick_file();
-                match picked {
-                    Some(path) => {
-                        self.load_path(ui.ctx(), &path);
-                    }
-                    // A cancelled dialog is a no-op in the load seam.
-                    None => self.load_rom(ui.ctx(), LoadInput::Cancelled),
-                }
+            let hint = self.shortcut_hint(HotkeyCommand::OpenRom, is_mac);
+            if command_button(ui, &t!("menu.file.open"), hint, true).clicked() {
+                self.request_open_rom(ui.ctx());
                 ui.close();
             }
 
