@@ -1619,6 +1619,33 @@ fn zapper_aim_is_offscreen_in_pause_config_home_rewind_and_halted_states() {
         !zapper_senses_light(h.state_mut()),
         "config-window aim is off-screen"
     );
+    // The crosshair is about where the pointer is, not the modal
+    // state: over an uncovered part of the picture it stays while
+    // the config window is open (aim still off-screen), and over
+    // the config window surface itself the cursor is normal.
+    // Bottom-left inset: clear of the menu-bar/status panel areas
+    // and of the centered config window.
+    let uncovered = egui::pos2(rect.min.x + 6.0, rect.max.y - 6.0);
+    h.hover_at(uncovered);
+    h.run_steps(2);
+    assert_eq!(
+        harness_cursor_icon(&h),
+        egui::CursorIcon::Crosshair,
+        "config-open keeps the crosshair over uncovered picture"
+    );
+    assert!(
+        !zapper_senses_light(h.state_mut()),
+        "config-open aim stays off-screen even under the crosshair"
+    );
+    let close_rect = h.get_by_label("Close").rect();
+    h.hover_at(close_rect.center());
+    h.run_steps(2);
+    assert_ne!(
+        harness_cursor_icon(&h),
+        egui::CursorIcon::Crosshair,
+        "over the config window the cursor is normal"
+    );
+    h.hover_at(rect.center());
     click_by_label(&h, "Close");
     h.run_steps(3);
     assert!(!h.state().config.is_open(), "config window closed");
@@ -1672,6 +1699,169 @@ fn zapper_aim_is_offscreen_in_pause_config_home_rewind_and_halted_states() {
     assert!(
         !zapper_senses_light(h.state_mut()),
         "halted aim is off-screen"
+    );
+}
+
+#[test]
+fn zapper_aim_is_offscreen_over_a_gui_menu_overlaying_the_picture() {
+    use crate::input::Port2Device;
+
+    let mut h = loaded_machine_harness();
+    freeze_pacer(&mut h);
+    brighten_backdrop(h.state_mut());
+    h.state_mut().set_port2_device(Port2Device::Zapper);
+    h.run_steps(2);
+    let rect = h.state().displayed_frame_rect.expect("cached rect");
+    h.hover_at(rect.center());
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "live baseline over the bright picture"
+    );
+
+    // A menu popup over the picture is a GUI surface: the pointer
+    // geometrically inside the picture but over the popup senses no
+    // light behind the GUI, and the cursor is normal there.
+    open_menu(&mut h, "Control");
+    let mute_rect = h.get_by_label_contains("Mute").rect();
+    let over_menu = egui::pos2(rect.min.x + 4.0, mute_rect.center().y);
+    assert!(
+        rect.contains(over_menu) && mute_rect.contains(over_menu),
+        "the point {over_menu:?} should be over both the menu {mute_rect:?} and the picture {rect:?}"
+    );
+    h.hover_at(over_menu);
+    h.run_steps(2);
+    assert!(
+        !zapper_senses_light(h.state_mut()),
+        "aim over a GUI menu overlaying the picture is off-screen"
+    );
+    assert_ne!(
+        harness_cursor_icon(&h),
+        egui::CursorIcon::Crosshair,
+        "over a GUI menu the cursor is normal"
+    );
+
+    // Closing the popup and returning to uncovered picture re-aims.
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    h.hover_at(rect.center());
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "uncovered picture re-aims live after the menu closes"
+    );
+}
+
+#[test]
+fn zapper_switch_preserves_a_latched_port2_turbo_and_restores_it() {
+    use crate::input::{Port2Device, TurboMode};
+
+    let mut h = loaded_machine_harness();
+    // F8: unbound by default (W is Port 2's normal Right binding,
+    // which would route as a plain hold instead of a Turbo toggle).
+    h.state_mut()
+        .input
+        .set_turbo_keyboard(PadPort::B, Button::B, Some(egui::Key::F8));
+    assert_eq!(h.state().input.turbo_mode(PadPort::B), TurboMode::Latch);
+
+    // Latch Port 2 Turbo B on and watch it autofire ($4017 bit 1).
+    h.event(key_event(egui::Key::F8, true));
+    step_one_frame_through_app(&mut h);
+    h.event(key_event(egui::Key::F8, false));
+    let mut saw_on = false;
+    for _ in 0..6 {
+        step_one_frame_through_app(&mut h);
+        saw_on |= port2_button_b_held(h.state_mut());
+    }
+    assert!(saw_on, "the latched Turbo should autofire as a Gamepad");
+
+    // Selecting the Zapper suppresses the output but must not destroy
+    // the latch, its bindings, or its mode.
+    h.state_mut().set_port2_device(Port2Device::Zapper);
+    for _ in 0..6 {
+        step_one_frame_through_app(&mut h);
+        assert!(
+            !port2_button_b_held(h.state_mut()),
+            "Port 2 Turbo is suppressed while the Zapper is selected"
+        );
+    }
+    assert_eq!(
+        h.state()
+            .input
+            .turbo_keyboard_binding(PadPort::B, Button::B),
+        Some(egui::Key::F8),
+        "the Turbo binding survives the device switch"
+    );
+    assert_eq!(
+        h.state().input.turbo_mode(PadPort::B),
+        TurboMode::Latch,
+        "the Turbo mode survives the device switch"
+    );
+
+    // Switching back resumes the preserved latch with no new toggle.
+    h.state_mut().set_port2_device(Port2Device::Gamepad);
+    let mut saw_on = false;
+    for _ in 0..6 {
+        step_one_frame_through_app(&mut h);
+        saw_on |= port2_button_b_held(h.state_mut());
+    }
+    assert!(
+        saw_on,
+        "the preserved latch resumes autofiring on the Gamepad"
+    );
+}
+
+#[test]
+fn zapper_switch_preserves_a_held_port2_turbo_across_the_switch() {
+    use crate::input::{Port2Device, TurboMode};
+
+    let mut h = loaded_machine_harness();
+    h.state_mut()
+        .input
+        .set_turbo_mode(PadPort::B, TurboMode::Hold);
+    h.state_mut()
+        .input
+        .set_turbo_keyboard(PadPort::B, Button::B, Some(egui::Key::F8));
+
+    // Engage Hold Turbo B and keep the key down across the switch.
+    h.event(key_event(egui::Key::F8, true));
+    let mut saw_on = false;
+    for _ in 0..6 {
+        step_one_frame_through_app(&mut h);
+        saw_on |= port2_button_b_held(h.state_mut());
+    }
+    assert!(saw_on, "held Hold Turbo autofires as a Gamepad");
+
+    h.state_mut().set_port2_device(Port2Device::Zapper);
+    for _ in 0..6 {
+        step_one_frame_through_app(&mut h);
+        assert!(
+            !port2_button_b_held(h.state_mut()),
+            "held Hold Turbo is suppressed while the Zapper is selected"
+        );
+    }
+
+    // Back to the Gamepad with W never released: the preserved
+    // engagement resumes without a fresh press.
+    h.state_mut().set_port2_device(Port2Device::Gamepad);
+    let mut saw_on = false;
+    for _ in 0..6 {
+        step_one_frame_through_app(&mut h);
+        saw_on |= port2_button_b_held(h.state_mut());
+    }
+    assert!(
+        saw_on,
+        "the still-held Hold engagement resumes on the Gamepad"
+    );
+
+    // Releasing the key then stops it for good.
+    h.event(key_event(egui::Key::F8, false));
+    for _ in 0..6 {
+        step_one_frame_through_app(&mut h);
+    }
+    assert!(
+        !port2_button_b_held(h.state_mut()),
+        "releasing the held Turbo key stops the autofire"
     );
 }
 
@@ -3566,6 +3756,27 @@ fn port2_bits(app: &mut NesGuiApp) -> u8 {
     let bits = machine.mcu().peek(0x4017);
     machine.mcu_mut().write(0x4016, 0, clock);
     bits
+}
+
+/// Whether Pad Port B's B button is currently held, read the way a
+/// game reads it: strobe, latch on the falling edge, then serial
+/// reads past A (bit 0) to B (bit 1). The `peek` byte `port2_bits`
+/// reads only ever exposes the current serial bit, so it cannot
+/// observe this button.
+fn port2_button_b_held(app: &mut NesGuiApp) -> bool {
+    let LoadState::Running { machine, .. } = &mut app.load else {
+        panic!("expected a running machine");
+    };
+    let clock = SystemClock::default();
+    machine.mcu_mut().write(0x4016, 1, clock);
+    machine.mcu_mut().write(0x4016, 0, clock);
+    let _a = machine.mcu_mut().read(0x4017) & 0x01;
+    // A separating bus cycle: contiguous reads re-drive the same
+    // shift stage instead of advancing (see nes_core's /OE tests).
+    machine.mcu_mut().write_zero_page(0x10, 0, clock);
+    let held = machine.mcu_mut().read(0x4017) & 0x01 == 0x01;
+    machine.mcu_mut().write(0x4016, 0, clock);
+    held
 }
 
 /// Make the backdrop white so the Zapper aperture senses light
