@@ -31,9 +31,12 @@ stock cursor icon.
   picture.** While Port 2 device is Zapper and the pointer is over the
   uncovered game picture, request a larger app-supplied OS cursor
   bitmap. Clear it and keep the normal OS cursor everywhere else:
-  over GUI surfaces, menus, popups, windows and overlays, outside the
+  over GUI surfaces (menus, popups and windows), outside the
   picture or in its letterbox, on Home/Empty views, and whenever
-  Gamepad is selected. The visibility predicate is the existing
+  Gamepad is selected. In-picture painted overlays are not GUI
+  surfaces: the rewind/status overlays are painted on the picture
+  layer, so the existing predicate below keeps the Zapper cursor over
+  the uncovered game picture beneath them. The visibility predicate is the existing
   Zapper-cursor predicate, not the live-aim gate: the cursor remains
   visible while paused/frozen and over an uncovered part of the
   picture while a config window is open, even though aim is
