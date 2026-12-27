@@ -104,7 +104,15 @@ read, never deleted):
 persisted MRU list, `thumbnails.rs`
 owns the shared PNG store under `<config_dir>/thumbs/`, and
 `autosave.rs` owns the per-entry Auto Save slots under
-`<config_dir>/autosaves/`; ADR 0061 records the file formats and
+`<config_dir>/autosaves/`, and `leaving.rs` owns leaving-game
+captures (#434): the one owner every leave trigger funnels
+through, deciding entry eligibility by file identity, pairing
+the live machine's Snapshot DTO with its presented (or live,
+mid-Rewind) frame, holding the app-exit exactly-once latch, and
+writing immediate captures at once while conditional ones
+(a fresh load of another ROM, a switching Save State load)
+prepare before the attempt and commit only when the replacement
+lands (discarded otherwise); ADR 0061 records the file formats and
 settlements. Opening Home pauses a running machine with user-pause
 semantics and Back resumes only a Home-caused pause. Back is shown
 only while a ROM is loaded; with nothing loaded it is absent. Leaving a
@@ -116,8 +124,9 @@ over any open surface — a mid-Rewind exit captures the live
 machine and refreshes the thumbnail from its live frame, never
 the preview), and
 immediately before a successful load replaces it (another ROM
-fresh-loaded, or a switching Save State load — committed only
-when the switch lands). Pause, resets, a same-ROM reload or
+fresh-loaded, or a switching Save State load — prepared before
+the attempt, committed only when the replacement lands).
+Pause, resets, a same-ROM reload or
 Save/Load, and any failed load capture nothing, and thumbnails
 have no periodic capture. A Recent Games
 tile whose entry has an Auto Save slot Continues it (in place, or

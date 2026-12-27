@@ -19,6 +19,7 @@ mod input;
 mod input_freeze;
 mod interface_theme;
 mod language;
+mod leaving;
 mod monitor;
 mod palette;
 mod recent;
@@ -42,7 +43,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use autosave::{AutoSave, AutoSaves};
+use autosave::AutoSaves;
 use eframe::App;
 use eframe::egui::{
     self, CentralPanel, Color32, ColorImage, Image, MenuBar, Panel, TextureHandle, TextureOptions,
@@ -52,7 +53,7 @@ use eframe::egui_wgpu;
 use nes_audio::{MAX_STEREO_WIDTH, MIN_STEREO_WIDTH};
 use nes_core::{
     nes::apu::ApuTraceChannel,
-    snapshot::{load_state_json, peek_snapshot_header, rom_sha256, save_state_json},
+    snapshot::{load_state_json, peek_snapshot_header, rom_sha256},
 };
 
 use adapter::{
@@ -77,6 +78,7 @@ use input::{
 };
 use input_freeze::{EnterOutcome, FreezeSource, InputFreeze, LeaveOutcome};
 use language::{Language, LanguageConfig};
+use leaving::{LeavingCaptureOwner, LeavingReason};
 use monitor::{ApuMonitor, MinMax, decimate, format_extreme};
 use palette::{AttributionDialog, BuiltinPalette, PaletteSelection, PaletteState};
 use recent::RecentRoms;
@@ -950,10 +952,10 @@ pub struct NesGuiApp {
     thumbnails: Thumbnails,
     /// Per-entry Auto Save slots, stored beside the thumbnails.
     autosaves: AutoSaves,
-    /// Whether the exit capture already fired: app exit can signal
-    /// more than once (menu Exit, then shutdown), and only the
-    /// first capture stands.
-    exit_captured: bool,
+    /// The leaving-capture owner (#434): every route out of a game
+    /// captures its Auto Save and Thumbnail through it, and it
+    /// holds the exit exactly-once latch.
+    leaving: LeavingCaptureOwner,
     /// Decoded Home tile thumbnails, valid for the current Home
     /// session only (cleared when Home View opens).
     home_thumb_cache: HashMap<PathBuf, TextureHandle>,
@@ -1127,18 +1129,6 @@ pub fn wgpu_configuration() -> eframe::egui_wgpu::WgpuConfiguration {
     adapter::wgpu_configuration(adapter::AdapterSelectionConfig::load().selection())
 }
 
-/// A leaving-game capture taken from the live machine but not yet
-/// written: the Auto Save, the presented frame it was taken with,
-/// and the entry it belongs to. A trigger that fires only on a
-/// successful transition (a switching load) prepares the capture
-/// before the transition and commits it only when the transition
-/// lands, so a failed or in-place load writes nothing.
-struct PendingCapture {
-    entry_path: PathBuf,
-    save: AutoSave,
-    frame: Vec<u8>,
-}
-
 /// The current Unix time in seconds for a capture stamp, or `0`
 /// before the epoch.
 fn now_unix_seconds_or_zero() -> u64 {
@@ -1279,7 +1269,7 @@ impl NesGuiApp {
             recent,
             thumbnails,
             autosaves,
-            exit_captured: false,
+            leaving: LeavingCaptureOwner::new(),
             home_thumb_cache: HashMap::new(),
             audio: GuiAudio::new(),
             pacer: FramePacer::new(Instant::now()),
@@ -1490,28 +1480,24 @@ impl NesGuiApp {
 
     fn load_rom(&mut self, ctx: &egui::Context, input: LoadInput) {
         let loaded = matches!(&input, LoadInput::Chosen { rom: Ok(_), .. });
-        // A successful fresh load of another ROM replaces the current
-        // game: capture the outgoing machine first (issue #408). A
-        // fresh reload of the same ROM is no capture trigger, and a
-        // failed or cancelled load captures nothing. The capture is
-        // log-only on failure and never blocks the load.
-        let replaces_other = loaded
-            && match (&self.load, &input) {
-                (
-                    LoadState::Running {
-                        rom_path: Some(current),
-                        ..
-                    },
-                    LoadInput::Chosen {
-                        rom_path: Some(incoming),
-                        ..
-                    },
-                ) => !recent::same_path(current, incoming),
-                _ => false,
-            };
-        if replaces_other {
-            self.capture_autosave_at(now_unix_seconds_or_zero());
-        }
+        // A fresh load of another ROM replaces the current game:
+        // the leaving-capture owner prepares the outgoing capture
+        // before the attempt (a same-ROM reload, under any spelling,
+        // prepares nothing), and it is committed only after the
+        // replacement lands — a failed or cancelled load captures
+        // nothing. The capture is log-only on failure and never
+        // blocks the load (issue #408).
+        let incoming_path = match &input {
+            LoadInput::Chosen { rom_path, .. } => rom_path.as_deref(),
+            LoadInput::Cancelled => None,
+        };
+        let mut pending = self.leaving.prepare_for_fresh_load(
+            LeavingReason::FreshLoadOtherRom,
+            &self.load,
+            incoming_path,
+            &self.recent,
+            now_unix_seconds_or_zero(),
+        );
         let sample_rate = self.audio_config.sample_rate();
         let previous = std::mem::replace(&mut self.load, LoadState::empty());
         self.load = previous.with_load_input(input, sample_rate, || {
@@ -1527,6 +1513,12 @@ impl NesGuiApp {
         // fresh machine is unpaused, and the load terminally clears any
         // input freeze the replaced machine was under.
         if loaded {
+            // The replacement landed: the prepared outgoing capture
+            // may be written now.
+            if let Some(prepared) = pending.take() {
+                self.leaving
+                    .commit(prepared, &self.autosaves, &self.thumbnails);
+            }
             self.home = None;
             if self.freeze.contains(FreezeSource::Rewind) {
                 end_rewind_session(&mut self.load, &mut self.audio, &mut self.pacer);
@@ -1540,6 +1532,10 @@ impl NesGuiApp {
             self.clear_speed();
             self.held_keys = HeldKeys::default();
             self.pacer = FramePacer::new(Instant::now());
+        } else if let Some(prepared) = pending.take() {
+            // The replacement never landed: the prepared capture is
+            // discarded and the previous artifacts stand.
+            prepared.discard();
         }
     }
 
@@ -1643,7 +1639,12 @@ impl NesGuiApp {
         // committed only when the switch lands, exactly like a
         // manual save-state load. An in-place Continue discards it,
         // so the slot being continued is never overwritten.
-        let pending = self.prepare_autosave_capture(now_unix_seconds_or_zero());
+        let mut pending = self.leaving.prepare_for_switching_load(
+            LeavingReason::SwitchingStateLoad,
+            &self.load,
+            &self.recent,
+            now_unix_seconds_or_zero(),
+        );
         let outcome = self.load.load_state_from(&target, sample_rate, || {
             ctx.load_texture(
                 "nes_frame",
@@ -1653,8 +1654,9 @@ impl NesGuiApp {
         });
         match outcome {
             StateLoadOutcome::LoadedSwitched(_switched_path) => {
-                if let Some(pending) = pending {
-                    self.commit_autosave_capture(pending);
+                if let Some(prepared) = pending.take() {
+                    self.leaving
+                        .commit(prepared, &self.autosaves, &self.thumbnails);
                 }
                 self.apply_fresh_machine_side_effects(sample_rate);
                 // Record the clicked entry, not the envelope's
@@ -1667,10 +1669,18 @@ impl NesGuiApp {
                 self.recent.record(entry_path);
             }
             StateLoadOutcome::LoadedInPlace => {
+                if let Some(prepared) = pending.take() {
+                    prepared.discard();
+                }
                 // As above: restamp the clicked entry in place.
                 self.recent.record(entry_path);
             }
-            StateLoadOutcome::Inert | StateLoadOutcome::Refused => return false,
+            StateLoadOutcome::Inert | StateLoadOutcome::Refused => {
+                if let Some(prepared) = pending.take() {
+                    prepared.discard();
+                }
+                return false;
+            }
         }
         // A successful Continue leaves Home View and clears Pause
         // exactly like a save-state load.
@@ -1697,7 +1707,12 @@ impl NesGuiApp {
         // capture is taken before the transition — but committed only
         // when the switch lands: an in-place load (same ROM) and a
         // refused one capture nothing (issue #408).
-        let pending = self.prepare_autosave_capture(now_unix_seconds_or_zero());
+        let mut pending = self.leaving.prepare_for_switching_load(
+            LeavingReason::SwitchingStateLoad,
+            &self.load,
+            &self.recent,
+            now_unix_seconds_or_zero(),
+        );
         let outcome = self.load.load_state_from(target, sample_rate, || {
             ctx.load_texture(
                 "nes_frame",
@@ -1707,8 +1722,9 @@ impl NesGuiApp {
         });
         match outcome {
             StateLoadOutcome::LoadedSwitched(rom_path) => {
-                if let Some(pending) = pending {
-                    self.commit_autosave_capture(pending);
+                if let Some(prepared) = pending.take() {
+                    self.leaving
+                        .commit(prepared, &self.autosaves, &self.thumbnails);
                 }
                 // Exactly the ROM-load side-effects for the fresh
                 // machine, plus Recent ROMs (the session seam already
@@ -1716,8 +1732,17 @@ impl NesGuiApp {
                 self.apply_fresh_machine_side_effects(sample_rate);
                 self.recent.record(&rom_path);
             }
-            StateLoadOutcome::LoadedInPlace => {}
-            StateLoadOutcome::Inert | StateLoadOutcome::Refused => return,
+            StateLoadOutcome::LoadedInPlace => {
+                if let Some(prepared) = pending.take() {
+                    prepared.discard();
+                }
+            }
+            StateLoadOutcome::Inert | StateLoadOutcome::Refused => {
+                if let Some(prepared) = pending.take() {
+                    prepared.discard();
+                }
+                return;
+            }
         }
         // A successful load leaves Home View, exactly like a ROM load.
         self.finish_successful_state_load();
@@ -2234,130 +2259,40 @@ impl NesGuiApp {
         true
     }
 
-    /// Take a leaving-game capture of the loaded machine without
-    /// writing it: the Auto Save plus its presented frame, for the
-    /// machine's Recent ROMs entry. The Snapshot DTO comes straight
-    /// from the live machine — bypassing the Save State envelope
-    /// path, which would refuse a ROM file that moved since it was
-    /// loaded, and ignoring any Rewind preview cursor — stamped
-    /// with the in-memory ROM's content hash and the canonical ROM
-    /// path when one resolves. `None` with nothing loaded. Capture
-    /// failures log only and prepare nothing.
-    fn prepare_autosave_capture(&self, captured_at: u64) -> Option<PendingCapture> {
-        let LoadState::Running {
-            machine,
-            rom,
-            rom_path: Some(rom_path),
-            frame_rgba,
-            ..
-        } = &self.load
-        else {
-            return None;
-        };
-        let dto_text = match save_state_json(machine.as_ref()) {
-            Ok(text) => text,
-            Err(error) => {
-                log::warn!(
-                    "cannot capture auto save for {}: {error}",
-                    rom_path.display()
-                );
-                return None;
-            }
-        };
-        let snapshot: serde_json::Value = match serde_json::from_str(&dto_text) {
-            Ok(value) => value,
-            Err(error) => {
-                log::warn!(
-                    "cannot capture auto save for {}: {error}",
-                    rom_path.display()
-                );
-                return None;
-            }
-        };
-        let canonical = std::fs::canonicalize(rom_path).unwrap_or_else(|_| rom_path.clone());
-        let Some(wrapper_path) = canonical
-            .to_str()
-            .map(str::to_owned)
-            .or_else(|| rom_path.to_str().map(str::to_owned))
-        else {
-            log::warn!(
-                "cannot capture auto save for {}: path is not UTF-8",
-                rom_path.display()
-            );
-            return None;
-        };
-        // Key the capture by the Recent ROMs entry naming this ROM
-        // (by file identity, not spelling), falling back to the
-        // loaded path when no entry matches: after a switching load
-        // the machine knows the envelope's stored spelling, while
-        // the entry -- and its slot -- keep the clicked spelling.
-        let entry_path = self
-            .recent
-            .entries()
-            .iter()
-            .find(|entry| recent::same_path(&entry.path, rom_path))
-            .map(|entry| entry.path.clone())
-            .unwrap_or_else(|| rom_path.clone());
-        // Mid-Rewind the presented frame is the preview, so the
-        // thumbnail comes from the live machine's framebuffer
-        // instead -- the machine itself is untouched by previewing.
-        let frame = if self.load.rewind_active() {
-            machine
-                .mcu()
-                .ppu()
-                .frame_pixels()
-                .iter()
-                .flatten()
-                .copied()
-                .collect()
-        } else {
-            frame_rgba.clone()
-        };
-        Some(PendingCapture {
-            entry_path,
-            save: AutoSave {
-                rom_path: wrapper_path,
-                rom_sha256: sha256_hex(&rom_sha256(rom.as_ref())),
-                captured_at,
-                snapshot,
-            },
-            frame,
-        })
-    }
-
-    /// Write a prepared capture: the Auto Save overwrites the
-    /// previous slot transactionally, and the captured frame
-    /// refreshes the entry's thumbnail. Both writes are
-    /// fail-keeps-previous and log only.
-    fn commit_autosave_capture(&mut self, pending: PendingCapture) {
-        self.autosaves.store(&pending.entry_path, &pending.save);
-        self.thumbnails.store(&pending.entry_path, &pending.frame);
-    }
-
     /// Capture an Auto Save of the loaded machine for its Recent
     /// ROMs entry, and refresh that entry's thumbnail from the same
-    /// presented frame, in one step. A leaving trigger that acts
-    /// immediately (Home View opening, app exit) uses this; one
-    /// that fires only on a successful transition prepares first
-    /// and commits on success. With nothing loaded it captures
-    /// nothing, and a failed capture never blocks the trigger.
+    /// presented frame, in one step, through the leaving-capture
+    /// owner (`leaving::LeavingCaptureOwner`). A leaving trigger
+    /// that acts immediately (Home View opening, app exit) uses
+    /// this; one that fires only on a successful transition
+    /// prepares first and commits on success. With nothing loaded
+    /// it captures nothing, and a failed capture never blocks the
+    /// trigger.
     fn capture_autosave_at(&mut self, captured_at: u64) {
-        if let Some(pending) = self.prepare_autosave_capture(captured_at) {
-            self.commit_autosave_capture(pending);
-        }
+        self.leaving.capture_immediate(
+            LeavingReason::EnteringHome,
+            &self.load,
+            &self.recent,
+            &self.autosaves,
+            &self.thumbnails,
+            captured_at,
+        );
     }
 
     /// Capture the leaving Auto Save for app exit, exactly once:
     /// File > Exit, the Exit hotkey, an OS window close, and
-    /// eframe's shutdown hook all funnel here, so the first signal
-    /// wins and later ones change nothing. Runs over any open
-    /// surface and in any machine state.
+    /// eframe's shutdown hook all funnel here; the owner holds the
+    /// exactly-once latch, so the first signal wins and later ones
+    /// change nothing. Runs over any open surface and in any
+    /// machine state.
     fn capture_for_exit(&mut self) {
-        if self.exit_captured {
-            return;
-        }
-        self.exit_captured = true;
-        self.capture_autosave_at(now_unix_seconds_or_zero());
+        self.leaving.capture_for_exit(
+            &self.load,
+            &self.recent,
+            &self.autosaves,
+            &self.thumbnails,
+            now_unix_seconds_or_zero(),
+        );
     }
 
     /// Open Home View over the frame area. Entering pauses a running
