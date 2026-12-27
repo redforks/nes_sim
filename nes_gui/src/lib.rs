@@ -66,7 +66,7 @@ use font::{FontConfig, FontWindow};
 use frame_gpu::{FrameCallback, FrameGpu};
 use gamepad::{ConnectedPad, Gamepads};
 use home::HomeState;
-use home_library::{HomeLibrary, TilePrimaryAction};
+use home_library::{HomeLibrary, HomeTile, TilePrimaryAction};
 use hotkeys::{
     DispatchGates, Hotkey, HotkeyCaptureResult, HotkeyCommand, HotkeysConfig, captured_hotkey,
     dispatch,
@@ -948,6 +948,13 @@ pub struct NesGuiApp {
     /// deleted/evicted entry identities it returns drive the
     /// texture-cache eviction below.
     home_library: HomeLibrary,
+    /// Ready tile descriptors for the current Home session,
+    /// built once from the Home Library and reused across frames
+    /// (rebuilding per frame would re-read and re-decode every
+    /// thumbnail). Invalidated when Home (re)opens — entering
+    /// Home recaptures sidecars — and whenever the library reports
+    /// changed entries through `evict_home_thumbnails`.
+    home_tiles: Option<Vec<HomeTile>>,
     /// The leaving-capture owner (#434): every route out of a game
     /// captures its Auto Save and Thumbnail through it, and it
     /// holds the exit exactly-once latch.
@@ -1263,6 +1270,7 @@ impl NesGuiApp {
         Self {
             load: LoadState::empty(),
             home_library,
+            home_tiles: None,
             leaving: LeavingCaptureOwner::new(),
             home_thumb_cache: HashMap::new(),
             audio: GuiAudio::new(),
@@ -1590,13 +1598,11 @@ impl NesGuiApp {
         };
         self.load_rom(ctx, input);
         if loaded {
-            let evicted = self.home_library.record(path);
-            self.evict_home_thumbnails(&evicted);
+            self.record_and_evict(path);
         } else if remove_on_failure {
             // File > Recent ROMs: a failed load drops the entry
             // through the library cascade (its sidecars go too).
-            let removed = self.home_library.remove(path);
-            self.evict_home_thumbnails(&removed);
+            self.remove_and_evict(path);
         }
         loaded
     }
@@ -1609,6 +1615,25 @@ impl NesGuiApp {
         for entry in entries {
             self.home_thumb_cache.remove(entry);
         }
+        // The cached descriptors name the changed entries (and
+        // may carry their deleted thumbnail bytes): rebuild next
+        // Home frame from the library.
+        self.home_tiles = None;
+    }
+
+    /// Record a loaded ROM through the Home Library and evict the
+    /// textures (and cached descriptors) of any entry its MRU cap
+    /// evicted, whose sidecars the library cascade-deleted.
+    fn record_and_evict(&mut self, path: &Path) {
+        let evicted = self.home_library.record(path);
+        self.evict_home_thumbnails(&evicted);
+    }
+
+    /// Remove a Recent ROMs entry through the Home Library cascade
+    /// and evict its cached texture/descriptors.
+    fn remove_and_evict(&mut self, path: &Path) {
+        let removed = self.home_library.remove(path);
+        self.evict_home_thumbnails(&removed);
     }
 
     /// Continue `entry_path`'s Auto Save: restore the captured
@@ -1686,16 +1711,14 @@ impl NesGuiApp {
                 // clicked entry behind and create a duplicate whose
                 // slot lookup misses. The switched path names the
                 // same file by identity (`recent::same_path`).
-                let evicted = self.home_library.record(entry_path);
-                self.evict_home_thumbnails(&evicted);
+                self.record_and_evict(entry_path);
             }
             StateLoadOutcome::LoadedInPlace => {
                 if let Some(prepared) = pending.take() {
                     prepared.discard();
                 }
                 // As above: restamp the clicked entry in place.
-                let evicted = self.home_library.record(entry_path);
-                self.evict_home_thumbnails(&evicted);
+                self.record_and_evict(entry_path);
             }
             StateLoadOutcome::Inert | StateLoadOutcome::Refused => {
                 if let Some(prepared) = pending.take() {
@@ -1751,8 +1774,7 @@ impl NesGuiApp {
                 // machine, plus Recent ROMs (the session seam already
                 // swapped in the stored ROM's identity and texture).
                 self.apply_fresh_machine_side_effects(sample_rate);
-                let evicted = self.home_library.record(&rom_path);
-                self.evict_home_thumbnails(&evicted);
+                self.record_and_evict(&rom_path);
             }
             StateLoadOutcome::LoadedInPlace => {
                 if let Some(prepared) = pending.take() {
@@ -2327,8 +2349,11 @@ impl NesGuiApp {
         }
         self.capture_autosave_at(now_unix_seconds_or_zero());
         // Thumbnails may have been recaptured or evicted since the
-        // last Home session; decode fresh ones for this session.
+        // last Home session; decode fresh ones for this session,
+        // and rebuild the cached tile descriptors after the
+        // entering-Home capture above refreshed the sidecars.
         self.home_thumb_cache.clear();
+        self.home_tiles = None;
         self.home = Some(HomeState::new());
         if !self.load.is_paused() && self.load.can_toggle_pause() {
             self.toggle_pause();
@@ -3395,8 +3420,7 @@ impl NesGuiApp {
             else {
                 return;
             };
-            let removed = self.home_library.remove(&pending.path);
-            self.evict_home_thumbnails(&removed);
+            self.remove_and_evict(&pending.path);
         }
     }
 
@@ -3417,7 +3441,15 @@ impl NesGuiApp {
         // Save slot (even a corrupt one — Continue then refuses
         // it, with Replay still offered) shows both buttons; one
         // without shows Replay only.
-        let tiles = self.home_library.tiles();
+        // Descriptors are a snapshot: build them once per Home
+        // session (and after each library mutation invalidates),
+        // not per frame — listing re-reads and re-decodes files.
+        // Taken out of `self` so the loop can borrow the app for
+        // texture creation, then put back.
+        let tiles = match self.home_tiles.take() {
+            Some(tiles) => tiles,
+            None => self.home_library.tiles(),
+        };
         // While a removal confirmation is pending, tiles behind
         // the modal act on nothing (see `show_home`).
         let remove_pending = self
@@ -3426,7 +3458,7 @@ impl NesGuiApp {
             .is_some_and(|home| home.has_pending_remove());
         let mut chosen = None;
         ui.horizontal_wrapped(|ui| {
-            for tile in tiles {
+            for tile in &tiles {
                 let path = tile.entry_path.clone();
                 let title = rom_display_name(&tile.entry_path);
                 let texture =
@@ -3459,6 +3491,14 @@ impl NesGuiApp {
                 }
             }
         });
+        // Put the descriptors back for the next frame, unless a
+        // library mutation during this one invalidated them
+        // (mutations set the cache to None via
+        // `evict_home_thumbnails`; the loop itself mutates
+        // nothing, so this is normally a plain restore).
+        if self.home_tiles.is_none() {
+            self.home_tiles = Some(tiles);
+        }
         chosen
     }
 
