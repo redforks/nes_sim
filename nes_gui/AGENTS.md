@@ -20,12 +20,21 @@ canonical contract for this feature: persisted `[input.port2] device`
 selection, Port 2 suppression/Turbo suspension, mouse aim/trigger
 gates, the off-screen sentinel, snapshot exclusion, and the one
 `apply_port2_device` reapply seam with its enumerated call sites.
-Do not restate that contract here; update the ADR instead.
+Do not restate that contract here; update the ADR instead. ADR 0064
+(`docs/adr/0064-larger-zapper-cursor.md`) owns the Zapper cursor on top
+of it: the larger 32x32 logical-point OS cursor bitmap (light arms,
+dark outline, center gap, centered hotspot, scaled by
+`pixels_per_point` and regenerated on a scale change, with the stock
+crosshair as the unsupported-backend fallback), shown under the
+existing Zapper-cursor visibility predicate and cleared everywhere
+else, with no size setting.
 
 Agent hazards and recipes not in the ADR:
 
-- Code map: `ZapperAim` / `ZapperLiveGate` / `FrameGeometryStamp` and
-  the aim/trigger/cursor logic live in `nes_gui/src/lib.rs`
+- Code map: `ZapperAim` / `ZapperLiveGate` / `FrameGeometryStamp`,
+  the Zapper cursor bitmap builder `zapper_cursor_image` and its
+  per-scale cache `ZapperCursorCache`, and the aim/trigger/cursor
+  logic live in `nes_gui/src/lib.rs`
   (`show_frame` caches `displayed_frame_rect` + its stamp; `ui`
   refreshes the stamp and the pointer-over-GUI flag once per pass).
   `Port2Device` is in `nes_gui/src/input.rs`; Turbo suspension is

@@ -277,6 +277,139 @@ fn a_stale_geometry_stamp_never_trusts_the_cached_rect() {
     );
 }
 
+fn zapper_cursor_pixel(image: &egui::CustomCursorImage, x: u16, y: u16) -> [u8; 4] {
+    let index = (usize::from(y) * usize::from(image.size[0]) + usize::from(x)) * 4;
+    image.rgba[index..index + 4].try_into().expect("RGBA pixel")
+}
+
+#[test]
+fn zapper_cursor_is_32_logical_points_with_a_centered_hotspot() {
+    let image = zapper_cursor_image(1.0);
+    assert_eq!(image.size, [32, 32]);
+    assert_eq!(image.hotspot, [16, 16]);
+    assert_eq!(image.rgba.len(), 32 * 32 * 4);
+    assert_eq!(
+        zapper_cursor_pixel(&image, 16, 16),
+        [0, 0, 0, 0],
+        "the hotspot sits in the transparent center gap"
+    );
+}
+
+#[test]
+fn zapper_cursor_has_light_arms_dark_outline_and_center_gap() {
+    let light = [255, 255, 255, 255];
+    let dark = [0, 0, 0, 255];
+    let clear = [0, 0, 0, 0];
+    let image = zapper_cursor_image(1.0);
+    // Light arms: the horizontal arm rows and the vertical arm columns,
+    // away from the canvas edges and the center.
+    for (x, y) in [(8, 15), (8, 16), (20, 15), (15, 8), (16, 8), (15, 20)] {
+        assert_eq!(
+            zapper_cursor_pixel(&image, x, y),
+            light,
+            "light arm at {x},{y}"
+        );
+    }
+    // Dark outline: one logical point around the arms and their end caps.
+    for (x, y) in [
+        (8, 14),
+        (8, 17),
+        (14, 8),
+        (17, 8),
+        (2, 15),
+        (13, 16),
+        (29, 15),
+    ] {
+        assert_eq!(
+            zapper_cursor_pixel(&image, x, y),
+            dark,
+            "outline at {x},{y}"
+        );
+    }
+    // Transparent: beyond the outline, the corners, and the whole
+    // 4x4 center gap the hotspot sits in.
+    for (x, y) in [
+        (8, 13),
+        (1, 15),
+        (0, 0),
+        (14, 14),
+        (15, 15),
+        (16, 16),
+        (17, 17),
+        (17, 14),
+    ] {
+        assert_eq!(zapper_cursor_pixel(&image, x, y), clear, "clear at {x},{y}");
+    }
+}
+
+#[test]
+fn zapper_cursor_scales_with_pixels_per_point() {
+    // (pixels_per_point, physical size, hotspot) written out from the
+    // 32x32 logical canvas: size = round(32 * scale), hotspot = size / 2.
+    for (scale, size, hotspot) in [
+        (0.5, 16, 8),
+        (1.0, 32, 16),
+        (1.25, 40, 20),
+        (1.5, 48, 24),
+        (2.0, 64, 32),
+        (1.1, 35, 17),
+    ] {
+        let image = zapper_cursor_image(scale);
+        assert_eq!(image.size, [size, size], "scale {scale}");
+        assert_eq!(image.hotspot, [hotspot, hotspot], "scale {scale}");
+        assert_eq!(
+            image.rgba.len(),
+            usize::from(size) * usize::from(size) * 4,
+            "scale {scale}"
+        );
+        assert_eq!(
+            zapper_cursor_pixel(&image, hotspot, hotspot),
+            [0, 0, 0, 0],
+            "center gap at the hotspot under scale {scale}"
+        );
+        assert!(
+            image
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .contains(&[255, 255, 255, 255]),
+            "light arms survive scaling at {scale}"
+        );
+    }
+    // A doubled scale doubles the arm coordinates from the 1x canvas.
+    let doubled = zapper_cursor_image(2.0);
+    assert_eq!(zapper_cursor_pixel(&doubled, 16, 30), [255, 255, 255, 255]);
+    assert_eq!(zapper_cursor_pixel(&doubled, 16, 28), [0, 0, 0, 255]);
+    // A non-positive or non-finite scale falls back to 1.0 rather than
+    // minting a broken bitmap.
+    for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let image = zapper_cursor_image(scale);
+        assert_eq!(image.size, [32, 32], "scale {scale}");
+        assert_eq!(image.hotspot, [16, 16], "scale {scale}");
+    }
+}
+
+#[test]
+fn zapper_cursor_cache_reuses_one_image_until_the_scale_changes() {
+    let mut cache = ZapperCursorCache::default();
+    let at_one = cache.image_for(1.0);
+    let still_one = cache.image_for(1.0);
+    assert!(
+        std::sync::Arc::ptr_eq(&at_one.rgba, &still_one.rgba),
+        "an unchanged scale reuses the same Arc so backends do not re-upload"
+    );
+    let at_two = cache.image_for(2.0);
+    assert!(!std::sync::Arc::ptr_eq(&at_one.rgba, &at_two.rgba));
+    assert_eq!(at_two.size, [64, 64]);
+    let still_two = cache.image_for(2.0);
+    assert!(std::sync::Arc::ptr_eq(&at_two.rgba, &still_two.rgba));
+    // Returning to a previous scale mints a new image rather than
+    // resurrecting the dropped one.
+    let back_at_one = cache.image_for(1.0);
+    assert!(!std::sync::Arc::ptr_eq(&at_two.rgba, &back_at_one.rgba));
+    assert_eq!(back_at_one.size, [32, 32]);
+}
+
 fn pointer_button(pos: egui::Pos2, pressed: bool, button: egui::PointerButton) -> egui::Event {
     egui::Event::PointerButton {
         pos,
