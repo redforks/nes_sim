@@ -22,21 +22,19 @@ pub(crate) struct PendingRemove {
     pub(crate) title: String,
 }
 
-/// Runtime Home View state: whether opening Home View is what paused
-/// the machine. That decides whether leaving resumes it: a game
-/// already paused (or halted) before Home View stays as it was.
-/// Also carries the one pending tile-removal confirmation, if any.
+/// Runtime Home View state: the one pending tile-removal
+/// confirmation, if any. Whether Home View paused the machine (and
+/// may resume it on leaving) is owned by the input freeze owner
+/// (`crate::input_freeze`), not mirrored here.
 /// Runtime-only; never persisted.
 #[derive(Clone, Debug)]
 pub(crate) struct HomeState {
-    pub(crate) paused_by_home: bool,
     pub(crate) pending_remove: Option<PendingRemove>,
 }
 
 impl HomeState {
     pub(crate) fn new() -> Self {
         Self {
-            paused_by_home: false,
             pending_remove: None,
         }
     }
@@ -269,9 +267,8 @@ mod tests {
     }
 
     #[test]
-    fn new_state_starts_without_pausing() {
+    fn new_state_starts_without_a_pending_remove() {
         let state = HomeState::new();
-        assert!(!state.paused_by_home);
         assert!(state.pending_remove.is_none());
     }
 
