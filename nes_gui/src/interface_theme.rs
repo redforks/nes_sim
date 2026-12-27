@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use eframe::egui::{Theme, ThemePreference};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Store};
+use crate::config::{self, CommitOutcome, Store};
 
 /// Every choice, in menu order (for the Config > Theme submenu).
 pub(crate) const CHOICES: [ThemePreference; 3] = [
@@ -112,19 +112,23 @@ impl InterfaceThemeConfig {
         self.saved_choice().unwrap_or_default()
     }
 
-    /// Choose a choice and persist it, including an explicit System
-    /// pick when nothing was previously saved. Returns whether the
-    /// pick persisted: `false` when the save was refused or failed
-    /// (see ADR 0062's malformed-file exception) — the in-memory
-    /// choice still applies for this session either way.
-    pub(crate) fn set(&mut self, choice: ThemePreference) -> bool {
+    /// Commit a choice, including an explicit System pick when
+    /// nothing was previously saved, and return its outcome: the
+    /// in-memory choice applies either way, but a refused or failed
+    /// save (see ADR 0062's malformed-file exception) is
+    /// `AppliedOnly`, not silently lost. Re-picking the saved choice
+    /// is `Unchanged` and writes nothing.
+    pub(crate) fn set(&mut self, choice: ThemePreference) -> CommitOutcome {
+        if self.saved_choice() == Some(choice) {
+            return CommitOutcome::Unchanged;
+        }
         self.saved_text = Some(choice.name().to_owned());
-        self.save()
+        self.commit()
     }
 
-    fn save(&self) -> bool {
+    fn commit(&self) -> CommitOutcome {
         self.store
-            .update_section(&["theme"], self, "interface theme config")
+            .commit_section(&["theme"], self, "interface theme config")
     }
 }
 
@@ -335,9 +339,15 @@ mod tests {
     fn choosing_a_choice_writes_it_to_settings_toml() {
         let store = temp_store("interface-theme-roundtrip");
         let mut config = InterfaceThemeConfig::load_from(Some(store.clone()));
-        assert!(
+        assert_eq!(
             config.set(ThemePreference::Dark),
+            CommitOutcome::Persisted,
             "a written pick reports persisted"
+        );
+        assert_eq!(
+            config.set(ThemePreference::Dark),
+            CommitOutcome::Unchanged,
+            "re-picking the saved choice writes nothing"
         );
 
         let body = std::fs::read_to_string(&store).unwrap();
@@ -359,8 +369,9 @@ mod tests {
         let mut config = InterfaceThemeConfig::load_from(Some(store.clone()));
         assert_eq!(config.saved_choice(), None);
 
-        assert!(
+        assert_eq!(
             config.set(ThemePreference::System),
+            CommitOutcome::Persisted,
             "an explicit System pick reports persisted"
         );
 
@@ -429,8 +440,11 @@ mod tests {
         let mut config = InterfaceThemeConfig::load_from(Some(store.clone()));
 
         assert!(
-            !config.set(ThemePreference::Light),
-            "a refused save reports not persisted"
+            matches!(
+                config.set(ThemePreference::Light),
+                CommitOutcome::AppliedOnly(_)
+            ),
+            "a refused save reports applied-only"
         );
 
         assert_eq!(config.saved_choice(), Some(ThemePreference::Light));

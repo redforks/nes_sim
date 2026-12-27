@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Store};
+use crate::config::{self, CommitOutcome, Store};
 
 /// One interface language the GUI ships.
 ///
@@ -119,10 +119,15 @@ impl LanguageConfig {
         self.tag.as_deref().and_then(Language::from_tag)
     }
 
-    /// Choose a language and persist it.
-    pub(crate) fn set(&mut self, language: Language) {
+    /// Commit a language choice: apply it in memory and persist the
+    /// tag as one action, reporting the outcome. Choosing the saved
+    /// language again is `Unchanged` and writes nothing.
+    pub(crate) fn set(&mut self, language: Language) -> CommitOutcome {
+        if self.saved() == Some(language) {
+            return CommitOutcome::Unchanged;
+        }
         self.tag = Some(language.tag().to_owned());
-        self.save();
+        self.commit()
     }
 
     /// The language to start with: a saved choice always wins; otherwise the
@@ -137,9 +142,9 @@ impl LanguageConfig {
         language
     }
 
-    fn save(&self) {
+    fn commit(&self) -> CommitOutcome {
         self.store
-            .update_section(&["language"], self, "language config");
+            .commit_section(&["language"], self, "language config")
     }
 }
 

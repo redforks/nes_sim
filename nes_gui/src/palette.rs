@@ -18,7 +18,7 @@ use nes_core::nes::ppu::palette::ColorTheme;
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Store};
+use crate::config::{self, CommitOutcome, Store};
 
 /// The prefix of a builtin selection.
 const BUILTIN_PREFIX: &str = "builtin:";
@@ -323,11 +323,16 @@ impl PaletteConfig {
         self.selection.as_deref()
     }
 
-    /// Persist one valid selection.
-    fn set(&mut self, selection: &PaletteSelection) {
-        self.selection = Some(selection.encode());
+    /// Commit one valid selection and report the outcome; picking
+    /// the already-saved selection is `Unchanged` and writes nothing.
+    fn commit(&mut self, selection: &PaletteSelection) -> CommitOutcome {
+        let encoded = selection.encode();
+        if self.selection.as_deref() == Some(encoded.as_str()) {
+            return CommitOutcome::Unchanged;
+        }
+        self.selection = Some(encoded);
         self.store
-            .update_section(&["palette"], self, "palette config");
+            .commit_section(&["palette"], self, "palette config")
     }
 }
 
@@ -407,20 +412,24 @@ impl PaletteState {
         ColorTheme::load_from_pal_buf(&self.payload)
     }
 
-    /// Choose a palette. The file is read (again) and the choice persisted
-    /// only after it resolves; a failure keeps the previous selection and
-    /// palette and records the reason.
+    /// Choose a palette as one commit: the file is read (again) first,
+    /// so an unresolvable selection is rejected before anything applies
+    /// or is written (the `Err` is the `Rejected` arm of the shared
+    /// outcome) and keeps the previous selection and palette. On
+    /// success the choice applies and persists, and the tuple reports
+    /// the persistence outcome (`Persisted`, `AppliedOnly` when the
+    /// write was refused, or `Unchanged`).
     pub(crate) fn select(
         &mut self,
         selection: PaletteSelection,
-    ) -> Result<ColorTheme, PaletteError> {
+    ) -> Result<(ColorTheme, CommitOutcome), PaletteError> {
         match selection.load_payload() {
             Ok(payload) => {
-                self.config.set(&selection);
+                let outcome = self.config.commit(&selection);
                 self.active = selection;
                 self.payload = payload;
                 self.error = None;
-                Ok(self.theme())
+                Ok((self.theme(), outcome))
             }
             Err(error) => {
                 log::warn!("cannot apply palette selection {selection:?}: {error}");
@@ -560,7 +569,7 @@ mod tests {
     fn the_settings_section_round_trips_through_a_temporary_file() {
         let path = temp_store("round-trip");
         let mut config = PaletteConfig::load_from(Some(path.clone()));
-        config.set(&PaletteSelection::Builtin(BuiltinPalette::Magnum));
+        config.commit(&PaletteSelection::Builtin(BuiltinPalette::Magnum));
 
         let body = std::fs::read_to_string(&path).unwrap();
         assert!(body.contains("[palette]"), "{body}");
@@ -583,7 +592,7 @@ mod tests {
         );
 
         PaletteConfig::load_from(Some(path.clone()))
-            .set(&PaletteSelection::Builtin(BuiltinPalette::NesClassic));
+            .commit(&PaletteSelection::Builtin(BuiltinPalette::NesClassic));
 
         let body = std::fs::read_to_string(&path).unwrap();
         assert!(body.contains("[language]"), "{body}");
@@ -780,7 +789,7 @@ mod tests {
         let selection = PaletteSelection::Custom(PathBuf::from("/tmp/my colors.pal"));
 
         let mut config = PaletteConfig::load_from(Some(store.clone()));
-        config.set(&selection);
+        config.commit(&selection);
 
         let body = std::fs::read_to_string(&store).unwrap();
         assert!(

@@ -14,7 +14,7 @@ use eframe::egui::Key;
 use rust_i18n::t;
 use serde::Serialize;
 
-use crate::config::{self, Store};
+use crate::config::{self, CommitOutcome, Store};
 
 /// One GUI command a hotkey can run, in menu order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -302,6 +302,9 @@ pub(crate) fn dispatch(
 #[derive(Debug, Clone)]
 pub(crate) struct HotkeysConfig {
     bindings: [Option<Hotkey>; HotkeyCommand::COUNT],
+    /// The outcome of the last commit, for the capture path whose result
+    /// type stays [`HotkeyCaptureResult`].
+    last_commit: CommitOutcome,
     /// Where mutations persist; an empty store keeps the configuration in
     /// memory only.
     store: Store,
@@ -330,6 +333,7 @@ impl Default for HotkeysConfig {
             Some(Hotkey::new(Key::L, HotkeyModifiers::CTRL));
         Self {
             bindings,
+            last_commit: CommitOutcome::Persisted,
             store: Store::default(),
         }
     }
@@ -373,6 +377,7 @@ impl HotkeysConfig {
         };
         let mut config = Self {
             bindings: [None; HotkeyCommand::COUNT],
+            last_commit: CommitOutcome::Persisted,
             store,
         };
         let section_had_rows = !saved.is_empty();
@@ -415,10 +420,20 @@ impl HotkeysConfig {
         }
     }
 
-    /// Bind (or unbind with `None`) one command and persist.
-    pub(crate) fn set(&mut self, command: HotkeyCommand, hotkey: Option<Hotkey>) {
+    /// Bind (or unbind with `None`) one command as one commit and
+    /// report the outcome. Binding the current shortcut is `Unchanged`.
+    pub(crate) fn set(&mut self, command: HotkeyCommand, hotkey: Option<Hotkey>) -> CommitOutcome {
+        if self.bindings[command.index()] == hotkey {
+            self.last_commit = CommitOutcome::Unchanged;
+            return CommitOutcome::Unchanged;
+        }
         self.bindings[command.index()] = hotkey;
-        self.save();
+        self.commit()
+    }
+
+    /// The outcome of the most recent commit through the capture path.
+    pub(crate) fn last_commit(&self) -> &CommitOutcome {
+        &self.last_commit
     }
 
     /// The command bound to exactly `pressed`, if any.
@@ -461,15 +476,20 @@ impl HotkeysConfig {
         HotkeyCaptureResult::Assigned
     }
 
-    /// Unbind one command and persist.
-    pub(crate) fn clear(&mut self, command: HotkeyCommand) {
-        self.set(command, None);
+    /// Unbind one command as one commit.
+    pub(crate) fn clear(&mut self, command: HotkeyCommand) -> CommitOutcome {
+        self.set(command, None)
     }
 
-    /// Restore the documented defaults and persist them.
-    pub(crate) fn reset_defaults(&mut self) {
-        self.bindings = Self::default().bindings;
-        self.save();
+    /// Restore the documented defaults as one commit.
+    pub(crate) fn reset_defaults(&mut self) -> CommitOutcome {
+        let defaults = Self::default().bindings;
+        if self.bindings == defaults {
+            self.last_commit = CommitOutcome::Unchanged;
+            return CommitOutcome::Unchanged;
+        }
+        self.bindings = defaults;
+        self.commit()
     }
 
     /// Write the configuration back to `[hotkeys]`. Every bound command is
@@ -478,9 +498,8 @@ impl HotkeysConfig {
     /// row — except unbound SaveState/LoadState, which keep a present row
     /// with an empty `key=` so a later load does not mistake the explicit
     /// unbind for a legacy file predating those commands and resurrect the
-    /// Ctrl-S/Ctrl-L default (see `load_from`). Failures are logged, not
-    /// surfaced: the in-memory configuration still applies for this session.
-    pub(crate) fn save(&self) {
+    /// Ctrl-S/Ctrl-L default (see `load_from`).
+    fn commit(&mut self) -> CommitOutcome {
         let mut bound = BTreeMap::new();
         let mut remove = Vec::new();
         for command in HotkeyCommand::ALL {
@@ -520,8 +539,11 @@ impl HotkeysConfig {
             }
         }
         let remove: Vec<&[&str]> = remove.iter().map(|path| path.as_slice()).collect();
-        self.store
-            .update_section_removing(&["hotkeys"], &bound, &remove, "hotkeys config");
+        let outcome =
+            self.store
+                .commit_section_removing(&["hotkeys"], &bound, &remove, "hotkeys config");
+        self.last_commit = outcome.clone();
+        outcome
     }
 }
 

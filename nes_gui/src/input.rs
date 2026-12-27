@@ -15,7 +15,7 @@ use nes_core::nes::controller::Button;
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Store};
+use crate::config::{self, CommitOutcome, Store};
 
 /// Left-stick deflection that counts as a D-Pad press. gilrs normalizes axes
 /// and Y is positive-up.
@@ -565,7 +565,7 @@ impl PortProfile {
 
 /// The input mapping: two port profiles. `store` is where mutations write;
 /// it is not part of the file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct InputConfig {
     pub(crate) ports: [PortProfile; 2],
     /// Player 1's Playback Speed bindings, indexed by [`SpeedKind::index`].
@@ -575,8 +575,24 @@ pub(crate) struct InputConfig {
     /// the same reason as `speed`: it exists only on Port B, and the
     /// profiles keep holding the (preserved) gamepad bindings either way.
     pub(crate) port2_device: Port2Device,
+    /// The outcome of the last commit, for the capture paths whose
+    /// result type stays [`CaptureResult`].
+    last_commit: CommitOutcome,
     store: Store,
 }
+
+/// Two configs are equal when their persisted contents are: the store
+/// path and the last commit's outcome are where they live and what
+/// happened there, not what the mapping means.
+impl PartialEq for InputConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.ports == other.ports
+            && self.speed == other.speed
+            && self.port2_device == other.port2_device
+    }
+}
+
+impl Eq for InputConfig {}
 
 impl Default for InputConfig {
     fn default() -> Self {
@@ -584,6 +600,7 @@ impl Default for InputConfig {
             ports: [PortProfile::player_one(), PortProfile::default()],
             speed: default_speed_slots(),
             port2_device: Port2Device::default(),
+            last_commit: CommitOutcome::Persisted,
             store: Store::default(),
         }
     }
@@ -611,6 +628,7 @@ impl InputConfig {
                     ports,
                     speed,
                     port2_device,
+                    last_commit: CommitOutcome::Persisted,
                     store,
                 }
             }
@@ -734,9 +752,19 @@ impl InputConfig {
         {
             return Err(owner);
         }
+        if self.ports[port.index()].pin == pin {
+            self.last_commit = CommitOutcome::Unchanged;
+            return Ok(());
+        }
         self.ports[port.index()].pin = pin;
-        self.save();
+        self.commit();
         Ok(())
+    }
+
+    /// The outcome of the most recent commit (setters return it too;
+    /// the capture paths report it here).
+    pub(crate) fn last_commit(&self) -> &CommitOutcome {
+        &self.last_commit
     }
 
     /// Assign connected pads to ports: a pinned pad takes its port even when it
@@ -820,14 +848,19 @@ impl InputConfig {
         port: PadPort,
         button: Button,
         pad_button: Option<gilrs::Button>,
-    ) {
-        self.ports[port.index()].gamepad[button_index(button)] = pad_button;
-        self.save();
+    ) -> CommitOutcome {
+        let slot = &mut self.ports[port.index()].gamepad[button_index(button)];
+        if *slot == pad_button {
+            self.last_commit = CommitOutcome::Unchanged;
+            return CommitOutcome::Unchanged;
+        }
+        *slot = pad_button;
+        self.commit()
     }
 
-    /// Unbind one gamepad cell and persist.
-    pub(crate) fn clear_gamepad(&mut self, port: PadPort, button: Button) {
-        self.set_gamepad(port, button, None);
+    /// Unbind one gamepad cell as one commit.
+    pub(crate) fn clear_gamepad(&mut self, port: PadPort, button: Button) -> CommitOutcome {
+        self.set_gamepad(port, button, None)
     }
 
     /// Resolve one captured gamepad button: a button already owned by another
@@ -843,7 +876,7 @@ impl InputConfig {
             }
             return CaptureResult::Assigned;
         }
-        match target {
+        let _ = match target {
             BindingTarget::Turbo { port, button } => {
                 self.set_turbo_gamepad(port, button, Some(pad_button))
             }
@@ -851,7 +884,7 @@ impl InputConfig {
                 self.set_gamepad(port, button, Some(pad_button))
             }
             BindingTarget::Speed(kind) => self.set_speed_gamepad(kind, Some(pad_button)),
-        }
+        };
         CaptureResult::Assigned
     }
 
@@ -921,14 +954,24 @@ impl InputConfig {
     }
 
     /// Bind `key` (or unbind with `None`) to one button and persist.
-    pub(crate) fn set_keyboard(&mut self, port: PadPort, button: Button, key: Option<Key>) {
-        self.ports[port.index()].keyboard[button_index(button)] = key;
-        self.save();
+    pub(crate) fn set_keyboard(
+        &mut self,
+        port: PadPort,
+        button: Button,
+        key: Option<Key>,
+    ) -> CommitOutcome {
+        let slot = &mut self.ports[port.index()].keyboard[button_index(button)];
+        if *slot == key {
+            self.last_commit = CommitOutcome::Unchanged;
+            return CommitOutcome::Unchanged;
+        }
+        *slot = key;
+        self.commit()
     }
 
-    /// Unbind one button and persist.
-    pub(crate) fn clear_keyboard(&mut self, port: PadPort, button: Button) {
-        self.set_keyboard(port, button, None);
+    /// Unbind one button as one commit.
+    pub(crate) fn clear_keyboard(&mut self, port: PadPort, button: Button) -> CommitOutcome {
+        self.set_keyboard(port, button, None)
     }
 
     /// Resolve one captured key: `Escape` cancels, a key owned by another
@@ -944,13 +987,13 @@ impl InputConfig {
             }
             return CaptureResult::Assigned;
         }
-        match target {
+        let _ = match target {
             BindingTarget::Turbo { port, button } => {
                 self.set_turbo_keyboard(port, button, Some(key))
             }
             BindingTarget::Normal { port, button } => self.set_keyboard(port, button, Some(key)),
             BindingTarget::Speed(kind) => self.set_speed_keyboard(kind, Some(key)),
-        }
+        };
         CaptureResult::Assigned
     }
 
@@ -977,16 +1020,27 @@ impl InputConfig {
     }
 
     /// Bind `key` (or unbind with `None`) to one Turbo cell and persist.
-    pub(crate) fn set_turbo_keyboard(&mut self, port: PadPort, button: Button, key: Option<Key>) {
-        if let Some(index) = turbo_index(button) {
-            self.ports[port.index()].turbo[index].keyboard = key;
-            self.save();
+    pub(crate) fn set_turbo_keyboard(
+        &mut self,
+        port: PadPort,
+        button: Button,
+        key: Option<Key>,
+    ) -> CommitOutcome {
+        let Some(index) = turbo_index(button) else {
+            return CommitOutcome::Unchanged;
+        };
+        let slot = &mut self.ports[port.index()].turbo[index].keyboard;
+        if *slot == key {
+            self.last_commit = CommitOutcome::Unchanged;
+            return CommitOutcome::Unchanged;
         }
+        *slot = key;
+        self.commit()
     }
 
-    /// Unbind one Turbo keyboard cell and persist.
-    pub(crate) fn clear_turbo_keyboard(&mut self, port: PadPort, button: Button) {
-        self.set_turbo_keyboard(port, button, None);
+    /// Unbind one Turbo keyboard cell as one commit.
+    pub(crate) fn clear_turbo_keyboard(&mut self, port: PadPort, button: Button) -> CommitOutcome {
+        self.set_turbo_keyboard(port, button, None)
     }
 
     /// The NES button `pad_button` turbo-latches on `port`, if any.
@@ -1017,16 +1071,22 @@ impl InputConfig {
         port: PadPort,
         button: Button,
         pad_button: Option<gilrs::Button>,
-    ) {
-        if let Some(index) = turbo_index(button) {
-            self.ports[port.index()].turbo[index].gamepad = pad_button;
-            self.save();
+    ) -> CommitOutcome {
+        let Some(index) = turbo_index(button) else {
+            return CommitOutcome::Unchanged;
+        };
+        let slot = &mut self.ports[port.index()].turbo[index].gamepad;
+        if *slot == pad_button {
+            self.last_commit = CommitOutcome::Unchanged;
+            return CommitOutcome::Unchanged;
         }
+        *slot = pad_button;
+        self.commit()
     }
 
-    /// Unbind one Turbo gamepad cell and persist.
-    pub(crate) fn clear_turbo_gamepad(&mut self, port: PadPort, button: Button) {
-        self.set_turbo_gamepad(port, button, None);
+    /// Unbind one Turbo gamepad cell as one commit.
+    pub(crate) fn clear_turbo_gamepad(&mut self, port: PadPort, button: Button) -> CommitOutcome {
+        self.set_turbo_gamepad(port, button, None)
     }
 
     /// The keyboard key bound to one Playback Speed cell, if any.
@@ -1042,14 +1102,23 @@ impl InputConfig {
     }
 
     /// Bind `key` (or unbind with `None`) to one Playback Speed cell.
-    pub(crate) fn set_speed_keyboard(&mut self, kind: SpeedKind, key: Option<Key>) {
-        self.speed[kind.index()].keyboard = key;
-        self.save();
+    pub(crate) fn set_speed_keyboard(
+        &mut self,
+        kind: SpeedKind,
+        key: Option<Key>,
+    ) -> CommitOutcome {
+        let slot = &mut self.speed[kind.index()].keyboard;
+        if *slot == key {
+            self.last_commit = CommitOutcome::Unchanged;
+            return CommitOutcome::Unchanged;
+        }
+        *slot = key;
+        self.commit()
     }
 
-    /// Unbind one Playback Speed keyboard cell and persist.
-    pub(crate) fn clear_speed_keyboard(&mut self, kind: SpeedKind) {
-        self.set_speed_keyboard(kind, None);
+    /// Unbind one Playback Speed keyboard cell as one commit.
+    pub(crate) fn clear_speed_keyboard(&mut self, kind: SpeedKind) -> CommitOutcome {
+        self.set_speed_keyboard(kind, None)
     }
 
     /// The gamepad button bound to one Playback Speed cell, if any.
@@ -1065,14 +1134,23 @@ impl InputConfig {
     }
 
     /// Bind `pad_button` (or unbind with `None`) to one Playback Speed cell.
-    pub(crate) fn set_speed_gamepad(&mut self, kind: SpeedKind, pad_button: Option<gilrs::Button>) {
-        self.speed[kind.index()].gamepad = pad_button;
-        self.save();
+    pub(crate) fn set_speed_gamepad(
+        &mut self,
+        kind: SpeedKind,
+        pad_button: Option<gilrs::Button>,
+    ) -> CommitOutcome {
+        let slot = &mut self.speed[kind.index()].gamepad;
+        if *slot == pad_button {
+            self.last_commit = CommitOutcome::Unchanged;
+            return CommitOutcome::Unchanged;
+        }
+        *slot = pad_button;
+        self.commit()
     }
 
-    /// Unbind one Playback Speed gamepad cell and persist.
-    pub(crate) fn clear_speed_gamepad(&mut self, kind: SpeedKind) {
-        self.set_speed_gamepad(kind, None);
+    /// Unbind one Playback Speed gamepad cell as one commit.
+    pub(crate) fn clear_speed_gamepad(&mut self, kind: SpeedKind) -> CommitOutcome {
+        self.set_speed_gamepad(kind, None)
     }
 
     /// This port's Turbo Mode.
@@ -1082,9 +1160,13 @@ impl InputConfig {
 
     /// Choose one port's Turbo Mode and persist it. The other port keeps
     /// its own mode.
-    pub(crate) fn set_turbo_mode(&mut self, port: PadPort, mode: TurboMode) {
+    pub(crate) fn set_turbo_mode(&mut self, port: PadPort, mode: TurboMode) -> CommitOutcome {
+        if self.ports[port.index()].turbo_mode == mode {
+            self.last_commit = CommitOutcome::Unchanged;
+            return CommitOutcome::Unchanged;
+        }
         self.ports[port.index()].turbo_mode = mode;
-        self.save();
+        self.commit()
     }
 
     /// The device Pad Port 2 presents.
@@ -1094,27 +1176,40 @@ impl InputConfig {
 
     /// Choose the device Pad Port 2 presents and persist it. Port 2's
     /// stored bindings, Pad Pin and Turbo settings are kept untouched.
-    pub(crate) fn set_port2_device(&mut self, device: Port2Device) {
+    pub(crate) fn set_port2_device(&mut self, device: Port2Device) -> CommitOutcome {
+        if self.port2_device == device {
+            self.last_commit = CommitOutcome::Unchanged;
+            return CommitOutcome::Unchanged;
+        }
         self.port2_device = device;
-        self.save();
+        self.commit()
     }
 
-    /// Restore the documented defaults for both ports and persist them.
-    pub(crate) fn reset_defaults(&mut self) {
+    /// Restore the documented defaults for both ports as one commit.
+    pub(crate) fn reset_defaults(&mut self) -> CommitOutcome {
         let defaults = Self::default();
+        if self.ports == defaults.ports
+            && self.speed == defaults.speed
+            && self.port2_device == defaults.port2_device
+        {
+            self.last_commit = CommitOutcome::Unchanged;
+            return CommitOutcome::Unchanged;
+        }
         self.ports = defaults.ports;
         self.speed = defaults.speed;
         self.port2_device = defaults.port2_device;
-        self.save();
+        self.commit()
     }
 
-    /// Write the mapping back. Failures are logged, not surfaced: the
-    /// in-memory mapping still applies for this session.
-    pub(crate) fn save(&self) {
+    /// Persist the whole mapping as one commit and report the outcome.
+    fn commit(&mut self) -> CommitOutcome {
         let (persisted, removals) = self.persisted();
         let removals: Vec<&[&str]> = removals.iter().map(|path| path.as_slice()).collect();
-        self.store
-            .update_section_removing(&["input"], &persisted, &removals, "input config");
+        let outcome =
+            self.store
+                .commit_section_removing(&["input"], &persisted, &removals, "input config");
+        self.last_commit = outcome.clone();
+        outcome
     }
 
     /// The named-table snapshot of the mapping plus every known leaf it no

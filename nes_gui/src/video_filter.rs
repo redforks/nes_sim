@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Store};
+use crate::config::{self, CommitOutcome, Store};
 
 /// A named Video Filter: the effect applied over the palette-applied frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -219,14 +219,19 @@ impl VideoFilterConfig {
         self.filter
     }
 
-    /// Choose a filter and persist it.
-    pub(crate) fn set(&mut self, filter: VideoFilter) {
+    /// Commit a filter: apply it in memory and persist it as one
+    /// action, reporting the outcome. Re-choosing the current filter
+    /// is `Unchanged` and writes nothing.
+    pub(crate) fn set(&mut self, filter: VideoFilter) -> CommitOutcome {
+        if filter == self.filter {
+            return CommitOutcome::Unchanged;
+        }
         self.filter = filter;
         let persisted = PersistedVideo {
             filter: Some(filter.id().to_owned()),
         };
         self.store
-            .update_section(&["video"], &persisted, "video config");
+            .commit_section(&["video"], &persisted, "video config")
     }
 }
 
@@ -269,6 +274,11 @@ mod tests {
         for filter in VideoFilter::ALL {
             let store = temp_store(&format!("filter_round_trip_{}", filter.id()));
             let mut config = VideoFilterConfig::load_from(Some(store.clone()));
+            // Move away from the loaded default first: re-choosing it is
+            // `Unchanged` and writes nothing, so the file would not exist.
+            if filter == VideoFilter::Off {
+                config.set(VideoFilter::Scanlines);
+            }
             config.set(filter);
 
             let body = std::fs::read_to_string(&store).unwrap();
@@ -291,6 +301,9 @@ mod tests {
     fn off_round_trips_as_a_word() {
         let store = temp_store("filter_off");
         let mut config = VideoFilterConfig::load_from(Some(store.clone()));
+        // Move away from the loaded default first: re-choosing it is
+        // `Unchanged` and writes nothing, so the file would not exist.
+        config.set(VideoFilter::Scanlines);
         config.set(VideoFilter::Off);
 
         let body = std::fs::read_to_string(&store).unwrap();

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, TextStyle};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Store};
+use crate::config::{self, CommitOutcome, Store};
 
 /// Body text size before any setting is touched: egui's own default body
 /// style, so a first run looks exactly as it did before this setting existed.
@@ -148,11 +148,19 @@ impl FontConfig {
         }
     }
 
-    /// Change size and family together and persist once.
-    pub(crate) fn set(&mut self, choice: FontChoice) {
-        self.base_size = clamp_size(choice.size);
-        self.family = choice.family.filter(|family| !family.trim().is_empty());
-        self.save();
+    /// Commit size and family together as one logical change: validate
+    /// (clamp the size, an empty family means built-in), apply in
+    /// memory, persist the changed shape once, and report the outcome.
+    /// An unchanged choice writes nothing.
+    pub(crate) fn set(&mut self, choice: FontChoice) -> CommitOutcome {
+        let size = clamp_size(choice.size);
+        let family = choice.family.filter(|family| !family.trim().is_empty());
+        if size == self.base_size && family == self.family {
+            return CommitOutcome::Unchanged;
+        }
+        self.base_size = size;
+        self.family = family;
+        self.commit()
     }
 
     /// Repair values the UI cannot honour: a size outside the slider range or
@@ -168,18 +176,18 @@ impl FontConfig {
         }
     }
 
-    /// Write the setting back. Failures are logged, not surfaced: the
-    /// in-memory size still applies for this session.
-    fn save(&self) {
-        // The merge keeps a key the value omits, so choosing the built-in font
-        // must remove the old family explicitly.
+    /// Persist the current choice through the shared commit. Choosing
+    /// the built-in font (no family) removes the old `family` leaf as
+    /// part of the same commit, so obsolete-key cleanup is not a
+    /// separate path.
+    fn commit(&self) -> CommitOutcome {
         let remove: &[&[&str]] = if self.family.is_none() {
             &[&["family"]]
         } else {
             &[]
         };
         self.store
-            .update_section_removing(&["font"], self, remove, "font config");
+            .commit_section_removing(&["font"], self, remove, "font config")
     }
 }
 

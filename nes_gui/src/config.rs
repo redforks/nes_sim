@@ -43,6 +43,47 @@ impl PartialEq for Store {
 
 impl Eq for Store {}
 
+/// The one outcome every GUI setting commit returns (#435): whether a
+/// proposed change was persisted, applied only for this session, left
+/// unchanged, or rejected before it applied. Modules own validation and
+/// normalization; the store owns the merge-write. `AppliedOnly` keeps the
+/// in-memory value working for the session (the existing save-failure
+/// policy) but never masquerades as durable; `Rejected` means nothing
+/// was applied or written, and carries the reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CommitOutcome {
+    /// The changed shape was written to the settings file.
+    Persisted,
+    /// The value applies in memory for this session, but the write was
+    /// refused or failed; the reason is carried for the status line.
+    AppliedOnly(String),
+    /// The proposed value already matched, so nothing was written.
+    Unchanged,
+    /// Validation or a failed live apply rejected the change before it
+    /// took effect; nothing was written and the old value stands.
+    Rejected(String),
+}
+
+impl CommitOutcome {
+    /// Whether this commit is persisted (or already was, unchanged).
+    #[cfg(test)]
+    pub(crate) fn is_persisted(&self) -> bool {
+        matches!(self, Self::Persisted | Self::Unchanged)
+    }
+
+    /// The reason a commit that needs a status-line warning carries:
+    /// `AppliedOnly` and `Rejected` carry one; `Persisted` and
+    /// `Unchanged` report `None` (no warning). Callers localize the
+    /// framing around the reason; the store's reasons are diagnostic.
+    #[cfg(test)]
+    pub(crate) fn refusal_reason(&self) -> Option<&str> {
+        match self {
+            Self::AppliedOnly(reason) | Self::Rejected(reason) => Some(reason),
+            Self::Persisted | Self::Unchanged => None,
+        }
+    }
+}
+
 /// The shared settings document as a save sees it. A parse failure is kept
 /// apart from a missing file because a save must never overwrite a file it
 /// cannot parse.
@@ -368,10 +409,37 @@ impl Store {
     /// failures are only logged too. Nothing is written when the merged
     /// document is unchanged.
     ///
+    /// Merge `value` into `section` as one commit and report its
+    /// [`CommitOutcome`]; see [`Self::commit_section_removing`] for the
+    /// removal form. This is the write every setting module's commit
+    /// goes through: UI callers never invoke it directly.
+    pub(crate) fn commit_section<T: Serialize + ?Sized>(
+        &self,
+        section: &[&str],
+        value: &T,
+        name: &str,
+    ) -> CommitOutcome {
+        self.commit_section_removing(section, value, &[], name)
+    }
+
+    /// [`Self::commit_section`] with leaf removals applied first.
+    pub(crate) fn commit_section_removing<T: Serialize + ?Sized>(
+        &self,
+        section: &[&str],
+        value: &T,
+        remove: &[&[&str]],
+        name: &str,
+    ) -> CommitOutcome {
+        self.update_section_removing_outcome(section, value, remove, name)
+    }
+
     /// Returns whether the value is persisted after the call: `true`
     /// when the merged document was written or already matched (a
     /// no-op), `false` when the save was refused or failed (no path,
     /// an unusable file, a serialization error, or a write failure).
+    /// Kept for internal seeding paths; setting commits use
+    /// [`Self::commit_section`] and its typed outcome.
+    #[cfg(test)]
     pub(crate) fn update_section<T: Serialize + ?Sized>(
         &self,
         section: &[&str],
@@ -391,6 +459,7 @@ impl Store {
     /// survive. The section itself is kept even when empty, so an "everything
     /// unbound" save still reads back as empty rather than as a missing
     /// section (which means defaults).
+    #[cfg(test)]
     pub(crate) fn update_section_removing<T: Serialize + ?Sized>(
         &self,
         section: &[&str],
@@ -398,8 +467,19 @@ impl Store {
         remove: &[&[&str]],
         name: &str,
     ) -> bool {
+        self.commit_section_removing(section, value, remove, name)
+            .is_persisted()
+    }
+
+    fn update_section_removing_outcome<T: Serialize + ?Sized>(
+        &self,
+        section: &[&str],
+        value: &T,
+        remove: &[&[&str]],
+        name: &str,
+    ) -> CommitOutcome {
         let Some(path) = self.path.as_ref() else {
-            return false;
+            return CommitOutcome::AppliedOnly(format!("no settings file for {name}"));
         };
         let (mut document, original) = match self.settings(name) {
             SettingsDocument::Missing => (DocumentMut::new(), String::new()),
@@ -407,13 +487,18 @@ impl Store {
                 let original = document.to_string();
                 (document, original)
             }
-            SettingsDocument::Unusable => return false,
+            SettingsDocument::Unusable => {
+                return CommitOutcome::AppliedOnly(format!(
+                    "settings file {} could not be parsed and was left untouched",
+                    path.display()
+                ));
+            }
         };
         let mut incoming = match toml_edit::ser::to_document(value) {
             Ok(document) => document.into_table(),
             Err(error) => {
                 log::warn!("cannot serialize {name}: {error}");
-                return false;
+                return CommitOutcome::AppliedOnly(format!("cannot serialize {name}: {error}"));
             }
         };
         normalize_tables(&mut incoming);
@@ -421,20 +506,22 @@ impl Store {
             // Nothing to merge or remove: an all-default value must not
             // create a section (or the file) just to write an empty table.
             // The document already matches, so it counts as persisted.
-            return true;
+            return CommitOutcome::Unchanged;
         }
         if incoming.is_empty() && !matches!(section_item(document.as_item(), section), Ok(Some(_)))
         {
             // A pure removal from a section that is not there changes
             // nothing, and must not create the section on the way.
-            return true;
+            return CommitOutcome::Unchanged;
         }
         let Some(table) = section_table_mut(document.as_table_mut(), section) else {
-            log::warn!(
-                "cannot update {name} {}: a parent section is not a table",
-                section.join(".")
+            let reason = format!(
+                "cannot update {} {}: a parent section is not a table",
+                section.join("."),
+                path.display()
             );
-            return false;
+            log::warn!("{reason}");
+            return CommitOutcome::AppliedOnly(reason);
         };
         // Remove first, then merge: a merge can insert a deliberately empty
         // table (an explicitly unbound group), and a removal of its last old
@@ -446,19 +533,21 @@ impl Store {
 
         let body = document.to_string();
         if body == original {
-            return true;
+            return CommitOutcome::Unchanged;
         }
         if let Some(parent) = path.parent()
             && let Err(error) = std::fs::create_dir_all(parent)
         {
-            log::warn!("cannot create {name} dir {}: {error}", parent.display());
-            return false;
+            let reason = format!("cannot create {name} dir {}: {error}", parent.display());
+            log::warn!("{reason}");
+            return CommitOutcome::AppliedOnly(reason);
         }
         if let Err(error) = std::fs::write(path, body) {
-            log::warn!("cannot write {name} {}: {error}", path.display());
-            return false;
+            let reason = format!("cannot write {name} {}: {error}", path.display());
+            log::warn!("{reason}");
+            return CommitOutcome::AppliedOnly(reason);
         }
-        true
+        CommitOutcome::Persisted
     }
 }
 
@@ -970,6 +1059,86 @@ mod tests {
             "a table with an unknown key survives: {body}"
         );
         assert!(body.contains("future = \"keep\""), "{body}");
+        cleanup(&store);
+    }
+
+    #[test]
+    fn commit_reports_persisted_then_unchanged_without_rewriting() {
+        let store = temp_store("commit-outcomes");
+        let value = Sample {
+            tag: Some("zh-CN".to_owned()),
+            size: None,
+        };
+        let handle = Store::at(Some(store.clone()));
+
+        assert_eq!(
+            handle.commit_section(&["language"], &value, "test config"),
+            CommitOutcome::Persisted
+        );
+        let written = std::fs::read_to_string(&store).unwrap();
+        assert_eq!(
+            handle.commit_section(&["language"], &value, "test config"),
+            CommitOutcome::Unchanged,
+            "the same value again is already persisted, so no write"
+        );
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), written);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn commit_refuses_an_unparseable_file_as_applied_only_and_keeps_it_byte_identical() {
+        let broken = "# my notes\n[language\ntag = \"en\"\n";
+        let store = write_store("commit-refused", broken);
+        let value = Sample {
+            tag: Some("zh-CN".to_owned()),
+            size: None,
+        };
+
+        let outcome =
+            Store::at(Some(store.clone())).commit_section(&["language"], &value, "test config");
+
+        assert!(
+            matches!(outcome, CommitOutcome::AppliedOnly(_)),
+            "{outcome:?}"
+        );
+        assert!(outcome.refusal_reason().is_some());
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), broken);
+        cleanup(&store);
+    }
+
+    #[test]
+    fn commit_without_a_path_is_applied_only() {
+        let value = Sample {
+            tag: Some("zh-CN".to_owned()),
+            size: None,
+        };
+        let outcome = Store::at(None).commit_section(&["language"], &value, "test config");
+        assert!(
+            matches!(outcome, CommitOutcome::AppliedOnly(_)),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn commit_removal_reports_persisted_and_preserves_unknown_keys() {
+        let store = write_store(
+            "commit-removal",
+            "[font] # font comment\nsize = 12.0\nfamily = \"X\" # obsolete\nfuture = \"keep\"\n",
+        );
+        let handle = Store::at(Some(store.clone()));
+
+        let outcome = handle.commit_section_removing(
+            &["font"],
+            &Sample::default(),
+            &[&["family"]],
+            "test config",
+        );
+
+        assert_eq!(outcome, CommitOutcome::Persisted);
+        let body = std::fs::read_to_string(&store).unwrap();
+        assert!(!body.contains("family"), "{body}");
+        assert!(body.contains("future = \"keep\""), "{body}");
+        assert!(body.contains("size = 12.0"), "{body}");
         cleanup(&store);
     }
 }

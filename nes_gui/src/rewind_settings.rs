@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use eframe::egui::Key;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{self, Store};
+use crate::config::{self, CommitOutcome, Store};
 use crate::input::{gamepad_button_from_name, gamepad_button_name};
 use crate::rewind::{DEFAULT_DEPTH_SECONDS, RewindCommand, capacity_for_depth};
 
@@ -41,6 +41,14 @@ pub(crate) struct RewindConfig {
     depth_seconds: u32,
     overlay: bool,
     enabled: bool,
+    /// The depth last settled by a commit; a cancelled preview returns
+    /// the slider to it.
+    committed_depth_seconds: u32,
+    /// A depth previewed by the slider but not yet committed.
+    staged_depth: Option<u32>,
+    /// The outcome of the last commit, for the capture paths whose
+    /// result type stays [`RewindCaptureResult`].
+    last_commit: CommitOutcome,
     store: Store,
 }
 
@@ -57,6 +65,9 @@ impl Default for RewindConfig {
             depth_seconds: DEFAULT_DEPTH_SECONDS,
             overlay: true,
             enabled: true,
+            committed_depth_seconds: DEFAULT_DEPTH_SECONDS,
+            staged_depth: None,
+            last_commit: CommitOutcome::Persisted,
             store: Store::default(),
         }
     }
@@ -112,6 +123,7 @@ impl RewindConfig {
             }
         }
         config.sanitize();
+        config.committed_depth_seconds = config.depth_seconds;
         config
     }
 
@@ -150,10 +162,52 @@ impl RewindConfig {
         capacity_for_depth(self.depth_seconds)
     }
 
-    /// Set the depth, clamped to the window's range. The caller applies the
-    /// new capacity and persists when the interaction ends.
-    pub(crate) fn set_depth(&mut self, seconds: u32) {
+    /// Preview a depth, clamped to the window's range, without touching
+    /// the file: the caller applies the new capacity live and settles
+    /// through [`Self::commit_depth`] when the interaction ends.
+    /// [`Self::cancel_depth_preview`] restores the settled depth.
+    pub(crate) fn preview_depth(&mut self, seconds: u32) {
         self.depth_seconds = seconds.clamp(MIN_DEPTH_SECONDS, MAX_DEPTH_SECONDS);
+        self.staged_depth = Some(self.depth_seconds);
+    }
+
+    /// Whether a depth preview is waiting to settle.
+    pub(crate) fn has_staged_depth(&self) -> bool {
+        self.staged_depth.is_some()
+    }
+
+    /// Commit the staged depth once and report the outcome. Nothing
+    /// staged, or a preview back at the settled depth, is `Unchanged`.
+    pub(crate) fn commit_depth(&mut self) -> CommitOutcome {
+        let Some(target) = self.staged_depth.take() else {
+            return CommitOutcome::Unchanged;
+        };
+        self.depth_seconds = target;
+        if target == self.committed_depth_seconds {
+            return CommitOutcome::Unchanged;
+        }
+        self.commit()
+    }
+
+    /// Abandon a staged depth preview, restoring the settled depth
+    /// without writing anything.
+    pub(crate) fn cancel_depth_preview(&mut self) {
+        if self.staged_depth.take().is_some() {
+            self.depth_seconds = self.committed_depth_seconds;
+        }
+    }
+
+    /// Commit a depth in one action (preview, then settle).
+    #[cfg(test)]
+    pub(crate) fn set_depth(&mut self, seconds: u32) -> CommitOutcome {
+        self.preview_depth(seconds);
+        self.commit_depth()
+    }
+
+    /// The outcome of the most recent commit through a capture path
+    /// (`Assigned` results carry no outcome of their own).
+    pub(crate) fn last_commit(&self) -> &CommitOutcome {
+        &self.last_commit
     }
 
     /// Whether the Rewind Mode overlay is drawn.
@@ -161,10 +215,13 @@ impl RewindConfig {
         self.overlay
     }
 
-    /// Toggle the overlay and persist.
-    pub(crate) fn set_overlay(&mut self, overlay: bool) {
+    /// Toggle the overlay as one commit.
+    pub(crate) fn set_overlay(&mut self, overlay: bool) -> CommitOutcome {
+        if overlay == self.overlay {
+            return CommitOutcome::Unchanged;
+        }
         self.overlay = overlay;
-        self.save();
+        self.commit()
     }
 
     /// Whether rewind history is recorded and Rewind Mode can be entered.
@@ -172,11 +229,14 @@ impl RewindConfig {
         self.enabled
     }
 
-    /// Toggle rewind and persist. The caller clears the buffer when this
-    /// turns it off.
-    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+    /// Toggle rewind as one commit. The caller clears the buffer when
+    /// this turns it off.
+    pub(crate) fn set_enabled(&mut self, enabled: bool) -> CommitOutcome {
+        if enabled == self.enabled {
+            return CommitOutcome::Unchanged;
+        }
         self.enabled = enabled;
-        self.save();
+        self.commit()
     }
 
     /// The pad button bound to `command`, if any.
@@ -236,40 +296,58 @@ impl RewindConfig {
 
     fn set_pad(&mut self, command: RewindCommand, button: Option<gilrs::Button>) {
         self.pad[command.index()] = button;
-        self.save();
+        self.commit();
     }
 
     fn set_key(&mut self, command: RewindCommand, key: Option<Key>) {
         self.keyboard[command.index()] = key;
-        self.save();
+        self.commit();
     }
 
-    /// Unbind one pad command and persist.
-    pub(crate) fn clear_pad(&mut self, command: RewindCommand) {
+    /// Unbind one pad command as one commit.
+    pub(crate) fn clear_pad(&mut self, command: RewindCommand) -> CommitOutcome {
+        if self.pad_binding(command).is_none() {
+            return CommitOutcome::Unchanged;
+        }
         self.set_pad(command, None);
+        self.last_commit.clone()
     }
 
-    /// Unbind one keyboard command and persist.
-    pub(crate) fn clear_key(&mut self, command: RewindCommand) {
+    /// Unbind one keyboard command as one commit.
+    pub(crate) fn clear_key(&mut self, command: RewindCommand) -> CommitOutcome {
+        if self.key_binding(command).is_none() {
+            return CommitOutcome::Unchanged;
+        }
         self.set_key(command, None);
+        self.last_commit.clone()
     }
 
-    /// Restore the documented defaults and persist them.
-    pub(crate) fn reset_defaults(&mut self) {
+    /// Restore the documented defaults as one commit.
+    pub(crate) fn reset_defaults(&mut self) -> CommitOutcome {
         let defaults = Self::default();
+        if self.pad == defaults.pad
+            && self.keyboard == defaults.keyboard
+            && self.depth_seconds == defaults.depth_seconds
+            && self.overlay == defaults.overlay
+            && self.enabled == defaults.enabled
+            && self.staged_depth.is_none()
+        {
+            return CommitOutcome::Unchanged;
+        }
         self.pad = defaults.pad;
         self.keyboard = defaults.keyboard;
         self.depth_seconds = defaults.depth_seconds;
         self.overlay = defaults.overlay;
         self.enabled = defaults.enabled;
-        self.save();
+        self.staged_depth = None;
+        self.commit()
     }
 
-    /// Write the whole configuration back to `[rewind]`. Every binding is
-    /// written (an unbound one as an empty string), so a reload can tell an
-    /// explicit unbind from a row that was never saved. Failures are logged,
-    /// not surfaced: the in-memory configuration still applies.
-    pub(crate) fn save(&self) {
+    /// Persist the whole configuration to `[rewind]` as one commit and
+    /// report the outcome. Every binding is written (an unbound one as
+    /// an empty string), so a reload can tell an explicit unbind from a
+    /// row that was never saved.
+    fn commit(&mut self) -> CommitOutcome {
         let mut pad = BTreeMap::new();
         let mut keyboard = BTreeMap::new();
         for command in RewindCommand::ALL {
@@ -294,8 +372,13 @@ impl RewindConfig {
             pad: Some(pad),
             keyboard: Some(keyboard),
         };
-        self.store
-            .update_section(&["rewind"], &persisted, "rewind config");
+        let outcome = self
+            .store
+            .commit_section(&["rewind"], &persisted, "rewind config");
+        self.committed_depth_seconds = self.depth_seconds;
+        self.staged_depth = None;
+        self.last_commit = outcome.clone();
+        outcome
     }
 }
 
@@ -463,7 +546,6 @@ mod tests {
         config.set_enabled(false);
         config.capture_pad(RewindCommand::Rewind, gilrs::Button::West);
         config.capture_key(RewindCommand::Commit, Key::Space);
-        config.save();
 
         let reloaded = RewindConfig::load_from(Some(store.clone()));
 

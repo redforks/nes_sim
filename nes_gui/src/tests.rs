@@ -1033,7 +1033,7 @@ fn a_live_rate_change_rebuilds_the_machine_and_stream_together() {
     let opened = Rc::new(Cell::new(0));
     let opened_seen = opened.clone();
 
-    let applied = apply_sample_rate_setting(
+    let outcome = apply_sample_rate_setting(
         &mut state,
         &mut audio,
         &mut config,
@@ -1047,7 +1047,10 @@ fn a_live_rate_change_rebuilds_the_machine_and_stream_together() {
         restore_snapshot,
     );
 
-    assert!(applied);
+    assert!(
+        matches!(outcome, CommitOutcome::AppliedOnly(_)),
+        "no settings file, so the change applies only for the session: {outcome:?}"
+    );
     assert_eq!(opened.get(), 96_000, "the sink is asked for the new rate");
     assert_eq!(audio.sample_rate(), Some(96_000));
     assert_eq!(config.sample_rate(), 96_000);
@@ -1085,7 +1088,7 @@ fn a_live_rate_change_leaves_the_next_frame_deadline_untouched() {
     let deadline = pacer.time_until_next(now);
     assert_eq!(deadline, FRAME_DURATION);
 
-    let applied = apply_sample_rate_setting(
+    let outcome = apply_sample_rate_setting(
         &mut state,
         &mut audio,
         &mut config,
@@ -1098,7 +1101,10 @@ fn a_live_rate_change_leaves_the_next_frame_deadline_untouched() {
         restore_snapshot,
     );
 
-    assert!(applied);
+    assert!(
+        matches!(outcome, CommitOutcome::AppliedOnly(_)),
+        "no settings file, so the change applies only for the session: {outcome:?}"
+    );
     assert_eq!(
         pacer.time_until_next(now),
         deadline,
@@ -1123,7 +1129,7 @@ fn a_live_rate_change_keeps_the_rewind_buffer_usable() {
     let mut config = AudioConfig::default();
     let palette = PaletteState::default();
 
-    let applied = apply_sample_rate_setting(
+    let outcome = apply_sample_rate_setting(
         &mut state,
         &mut audio,
         &mut config,
@@ -1136,7 +1142,10 @@ fn a_live_rate_change_keeps_the_rewind_buffer_usable() {
         restore_snapshot,
     );
 
-    assert!(applied);
+    assert!(
+        matches!(outcome, CommitOutcome::AppliedOnly(_)),
+        "no settings file, so the change applies only for the session: {outcome:?}"
+    );
     assert_eq!(buffered_entries(&state), 10, "entries survive the swap");
     assert!(state.enter_rewind());
     assert_eq!(state.rewind_preview_frame(), Some(120));
@@ -1161,7 +1170,7 @@ fn a_failed_restore_keeps_the_old_machine_stream_and_rate() {
     let mut config = AudioConfig::load_from(Some(store.clone()));
     let palette = PaletteState::default();
 
-    let applied = apply_sample_rate_setting(
+    let outcome = apply_sample_rate_setting(
         &mut state,
         &mut audio,
         &mut config,
@@ -1174,7 +1183,7 @@ fn a_failed_restore_keeps_the_old_machine_stream_and_rate() {
         |_machine, _snapshot| Err("injected restore failure".to_owned()),
     );
 
-    assert!(!applied);
+    assert!(matches!(outcome, CommitOutcome::Rejected(_)), "{outcome:?}");
     assert_eq!(config.sample_rate(), 48_000, "the dropdown reverts");
     assert_eq!(
         audio.sample_rate(),
@@ -1212,7 +1221,7 @@ fn a_failed_stream_reopen_keeps_the_old_machine_stream_and_rate() {
     let mut config = AudioConfig::load_from(Some(store.clone()));
     let palette = PaletteState::default();
 
-    let applied = apply_sample_rate_setting(
+    let outcome = apply_sample_rate_setting(
         &mut state,
         &mut audio,
         &mut config,
@@ -1222,7 +1231,7 @@ fn a_failed_stream_reopen_keeps_the_old_machine_stream_and_rate() {
         restore_snapshot,
     );
 
-    assert!(!applied);
+    assert!(matches!(outcome, CommitOutcome::Rejected(_)), "{outcome:?}");
     assert_eq!(config.sample_rate(), 48_000, "the dropdown reverts");
     assert_eq!(
         audio.sample_rate(),
@@ -1250,7 +1259,7 @@ fn a_rate_choice_with_no_game_is_persisted_for_the_next_load() {
     let mut audio = GuiAudio::new();
     let palette = PaletteState::default();
 
-    let applied = apply_sample_rate_setting(
+    let outcome = apply_sample_rate_setting(
         &mut state,
         &mut audio,
         &mut config,
@@ -1260,7 +1269,7 @@ fn a_rate_choice_with_no_game_is_persisted_for_the_next_load() {
         |_machine, _snapshot| panic!("nothing loaded: no machine is rebuilt"),
     );
 
-    assert!(applied);
+    assert_eq!(outcome, CommitOutcome::Persisted);
     assert_eq!(config.sample_rate(), 96_000);
     let persisted = std::fs::read_to_string(&store).unwrap();
     assert!(persisted.contains("sample_rate = 96000"), "{persisted}");
@@ -1285,11 +1294,10 @@ fn selecting_a_palette_recolors_the_next_frame() {
 
     let mut recolored = running_state();
     let mut palette = PaletteState::default();
-    recolored.set_color_theme(
-        palette
-            .select(PaletteSelection::Builtin(BuiltinPalette::DigitalPrime))
-            .expect("a builtin resolves"),
-    );
+    let (theme, _) = palette
+        .select(PaletteSelection::Builtin(BuiltinPalette::DigitalPrime))
+        .expect("a builtin resolves");
+    recolored.set_color_theme(theme);
 
     assert_ne!(
         first_frame_pixel(&mut recolored),
@@ -2430,13 +2438,16 @@ fn a_widener_toggle_reopens_at_the_configured_rate() {
     let mut config = AudioConfig::default();
     config.set_sample_rate(96_000);
 
-    let applied =
+    let outcome =
         apply_stereo_setting(&mut audio, &mut config, StereoChoice::Widener, true, |_| {
             let (output, _sink) = audio_output();
             Ok(output)
         });
 
-    assert!(applied);
+    assert!(
+        matches!(outcome, CommitOutcome::AppliedOnly(_)),
+        "no settings file, so the change applies only for the session: {outcome:?}"
+    );
     assert_eq!(audio.sample_rate(), Some(96_000));
 }
 
@@ -2617,12 +2628,15 @@ fn enabling_the_widener_reopens_and_reapplies_mute_and_width() {
     let mut config = AudioConfig::default();
 
     let (new_output, new_sink) = audio_output();
-    let applied =
+    let outcome =
         apply_stereo_setting(&mut audio, &mut config, StereoChoice::Widener, true, |_| {
             Ok(new_output)
         });
 
-    assert!(applied, "a successful reopen keeps the toggle");
+    assert!(
+        matches!(outcome, CommitOutcome::AppliedOnly(_)),
+        "a successful reopen keeps the toggle for the session: {outcome:?}"
+    );
     assert!(config.stereo_enabled());
     assert!(new_sink.muted.get(), "Mute is reapplied to the new stream");
     assert_eq!(
@@ -2645,12 +2659,12 @@ fn a_failed_reopen_reverts_the_widener_toggle() {
     audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
     let mut config = AudioConfig::default();
 
-    let applied =
+    let outcome =
         apply_stereo_setting(&mut audio, &mut config, StereoChoice::Widener, true, |_| {
             Err("no two-channel cpal output config".to_owned())
         });
 
-    assert!(!applied);
+    assert!(matches!(outcome, CommitOutcome::Rejected(_)), "{outcome:?}");
     assert!(
         !config.stereo_enabled(),
         "the failed toggle is reverted, not persisted"
@@ -2677,11 +2691,14 @@ fn enabling_the_stereo_mix_turns_the_widener_off_and_reopens() {
     config.set_stereo_width(0.8);
 
     let (new_output, new_sink) = audio_output();
-    let applied = apply_stereo_setting(&mut audio, &mut config, StereoChoice::Mix, true, |_| {
+    let outcome = apply_stereo_setting(&mut audio, &mut config, StereoChoice::Mix, true, |_| {
         Ok(new_output)
     });
 
-    assert!(applied);
+    assert!(
+        matches!(outcome, CommitOutcome::AppliedOnly(_)),
+        "no settings file, so the change applies only for the session: {outcome:?}"
+    );
     assert!(config.stereo_mix_enabled());
     assert!(!config.stereo_enabled(), "the widener is turned off first");
     assert!(new_sink.muted.get(), "Mute is reapplied");
@@ -2702,11 +2719,11 @@ fn a_failed_stereo_mix_reopen_reverts_both_toggles() {
     let mut config = AudioConfig::default();
     config.set_stereo_enabled(true);
 
-    let applied = apply_stereo_setting(&mut audio, &mut config, StereoChoice::Mix, true, |_| {
+    let outcome = apply_stereo_setting(&mut audio, &mut config, StereoChoice::Mix, true, |_| {
         Err("no two-channel cpal output config".to_owned())
     });
 
-    assert!(!applied);
+    assert!(matches!(outcome, CommitOutcome::Rejected(_)), "{outcome:?}");
     assert!(!config.stereo_mix_enabled(), "the mix toggle is reverted");
     assert!(config.stereo_enabled(), "the widener toggle is restored");
     audio.output_mut().unwrap().push_samples(&[1.0; 1024]);
@@ -2725,12 +2742,15 @@ fn stereo_mix_without_an_open_stream_applies_on_the_next_open() {
     let mut audio = GuiAudio::new();
     let mut config = AudioConfig::default();
 
-    assert!(apply_stereo_setting(
-        &mut audio,
-        &mut config,
-        StereoChoice::Mix,
-        true,
-        |_| panic!("nothing to reopen when no stream is open"),
+    assert!(matches!(
+        apply_stereo_setting(
+            &mut audio,
+            &mut config,
+            StereoChoice::Mix,
+            true,
+            |_| panic!("nothing to reopen when no stream is open"),
+        ),
+        CommitOutcome::AppliedOnly(_)
     ));
     assert!(config.stereo_mix_enabled());
     assert_eq!(audio.width(), 0.0);
@@ -2747,7 +2767,7 @@ fn a_widener_toggle_reopens_in_widener_mode_and_stops_the_mix() {
     let (new_output, new_sink) = audio_output();
     let opened = Rc::new(RefCell::new(None));
     let seen = opened.clone();
-    let applied = apply_stereo_setting(
+    let outcome = apply_stereo_setting(
         &mut audio,
         &mut config,
         StereoChoice::Widener,
@@ -2758,7 +2778,10 @@ fn a_widener_toggle_reopens_in_widener_mode_and_stops_the_mix() {
         },
     );
 
-    assert!(applied);
+    assert!(
+        matches!(outcome, CommitOutcome::AppliedOnly(_)),
+        "no settings file, so the change applies only for the session: {outcome:?}"
+    );
     assert_eq!(*opened.borrow(), Some(PlaybackMode::Widener));
     assert!(config.stereo_enabled());
     assert!(!config.stereo_mix_enabled(), "the mix is turned off first");
@@ -3980,10 +4003,8 @@ fn all_settings_sections_coexist_in_one_document() {
     });
     let mut audio = AudioConfig::load_from(Some(path.clone()));
     audio.set_gain(2.0);
-    audio.save_gain();
     audio.set_stereo_enabled(true);
     audio.set_stereo_width(0.75);
-    audio.save_stereo_widener();
     let mut hotkeys = HotkeysConfig::load_from(Some(path.clone()));
     hotkeys.set(
         HotkeyCommand::Exit,
