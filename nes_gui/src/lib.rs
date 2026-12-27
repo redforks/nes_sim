@@ -2454,27 +2454,35 @@ impl NesGuiApp {
         self.load.forward_pad_edges(immediate);
     }
 
+    /// Release every held key through the resolver, clear every Turbo
+    /// latch/Hold and Playback Speed, and forward the resulting edges:
+    /// the clearing entry sequence shared by config-open and focus
+    /// loss, where no later event will deliver the releases (feed them
+    /// through the resolver first so a Turbo count drops before its
+    /// latch clears).
+    fn clear_held_turbo_speed_and_forward(&mut self) {
+        let mut immediate = Vec::new();
+        let releases = self.held_keys.release_all(&self.input);
+        self.drain_key_input(releases, &mut immediate);
+        immediate.extend(self.turbo.clear_all());
+        self.clear_speed();
+        self.load.forward_pad_edges(immediate);
+    }
+
     /// A blocking config window just opened (the transition the `ui`
     /// pass detects): Rewind Mode never survives the config pause, so
     /// it leaves first (cancel to the newest entry, or drop the buffer
     /// if that restore fails), then the BlockingConfig source enters
     /// and clears every Turbo latch, keyboard hold and Playback Speed
     /// multiplier. The releases are trusted now because no later event
-    /// will deliver them while the window swallows input; feed them
-    /// through the resolver first so a Turbo count drops before its
-    /// latch clears.
+    /// will deliver them while the window swallows input.
     fn handle_config_opened(&mut self) {
         if self.freeze.contains(FreezeSource::Rewind) {
             leave_rewind_for_config(&mut self.load, &mut self.audio, &mut self.pacer);
             self.freeze.leave(FreezeSource::Rewind);
         }
         if self.freeze.enter(FreezeSource::BlockingConfig) == EnterOutcome::Entered {
-            let mut immediate = Vec::new();
-            let releases = self.held_keys.release_all(&self.input);
-            self.drain_key_input(releases, &mut immediate);
-            immediate.extend(self.turbo.clear_all());
-            self.clear_speed();
-            self.load.forward_pad_edges(immediate);
+            self.clear_held_turbo_speed_and_forward();
         }
     }
 
@@ -2516,12 +2524,7 @@ impl NesGuiApp {
                 || self.freeze.contains(FreezeSource::Rewind);
             self.freeze.enter(FreezeSource::FocusLoss);
             if flush {
-                let mut immediate = Vec::new();
-                let releases = self.held_keys.release_all(&self.input);
-                self.drain_key_input(releases, &mut immediate);
-                immediate.extend(self.turbo.clear_all());
-                self.clear_speed();
-                self.load.forward_pad_edges(immediate);
+                self.clear_held_turbo_speed_and_forward();
             }
         } else {
             self.freeze.leave(FreezeSource::FocusLoss);
