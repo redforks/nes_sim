@@ -2831,6 +2831,137 @@ fn clicking_a_recent_game_tile_loads_it_and_leaves_home_view() {
 }
 
 #[test]
+fn clicking_a_file_recent_roms_entry_loads_it_and_updates_the_recent_list() {
+    // The File > Recent ROMs counterpart to the Home tile click
+    // above: same temp-ROM shape, but driven through the real File
+    // menu and its Recent ROMs submenu. Every store the click can
+    // touch (recent list, thumbs, autosaves) is rooted in this temp
+    // dir via `RecentRoms::load_from`, never the real user settings
+    // path, and the remaining loaded configs save nowhere.
+    let dir = std::env::temp_dir().join(format!(
+        "nes_gui_file_recent_clickthrough_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let make_image = || {
+        let mut image = vec![0x4e, 0x45, 0x53, 0x1a, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        image.extend(std::iter::repeat_n(0u8, 16 * 1024));
+        image
+    };
+    let game_file = dir.join("game.nes");
+    let other_file = dir.join("other.nes");
+    std::fs::write(&game_file, make_image()).unwrap();
+    std::fs::write(&other_file, make_image()).unwrap();
+    let rom_path = std::fs::canonicalize(&game_file).unwrap();
+    let other_path = std::fs::canonicalize(&other_file).unwrap();
+    let store = dir.join("recent_roms.txt");
+    let mut configs = loaded_configs_for_test();
+    configs.recent = RecentRoms::load_from(Some(store.clone()));
+    configs.thumbnails = Thumbnails::at(Some(dir.join("thumbs")));
+    configs.autosaves = AutoSaves::at(Some(dir.join("autosaves")));
+    // The clicked game starts behind `other`, so a successful click
+    // must visibly move it to the front (and restamp it), not merely
+    // leave the list it was already heading.
+    configs.recent.record_at(&rom_path, Some(60));
+    configs.recent.record_at(&other_path, Some(50));
+    assert_eq!(
+        configs.recent.entries()[1].path,
+        rom_path,
+        "the fixture lists the game second, behind the other entry"
+    );
+    // Glyph-tolerant harness: the non-empty Home grid renders the
+    // tile corner-remove glyph (see the module doc).
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
+    h.run_steps(2);
+    assert!(
+        !matches!(h.state().load, LoadState::Running { .. }),
+        "nothing is loaded before the click"
+    );
+    // Leave Home View so its tiles cannot shadow the File menu
+    // queries below (no Back with nothing loaded, as elsewhere).
+    leave_home_view(&mut h);
+
+    open_menu(&mut h, "File");
+    assert!(
+        h.query_by_label_contains("Recent ROMs").is_some(),
+        "the File menu should show the Recent ROMs submenu title"
+    );
+    assert!(
+        h.query_by_label("game.nes").is_none(),
+        "the recent entries stay hidden until the submenu opens"
+    );
+    click_by_label_contains(&h, "Recent ROMs");
+    h.run_steps(3);
+    for label in ["game.nes", "other.nes", "Clear Recent"] {
+        assert!(
+            h.query_by_label(label).is_some(),
+            "the Recent ROMs submenu should show {label}"
+        );
+    }
+
+    click_by_label(&h, "game.nes");
+    h.run_steps(3);
+
+    match &h.state().load {
+        LoadState::Running {
+            file_name,
+            rom_path: loaded_path,
+            ..
+        } => {
+            assert_eq!(file_name, "game.nes", "the clicked ROM loaded");
+            assert_eq!(
+                loaded_path.as_deref(),
+                Some(rom_path.as_path()),
+                "the running machine is the clicked entry's ROM"
+            );
+        }
+        LoadState::Empty { .. } => panic!(
+            "clicking the Recent ROMs entry should load it into Running: {}",
+            h.state().load.status_text()
+        ),
+    }
+    assert_eq!(
+        h.state().load.status_text(),
+        "Loaded: game.nes",
+        "the status line names the clicked ROM"
+    );
+    assert!(h.state().home.is_none(), "loading leaves Home View closed");
+    assert!(
+        h.query_by_label_contains("Clear Recent").is_none(),
+        "clicking a recent entry should close the File menu"
+    );
+    let entries = h.state().recent.entries();
+    assert_eq!(entries.len(), 2, "no duplicate recent entry");
+    assert_eq!(
+        entries[0].path, rom_path,
+        "the clicked entry moves to the front of the recent list"
+    );
+    assert!(
+        entries[0].loaded_at.is_some_and(|stamp| stamp > 60),
+        "the clicked entry is restamped at load time"
+    );
+    assert_eq!(
+        (entries[1].path.as_path(), entries[1].loaded_at),
+        (other_path.as_path(), Some(50)),
+        "the unclicked entry is untouched behind it"
+    );
+    // The update reached the temp store, not the real user list:
+    // reloading from the fixture path shows the same front entry.
+    let reloaded = RecentRoms::load_from(Some(store.clone()));
+    assert_eq!(
+        reloaded.entries(),
+        h.state().recent.entries(),
+        "the restamped front entry persisted to the temp recent store"
+    );
+    assert!(
+        store.starts_with(&dir),
+        "the recent store lived under the temp fixture dir"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn recent_game_tiles_show_the_last_loaded_datetime_when_stamped() {
     let dir = std::env::temp_dir().join(format!("nes_gui_home_date_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
