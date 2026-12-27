@@ -2985,6 +2985,7 @@ where
 mod tests {
     use super::*;
     use crate::EmptyPlugin;
+    use crate::mcu::Mcu;
     use crate::test_utils::{COMMON_SAMPLE_RATES, MASTER_CLOCK_HZ};
 
     /// Minimal valid iNES file: `prg_pages` x 16 KiB PRG, `chr_pages` x
@@ -3066,6 +3067,77 @@ mod tests {
 
         let second = save_state_json(&loaded).unwrap();
         assert_eq!(first, second, "re-save must be byte-identical");
+    }
+
+    #[test]
+    fn zapper_trigger_countdown_is_carried_but_connection_and_aim_are_host_state() {
+        let file = nrom_file();
+        let mut source = machine_for(&file);
+        for _ in 0..2 {
+            source.process_frame();
+        }
+        source.connect_zapper(true);
+        source.aim_zapper(100, 100);
+        source.trigger_zapper();
+
+        let save = save_state_json(&source).unwrap();
+        let raw: Value = serde_json::from_str(&save).unwrap();
+        let controller = raw.get("controller").expect("controller section");
+        let carried = controller
+            .get("zapper_trigger_cycles")
+            .and_then(Value::as_u64)
+            .expect("the in-flight trigger countdown is serialized");
+        assert!(
+            carried > 0,
+            "a just-pulled trigger must carry a positive countdown, got {carried}"
+        );
+        let keys: Vec<&str> = controller
+            .as_object()
+            .expect("controller is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            ["a", "b", "zapper_trigger_cycles"],
+            "host Zapper connection/aim must not be serialized"
+        );
+        assert_eq!(
+            save.matches("zapper").count(),
+            1,
+            "only the trigger countdown mentions the Zapper in the DTO: {save}"
+        );
+
+        // A fresh machine starts disconnected: the restored countdown
+        // alone reads no Zapper bits until the host reconnects.
+        let mut loaded = machine_for(&file);
+        load_state_json(&mut loaded, &save).unwrap();
+        assert_eq!(
+            save_state_json(&loaded).unwrap(),
+            save,
+            "re-saving the restored countdown is byte-identical"
+        );
+        assert_eq!(
+            loaded.mcu().peek(0x4017) & 0x18,
+            0,
+            "disconnected Zapper reads no light/trigger bits"
+        );
+
+        // Host reapply (connect, off-screen aim): the carried trigger
+        // reads held, then expires after ~100 ms of emulated frames.
+        loaded.connect_zapper(true);
+        loaded.aim_zapper(1000, 1000);
+        assert_ne!(
+            loaded.mcu().peek(0x4017) & 0x10,
+            0,
+            "the restored countdown still reads as a held trigger"
+        );
+        for _ in 0..8 {
+            loaded.process_frame();
+        }
+        let bits = loaded.mcu().peek(0x4017);
+        assert_eq!(bits & 0x10, 0, "the trigger hold expires");
+        assert_eq!(bits & 0x08, 0x08, "off-screen aim reads no light");
     }
 
     fn machine_for_rate(file: &INesFile, rate: u32) -> NesMachine<EmptyPlugin<NesMcu>> {

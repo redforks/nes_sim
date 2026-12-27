@@ -2059,6 +2059,532 @@ fn zapper_press_with_no_machine_loaded_is_inert() {
     );
 }
 
+/// A silent fake live-audio sink, so a test can pre-open the app's
+/// stream (or reopen it at a new sample rate) without a real device.
+struct ZapperFakeSink;
+
+impl nes_audio::LiveAudio for ZapperFakeSink {
+    fn push(&mut self, _chunk: &[f32]) {}
+}
+
+fn zapper_fake_audio() -> nes_audio::AudioOutput {
+    nes_audio::AudioOutput::new(Box::new(ZapperFakeSink))
+}
+
+/// Pre-open a fake stream at the app's configured rate, so a later
+/// `ensure_open` (fresh load) or reopen (sample-rate swap) never
+/// touches a real audio device in the harness.
+fn preopen_fake_audio(h: &mut Harness) {
+    let rate = h.state().audio_config.sample_rate();
+    h.state_mut()
+        .audio
+        .ensure_open(rate, || Ok(zapper_fake_audio()));
+}
+
+#[test]
+fn zapper_selection_and_live_aim_survive_a_live_sample_rate_swap() {
+    use crate::input::Port2Device;
+
+    let mut h = loaded_machine_harness();
+    freeze_pacer(&mut h);
+    brighten_backdrop(h.state_mut());
+    h.state_mut().set_port2_device(Port2Device::Zapper);
+    h.run_steps(2);
+    let rect = h.state().displayed_frame_rect.expect("cached rect");
+    h.hover_at(rect.center());
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "baseline: live aim senses light before the swap"
+    );
+
+    // The swap rebuilds the machine from a snapshot (host Zapper
+    // state is not in it): the persisted selection and the live
+    // pointer aim must be reapplied to the rebuilt machine. Step to
+    // a frame boundary first (the light probe ticked mid-frame, and
+    // a snapshot is only valid at the save point).
+    advance_loaded_machine(&mut h, 1);
+    h.state_mut()
+        .set_sample_rate_with(22_050, |_mode, _rate| Ok(zapper_fake_audio()));
+    assert_eq!(
+        h.state().audio_config.sample_rate(),
+        22_050,
+        "the sample-rate swap itself applies"
+    );
+    h.run_steps(2);
+    // Connected-vs-disconnected is observable off-picture: a
+    // connected Zapper aimed off-screen reads no-light (bit 3 set),
+    // while a disconnected one reads 0x00 there too.
+    h.hover_at(egui::pos2(rect.min.x - 2.0, rect.center().y));
+    h.run_steps(2);
+    assert_eq!(
+        port2_bits(h.state_mut()) & 0x08,
+        0x08,
+        "the rebuilt machine reconnects the Zapper (off-picture reads no-light)"
+    );
+    h.hover_at(rect.center());
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "the rebuilt machine aims at the live pointer"
+    );
+    assert_eq!(
+        port2_bits(h.state_mut()) & 0x10,
+        0,
+        "no trigger is revived by the swap"
+    );
+
+    // With the Gamepad selected, a swap must not connect a Zapper.
+    h.state_mut().set_port2_device(Port2Device::Gamepad);
+    h.run_steps(2);
+    advance_loaded_machine(&mut h, 1);
+    h.state_mut()
+        .set_sample_rate_with(48_000, |_mode, _rate| Ok(zapper_fake_audio()));
+    h.run_steps(2);
+    assert_eq!(
+        port2_bits(h.state_mut()) & 0x18,
+        0,
+        "Gamepad selection stays disconnected across the swap"
+    );
+}
+
+#[test]
+fn zapper_selection_survives_fresh_load_and_both_resets() {
+    use crate::input::Port2Device;
+
+    fn synthetic_ines() -> INesFile {
+        let mut image = vec![0x4e, 0x45, 0x53, 0x1a, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        image.extend(std::iter::repeat_n(0u8, 16 * 1024));
+        INesFile::new(image).expect("minimal test ROM is valid")
+    }
+
+    let mut h = harness();
+    preopen_fake_audio(&mut h);
+    h.state_mut().set_port2_device(Port2Device::Zapper);
+    let ctx = egui::Context::default();
+    h.state_mut().load_rom(
+        &ctx,
+        LoadInput::Chosen {
+            file_name: "game.nes".to_owned(),
+            rom_path: None,
+            rom: Ok(synthetic_ines()),
+        },
+    );
+    freeze_pacer(&mut h);
+    h.run_steps(3);
+    assert!(
+        matches!(h.state().load, LoadState::Running { .. }),
+        "the fresh load runs a machine"
+    );
+    assert!(h.state().home.is_none(), "a fresh load leaves Home View");
+    brighten_backdrop(h.state_mut());
+    let rect = h.state().displayed_frame_rect.expect("cached rect");
+    h.hover_at(rect.center());
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "fresh load connects the Zapper at the live aim"
+    );
+
+    press_primary_at(&mut h, rect.center());
+    assert_ne!(zapper_trigger_bit(&mut h), 0, "press fires before reset");
+    release_primary_at(&mut h, rect.center());
+    h.state_mut().reset_machine(crate::session::ResetKind::Hard);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a hard reset aborts the in-flight trigger hold"
+    );
+    h.run_steps(2);
+    h.hover_at(egui::pos2(rect.min.x - 2.0, rect.center().y));
+    h.run_steps(2);
+    assert_eq!(
+        port2_bits(h.state_mut()) & 0x08,
+        0x08,
+        "hard reset keeps the Zapper connected (off-picture = no-light)"
+    );
+    brighten_backdrop(h.state_mut());
+    advance_loaded_machine(&mut h, 2);
+    h.hover_at(rect.center());
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "hard reset re-aims at the live pointer"
+    );
+
+    press_primary_at(&mut h, rect.center());
+    assert_ne!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "press fires before soft reset"
+    );
+    release_primary_at(&mut h, rect.center());
+    h.state_mut().reset_machine(crate::session::ResetKind::Soft);
+    assert_ne!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "a soft reset leaves the trigger countdown in flight"
+    );
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "soft reset keeps the live aim"
+    );
+    expire_zapper_trigger(&mut h);
+
+    h.state_mut().set_port2_device(Port2Device::Gamepad);
+    h.state_mut().load_rom(
+        &ctx,
+        LoadInput::Chosen {
+            file_name: "game.nes".to_owned(),
+            rom_path: None,
+            rom: Ok(synthetic_ines()),
+        },
+    );
+    h.run_steps(3);
+    assert_eq!(
+        port2_bits(h.state_mut()) & 0x18,
+        0,
+        "a fresh load with Gamepad selected leaves the Zapper disconnected"
+    );
+}
+
+#[test]
+fn zapper_selection_and_trigger_survive_save_state_loads_in_place_and_switching() {
+    use crate::input::Port2Device;
+
+    fn synthetic_image(tail: u8) -> Vec<u8> {
+        let mut image = vec![0x4e, 0x45, 0x53, 0x1a, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut prg = vec![0u8; 16 * 1024];
+        let last = prg.len() - 1;
+        prg[last] = tail;
+        image.extend(prg);
+        image
+    }
+
+    fn with_synthetic_rom(path: &std::path::Path, image: Vec<u8>) -> LoadState {
+        let ines = INesFile::new(image).expect("minimal test ROM is valid");
+        LoadState::empty().with_load_input(
+            LoadInput::Chosen {
+                file_name: path
+                    .file_name()
+                    .expect("named ROM")
+                    .to_string_lossy()
+                    .into_owned(),
+                rom_path: Some(path.to_path_buf()),
+                rom: Ok(ines),
+            },
+            crate::audio::DEFAULT_SAMPLE_RATE,
+            || {
+                egui::Context::default().load_texture(
+                    "test",
+                    egui::ColorImage::filled([1, 1], egui::Color32::BLACK),
+                    egui::TextureOptions::NEAREST,
+                )
+            },
+        )
+    }
+
+    let dir = std::env::temp_dir().join(format!("nes_gui_state429_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let game_path = dir.join("game.nes");
+    std::fs::write(&game_path, synthetic_image(0)).unwrap();
+    let alt_path = dir.join("alt.nes");
+    std::fs::write(&alt_path, synthetic_image(0xFF)).unwrap();
+
+    // A donor save for the alternate ROM, for the switching load.
+    let mut donor = with_synthetic_rom(&alt_path, synthetic_image(0xFF));
+    let mut donor_monitor = ApuMonitor::new();
+    for _ in 0..12 {
+        donor.step_frame_with_capture(None, &mut donor_monitor, 1.0, true);
+    }
+    let alt_target = dir.join("alt.state");
+    assert!(donor.save_state_to(&alt_target), "donor save writes");
+
+    // The app under test runs the game ROM (path known, so manual
+    // saves work), with a fake stream pre-opened for switched loads.
+    let mut h = harness();
+    preopen_fake_audio(&mut h);
+    h.state_mut().load = with_synthetic_rom(&game_path, synthetic_image(0));
+    h.run_steps(2);
+    click_by_label(&h, "Back");
+    h.run_steps(2);
+    freeze_pacer(&mut h);
+    brighten_backdrop(h.state_mut());
+    h.state_mut().set_port2_device(Port2Device::Zapper);
+    h.run_steps(2);
+    let rect = h.state().displayed_frame_rect.expect("cached rect");
+    h.hover_at(rect.center());
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "baseline: live aim senses light before saving"
+    );
+
+    // Save with a trigger in flight, then let it expire.
+    press_primary_at(&mut h, rect.center());
+    assert_ne!(zapper_trigger_bit(&mut h), 0, "press fires before save");
+    release_primary_at(&mut h, rect.center());
+    advance_loaded_machine(&mut h, 1);
+    let target = dir.join("game.state");
+    assert!(
+        h.state_mut().load.save_state_to(&target),
+        "manual save writes the envelope"
+    );
+    let raw = std::fs::read_to_string(&target).unwrap();
+    assert!(
+        raw.contains("zapper_trigger_cycles"),
+        "the envelope carries the core trigger countdown"
+    );
+    assert_eq!(
+        raw.matches("zapper").count(),
+        1,
+        "host Zapper connection/aim is not serialized: {raw}"
+    );
+    expire_zapper_trigger(&mut h);
+    assert_eq!(zapper_trigger_bit(&mut h), 0, "trigger expired pre-load");
+
+    // In-place load: the countdown is restored (not revived aim
+    // alone), and host selection/aim reapplies immediately.
+    let ctx = egui::Context::default();
+    h.state_mut().load_state(&ctx, &target);
+    assert_ne!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "the in-flight countdown survives the save/load round-trip"
+    );
+    h.run_steps(2);
+    h.hover_at(egui::pos2(rect.min.x - 2.0, rect.center().y));
+    h.run_steps(2);
+    assert_eq!(
+        port2_bits(h.state_mut()) & 0x08,
+        0x08,
+        "in-place load reconnects the Zapper (off-picture = no-light)"
+    );
+    h.hover_at(rect.center());
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "in-place load re-aims at the live pointer (saved backdrop is bright)"
+    );
+    expire_zapper_trigger(&mut h);
+
+    // Switching load to the alternate ROM's save: the new machine
+    // gets the current selection/aim, not anything from the file.
+    h.state_mut().load_state(&ctx, &alt_target);
+    h.run_steps(3);
+    assert!(
+        h.state()
+            .load
+            .status_text()
+            .starts_with("Loaded state: alt"),
+        "the switching load lands on the alt ROM: {}",
+        h.state().load.status_text()
+    );
+    brighten_backdrop(h.state_mut());
+    advance_loaded_machine(&mut h, 1);
+    h.hover_at(rect.center());
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "switching load reconnects the Zapper at the live aim"
+    );
+    h.hover_at(egui::pos2(rect.min.x - 2.0, rect.center().y));
+    h.run_steps(2);
+    assert_eq!(
+        port2_bits(h.state_mut()) & 0x08,
+        0x08,
+        "switching load leaves the Zapper connected (off-picture = no-light)"
+    );
+
+    // Switching back with Gamepad selected: no Zapper connected.
+    h.state_mut().set_port2_device(Port2Device::Gamepad);
+    h.state_mut().load_state(&ctx, &target);
+    h.run_steps(3);
+    assert_eq!(
+        port2_bits(h.state_mut()) & 0x18,
+        0,
+        "switching load with Gamepad selected leaves the Zapper disconnected"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn zapper_trigger_countdown_survives_rewind_commit_and_cancel_reapplies_aim() {
+    use crate::input::Port2Device;
+
+    let mut h = loaded_machine_harness();
+    freeze_pacer(&mut h);
+    brighten_backdrop(h.state_mut());
+    h.state_mut().set_port2_device(Port2Device::Zapper);
+    h.run_steps(2);
+    let rect = h.state().displayed_frame_rect.expect("cached rect");
+    h.hover_at(rect.center());
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "baseline: live aim senses light before the trigger"
+    );
+
+    // Align a press so a capture boundary lands ~1 frame into the
+    // ~6-frame trigger hold: captures land every 12 frames, so press
+    // 5 frames before the next boundary. One Rewind step back is
+    // one second (5 entries), so after 60 more frames (trigger long
+    // expired) a single step previews exactly the trigger entry.
+    let now = harness_machine_frame_no(&h.state().load) as u64;
+    let boundary = now + (12 - now % 12) % 12 + if now % 12 == 0 { 12 } else { 0 };
+    let press_at = boundary - 5;
+    // Step by frame number, not by step count: the harness startup
+    // can leave the machine mid-frame, where a step first completes
+    // the partial frame.
+    while (harness_machine_frame_no(&h.state().load) as u64) < press_at {
+        advance_loaded_machine(&mut h, 1);
+    }
+    press_primary_at(&mut h, rect.center());
+    assert_ne!(zapper_trigger_bit(&mut h), 0, "press fires");
+    release_primary_at(&mut h, rect.center());
+    while (harness_machine_frame_no(&h.state().load) as u64) < boundary {
+        advance_loaded_machine(&mut h, 1);
+    }
+    assert_eq!(
+        harness_machine_frame_no(&h.state().load) as u64,
+        boundary,
+        "the capture boundary is reached with the trigger in flight"
+    );
+    advance_loaded_machine(&mut h, 60);
+    assert_eq!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "the trigger expired in the live machine before rewinding"
+    );
+
+    assert!(
+        h.state_mut().load.enter_rewind(),
+        "setup: enter Rewind Mode"
+    );
+    h.run_steps(2);
+    assert!(h.state().load.rewind_active(), "setup: rewinding");
+    assert!(
+        h.state_mut().load.step_rewind(),
+        "setup: one step back lands on the trigger entry"
+    );
+    assert!(
+        h.state_mut().load.commit_rewind(),
+        "setup: commit restores the trigger entry"
+    );
+    assert_ne!(
+        zapper_trigger_bit(&mut h),
+        0,
+        "the captured countdown is restored with the entry"
+    );
+    h.state_mut().finish_rewind();
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "commit re-aims at the live pointer (no stale off-screen aim)"
+    );
+    expire_zapper_trigger(&mut h);
+    assert_eq!(zapper_trigger_bit(&mut h), 0, "trigger expired again");
+
+    // Cancel: the newest entry is restored and the live aim reapplied.
+    assert!(h.state_mut().load.enter_rewind(), "setup: re-enter");
+    h.run_steps(2);
+    assert!(h.state_mut().load.cancel_rewind(), "setup: cancel restores");
+    h.state_mut().finish_rewind();
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "cancel re-aims at the live pointer"
+    );
+    h.hover_at(egui::pos2(rect.min.x - 2.0, rect.center().y));
+    h.run_steps(2);
+    assert_eq!(
+        port2_bits(h.state_mut()) & 0x08,
+        0x08,
+        "cancel keeps the Zapper connected (off-picture = no-light)"
+    );
+}
+
+#[test]
+fn zapper_selection_survives_home_continue_switched_and_in_place() {
+    use crate::input::Port2Device;
+
+    let (dir, _rom_path, _other_path, _saved_clock, configs) =
+        continue_replay_fixture("zapcontinue", true);
+    let mut h = build_harness_with_configs(configs, egui::Vec2::new(1200.0, 900.0), true);
+    // Fake stream first: the switched Continue's fresh-load effects
+    // `ensure_open` at the configured rate.
+    preopen_fake_audio(&mut h);
+    h.state_mut().set_port2_device(Port2Device::Zapper);
+    h.run_steps(2);
+    click_by_label(&h, "Continue");
+    h.run_steps(3);
+    assert!(
+        matches!(h.state().load, LoadState::Running { .. }),
+        "switched Continue loads a machine: {}",
+        h.state().load.status_text()
+    );
+    assert!(h.state().home.is_none(), "Continue leaves Home View");
+    freeze_pacer(&mut h);
+    brighten_backdrop(h.state_mut());
+    let rect = h.state().displayed_frame_rect.expect("cached rect");
+    h.hover_at(rect.center());
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "switched Continue connects the Zapper at the live aim"
+    );
+
+    // In-place Continue with the Gamepad selected: the restored
+    // countdown (none here) is all the snapshot carries, and the
+    // Gamepad selection wins over any connection the snapshot era
+    // might suggest.
+    h.state_mut().set_port2_device(Port2Device::Gamepad);
+    // Step to a frame boundary first: the light probe ticked
+    // mid-frame, and the autosave `open_home` captures on exit is
+    // only valid at the save point.
+    advance_loaded_machine(&mut h, 1);
+    h.state_mut().open_home();
+    h.run_steps(2);
+    click_by_label(&h, "Continue");
+    h.run_steps(3);
+    assert!(
+        matches!(h.state().load, LoadState::Running { .. }),
+        "in-place Continue keeps the machine: {}",
+        h.state().load.status_text()
+    );
+    assert_eq!(
+        port2_bits(h.state_mut()) & 0x18,
+        0,
+        "in-place Continue with Gamepad selected leaves the Zapper disconnected"
+    );
+
+    // In-place Continue with the Zapper selected again: reconnected.
+    h.state_mut().set_port2_device(Port2Device::Zapper);
+    advance_loaded_machine(&mut h, 1);
+    h.state_mut().open_home();
+    h.run_steps(2);
+    click_by_label(&h, "Continue");
+    h.run_steps(3);
+    freeze_pacer(&mut h);
+    brighten_backdrop(h.state_mut());
+    h.hover_at(rect.center());
+    h.run_steps(2);
+    assert!(
+        zapper_senses_light(h.state_mut()),
+        "in-place Continue reconnects the Zapper at the live aim"
+    );
+    h.hover_at(egui::pos2(rect.min.x - 2.0, rect.center().y));
+    h.run_steps(2);
+    assert_eq!(
+        port2_bits(h.state_mut()) & 0x08,
+        0x08,
+        "in-place Continue leaves the Zapper connected (off-picture = no-light)"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn gamepad_selected_shows_the_normal_cursor_over_the_picture() {
     let mut h = loaded_machine_harness();
@@ -3050,6 +3576,10 @@ fn brighten_backdrop(app: &mut NesGuiApp) {
         panic!("expected a running machine");
     };
     let clock = SystemClock::default();
+    // A $2002 read resets the $2005/$2006 write toggle, which a hard
+    // reset can leave set (its scroll reset counts as a first
+    // write); without the sync the address below lands off-palette.
+    machine.mcu_mut().read(0x2002);
     machine.mcu_mut().write(0x2006, 0x3f, clock);
     machine.mcu_mut().write(0x2006, 0x00, clock);
     machine.mcu_mut().write(0x2007, 0x30, clock);
