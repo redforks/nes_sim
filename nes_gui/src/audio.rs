@@ -7,7 +7,9 @@
 //! All three are output preferences, not monitor state: they shape playback
 //! even while the APU Monitor is closed, and never touch the trace tap, the
 //! mixed ring or the graphs, which stay at the ROM's raw levels. The Stereo
-//! Widener and the Stereo APU Mix are mutually exclusive strategies.
+//! Widener and the Stereo APU Mix are not two toggles: they are the
+//! alternatives of the one [`StereoStrategy`] choice this module owns,
+//! derived into the two persisted tables only at the commit boundary.
 
 use std::path::PathBuf;
 
@@ -126,6 +128,106 @@ pub(crate) enum PlaybackMode {
     StereoMix,
 }
 
+/// Which single stereo strategy the audio output uses. There is no
+/// combination: plain Mono, the Stereo Widener, or the Stereo APU Mix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum StereoEffect {
+    #[default]
+    Mono,
+    /// The Stereo Widener (see [`PlaybackMode::Widener`]).
+    Widener,
+    /// The Stereo APU Mix (see [`PlaybackMode::StereoMix`]).
+    StereoMix,
+}
+
+/// The one stereo choice plus the Stereo Width remembered for the Stereo
+/// Widener. Holding the choice as a single value is what makes the mutual
+/// exclusion structural: a snapshot taken before a stream reopen restores
+/// whole, the two persisted tables are derived from it in one write, and
+/// no caller can save one effect while leaving the other enabled on disk.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StereoStrategy {
+    effect: StereoEffect,
+    /// The configured Stereo Width, kept (and persisted in the widener
+    /// table) while another strategy is in effect, so switching back
+    /// restores it. Always within the widener's range.
+    width: f32,
+}
+
+impl StereoStrategy {
+    /// Resolve the two persisted tables into the one choice. A hand-edited
+    /// file may enable both effects; the Stereo APU Mix wins (ADR 0048)
+    /// and the widener's width is still remembered. The tables were read
+    /// independently, so a malformed one has already fallen back alone and
+    /// contributes only its default.
+    fn from_tables(widener: StereoWidenerConfig, mix: StereoMixConfig) -> Self {
+        let effect = if mix.enabled {
+            StereoEffect::StereoMix
+        } else if widener.enabled {
+            StereoEffect::Widener
+        } else {
+            StereoEffect::Mono
+        };
+        Self {
+            effect,
+            width: clamp_stereo_width(widener.width),
+        }
+    }
+
+    /// The two persisted tables this choice derives: exactly the chosen
+    /// effect enabled, and the widener table always carrying the width.
+    fn tables(self) -> (StereoWidenerConfig, StereoMixConfig) {
+        (
+            StereoWidenerConfig {
+                enabled: self.effect == StereoEffect::Widener,
+                width: self.width,
+            },
+            StereoMixConfig {
+                enabled: self.effect == StereoEffect::StereoMix,
+            },
+        )
+    }
+
+    /// Which stereo effect (if any) is in effect.
+    pub(crate) fn effect(self) -> StereoEffect {
+        self.effect
+    }
+
+    /// The configured Stereo Width, independent of the effect in effect.
+    pub(crate) fn width(self) -> f32 {
+        self.width
+    }
+
+    /// The live-audio shape this strategy needs.
+    pub(crate) fn playback_mode(self) -> PlaybackMode {
+        match self.effect {
+            StereoEffect::Mono => PlaybackMode::Mono,
+            StereoEffect::Widener => PlaybackMode::Widener,
+            StereoEffect::StereoMix => PlaybackMode::StereoMix,
+        }
+    }
+
+    /// The width the sink should apply: the configured width only while
+    /// the Stereo Widener is the strategy, otherwise zero (no widening;
+    /// a zero widener width duplicates mono bit-identically).
+    pub(crate) fn effective_width(self) -> f32 {
+        if self.effect == StereoEffect::Widener {
+            self.width
+        } else {
+            0.0
+        }
+    }
+}
+
+impl Default for StereoStrategy {
+    fn default() -> Self {
+        Self {
+            effect: StereoEffect::Mono,
+            width: DEFAULT_STEREO_WIDTH,
+        }
+    }
+}
+
 /// The audio settings in memory. `store` is where mutations write; it is not
 /// part of the file.
 #[derive(Debug, Clone, PartialEq)]
@@ -141,16 +243,14 @@ pub(crate) struct AudioConfig {
     sample_rate: u32,
     /// The sample rate last settled by a commit, for `Unchanged` checks.
     committed_sample_rate: u32,
-    stereo_widener: StereoWidenerConfig,
-    stereo_mix: StereoMixConfig,
-    /// The Stereo Width last settled by a commit.
-    committed_stereo_width: f32,
+    /// The one stereo strategy in effect.
+    strategy: StereoStrategy,
+    /// The strategy last settled by a commit (persisted, or applied-only
+    /// for this session); a cancelled width preview returns to its width,
+    /// and re-choosing it is `Unchanged`.
+    committed_strategy: StereoStrategy,
     /// A width previewed by a slider drag but not yet committed.
     staged_stereo_width: Option<f32>,
-    /// The stereo flags last settled by a commit, so the composite stereo
-    /// commit can tell a real change from a re-asserted tentative one.
-    committed_stereo_widener: bool,
-    committed_stereo_mix: bool,
     store: Store,
 }
 
@@ -162,12 +262,9 @@ impl Default for AudioConfig {
             staged_gain: None,
             sample_rate: DEFAULT_SAMPLE_RATE,
             committed_sample_rate: DEFAULT_SAMPLE_RATE,
-            stereo_widener: StereoWidenerConfig::default(),
-            stereo_mix: StereoMixConfig::default(),
-            committed_stereo_width: DEFAULT_STEREO_WIDTH,
+            strategy: StereoStrategy::default(),
+            committed_strategy: StereoStrategy::default(),
             staged_stereo_width: None,
-            committed_stereo_widener: false,
-            committed_stereo_mix: false,
             store: Store::default(),
         }
     }
@@ -202,28 +299,26 @@ impl AudioConfig {
         let stereo_mix = store
             .read_section::<StereoMixConfig>(&["audio", "stereo_mix"], "stereo mix")
             .unwrap_or_default();
+        // The two tables resolve into the one strategy (the Stereo APU
+        // Mix wins a hand-edited both-enabled file); startup load is not
+        // a commit, so the file is left untouched until a real change.
+        let strategy = StereoStrategy::from_tables(stereo_widener, stereo_mix);
         let mut config = Self {
             gain,
             committed_gain: gain,
             staged_gain: None,
             sample_rate,
             committed_sample_rate: sample_rate,
-            stereo_widener,
-            stereo_mix,
-            committed_stereo_width: stereo_widener.width,
+            strategy,
+            committed_strategy: strategy,
             staged_stereo_width: None,
-            committed_stereo_widener: stereo_widener.enabled,
-            committed_stereo_mix: stereo_mix.enabled,
             store,
         };
         config.sanitize();
-        // The settled baselines are the sanitized loaded values: startup
-        // load is not a commit and writes nothing.
+        // The settled baselines are the sanitized loaded values.
         config.committed_gain = config.gain;
         config.committed_sample_rate = config.sample_rate;
-        config.committed_stereo_width = config.stereo_widener.width;
-        config.committed_stereo_widener = config.stereo_widener.enabled;
-        config.committed_stereo_mix = config.stereo_mix.enabled;
+        config.committed_strategy = config.strategy;
         config
     }
 
@@ -322,67 +417,77 @@ impl AudioConfig {
         self.commit_sample_rate()
     }
 
-    /// Whether the Stereo Widener is switched on.
+    /// The one audio strategy currently in effect: which stereo effect
+    /// (if any) is on, plus the Stereo Width remembered for the widener.
+    /// A snapshot of this value is what a failed reopen restores.
+    pub(crate) fn strategy(&self) -> StereoStrategy {
+        self.strategy
+    }
+
+    /// Whether the Stereo Widener is the strategy in effect.
     pub(crate) fn stereo_enabled(&self) -> bool {
-        self.stereo_widener.enabled
+        self.strategy.effect() == StereoEffect::Widener
+    }
+
+    /// Whether the Stereo APU Mix is the strategy in effect.
+    pub(crate) fn stereo_mix_enabled(&self) -> bool {
+        self.strategy.effect() == StereoEffect::StereoMix
     }
 
     /// The configured Stereo Width, independent of whether the effect is on.
     pub(crate) fn stereo_width(&self) -> f32 {
-        self.stereo_widener.width
+        self.strategy.width()
     }
 
-    /// Change the in-memory toggle without touching the file. Enabling the
-    /// Stereo Widener turns the Stereo APU Mix off: the two are mutually
-    /// exclusive strategies (ADR 0048).
-    pub(crate) fn set_stereo_enabled_in_memory(&mut self, enabled: bool) {
-        self.stereo_widener.enabled = enabled;
-        if enabled {
-            self.stereo_mix.enabled = false;
-        }
+    /// Change the in-memory strategy without touching the file. This is
+    /// the one entry every strategy change goes through: the live
+    /// transaction stages the target here, reopens the stream, and only
+    /// then persists via [`Self::commit_strategy`]. There is no
+    /// per-effect toggle to save half of.
+    pub(crate) fn set_strategy_in_memory(&mut self, effect: StereoEffect) {
+        self.strategy.effect = effect;
     }
 
-    /// Commit the Stereo Widener toggle in one action (see
-    /// [`Self::commit_stereo`]). Used where there is no live stream to
-    /// reopen first.
+    /// Restore a whole strategy snapshot taken before a failed reopen
+    /// (see [`Self::strategy`]), so the revert cannot reassemble a pair
+    /// of flags the file never contained.
+    pub(crate) fn restore_strategy(&mut self, snapshot: StereoStrategy) {
+        self.strategy = snapshot;
+    }
+
+    /// Commit a strategy in one action (stage, then settle). Used where
+    /// there is no live stream to reopen first.
     #[cfg(test)]
-    pub(crate) fn set_stereo_enabled(&mut self, enabled: bool) -> CommitOutcome {
-        self.set_stereo_enabled_in_memory(enabled);
-        self.commit_stereo()
+    pub(crate) fn set_strategy(&mut self, effect: StereoEffect) -> CommitOutcome {
+        self.set_strategy_in_memory(effect);
+        self.commit_strategy()
     }
 
     /// Preview a width (clamped) without touching the file, so a slider
     /// drag applies immediately but persists only when it settles via
-    /// [`Self::commit_stereo_width`].
+    /// [`Self::commit_stereo_width`]. The preview rides on the strategy's
+    /// remembered width; cancelling returns to the settled width.
     pub(crate) fn preview_stereo_width(&mut self, width: f32) {
-        self.stereo_widener.width = clamp_stereo_width(width);
-        self.staged_stereo_width = Some(self.stereo_widener.width);
+        self.strategy.width = clamp_stereo_width(width);
+        self.staged_stereo_width = Some(self.strategy.width);
     }
 
-    /// Commit the staged width once and report the outcome.
+    /// Commit the staged width once and report the outcome. The settle
+    /// goes through [`Self::commit_strategy`], so the width and the
+    /// effect always persist as one consistent choice.
     pub(crate) fn commit_stereo_width(&mut self) -> CommitOutcome {
         let Some(target) = self.staged_stereo_width.take() else {
             return CommitOutcome::Unchanged;
         };
-        self.stereo_widener.width = target;
-        if target == self.committed_stereo_width {
-            return CommitOutcome::Unchanged;
-        }
-        let outcome = self.store.commit_section(
-            &["audio", "stereo_widener"],
-            &self.stereo_widener,
-            "stereo widener",
-        );
-        self.committed_stereo_width = target;
-        self.committed_stereo_widener = self.stereo_widener.enabled;
-        outcome
+        self.strategy.width = target;
+        self.commit_strategy()
     }
 
     /// Abandon a staged width preview, restoring the settled width
     /// without writing anything.
     pub(crate) fn cancel_stereo_width_preview(&mut self) {
         if self.staged_stereo_width.take().is_some() {
-            self.stereo_widener.width = self.committed_stereo_width;
+            self.strategy.width = self.committed_strategy.width;
         }
     }
 
@@ -393,39 +498,15 @@ impl AudioConfig {
         self.commit_stereo_width()
     }
 
-    /// Whether the Stereo APU Mix is switched on.
-    pub(crate) fn stereo_mix_enabled(&self) -> bool {
-        self.stereo_mix.enabled
-    }
-
-    /// Change the Stereo Mix toggle in memory without touching the file.
-    /// Enabling the Stereo APU Mix turns the Stereo Widener off.
-    pub(crate) fn set_stereo_mix_enabled_in_memory(&mut self, enabled: bool) {
-        self.stereo_mix.enabled = enabled;
-        if enabled {
-            self.stereo_widener.enabled = false;
-        }
-    }
-
-    /// Commit the Stereo Mix toggle in one action (see
-    /// [`Self::commit_stereo`]). Used where there is no live stream to
-    /// reopen first.
-    #[cfg(test)]
-    pub(crate) fn set_stereo_mix_enabled(&mut self, enabled: bool) -> CommitOutcome {
-        self.set_stereo_mix_enabled_in_memory(enabled);
-        self.commit_stereo()
-    }
-
-    /// Persist both stereo flags (and the width) as one logical commit:
-    /// a single merge-write of the nested `[audio]` stereo tables with
-    /// one outcome, because enabling one effect can clear the other and
-    /// the pair must never be half-persisted. Flags already at the
-    /// settled pair are `Unchanged`.
-    pub(crate) fn commit_stereo(&mut self) -> CommitOutcome {
-        if self.stereo_widener.enabled == self.committed_stereo_widener
-            && self.stereo_mix.enabled == self.committed_stereo_mix
-            && self.stereo_widener.width == self.committed_stereo_width
-        {
+    /// Persist the current strategy as one logical commit: a single
+    /// merge-write of both stereo tables derived from the one choice,
+    /// with one outcome, so the pair is never half-persisted and a
+    /// restart never sees both effects enabled from a save made here.
+    /// A strategy already at the settled one is `Unchanged` and writes
+    /// nothing, leaving a hand-edited both-enabled file untouched until
+    /// a real change.
+    pub(crate) fn commit_strategy(&mut self) -> CommitOutcome {
+        if self.strategy == self.committed_strategy {
             self.staged_stereo_width = None;
             return CommitOutcome::Unchanged;
         }
@@ -434,63 +515,40 @@ impl AudioConfig {
             stereo_widener: StereoWidenerConfig,
             stereo_mix: StereoMixConfig,
         }
+        let (stereo_widener, stereo_mix) = self.strategy.tables();
         let outcome = self.store.commit_section(
             &["audio"],
             &StereoSection {
-                stereo_widener: self.stereo_widener,
-                stereo_mix: self.stereo_mix,
+                stereo_widener,
+                stereo_mix,
             },
             "audio config",
         );
-        self.committed_stereo_widener = self.stereo_widener.enabled;
-        self.committed_stereo_mix = self.stereo_mix.enabled;
-        self.committed_stereo_width = self.stereo_widener.width;
+        // The settled strategy is the committed one even when only
+        // applied: it stays in effect for the session.
+        self.committed_strategy = self.strategy;
         self.staged_stereo_width = None;
         outcome
     }
 
-    /// Put both effect flags back exactly, for a failed reopen's revert. The
-    /// restored pair is the one from before the attempted toggle, so it is
-    /// already mutually consistent.
-    pub(crate) fn restore_stereo_flags(&mut self, widener: bool, mix: bool) {
-        self.stereo_widener.enabled = widener;
-        self.stereo_mix.enabled = mix;
-    }
-
-    /// The mode the current settings ask for. The Stereo APU Mix wins if both
-    /// flags are somehow set; [`Self::sanitize`] normally prevents that.
+    /// The mode the current strategy asks for.
     pub(crate) fn playback_mode(&self) -> PlaybackMode {
-        if self.stereo_mix.enabled {
-            PlaybackMode::StereoMix
-        } else if self.stereo_widener.enabled {
-            PlaybackMode::Widener
-        } else {
-            PlaybackMode::Mono
-        }
+        self.strategy.playback_mode()
     }
 
-    /// The width the sink should apply: the configured width only while the
-    /// effect is on, otherwise zero (no widening).
+    /// The width the sink should apply: the configured width only while
+    /// the Stereo Widener is the strategy, otherwise zero.
     pub(crate) fn effective_width(&self) -> f32 {
-        if self.stereo_widener.enabled {
-            self.stereo_widener.width
-        } else {
-            0.0
-        }
+        self.strategy.effective_width()
     }
 
     /// Repair values the UI cannot honour: outside the slider range or
-    /// non-finite.
+    /// non-finite. (The both-enabled resolution is structural, in
+    /// [`StereoStrategy::from_tables`], not a repair pass.)
     fn sanitize(&mut self) {
         self.gain = clamp_gain(self.gain);
         self.sample_rate = sanitize_sample_rate(self.sample_rate);
-        self.stereo_widener.width = clamp_stereo_width(self.stereo_widener.width);
-        // A hand-edited file may enable both strategies. Resolve to one
-        // deterministic winner so the checkboxes and the sink mode agree:
-        // the Stereo APU Mix wins (ADR 0048), and the widener turns off.
-        if self.stereo_mix.enabled {
-            self.stereo_widener.enabled = false;
-        }
+        self.strategy.width = clamp_stereo_width(self.strategy.width);
     }
 }
 
@@ -756,7 +814,7 @@ mod tests {
     fn stereo_widener_round_trips() {
         let store = temp_store("widener_roundtrip");
         let mut config = AudioConfig::load_from(Some(store.clone()));
-        config.set_stereo_enabled(true);
+        config.set_strategy(StereoEffect::Widener);
         config.set_stereo_width(0.8);
 
         let body = std::fs::read_to_string(&store).unwrap();
@@ -844,14 +902,14 @@ mod tests {
     fn stereo_mix_round_trips() {
         let store = temp_store("mix_roundtrip");
         let mut config = AudioConfig::load_from(Some(store.clone()));
-        config.set_stereo_mix_enabled(true);
+        config.set_strategy(StereoEffect::StereoMix);
 
         let body = std::fs::read_to_string(&store).unwrap();
         assert!(body.contains("[audio.stereo_mix]"), "{body}");
         assert!(body.contains("enabled = true"), "{body}");
         assert!(AudioConfig::load_from(Some(store.clone())).stereo_mix_enabled());
 
-        config.set_stereo_mix_enabled(false);
+        config.set_strategy(StereoEffect::Mono);
         assert!(!AudioConfig::load_from(Some(store.clone())).stereo_mix_enabled());
         cleanup(&store);
     }
@@ -889,7 +947,7 @@ mod tests {
         );
         let mut config = AudioConfig::load_from(Some(store.clone()));
 
-        config.set_stereo_mix_enabled(true);
+        config.set_strategy(StereoEffect::StereoMix);
 
         let body = std::fs::read_to_string(&store).unwrap();
         for kept in [
@@ -911,13 +969,13 @@ mod tests {
     fn saving_gain_or_widener_keeps_one_stereo_choice() {
         let store = temp_store("mix_isolation");
         let mut config = AudioConfig::load_from(Some(store.clone()));
-        config.set_stereo_mix_enabled(true);
+        config.set_strategy(StereoEffect::StereoMix);
 
         config.set_gain(1.5);
         // Enabling the widener turns the mix off, and the composite stereo
         // commit writes both tables together, so the choice on disk is the
         // same single choice held in memory.
-        config.set_stereo_enabled(true);
+        config.set_strategy(StereoEffect::Widener);
 
         let reloaded = AudioConfig::load_from(Some(store.clone()));
         assert_eq!(reloaded.gain(), 1.5);
@@ -944,17 +1002,78 @@ mod tests {
     }
 
     #[test]
+    fn loading_both_enabled_leaves_the_file_untouched_until_a_change() {
+        let body = "[audio.stereo_widener]\nenabled = true\nwidth = 0.7\n\n[audio.stereo_mix]\nenabled = true\n";
+        let store = write_store("both_enabled_untouched", body);
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+        assert_eq!(
+            config.strategy().effect(),
+            StereoEffect::StereoMix,
+            "the mix wins a hand-edited both-enabled file"
+        );
+        assert!(
+            matches!(
+                config.set_strategy(StereoEffect::StereoMix),
+                CommitOutcome::Unchanged
+            ),
+            "re-choosing the resolved strategy writes nothing"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&store).unwrap(),
+            body,
+            "startup resolution leaves the hand-edited file alone"
+        );
+
+        config.set_strategy(StereoEffect::Mono);
+
+        let saved = std::fs::read_to_string(&store).unwrap();
+        assert_eq!(
+            AudioConfig::load_from(Some(store.clone()))
+                .strategy()
+                .effect(),
+            StereoEffect::Mono,
+            "the first real change persists one consistent choice: {saved}"
+        );
+        cleanup(&store);
+    }
+
+    #[test]
+    fn switching_strategies_preserves_the_configured_width() {
+        let store = temp_store("strategy_width");
+        let mut config = AudioConfig::load_from(Some(store.clone()));
+        config.set_strategy(StereoEffect::Widener);
+        config.set_stereo_width(0.8);
+        config.set_strategy(StereoEffect::StereoMix);
+        assert_eq!(config.stereo_width(), 0.8);
+        assert_eq!(config.effective_width(), 0.0);
+        let reloaded = AudioConfig::load_from(Some(store.clone()));
+        assert_eq!(reloaded.strategy().effect(), StereoEffect::StereoMix);
+        assert_eq!(
+            reloaded.stereo_width(),
+            0.8,
+            "the widener table still carries the width while the mix is on"
+        );
+
+        config.set_strategy(StereoEffect::Widener);
+        assert_eq!(config.effective_width(), 0.8);
+        config.set_strategy(StereoEffect::Mono);
+        assert_eq!(config.stereo_width(), 0.8, "the width is remembered");
+        assert_eq!(config.effective_width(), 0.0);
+        cleanup(&store);
+    }
+
+    #[test]
     fn enabling_either_stereo_effect_turns_the_other_off() {
         let mut config = AudioConfig::default();
 
-        config.set_stereo_enabled(true);
+        config.set_strategy(StereoEffect::Widener);
         assert_eq!(config.playback_mode(), PlaybackMode::Widener);
-        config.set_stereo_mix_enabled(true);
+        config.set_strategy(StereoEffect::StereoMix);
         assert!(config.stereo_mix_enabled());
         assert!(!config.stereo_enabled(), "the mix displaces the widener");
         assert_eq!(config.playback_mode(), PlaybackMode::StereoMix);
 
-        config.set_stereo_enabled(true);
+        config.set_strategy(StereoEffect::Widener);
         assert!(config.stereo_enabled());
         assert!(
             !config.stereo_mix_enabled(),
@@ -962,7 +1081,7 @@ mod tests {
         );
         assert_eq!(config.playback_mode(), PlaybackMode::Widener);
 
-        config.set_stereo_enabled(false);
+        config.set_strategy(StereoEffect::Mono);
         assert_eq!(config.playback_mode(), PlaybackMode::Mono);
     }
 
@@ -1001,7 +1120,7 @@ mod tests {
     fn saving_gain_keeps_the_stereo_widener_section() {
         let store = temp_store("widener_isolation");
         let mut config = AudioConfig::load_from(Some(store.clone()));
-        config.set_stereo_enabled(true);
+        config.set_strategy(StereoEffect::Widener);
         config.set_stereo_width(0.7);
 
         config.set_gain(1.5);
@@ -1021,7 +1140,7 @@ mod tests {
         );
         let mut config = AudioConfig::load_from(Some(store.clone()));
 
-        config.set_stereo_enabled(true);
+        config.set_strategy(StereoEffect::Widener);
         config.set_stereo_width(0.75);
 
         let body = std::fs::read_to_string(&store).unwrap();
@@ -1046,7 +1165,7 @@ mod tests {
         let mut config = AudioConfig::default();
         config.set_stereo_width(0.8);
         assert_eq!(config.effective_width(), 0.0);
-        config.set_stereo_enabled(true);
+        config.set_strategy(StereoEffect::Widener);
         assert_eq!(config.effective_width(), 0.8);
     }
 

@@ -60,7 +60,7 @@ use adapter::{
     AdapterIdentity, AdapterSelection, AdapterSelectionConfig, EnumeratedAdapter,
     device_type_label_key, restart_required,
 };
-use audio::{AudioConfig, OFFERED_SAMPLE_RATES};
+use audio::{AudioConfig, OFFERED_SAMPLE_RATES, StereoEffect};
 use config::CommitOutcome;
 use font::{FontConfig, FontWindow};
 use frame_gpu::{FrameCallback, FrameGpu};
@@ -88,10 +88,9 @@ use rewind_settings::{MAX_DEPTH_SECONDS, MIN_DEPTH_SECONDS, RewindCaptureResult,
 use routing::{HeldKeys, KeyInput};
 use session::{
     FramePacer, GuiAudio, LoadInput, LoadState, ResetKind, SilencePacing, StateLoadOutcome,
-    StereoChoice, apply_active_palette, apply_sample_rate_setting, apply_stereo_setting,
-    end_rewind_session, frozen_pass_repaints, leave_rewind_for_config, load_ines_file,
-    open_cpal_audio, palette_status, reset_machine_and_monitor, rom_display_name, sha256_hex,
-    sync_apu_trace, toggle_pause,
+    apply_active_palette, apply_sample_rate_setting, apply_stereo_strategy, end_rewind_session,
+    frozen_pass_repaints, leave_rewind_for_config, load_ines_file, open_cpal_audio, palette_status,
+    reset_machine_and_monitor, rom_display_name, sha256_hex, sync_apu_trace, toggle_pause,
 };
 use thumbnails::Thumbnails;
 use video_filter::{VideoFilter, VideoFilterConfig};
@@ -1937,47 +1936,20 @@ impl NesGuiApp {
         }
     }
 
-    /// Toggle the Stereo Widener. Enabling turns the Stereo APU Mix off (the
-    /// two are mutually exclusive), so the stream reopens in the widener's
-    /// mode; only a successful swap is persisted. A failed reopen reverts both
-    /// toggles and leaves the device reason in the status line.
-    fn set_stereo_enabled(&mut self, enabled: bool) {
+    /// Choose the one audio strategy. The Stereo Widener and the Stereo
+    /// APU Mix are alternatives of a single choice, so choosing either
+    /// turns the other off and reopens the stream for the target's mode;
+    /// only a successful swap is persisted, and the core's Stereo APU
+    /// Mix switch follows the settled choice. A failed reopen restores
+    /// the previous strategy whole and leaves the device reason in the
+    /// status line.
+    fn set_stereo_effect(&mut self, effect: StereoEffect) {
         let sample_rate = self.audio_config.sample_rate();
-        match apply_stereo_setting(
-            &mut self.audio,
-            &mut self.audio_config,
-            StereoChoice::Widener,
-            enabled,
-            |mode| open_cpal_audio(mode, sample_rate),
-        ) {
-            // A failed reopen reverted both toggles; the audio status
-            // line already carries the reason.
-            CommitOutcome::Rejected(_) => {
-                self.settings_notice = None;
-            }
-            outcome => {
-                self.note_commit(outcome);
-                self.load
-                    .set_stereo_mix(self.audio_config.stereo_mix_enabled());
-            }
-        }
-    }
-
-    /// Toggle the Stereo APU Mix. Enabling turns the Stereo Widener off and
-    /// reopens the stream for the stereo input path; only a successful swap is
-    /// persisted and forwarded to the machine. A failed reopen reverts both
-    /// toggles and leaves the device reason in the status line.
-    fn set_stereo_mix_enabled(&mut self, enabled: bool) {
-        let sample_rate = self.audio_config.sample_rate();
-        match apply_stereo_setting(
-            &mut self.audio,
-            &mut self.audio_config,
-            StereoChoice::Mix,
-            enabled,
-            |mode| open_cpal_audio(mode, sample_rate),
-        ) {
-            // A failed reopen reverted both toggles; the audio status
-            // line already carries the reason.
+        match apply_stereo_strategy(&mut self.audio, &mut self.audio_config, effect, |mode| {
+            open_cpal_audio(mode, sample_rate)
+        }) {
+            // A failed reopen restored the previous strategy; the audio
+            // status line already carries the reason.
             CommitOutcome::Rejected(_) => {
                 self.settings_notice = None;
             }
@@ -4301,7 +4273,11 @@ impl NesGuiApp {
                     .checkbox(&mut mix, t!("audio_window.stereo_mix"))
                     .changed()
                 {
-                    self.set_stereo_mix_enabled(mix);
+                    self.set_stereo_effect(if mix {
+                        StereoEffect::StereoMix
+                    } else {
+                        StereoEffect::Mono
+                    });
                 }
                 let widener_available = !self.audio_config.stereo_mix_enabled();
                 ui.add_enabled_ui(widener_available, |ui| {
@@ -4313,7 +4289,11 @@ impl NesGuiApp {
                         .checkbox(&mut enabled, t!("audio_window.stereo_widener"))
                         .changed()
                     {
-                        self.set_stereo_enabled(enabled);
+                        self.set_stereo_effect(if enabled {
+                            StereoEffect::Widener
+                        } else {
+                            StereoEffect::Mono
+                        });
                     }
                     let mut width = self.audio_config.stereo_width();
                     let response = ui.add_enabled(

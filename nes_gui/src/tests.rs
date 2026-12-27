@@ -3,7 +3,7 @@
 //! Module-local tests live beside their owning submodules.
 
 use super::*;
-use crate::audio::PlaybackMode;
+use crate::audio::{PlaybackMode, StereoEffect};
 use crate::autosave::AutoSave;
 use crate::frame_gpu::is_srgb;
 use crate::hotkeys::HotkeyModifiers;
@@ -2438,11 +2438,10 @@ fn a_widener_toggle_reopens_at_the_configured_rate() {
     let mut config = AudioConfig::default();
     config.set_sample_rate(96_000);
 
-    let outcome =
-        apply_stereo_setting(&mut audio, &mut config, StereoChoice::Widener, true, |_| {
-            let (output, _sink) = audio_output();
-            Ok(output)
-        });
+    let outcome = apply_stereo_strategy(&mut audio, &mut config, StereoEffect::Widener, |_| {
+        let (output, _sink) = audio_output();
+        Ok(output)
+    });
 
     assert!(
         matches!(outcome, CommitOutcome::AppliedOnly(_)),
@@ -2628,10 +2627,9 @@ fn enabling_the_widener_reopens_and_reapplies_mute_and_width() {
     let mut config = AudioConfig::default();
 
     let (new_output, new_sink) = audio_output();
-    let outcome =
-        apply_stereo_setting(&mut audio, &mut config, StereoChoice::Widener, true, |_| {
-            Ok(new_output)
-        });
+    let outcome = apply_stereo_strategy(&mut audio, &mut config, StereoEffect::Widener, |_| {
+        Ok(new_output)
+    });
 
     assert!(
         matches!(outcome, CommitOutcome::AppliedOnly(_)),
@@ -2653,16 +2651,40 @@ fn enabling_the_widener_reopens_and_reapplies_mute_and_width() {
 }
 
 #[test]
+fn a_refused_save_after_a_successful_reopen_keeps_the_new_strategy() {
+    let mut audio = GuiAudio::new();
+    let (old_output, _) = audio_output();
+    audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
+    // No settings file: the save after the reopen is refused.
+    let mut config = AudioConfig::default();
+
+    let (new_output, new_sink) = audio_output();
+    let outcome = apply_stereo_strategy(&mut audio, &mut config, StereoEffect::StereoMix, |_| {
+        Ok(new_output)
+    });
+
+    assert!(
+        matches!(outcome, CommitOutcome::AppliedOnly(_)),
+        "the reopen succeeded but the write was refused: {outcome:?}"
+    );
+    assert_eq!(
+        config.strategy().effect(),
+        StereoEffect::StereoMix,
+        "the runtime keeps the choice when only the save failed"
+    );
+    assert_eq!(new_sink.width.get(), 0.0);
+}
+
+#[test]
 fn a_failed_reopen_reverts_the_widener_toggle() {
     let mut audio = GuiAudio::new();
     let (old_output, old_sink) = audio_output();
     audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
     let mut config = AudioConfig::default();
 
-    let outcome =
-        apply_stereo_setting(&mut audio, &mut config, StereoChoice::Widener, true, |_| {
-            Err("no two-channel cpal output config".to_owned())
-        });
+    let outcome = apply_stereo_strategy(&mut audio, &mut config, StereoEffect::Widener, |_| {
+        Err("no two-channel cpal output config".to_owned())
+    });
 
     assert!(matches!(outcome, CommitOutcome::Rejected(_)), "{outcome:?}");
     assert!(
@@ -2687,11 +2709,11 @@ fn enabling_the_stereo_mix_turns_the_widener_off_and_reopens() {
     audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
     audio.set_muted(true);
     let mut config = AudioConfig::default();
-    config.set_stereo_enabled(true);
+    config.set_strategy(StereoEffect::Widener);
     config.set_stereo_width(0.8);
 
     let (new_output, new_sink) = audio_output();
-    let outcome = apply_stereo_setting(&mut audio, &mut config, StereoChoice::Mix, true, |_| {
+    let outcome = apply_stereo_strategy(&mut audio, &mut config, StereoEffect::StereoMix, |_| {
         Ok(new_output)
     });
 
@@ -2717,9 +2739,9 @@ fn a_failed_stereo_mix_reopen_reverts_both_toggles() {
     let (old_output, old_sink) = audio_output();
     audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
     let mut config = AudioConfig::default();
-    config.set_stereo_enabled(true);
+    config.set_strategy(StereoEffect::Widener);
 
-    let outcome = apply_stereo_setting(&mut audio, &mut config, StereoChoice::Mix, true, |_| {
+    let outcome = apply_stereo_strategy(&mut audio, &mut config, StereoEffect::StereoMix, |_| {
         Err("no two-channel cpal output config".to_owned())
     });
 
@@ -2743,11 +2765,10 @@ fn stereo_mix_without_an_open_stream_applies_on_the_next_open() {
     let mut config = AudioConfig::default();
 
     assert!(matches!(
-        apply_stereo_setting(
+        apply_stereo_strategy(
             &mut audio,
             &mut config,
-            StereoChoice::Mix,
-            true,
+            StereoEffect::StereoMix,
             |_| panic!("nothing to reopen when no stream is open"),
         ),
         CommitOutcome::AppliedOnly(_)
@@ -2762,16 +2783,15 @@ fn a_widener_toggle_reopens_in_widener_mode_and_stops_the_mix() {
     let (old_output, _old_sink) = audio_output();
     audio.ensure_open(audio::DEFAULT_SAMPLE_RATE, || Ok(old_output));
     let mut config = AudioConfig::default();
-    config.set_stereo_mix_enabled(true);
+    config.set_strategy(StereoEffect::StereoMix);
 
     let (new_output, new_sink) = audio_output();
     let opened = Rc::new(RefCell::new(None));
     let seen = opened.clone();
-    let outcome = apply_stereo_setting(
+    let outcome = apply_stereo_strategy(
         &mut audio,
         &mut config,
-        StereoChoice::Widener,
-        true,
+        StereoEffect::Widener,
         move |mode| {
             *seen.borrow_mut() = Some(mode);
             Ok(new_output)
@@ -4003,7 +4023,7 @@ fn all_settings_sections_coexist_in_one_document() {
     });
     let mut audio = AudioConfig::load_from(Some(path.clone()));
     audio.set_gain(2.0);
-    audio.set_stereo_enabled(true);
+    audio.set_strategy(StereoEffect::Widener);
     audio.set_stereo_width(0.75);
     let mut hotkeys = HotkeysConfig::load_from(Some(path.clone()));
     hotkeys.set(
@@ -5879,7 +5899,7 @@ fn a_successful_app_switching_load_applies_rom_load_side_effects() {
 
     let mut app = NesGuiApp::with_loaded(loaded_configs_for_test());
     app.audio_config.set_sample_rate(22_050);
-    app.audio_config.set_stereo_mix_enabled(true);
+    app.audio_config.set_strategy(StereoEffect::StereoMix);
     app.palette
         .select(PaletteSelection::Builtin(BuiltinPalette::Magnum))
         .expect("a builtin resolves");
