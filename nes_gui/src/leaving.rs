@@ -2,7 +2,7 @@
 //!
 //! Leaving a game, by any route, captures one Auto Save and its
 //! Thumbnail from the same moment of the live machine. Those routes
-//! used to be coded three times in `lib.rs`: entering Home View,
+//! used to be coded repeatedly in `lib.rs`: entering Home View,
 //! app exit, a fresh load replacing the current ROM, and a switching
 //! Save State load each decided their own eligibility, entry
 //! matching, snapshot/frame pairing and write. This module replaces
