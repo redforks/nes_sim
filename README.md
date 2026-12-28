@@ -11,11 +11,20 @@
 
 [English](README.md) · [简体中文](README_CN.md)
 
-[Features](#features) • [Quick start](#quick-start) • [Controls](#controls) • [Settings](#settings) • [Other front ends](#other-front-ends) • [Development](#development) • [Passed test ROMs](#passed-test-roms)
+[Demos](#demos) • [Features](#features) • [Quick start](#quick-start) • [Controls](#controls) • [Settings](#settings) • [Other front ends](#other-front-ends) • [Development](#development) • [Passed test ROMs](#passed-test-roms)
 
 </div>
 
 `nes_sim` is a Nintendo Entertainment System emulator. The main desktop app, `nes_gui`, plays iNES / NES 2.0 ROMs with live audio, GPU-rendered video with selectable palettes and filters, save states, rewind, remappable keyboard and gamepad input for both controller ports, and an English / 简体中文 interface.
+
+## Demos
+
+Click a poster to open its demo video (1080p H.264 MP4 with sound).
+
+| Rewind Mode | Turbo | Playback Speed |
+| :---: | :---: | :---: |
+| [![Rewind Mode demo](docs/videos/posters/rewind.en.png)](docs/videos/rewind.en.mp4) | [![Turbo demo](docs/videos/posters/turbo.en.png)](docs/videos/turbo.en.mp4) | [![Playback Speed demo](docs/videos/posters/playback-speed.en.png)](docs/videos/playback-speed.en.mp4) |
+| Freeze, step back through the rewind buffer, then resume. | Rapid-fire A/B in Latch or Hold mode. | Hold for 4× fast-forward or ¼× slow motion; release for 1×. |
 
 ## Features
 

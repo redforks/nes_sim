@@ -11,11 +11,20 @@
 
 [English](README.md) · [简体中文](README_CN.md)
 
-[功能](#功能) • [快速开始](#快速开始) • [操作](#操作) • [设置](#设置) • [其他前端](#其他前端) • [开发](#开发) • [已通过的测试 ROM](#已通过的测试-rom)
+[演示](#演示) • [功能](#功能) • [快速开始](#快速开始) • [操作](#操作) • [设置](#设置) • [其他前端](#其他前端) • [开发](#开发) • [已通过的测试 ROM](#已通过的测试-rom)
 
 </div>
 
 `nes_sim` 是一个 Nintendo Entertainment System（NES）模拟器。主桌面应用 `nes_gui` 支持运行 iNES / NES 2.0 ROM，提供实时音频、GPU 渲染画面与可选调色板/视频滤镜、存档状态、倒带、双端口的可重映射键盘与游戏手柄输入，以及 English / 简体中文界面。
+
+## 演示
+
+点击封面即可打开对应的演示视频（1080p H.264 MP4，带声音）。
+
+| 倒带模式 | Turbo（连发） | 播放速度 |
+| :---: | :---: | :---: |
+| [![倒带模式演示](docs/videos/posters/rewind.zh-CN.png)](docs/videos/rewind.zh-CN.mp4) | [![Turbo 连发演示](docs/videos/posters/turbo.zh-CN.png)](docs/videos/turbo.zh-CN.mp4) | [![播放速度演示](docs/videos/posters/playback-speed.zh-CN.png)](docs/videos/playback-speed.zh-CN.mp4) |
+| 冻结画面，在倒带缓冲中向后回退，然后继续。 | 锁存 / 直按两种模式下的 A/B 连发。 | 按住加速 4× 或减速 ¼×，松开恢复 1×。 |
 
 ## 功能
 
