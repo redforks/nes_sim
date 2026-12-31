@@ -19,11 +19,11 @@
 
 ## 演示
 
-点击封面即可打开对应的演示视频（1080p H.264 MP4，带声音）。
+演示以循环动态图内嵌播放；点击即可打开完整的 1080p H.264 MP4 视频（带声音）。
 
 | 倒带模式 | Turbo（连发） | 播放速度 |
 | :---: | :---: | :---: |
-| [![倒带模式演示](docs/videos/posters/rewind.zh-CN.png)](docs/videos/rewind.zh-CN.mp4) | [![Turbo 连发演示](docs/videos/posters/turbo.zh-CN.png)](docs/videos/turbo.zh-CN.mp4) | [![播放速度演示](docs/videos/posters/playback-speed.zh-CN.png)](docs/videos/playback-speed.zh-CN.mp4) |
+| [![倒带模式演示](docs/videos/rewind.zh-CN.webp)](docs/videos/rewind.zh-CN.mp4) | [![Turbo 连发演示](docs/videos/turbo.zh-CN.webp)](docs/videos/turbo.zh-CN.mp4) | [![播放速度演示](docs/videos/playback-speed.zh-CN.webp)](docs/videos/playback-speed.zh-CN.mp4) |
 | 冻结画面，在倒带缓冲中向后回退，然后继续。 | 锁存 / 直按两种模式下的 A/B 连发。 | 按住加速 4× 或减速 ¼×，松开恢复 1×。 |
 
 ## 功能
