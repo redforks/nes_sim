@@ -1,9 +1,14 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
   <head>
     <meta charset="utf-8">
-    <title>Hello wasm-pack!</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>NES Emulator</title>
     <style>
+      :root {
+        color-scheme: dark;
+      }
+
       html, body {
         width: 100%;
         height: 100%;
@@ -12,44 +17,109 @@
 
       body {
         display: flex;
+        flex-direction: column;
         align-items: center;
         justify-content: center;
+        gap: 14px;
         background: #111827;
-        font-family: Arial, sans-serif;
-        position: relative;
+        color: #e5e7eb;
+        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
       }
 
-      #play-button {
+      #screen {
         position: relative;
-        z-index: 2;
-        font-size: 48px;
-        font-weight: 700;
-        padding: 28px 72px;
-        border: 0;
-        border-radius: 18px;
-        background: #f59e0b;
-        color: #111827;
-        cursor: pointer;
-        box-shadow: 0 18px 45px rgba(0, 0, 0, 0.35);
-      }
-
-      #play-button:disabled {
-        opacity: 0.7;
-        cursor: wait;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        flex: 1 1 auto;
+        min-height: 0;
+        padding: 56px 16px 16px;
+        box-sizing: border-box;
       }
 
       #canvas {
+        display: block;
+        width: min(100%, calc((100vh - 140px) * 16 / 15));
+        max-width: 1024px;
+        aspect-ratio: 256 / 240;
+        height: auto;
+        image-rendering: pixelated;
+        background: #000;
+        border-radius: 6px;
+        box-shadow: 0 18px 45px rgba(0, 0, 0, 0.45);
+      }
+
+      #toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        padding: 0 16px 14px;
+        width: 100%;
+        box-sizing: border-box;
+      }
+
+      #open-button {
+        font-size: 15px;
+        font-weight: 600;
+        padding: 9px 18px;
+        border: 0;
+        border-radius: 8px;
+        background: #f59e0b;
+        color: #111827;
+        cursor: pointer;
+      }
+
+      #open-button:hover {
+        background: #fbbf24;
+      }
+
+      #status {
+        font-size: 13px;
+        color: #9ca3af;
+        text-align: center;
+        max-width: 72ch;
+      }
+
+      #status.error {
+        color: #fca5a5;
+      }
+
+      #rom-file {
+        display: none;
+      }
+
+      #drop-hint {
         position: fixed;
         inset: 0;
-        margin: auto;
-        z-index: 1;
+        z-index: 10;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: rgba(17, 24, 39, 0.85);
+        border: 3px dashed #f59e0b;
+        font-size: 28px;
+        font-weight: 700;
         pointer-events: none;
+      }
+
+      #drop-hint[hidden] {
+        display: none;
       }
     </style>
   </head>
   <body>
-    <button id="play-button" type="button">Play</button>
+    <div id="screen">
+      <canvas id="canvas" width="256" height="240"></canvas>
+    </div>
+    <div id="toolbar">
+      <button id="open-button" type="button">Open ROM</button>
+      <input id="rom-file" type="file" accept=".nes,application/octet-stream">
+      <div id="status">Loading…</div>
+    </div>
+    <div id="drop-hint" hidden>Drop a .nes ROM to play</div>
     <script src="./bootstrap.js"></script>
-    <canvas id="canvas" width="256" height="240" style="zoom: 400%"></canvas>
   </body>
 </html>

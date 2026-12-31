@@ -1,14 +1,14 @@
 #![cfg(target_arch = "wasm32")]
 
 use log::{debug, info};
-use nes_core::EmptyPlugin;
 use nes_core::ines::INesFile;
 use nes_core::nes::controller::Button;
 use nes_core::nes_machine::NesMachine;
+use nes_core::EmptyPlugin;
 use std::panic;
-use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
-use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, window};
+use wasm_bindgen::JsCast;
+use web_sys::{window, CanvasRenderingContext2d, HtmlCanvasElement};
 
 mod canvas_render;
 mod drivers;
@@ -26,7 +26,8 @@ pub struct Machine {
 #[wasm_bindgen]
 pub fn new_machine(canvas_id: &str, ines: Vec<u8>) -> Result<Machine, JsValue> {
     debug!("new_machine");
-    let ines = INesFile::new(ines).unwrap();
+    let ines = INesFile::new(ines)
+        .map_err(|err| JsValue::from_str(&format!("invalid iNES ROM: {err}")))?;
 
     let ctx = get_canvas_context(canvas_id);
     let render = CanvasRender::new(ctx, 256, 240);
