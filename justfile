@@ -134,7 +134,7 @@ wasm-debug-build:
     cd nes_web && wasm-pack build --release
 
 web-start: wasm-debug-build
-    cd www && NODE_OPTIONS=--openssl-legacy-provider pnpm run start
+    cd www && bun run start
 
 test-cov:
     cd nes_core; cargo tarpaulin --skip-clean --out Html --engine llvm --output-dir /tmp/tarpaulin-output-dir
