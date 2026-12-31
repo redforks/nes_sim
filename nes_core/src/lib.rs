@@ -13,6 +13,7 @@ pub mod movie;
 pub mod nes;
 pub mod nes_machine;
 pub mod snapshot;
+pub mod timing;
 pub mod view;
 // Test utilities (private, for tests only)
 #[cfg(test)]

@@ -22,9 +22,7 @@
 use crate::nes::apu::ExpansionMix;
 use crate::nes::apu::helper::{Divider, Envelope, LengthControl, SequencerN};
 use crate::nes::apu::registers::{LengthTimerHigh3Bits, PulseControlBits};
-
-/// NTSC CPU clock in Hz: the audio unit ticks once per CPU cycle.
-const CPU_CLOCK_HZ: u32 = 1_789_773;
+use crate::timing::CPU_CLOCK_HZ;
 /// MMC5 envelope/length rate in Hz: fixed 240 Hz, no frame sequencer.
 const FRAME_HZ: u32 = 240;
 

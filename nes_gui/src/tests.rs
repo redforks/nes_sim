@@ -18,6 +18,7 @@ use nes_core::{ExecuteResult, SystemClock, ines::INesFile, mcu::Mcu, nes::contro
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    time::Duration,
 };
 
 #[test]

@@ -161,7 +161,7 @@ fn kitty_present_inner(
 ) {
     let png = png_bytes(frame, w, h);
     // Kitty chunked transfer: 4096-byte payloads, m=1 while more follows.
-    // Stable image id + placement id so each 60 FPS frame replaces the
+    // Stable image id + placement id so each emulated frame replaces the
     // previous placement instead of stacking a new one per frame.
     // q=2 keeps the terminal quiet: we never read its responses.
     //

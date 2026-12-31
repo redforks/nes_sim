@@ -93,7 +93,15 @@ export class AudioWorkletDriverHandle {
       throw new Error("Web Audio API is not available in this browser");
     }
 
-    this.context = new AudioContextCtor({ latencyHint: "interactive" });
+    let context;
+    try {
+      context = new AudioContextCtor({ latencyHint: "interactive", sampleRate: 48000 });
+    } catch {
+      // Some platforms reject an explicit sampleRate; the machine is built
+      // at whatever rate the context actually reports, so both stay matched.
+      context = new AudioContextCtor({ latencyHint: "interactive" });
+    }
+    this.context = context;
     this.sampleRate = this.context.sampleRate;
     this.node = null;
     this.pendingChunks = [];
@@ -195,6 +203,12 @@ impl WebAudioDriver {
             chunker: ChunkedAudioPush::new(),
             sample_rate,
         })
+    }
+
+    /// The AudioContext's sample rate; the machine is constructed at this rate
+    /// so the worklet can play the APU samples unchanged.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
     }
 }
 

@@ -1,4 +1,10 @@
-import {new_machine, init} from "../nes_web/pkg/nes_web.js"
+import {new_machine, init, frame_duration_ms} from "../nes_web/pkg/nes_web.js"
+
+// NTSC frame cadence (from nes_core::timing): emulation is paced on the wall
+// clock, not on the display refresh rate, so a 120/144 Hz screen does not run
+// the game at 2x/2.4x speed.
+const MAX_CATCH_UP = 3;
+const MAX_LAG_MS = 250;
 
 const HANDLED_KEYS = [
     "ArrowUp",
@@ -21,6 +27,7 @@ function looksLikeINes(bytes) {
 
 async function main() {
     init();
+    const FRAME_DURATION_MS = frame_duration_ms();
 
     const canvas = document.getElementById("canvas");
     const fileInput = document.getElementById("rom-file");
@@ -30,6 +37,7 @@ async function main() {
 
     let machine = null;
     let rafId = null;
+    let nextFrameAt = 0;
 
     function setStatus(message, isError = false) {
         statusElement.textContent = message;
@@ -53,22 +61,42 @@ async function main() {
     }
 
     function startLoop() {
-        const loop = () => {
+        nextFrameAt = performance.now();
+        const loop = (now) => {
             if (!machine) {
                 return;
             }
+            if (now - nextFrameAt > MAX_LAG_MS) {
+                nextFrameAt = now;
+            }
             try {
-                machine.process_frame();
+                let steps = 0;
+                while (now >= nextFrameAt && steps < MAX_CATCH_UP) {
+                    machine.process_frame();
+                    nextFrameAt += FRAME_DURATION_MS;
+                    steps += 1;
+                }
             } catch (e) {
                 stopMachine();
                 setStatus(`Emulation error: ${e.message ?? e}`, true);
                 console.error(e);
                 return;
             }
+            if (now - nextFrameAt > MAX_LAG_MS) {
+                nextFrameAt = now;
+            }
             rafId = requestAnimationFrame(loop);
         };
         rafId = requestAnimationFrame(loop);
     }
+
+    // A hidden tab stops requestAnimationFrame; do not replay the gap on
+    // resume.
+    document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") {
+            nextFrameAt = performance.now();
+        }
+    });
 
     async function loadRom(rom, name) {
         stopMachine();

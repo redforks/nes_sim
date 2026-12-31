@@ -24,6 +24,7 @@ use nes_core::{
     movie::{GamepadInput, InputLog},
     nes::{NesMcu, controller::Button},
     nes_machine::NesMachine,
+    timing::FRAME_DURATION,
 };
 use std::{
     cell::Cell,
@@ -33,8 +34,58 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Wall-clock budget per emulated frame at 60 fps (`16.6ms`).
-pub const TARGET_FRAME_DURATION: Duration = Duration::new(0, 1_000_000_000u32 / 60);
+/// Frames one late stretch may catch up before the pacer resynchronizes,
+/// matching the GUI's pacing contract.
+const MAX_CATCH_UP: u32 = 3;
+/// Behind by more than this (debugger, process suspend): drop the backlog
+/// instead of replaying it.
+const MAX_LAG: Duration = Duration::from_millis(250);
+
+/// Accumulated NTSC frame deadlines for throttled playback.
+///
+/// Deadlines advance on a fixed [`FRAME_DURATION`] grid rather than being
+/// re-anchored to each real tick: a slow wake-up or presentation stall must
+/// not turn into permanent slow motion. Catch-up is bounded: at most
+/// [`MAX_CATCH_UP`] late frames replay, and a stall longer than [`MAX_LAG`]
+/// resynchronizes to the current time.
+struct FramePacer {
+    next: Option<Instant>,
+    catching_up: u32,
+}
+
+impl FramePacer {
+    fn new() -> Self {
+        Self {
+            next: None,
+            catching_up: 0,
+        }
+    }
+
+    /// Return the deadline for the next frame after the one emitted at
+    /// `now`; `throttled == false` forgets the grid so re-throttling starts
+    /// fresh.
+    fn deadline(&mut self, now: Instant, throttled: bool) -> Instant {
+        if !throttled {
+            self.next = None;
+            self.catching_up = 0;
+            return now;
+        }
+        let scheduled = *self.next.get_or_insert(now);
+        let lag = now.saturating_duration_since(scheduled);
+        let mut deadline = scheduled + FRAME_DURATION;
+        if lag > FRAME_DURATION {
+            self.catching_up += 1;
+        } else {
+            self.catching_up = 0;
+        }
+        if lag > MAX_LAG || self.catching_up > MAX_CATCH_UP {
+            deadline = now + FRAME_DURATION;
+            self.catching_up = 0;
+        }
+        self.next = Some(deadline);
+        deadline
+    }
+}
 
 /// Reset a movie entry asks for, applied before its frame is emulated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +184,7 @@ pub struct FastForwardState {
 /// One pacing decision for both modes: interactive always sleeps the
 /// remaining frame budget; playback sleeps when throttled and not recording.
 /// The video sink never changes pacing: `--video-out none` still throttles
-/// at 60 FPS unless `--no-throttle` or `--output` is given.
+/// to the NTSC frame rate unless `--no-throttle` or `--output` is given.
 pub fn should_throttle(source: &InputSource, opts: &DriverOptions) -> bool {
     matches!(source, InputSource::Interactive) || (!opts.no_throttle && !opts.has_output)
 }
@@ -291,6 +342,7 @@ pub struct FrameDriver {
     extra_frames_remaining: u32,
     save_requested: bool,
     pending: VecDeque<Action>,
+    pacer: FramePacer,
 }
 
 impl FrameDriver {
@@ -307,6 +359,7 @@ impl FrameDriver {
             extra_frames_remaining,
             save_requested: false,
             pending: VecDeque::new(),
+            pacer: FramePacer::new(),
         }
     }
 
@@ -505,9 +558,10 @@ impl FrameDriver {
             self.extra_frames_remaining -= 1;
         }
 
+        let throttle = should_throttle(&self.source, &self.opts);
         let pacing = Pacing {
-            throttle: should_throttle(&self.source, &self.opts),
-            deadline: frame_start + TARGET_FRAME_DURATION,
+            throttle,
+            deadline: self.pacer.deadline(frame_start, throttle),
         };
 
         // Advance past the consumed movie frame.
@@ -889,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_tick_throttles_to_the_frame_budget() {
+    fn interactive_tick_throttles_to_the_ntsc_frame_duration() {
         let mut machine = machine();
         let mut render = test_render();
         let mut audio = test_audio();
@@ -899,11 +953,80 @@ mod tests {
         match driver.tick(start, &mut machine, &mut render, &mut audio, None) {
             FrameOutcome::Continue(pacing) => {
                 assert!(pacing.throttle);
-                assert_eq!(pacing.deadline, start + TARGET_FRAME_DURATION);
+                assert_eq!(pacing.deadline, start + FRAME_DURATION);
             }
             FrameOutcome::Finished => panic!("interactive tick must continue"),
         }
         assert_eq!(machine.frame_no(), 1);
+    }
+
+    #[test]
+    fn pacing_deadlines_accumulate_on_the_frame_grid() {
+        let mut machine = machine();
+        let mut render = test_render();
+        let mut audio = test_audio();
+        let mut driver =
+            FrameDriver::new(InputSource::Interactive, DriverOptions::interactive(), None);
+        let start = Instant::now();
+        let first = match driver.tick(start, &mut machine, &mut render, &mut audio, None) {
+            FrameOutcome::Continue(pacing) => pacing.deadline,
+            FrameOutcome::Finished => panic!("interactive tick must continue"),
+        };
+        // Wake 0.4 ms late: the next deadline stays on the original grid
+        // instead of re-anchoring to the late tick.
+        let late = start + FRAME_DURATION + Duration::from_micros(400);
+        match driver.tick(late, &mut machine, &mut render, &mut audio, None) {
+            FrameOutcome::Continue(pacing) => {
+                assert_eq!(pacing.deadline, first + FRAME_DURATION);
+            }
+            FrameOutcome::Finished => panic!("interactive tick must continue"),
+        }
+    }
+
+    #[test]
+    fn pacing_resynchronizes_after_a_long_stall() {
+        let mut machine = machine();
+        let mut render = test_render();
+        let mut audio = test_audio();
+        let mut driver =
+            FrameDriver::new(InputSource::Interactive, DriverOptions::interactive(), None);
+        let start = Instant::now();
+        let _ = driver.tick(start, &mut machine, &mut render, &mut audio, None);
+        // A 400 ms stall exceeds MAX_LAG: resync to now + one frame.
+        let stalled = start + Duration::from_millis(400);
+        match driver.tick(stalled, &mut machine, &mut render, &mut audio, None) {
+            FrameOutcome::Continue(pacing) => {
+                assert_eq!(pacing.deadline, stalled + FRAME_DURATION);
+            }
+            FrameOutcome::Finished => panic!("interactive tick must continue"),
+        }
+    }
+
+    #[test]
+    fn pacer_bounds_catch_up_and_resyncs_after_max_lag() {
+        let mut pacer = FramePacer::new();
+        let t0 = Instant::now();
+        assert_eq!(pacer.deadline(t0, true), t0 + FRAME_DURATION);
+        // One frame late for MAX_CATCH_UP ticks: keep advancing the grid.
+        let mut now = t0 + FRAME_DURATION * 2 + Duration::from_millis(1);
+        for _ in 0..MAX_CATCH_UP {
+            let deadline = pacer.deadline(now, true);
+            assert_ne!(deadline, now + FRAME_DURATION, "still replaying grid");
+            now += FRAME_DURATION;
+        }
+        // The next late tick exceeds MAX_CATCH_UP and resynchronizes.
+        assert_eq!(pacer.deadline(now, true), now + FRAME_DURATION);
+        // A stall beyond MAX_LAG also resynchronizes.
+        let scheduled = now + FRAME_DURATION;
+        let stalled = scheduled + MAX_LAG + Duration::from_millis(1);
+        assert_eq!(pacer.deadline(stalled, true), stalled + FRAME_DURATION);
+        // Unthrottled resets the grid; re-throttling starts at now.
+        let resumed = stalled + Duration::from_secs(1);
+        assert_eq!(pacer.deadline(resumed, false), resumed);
+        assert_eq!(
+            pacer.deadline(resumed + Duration::from_millis(5), true),
+            resumed + Duration::from_millis(5) + FRAME_DURATION
+        );
     }
 
     #[test]

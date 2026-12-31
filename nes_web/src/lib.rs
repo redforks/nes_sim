@@ -1,14 +1,15 @@
 #![cfg(target_arch = "wasm32")]
 
 use log::{debug, info};
+use nes_core::EmptyPlugin;
 use nes_core::ines::INesFile;
 use nes_core::nes::controller::Button;
 use nes_core::nes_machine::NesMachine;
-use nes_core::EmptyPlugin;
+use nes_core::timing::FRAME_DURATION;
 use std::panic;
-use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::{window, CanvasRenderingContext2d, HtmlCanvasElement};
+use wasm_bindgen::prelude::*;
+use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, window};
 
 mod canvas_render;
 mod drivers;
@@ -32,12 +33,23 @@ pub fn new_machine(canvas_id: &str, ines: Vec<u8>) -> Result<Machine, JsValue> {
     let ctx = get_canvas_context(canvas_id);
     let render = CanvasRender::new(ctx, 256, 240);
     let audio = WebAudioDriver::new()?;
+    // Build the machine at the AudioContext's actual rate (48 kHz on the
+    // web sink): the worklet plays the samples it receives 1:1, so a core
+    // left on the 44.1 kHz default would be pitch-shifted by the context.
+    let machine = NesMachine::new_with_sample_rate(&ines, EmptyPlugin::new(), audio.sample_rate());
 
     Ok(Machine {
-        inner: NesMachine::new(&ines, EmptyPlugin::new()),
+        inner: machine,
         render,
         audio,
     })
+}
+
+/// Wall-clock duration of one NTSC frame in milliseconds, so the browser
+/// loop paces emulation from the same constant as the desktop front ends.
+#[wasm_bindgen]
+pub fn frame_duration_ms() -> f64 {
+    FRAME_DURATION.as_secs_f64() * 1000.0
 }
 
 #[wasm_bindgen]

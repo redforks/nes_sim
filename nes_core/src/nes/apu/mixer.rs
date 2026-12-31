@@ -1,6 +1,5 @@
 use super::pan::ChannelPans;
-
-const CPU_CLOCK_HZ: u32 = 1_789_773;
+use crate::timing::CPU_CLOCK_HZ;
 
 /// The two nonlinear mixer curves, written once: the lookup tables below and
 /// the fractional-weight stereo path both evaluate these, so the constants

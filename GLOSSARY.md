@@ -578,8 +578,12 @@ The `nes_gui` host-side speed multiplier (1x, 4x, or 1/4x) in effect while a **P
 _Avoid_: turbo speed, fast-forward (movie skip), emulation speed
 
 **Pacing**:
-One driver decision per frame: whether to throttle plus the frame deadline (`Pacing { throttle, deadline }`). The driver decides; the front end applies it: the windowless loop sleeps with `spin_sleep` until the deadline, the winit loop sets `ControlFlow::WaitUntil(deadline)` or `ControlFlow::Poll`. The video sink never changes pacing: interactive always throttles, movie playback throttles unless `--no-throttle` or `--output`.
+One driver decision per frame: whether to throttle plus the frame deadline (`Pacing { throttle, deadline }`). Deadlines advance on an accumulated **Frame Duration** grid (3-frame catch-up cap, 250 ms lag resync), not re-anchored to the real wake-up time. The driver decides; the front end applies it: the windowless loop sleeps with `spin_sleep` until the deadline, the winit loop sets `ControlFlow::WaitUntil(deadline)` or `ControlFlow::Poll`. The video sink never changes pacing: interactive always throttles, movie playback throttles unless `--no-throttle` or `--output`.
 _Avoid_: frame limiter (the decision, not the sleeper), vsync (the wgpu present mode is separate)
+
+**Frame Duration**:
+One NTSC PPU frame: 89,342 dots (341 x 262) at the 5,369,319 Hz master clock = 16.639 ms (60.0985 Hz), canonical as `nes_core::timing::FRAME_DURATION`. All front ends pace wall-clock emulation to this rate; display refresh and the audio device rate are presentation concerns and never redefine the emulated frame. The exact rational rate is `5,369,319 / 89,342`.
+_Avoid_: 60 fps (as the emulation rate), 16.6 ms
 
 ## Language — Profiling & Performance
 
@@ -594,12 +598,12 @@ Movie playback with no host window (`run --movie --video-out none`), still rende
 _Avoid_: no-render, offscreen
 
 **No-throttle**:
-Disabling the 60Hz sleep in `RunAction` movie playback (`run --movie --no-throttle` skips `target_frame_duration` sleep). Required for throughput measurement; with it, wall time is sleep-bound, not emulation-bound.
+Disabling the frame-deadline sleep in `RunAction` movie playback (`run --movie --no-throttle` skips the **Pacing** wait). Required for throughput measurement; with it, wall time is sleep-bound, not emulation-bound.
 _Avoid_: unlimited fps, uncapped
 
 **Frame Budget**:
-Wall-clock budget per emulated frame at 60fps: `16.6ms` (`target_frame_duration = 1_000_000_000/60` ns). `--video-out none`+`--no-throttle` measures headroom against this budget.
-_Avoid_: frame limit, fps target
+Wall-clock budget per emulated frame: the NTSC **Frame Duration**, ~16.639 ms (`nes_core::timing::FRAME_DURATION`). `--video-out none`+`--no-throttle` measures headroom against this budget.
+_Avoid_: frame limit, fps target, 16.6 ms
 
 **Busy-Frame Fixture**:
 Fixed save-state start point each frame-bench sample restores: a sprite-heavy gameplay frame per game, reached from power-on by a pinned input script and captured via `snapshot::save_state_json`. Every sample times the identical frame.

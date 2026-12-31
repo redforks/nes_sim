@@ -43,7 +43,7 @@ use rust_i18n::t;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use eframe::App;
 use eframe::egui::{
@@ -101,12 +101,12 @@ use zoom::{Zoom, ZoomConfig};
 const FRAME_WIDTH: usize = 256;
 /// Height of the NES visible frame in pixels.
 const FRAME_HEIGHT: usize = 240;
-/// One NTSC PPU frame: 89,342 dots at 5,369,318 Hz (~60.0988 Hz). Pacing at
-/// this rate keeps the APU's sample production matched to the frame cadence
-/// at whatever APU Sample Rate the machine was built at (the core default is
-/// 44 100 Hz; the GUI player may choose another), so the live audio queue
-/// neither drains nor overflows.
-const FRAME_DURATION: Duration = Duration::from_nanos(16_639_357);
+/// One NTSC PPU frame (see `nes_core::timing`). Pacing at this rate keeps
+/// the APU's sample production matched to the frame cadence at whatever APU
+/// Sample Rate the machine was built at (the core default is 44 100 Hz; the
+/// GUI player may choose another), so the live audio queue neither drains
+/// nor overflows.
+pub(crate) use nes_core::timing::FRAME_DURATION;
 /// The Zapper aim while no pointer drives it (#426; mouse aiming is
 /// #427): far outside the visible frame and the core's edge-bleed
 /// aperture, so the light sense always reads no-light. It must stay

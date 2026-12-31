@@ -13,6 +13,7 @@ use nes_core::{
     movie::{self},
     nes::ppu::palette::ColorTheme,
     nes_machine::NesMachine,
+    timing::{FRAME_RATE_DENOMINATOR, FRAME_RATE_NUMERATOR},
 };
 use std::{cell::Cell, fs, io::Write, path::PathBuf, rc::Rc, sync::mpsc, thread};
 
@@ -331,7 +332,7 @@ impl RunAction {
         // One driver serves both modes: with no movie, the recording and
         // overlay slots of `NesRender` stay inactive and the interactive
         // input source keeps today's keys, window, throttle and exit path.
-        // Windowless video has no game input; the driver still throttles at 60 FPS.
+        // Windowless video has no game input; the driver still throttles to the NTSC frame rate.
         let state_path = crate::save_state::state_path_for_rom(&self.nes_file);
         let mut driver =
             FrameDriver::new(InputSource::Interactive, DriverOptions::interactive(), None);
@@ -441,6 +442,10 @@ impl RunAction {
             let rec_w = 256usize * self.zoom as usize;
             let rec_h = 240usize * self.zoom as usize;
             let rec_size = format!("{rec_w}x{rec_h}");
+            // Exact NTSC frame rate (5,369,319 / 89,342 ≈ 60.0985 Hz): movie
+            // entries are NTSC frames, and the 44.1 kHz audio track is one
+            // emulated frame per video frame.
+            let rec_rate = format!("{FRAME_RATE_NUMERATOR}/{FRAME_RATE_DENOMINATOR}");
             let ffmpeg = std::process::Command::new("ffmpeg")
                 .args([
                     "-y",
@@ -451,7 +456,7 @@ impl RunAction {
                     "-s",
                     &rec_size,
                     "-r",
-                    "60",
+                    rec_rate.as_str(),
                     "-i",
                     video_pipe.to_str().unwrap(),
                     "-f",
