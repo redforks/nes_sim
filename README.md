@@ -23,7 +23,7 @@ Short loops play inline; click a demo to open the full 1080p H.264 MP4 with soun
 
 | Rewind Mode | Turbo | Playback Speed |
 | :---: | :---: | :---: |
-| [![Rewind Mode demo](docs/videos/rewind.en.webp)](docs/videos/rewind.en.mp4) | [![Turbo demo](docs/videos/turbo.en.webp)](docs/videos/turbo.en.mp4) | [![Playback Speed demo](docs/videos/playback-speed.en.webp)](docs/videos/playback-speed.en.mp4) |
+| [![Rewind Mode demo](https://nes-gui.pages.dev/demos/rewind.en.webp)](https://nes-gui.pages.dev/demos/rewind.en.mp4) | [![Turbo demo](https://nes-gui.pages.dev/demos/turbo.en.webp)](https://nes-gui.pages.dev/demos/turbo.en.mp4) | [![Playback Speed demo](https://nes-gui.pages.dev/demos/playback-speed.en.webp)](https://nes-gui.pages.dev/demos/playback-speed.en.mp4) |
 | Freeze, step back through the rewind buffer, then resume. | Rapid-fire A/B in Latch or Hold mode. | Hold for 4× fast-forward or ¼× slow motion; release for 1×. |
 
 ## Features
